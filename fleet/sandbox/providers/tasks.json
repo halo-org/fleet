@@ -1,0 +1,6 @@
+{
+  "plugin": "tasks",
+  "capabilities": {
+    "tool_calls": true
+  }
+}

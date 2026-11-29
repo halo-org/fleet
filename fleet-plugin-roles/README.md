@@ -67,7 +67,7 @@ cargo build -p fleet-plugin-roles --release --target wasm32-unknown-unknown
 ## Configure
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_roles.wasm` into Fleet's
-config directory as `plugins/roles.wasm` and add:
+config directory as `plugins/roles.wasm` and add it to `config.json`:
 
 ```json
 {
@@ -75,17 +75,20 @@ config directory as `plugins/roles.wasm` and add:
     "roles": {
       "path": "./plugins/roles.wasm"
     }
+  }
+}
+```
+
+Then create the provider with `PUT /providers/roles`:
+
+```json
+{
+  "plugin": "roles",
+  "config": {
+    "write": ["drafts-*"]
   },
-  "providers": {
-    "roles": {
-      "plugin": "roles",
-      "config": {
-        "write": ["drafts-*"]
-      },
-      "capabilities": {
-        "roles": true
-      }
-    }
+  "capabilities": {
+    "roles": true
   }
 }
 ```

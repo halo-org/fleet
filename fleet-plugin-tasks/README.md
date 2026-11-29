@@ -33,7 +33,7 @@ cargo build -p fleet-plugin-tasks --release --target wasm32-unknown-unknown
 ## Configure
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_tasks.wasm` into Fleet's
-config directory as `plugins/tasks.wasm` and add:
+config directory as `plugins/tasks.wasm` and add it to `config.json`:
 
 ```json
 {
@@ -41,14 +41,17 @@ config directory as `plugins/tasks.wasm` and add:
     "tasks": {
       "path": "./plugins/tasks.wasm"
     }
-  },
-  "providers": {
-    "tasks": {
-      "plugin": "tasks",
-      "capabilities": {
-        "tool_calls": true
-      }
-    }
+  }
+}
+```
+
+Then create the provider with `PUT /providers/tasks`:
+
+```json
+{
+  "plugin": "tasks",
+  "capabilities": {
+    "tool_calls": true
   }
 }
 ```

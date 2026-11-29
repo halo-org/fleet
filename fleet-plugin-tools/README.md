@@ -34,8 +34,8 @@ cargo build -p fleet-plugin-tools --release --target wasm32-unknown-unknown
 ## Configure
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_tools.wasm` into Fleet's
-config directory as `plugins/tools.wasm`. With a `host` workspace provider already
-configured, add:
+config directory as `plugins/tools.wasm`. With a `host` workspace provider, add it to
+`config.json`:
 
 ```json
 {
@@ -43,22 +43,26 @@ configured, add:
     "tools": {
       "path": "./plugins/tools.wasm"
     }
-  },
-  "providers": {
-    "tools": {
-      "plugin": "tools",
-      "capabilities": {
-        "blobs": true,
-        "workspaces": ["host"]
-      }
-    }
+  }
+}
+```
+
+Then create the provider with `PUT /providers/tools`:
+
+```json
+{
+  "plugin": "tools",
+  "capabilities": {
+    "blobs": true,
+    "workspaces": ["host"]
   }
 }
 ```
 
 The capability lists the workspace providers and resolvers that tool calls may use
 to open the acting agent's workspace through `fleet:providers/workspace-access`.
-Fleet loads those providers first and rejects missing or cyclic dependencies.
+Fleet looks them up by name when a tool call uses them, so they can be created in
+any order. A tool call fails with a not-found error while a listed provider is missing.
 These can be any workspace providers, including remote ones.
 
 Select the workspace in the role:

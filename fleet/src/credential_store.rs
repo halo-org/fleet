@@ -1,7 +1,7 @@
 use crate::AuthenticationError;
 use redb::{ReadableDatabase as _, TableDefinition};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("credentials");
 
@@ -92,6 +92,35 @@ impl CredentialStore {
             transaction
                 .commit()
                 .map_err(|error| AuthenticationError::source("could not save credentials", error))
+        })
+        .await
+        .expect("credential writer completes")
+    }
+
+    /// Deletes the records of a provider's connections, except those in `keep`.
+    pub async fn delete_provider(
+        &self,
+        namespace: &str,
+        keep: BTreeSet<String>,
+    ) -> Result<(), AuthenticationError> {
+        let (start, end) = (format!("{namespace}:"), format!("{namespace};"));
+        let database = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let transaction = database.begin_write().map_err(|error| {
+                AuthenticationError::source("could not delete credentials", error)
+            })?;
+            transaction
+                .open_table(RECORDS)
+                .map_err(|error| {
+                    AuthenticationError::source("could not delete credentials", error)
+                })?
+                .retain_in(start.as_str()..end.as_str(), |key, _| keep.contains(key))
+                .map_err(|error| {
+                    AuthenticationError::source("could not delete credentials", error)
+                })?;
+            transaction
+                .commit()
+                .map_err(|error| AuthenticationError::source("could not delete credentials", error))
         })
         .await
         .expect("credential writer completes")

@@ -1,0 +1,7 @@
+{
+  "plugin": "tools",
+  "capabilities": {
+    "blobs": true,
+    "workspaces": ["sandbox", "agents"]
+  }
+}

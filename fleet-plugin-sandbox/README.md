@@ -67,22 +67,27 @@ cargo build -p fleet-plugin-sandbox --release --target wasm32-unknown-unknown
 
 ## Configure
 
+Add the plugin to `config.json`:
+
 ```json
 {
   "plugins": {
     "sandbox": {
       "path": "./plugins/sandbox.wasm"
     }
-  },
-  "providers": {
-    "sandbox": {
-      "plugin": "sandbox",
-      "config": { "oauth": "http://127.0.0.1:1337/sandbox/oauth" },
-      "capabilities": {
-        "credentials": true,
-        "workers": true
-      }
-    }
+  }
+}
+```
+
+Then create the provider with `PUT /providers/sandbox`:
+
+```json
+{
+  "plugin": "sandbox",
+  "config": { "oauth": "http://127.0.0.1:1337/sandbox/oauth" },
+  "capabilities": {
+    "credentials": true,
+    "workers": true
   }
 }
 ```

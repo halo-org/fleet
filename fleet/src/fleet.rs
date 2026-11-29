@@ -1,6 +1,6 @@
 use crate::{
-    Authentication, Config, ErrorChain, ErrorHandler, IdleHandler, Notifications, SandboxOAuth,
-    WorkspaceLocks,
+    Authentication, Config, ErrorChain, ErrorHandler, IdleHandler, Notifications, Providers,
+    SandboxOAuth, WorkspaceLocks,
 };
 use core::{error::Error, fmt, pin::pin, time::Duration};
 use fleet_core::{
@@ -32,6 +32,7 @@ pub struct Fleet {
     notifications: Option<Notifications>,
     configuration: Option<Arc<Configuration>>,
     sandbox: Option<SandboxOAuth>,
+    providers: Option<Providers>,
 }
 
 /// An error returned by [`Fleet`].
@@ -78,6 +79,7 @@ impl Fleet {
             notifications: None,
             configuration: None,
             sandbox: None,
+            providers: None,
             state: Arc::new(State {
                 idle_handler: IdleHandler::new(idle_timeout),
                 store,
@@ -145,18 +147,15 @@ impl Fleet {
         self
     }
 
-    /// Returns the configured providers.
-    pub fn providers(&self) -> Vec<(&str, &str)> {
-        self.configuration
-            .as_ref()
-            .map_or_else(Vec::new, |configuration| {
-                configuration
-                    .config
-                    .providers
-                    .iter()
-                    .map(|(name, provider)| (name.as_str(), provider.plugin.as_str()))
-                    .collect()
-            })
+    /// Enables provider management.
+    pub fn with_providers(mut self, providers: Providers) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    /// Returns the providers when they are managed.
+    pub const fn providers(&self) -> Option<&Providers> {
+        self.providers.as_ref()
     }
 
     /// Lists the stored roles.
@@ -928,6 +927,22 @@ impl Fleet {
         T: Send + 'static,
         F: Future<Output = Result<T, StoreError>> + Send + 'static,
     {
+        self.spawn_mutation(operation)
+            .await?
+            .map_err(FleetError::Store)
+    }
+
+    /// Runs a mutation to completion even if the caller stops waiting.
+    ///
+    /// Fails only if shutdown has begun.
+    pub(crate) async fn spawn_mutation<T, F>(
+        &self,
+        operation: impl FnOnce(Self) -> F + Send + 'static,
+    ) -> Result<T, FleetError>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
         let guard = self
             .state
             .idle_handler
@@ -941,15 +956,13 @@ impl Fleet {
             operation(fleet).await
         });
 
-        task.await
-            .unwrap_or_else(|error| {
-                let panic = error
-                    .try_into_panic()
-                    .expect("mutation task was not cancelled");
+        Ok(task.await.unwrap_or_else(|error| {
+            let panic = error
+                .try_into_panic()
+                .expect("mutation task was not cancelled");
 
-                std::panic::resume_unwind(panic)
-            })
-            .map_err(FleetError::Store)
+            std::panic::resume_unwind(panic)
+        }))
     }
 }
 

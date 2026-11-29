@@ -1,4 +1,4 @@
-use crate::{PluginConfig, ProviderConfig};
+use crate::PluginConfig;
 use core::net::{Ipv4Addr, SocketAddr};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, io, path::Path};
@@ -11,12 +11,9 @@ pub struct Config {
     /// The address to listen on.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// The installed plugins.
+    /// The bundled plugins.
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginConfig>,
-    /// The configured providers.
-    #[serde(default)]
-    pub providers: BTreeMap<String, ProviderConfig>,
     /// How long a root agent stays settled before its workspace is released, in milliseconds.
     #[serde(default)]
     pub release_settled_workspaces_after_ms: Option<u64>,
@@ -46,30 +43,22 @@ impl Config {
     }
 
     fn parse(bytes: &[u8]) -> io::Result<Self> {
+        if serde_json::from_slice::<serde_json::Value>(bytes)
+            .is_ok_and(|config| config.get("providers").is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "providers are no longer configured in config.json and are managed through the API",
+            ));
+        }
         let config: Self = serde_json::from_slice(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-        for name in config.plugins.keys().chain(config.providers.keys()) {
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            {
+        for name in config.plugins.keys() {
+            if !crate::roles::valid_name(name) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("invalid plugin or provider name: {name}"),
-                ));
-            }
-        }
-
-        for (name, provider) in &config.providers {
-            if !config.plugins.contains_key(&provider.plugin) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "provider {name} refers to unknown plugin {}",
-                        provider.plugin,
-                    ),
+                    format!("invalid plugin name: {name}"),
                 ));
             }
         }
@@ -147,6 +136,25 @@ mod tests {
             let error = parse(&json!({ "public_url": url })).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{url}");
         }
+    }
+
+    #[test]
+    fn providers_are_not_configured() {
+        let error = parse(&json!({
+            "providers": {
+                "host": {
+                    "plugin": "host",
+                },
+            },
+        }))
+        .err()
+        .unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "providers are no longer configured in config.json and are managed through the API"
+        );
     }
 
     #[test]

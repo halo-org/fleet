@@ -85,7 +85,7 @@
 //!         ..WasmCapabilities::default()
 //!     },
 //! )?;
-//! let mut registry = WasmRegistry::new();
+//! let registry = WasmRegistry::new();
 //! registry.insert("example", provider)?;
 //! # Ok(())
 //! # }

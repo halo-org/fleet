@@ -10,7 +10,7 @@ cargo build -p fleet-plugin-host --release --target wasm32-unknown-unknown
 ```
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_host.wasm` into Fleet's
-config directory as `plugins/host.wasm`, then add:
+config directory as `plugins/host.wasm`, then add it to `config.json`:
 
 ```json
 {
@@ -18,26 +18,29 @@ config directory as `plugins/host.wasm`, then add:
     "host": {
       "path": "./plugins/host.wasm"
     }
-  },
-  "providers": {
-    "host": {
-      "plugin": "host",
-      "capabilities": {
-        "process": true,
-        "filesystem": [
-          {
-            "host_path": "/",
-            "guest_path": "/",
-            "read_only": false
-          },
-          {
-            "host_path": "/home/user/.local/share/fleet/plugins/host",
-            "guest_path": "/state",
-            "read_only": false
-          }
-        ]
+  }
+}
+```
+
+Then create the provider with `PUT /providers/host`:
+
+```json
+{
+  "plugin": "host",
+  "capabilities": {
+    "process": true,
+    "filesystem": [
+      {
+        "host_path": "/",
+        "guest_path": "/",
+        "read_only": false
+      },
+      {
+        "host_path": "/home/user/.local/share/fleet/plugins/host",
+        "guest_path": "/state",
+        "read_only": false
       }
-    }
+    ]
   }
 }
 ```
