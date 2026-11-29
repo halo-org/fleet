@@ -18,7 +18,7 @@ mod component {
     use bindings::{
         exports::fleet::providers::{
             prompts,
-            setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+            setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
             worker,
         },
         fleet::providers::{
@@ -167,6 +167,11 @@ mod component {
                 roles: RoleAccess::None,
                 agents: false,
                 tool_calls: false,
+                registry: if requirements == Some("registry") {
+                    RegistryAccess::Read
+                } else {
+                    RegistryAccess::None
+                },
             })
         }
     }

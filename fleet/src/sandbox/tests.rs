@@ -5,7 +5,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use fleet_core::{Configured, JsonObject, ToolContext, ToolOutput, Tools as _, TurnEnd};
+use fleet_core::{
+    Configured, ContentBlock, JsonObject, ToolContext, ToolOutput, Tools as _, TurnEnd,
+};
 use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind};
 use fleet_wasm::{WasmError, WasmRegistry};
 use futures_util::future;
@@ -53,7 +55,8 @@ fn build() -> PathBuf {
             "profile.dev.opt-level=1",
         ])
         .args(["-p", "fleet-plugin-agents", "-p", "fleet-plugin-host"])
-        .args(["-p", "fleet-plugin-roles", "-p", "fleet-plugin-sandbox"])
+        .args(["-p", "fleet-plugin-registry", "-p", "fleet-plugin-roles"])
+        .args(["-p", "fleet-plugin-sandbox"])
         .args(["-p", "fleet-plugin-sprites", "-p", "fleet-plugin-tasks"])
         .args(["-p", "fleet-plugin-tools", "-p", "fleet-wasm-test-worker"])
         .arg("--target-dir")
@@ -1025,6 +1028,7 @@ fn providers_are_listed_with_their_config() {
                     "roles": false,
                     "agents": false,
                     "tool_calls": false,
+                    "registry": false,
                 },
                 "version": sandbox["version"],
             })
@@ -1399,7 +1403,8 @@ fn plugins_are_listed_with_their_schemas() {
         assert_eq!(
             names,
             [
-                "agents", "empty", "fixture", "missing", "roles", "sandbox", "tasks", "tools"
+                "agents", "empty", "fixture", "missing", "registry", "roles", "sandbox", "tasks",
+                "tools"
             ]
         );
         assert_eq!(
@@ -1429,7 +1434,7 @@ fn plugins_are_listed_with_their_schemas() {
                 .starts_with("could not read ")
         );
         assert_eq!(plugins[3].get("schema"), None);
-        for plugin in [0, 4, 5, 6, 7] {
+        for plugin in [0, 4, 5, 6, 7, 8] {
             assert_eq!(plugins[plugin]["schema"]["type"], "object");
         }
     });
@@ -1465,6 +1470,10 @@ fn previews_return_requirements_without_changing_anything() {
                 "{request}"
             );
         }
+        let request = json!({ "plugin": "fixture", "config": { "requirements": "registry" } });
+        let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["requirements"]["registry"], "read");
         let request = json!({ "plugin": "roles", "config": { "write": [] } });
         let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
         assert_eq!(status, StatusCode::OK);
@@ -1482,6 +1491,7 @@ fn previews_return_requirements_without_changing_anything() {
                     "roles": "read",
                     "agents": false,
                     "tool_calls": false,
+                    "registry": false,
                 },
             })
         );
@@ -2154,6 +2164,7 @@ fn plugin_previews_describe_providers_without_changing_anything() {
                     "roles": roles,
                     "agents": false,
                     "tool_calls": false,
+                    "registry": false,
                 })
             };
             assert_eq!(
@@ -2727,6 +2738,589 @@ fn installed_plugins_are_deleted_once_unused() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn registry_tools_list_and_preview_as_the_api() {
+    run_with(json!({}), async |fleet, registry| {
+        for (tool, path) in [
+            ("registry:list_plugins", "/plugins"),
+            ("registry:list_providers", "/providers"),
+        ] {
+            let output = execute(registry, tool, false, json!({})).await.unwrap();
+            let (_, listing) = call(fleet, "GET", path, None).await;
+            assert_eq!(json_text(&output), listing);
+        }
+        for request in [
+            json!({ "plugin": "roles", "config": { "write": [] } }),
+            json!({ "plugin": "registry", "config": {} }),
+        ] {
+            let output = execute(
+                registry,
+                "registry:preview_provider",
+                false,
+                request.clone(),
+            )
+            .await
+            .unwrap();
+            let (_, preview) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+            assert_eq!(json_text(&output), preview);
+        }
+        let request = json!({ "plugin": "registry", "config": {} });
+        let (_, preview) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+        assert_eq!(preview["requirements"]["registry"], true);
+        assert_eq!(preview["requirements"]["roles"], false);
+    });
+}
+
+#[test]
+fn registry_tools_report_rejected_requests_with_the_api_message() {
+    run_with(json!({}), async |fleet, registry| {
+        let providers = call(fleet, "GET", "/providers", None).await;
+        let url = "https://example.com/plugin.wasm";
+        let provider = |name: &str, capabilities: Value| json!({ "name": name, "plugin": "roles", "config": {}, "capabilities": capabilities });
+        for (tool, input, message) in [
+            (
+                "preview_provider",
+                json!({ "plugin": "missing", "config": {} }),
+                "Could not preview provider: unknown plugin missing",
+            ),
+            (
+                "preview_plugin",
+                json!({ "url": url }),
+                "Could not preview plugin: plugins from a remote URL are not allowed in the sandbox",
+            ),
+            (
+                "install_plugin",
+                json!({ "name": "custom", "url": url, "sha256": "0".repeat(64) }),
+                "Could not install plugin: plugins from a remote URL are not allowed in the sandbox",
+            ),
+            (
+                "remove_plugin",
+                json!({ "name": "roles", "version": "1" }),
+                "Could not delete plugin: plugin roles is bundled and cannot be changed through the API",
+            ),
+            (
+                "write_provider",
+                provider("extra", json!({ "http": ["https://example.com"] })),
+                "Could not load provider: provider extra uses HTTP, which the sandbox does not allow",
+            ),
+            (
+                "write_provider",
+                provider("extra", json!({ "registry": "write" })),
+                "data did not match any variant of untagged enum RegistryCapability",
+            ),
+            (
+                "write_provider",
+                provider("extra.json", json!({})),
+                "Provider names may contain only ASCII letters, digits, - and _",
+            ),
+        ] {
+            let tool = format!("registry:{tool}");
+            let output = execute(registry, &tool, false, input).await.unwrap();
+            assert!(output.is_error, "{tool}");
+            assert_eq!(text(&output), message);
+        }
+        assert_eq!(call(fleet, "GET", "/providers", None).await, providers);
+    });
+}
+
+#[test]
+fn registry_tools_write_providers_and_retry_safely() {
+    run_with(json!({}), async |fleet, registry| {
+        let write = |version: Option<&Value>, roles: Value| {
+            let mut input = json!({
+                "name": "extra",
+                "plugin": "roles",
+                "config": {},
+                "capabilities": { "roles": roles },
+            });
+            if let Some(version) = version {
+                input["version"] = version.clone();
+            }
+            input
+        };
+        let created = "Provider extra was created.";
+        for is_retry in [false, true] {
+            let input = write(None, json!("read"));
+            let output = execute(registry, "registry:write_provider", is_retry, input)
+                .await
+                .unwrap();
+            assert_eq!(text(&output), created);
+        }
+        let stored = provider(fleet, "extra").await.unwrap();
+        assert_eq!(stored["capabilities"]["roles"], "read");
+        for (version, message) in [
+            (
+                None,
+                "Provider extra already exists. List providers to get its version.",
+            ),
+            (
+                Some(json!("1")),
+                "Provider extra changed or was deleted since it was listed. List providers again \
+                 and reapply the changes.",
+            ),
+        ] {
+            let input = write(version.as_ref(), json!(true));
+            let output = execute(registry, "registry:write_provider", false, input)
+                .await
+                .unwrap();
+            assert!(output.is_error);
+            assert_eq!(text(&output), message);
+        }
+        assert_eq!(provider(fleet, "extra").await.unwrap(), stored);
+
+        for is_retry in [false, true] {
+            let input = write(Some(&stored["version"]), json!(true));
+            let output = execute(registry, "registry:write_provider", is_retry, input)
+                .await
+                .unwrap();
+            assert_eq!(text(&output), "Provider extra was replaced.");
+        }
+        let replaced = provider(fleet, "extra").await.unwrap();
+        assert_ne!(replaced["version"], stored["version"]);
+        assert_eq!(replaced["capabilities"]["roles"], true);
+
+        let remove = |version: &Value| json!({ "name": "extra", "version": version });
+        for (version, is_retry, message, is_error) in [
+            (
+                &stored["version"],
+                false,
+                "Provider extra changed since it was listed. List providers again before deleting it.",
+                true,
+            ),
+            (
+                &replaced["version"],
+                false,
+                "Provider extra was deleted.",
+                false,
+            ),
+            (
+                &replaced["version"],
+                true,
+                "Provider extra does not exist. An earlier attempt of this call may already have \
+                 deleted it.",
+                false,
+            ),
+            (
+                &replaced["version"],
+                false,
+                "Provider extra does not exist.",
+                true,
+            ),
+        ] {
+            let output = execute(
+                registry,
+                "registry:remove_provider",
+                is_retry,
+                remove(version),
+            )
+            .await
+            .unwrap();
+            assert_eq!(text(&output), message);
+            assert_eq!(output.is_error, is_error);
+        }
+        assert!(provider(fleet, "extra").await.is_none());
+    });
+}
+
+#[test]
+fn registry_tools_withhold_and_keep_secrets() {
+    run_config(fixture_config(), async |fleet, registry| {
+        let write = |config: Value, version: Option<&Value>| {
+            let mut input = json!({
+                "name": "secret",
+                "plugin": "fixture",
+                "config": config,
+                "capabilities": {},
+            });
+            if let Some(version) = version {
+                input["version"] = version.clone();
+            }
+            input
+        };
+        let input = write(json!({ "token": "secret" }), None);
+        execute(registry, "registry:write_provider", false, input)
+            .await
+            .unwrap();
+        let output = execute(registry, "registry:list_providers", false, json!({}))
+            .await
+            .unwrap();
+        assert!(!text(&output).contains("\"token\""));
+        let secret = provider(fleet, "secret").await.unwrap();
+        assert_eq!(secret["config"], json!({}));
+
+        let input = write(json!({}), Some(&secret["version"]));
+        let output = execute(registry, "registry:write_provider", false, input)
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Provider secret was replaced.");
+        assert_eq!(provider(fleet, "secret").await.unwrap(), secret);
+        let preview = json!({ "plugin": "fixture", "config": {}, "name": "secret" });
+        let output = execute(registry, "registry:preview_provider", false, preview)
+            .await
+            .unwrap();
+        assert_eq!(json_text(&output)["requirements"]["credentials"], true);
+    });
+}
+
+#[test]
+fn registry_access_follows_the_grant() {
+    run_with(json!({}), async |fleet, registry| {
+        for (name, capabilities) in [
+            ("reader", json!({ "registry": "read" })),
+            ("ungranted", json!({})),
+        ] {
+            let provider = json!({ "plugin": "registry", "capabilities": capabilities });
+            let (status, _) = put_provider(fleet, name, None, &provider).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let preview = json!({ "plugin": "roles", "config": {} });
+        let write = json!({ "name": "extra", "plugin": "roles", "config": {}, "capabilities": {} });
+        let url = json!({ "url": "https://example.com/plugin.wasm" });
+        for (tool, input) in [
+            ("list_plugins", json!({})),
+            ("list_providers", json!({})),
+            ("preview_provider", preview.clone()),
+            (
+                "preview_provider",
+                json!({ "plugin": "roles", "config": {}, "name": "roles" }),
+            ),
+        ] {
+            let output = execute(registry, &format!("reader:{tool}"), false, input)
+                .await
+                .unwrap();
+            assert!(!output.is_error, "{tool}");
+        }
+        for (provider, tool, input, message) in [
+            (
+                "reader",
+                "preview_plugin",
+                url,
+                "failed to preview plugin: registry write access is required",
+            ),
+            (
+                "reader",
+                "write_provider",
+                write,
+                "failed to write provider: registry write access is required",
+            ),
+            (
+                "ungranted",
+                "preview_provider",
+                preview,
+                "failed to preview provider: this provider was not granted registry",
+            ),
+        ] {
+            let tool = format!("{provider}:{tool}");
+            let error = execute(registry, &tool, false, input).await.unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert_eq!(
+                fleet_core::Error::<fleet_core::ToolsErrorKind>::kind(&error),
+                fleet_core::ToolsErrorKind::Rejected
+            );
+        }
+        assert!(provider(fleet, "extra").await.is_none());
+    });
+}
+
+#[test]
+fn tool_calls_replace_and_delete_their_own_provider() {
+    run_with(json!({}), async |fleet, registry| {
+        let stored = provider(fleet, "registry").await.unwrap();
+        let input = json!({
+            "name": "registry",
+            "plugin": "registry",
+            "config": {},
+            "capabilities": { "registry": true, "blobs": true },
+            "version": stored["version"],
+        });
+        let output = execute(registry, "registry:write_provider", false, input)
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Provider registry was replaced.");
+        let replaced = provider(fleet, "registry").await.unwrap();
+        assert_eq!(replaced["capabilities"]["blobs"], true);
+
+        let input = json!({ "name": "registry", "version": replaced["version"] });
+        let output = execute(registry, "registry:remove_provider", false, input)
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Provider registry was deleted.");
+        assert!(provider(fleet, "registry").await.is_none());
+        let error = execute(registry, "registry:list_providers", false, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "tool registry:list_providers was not found"
+        );
+    });
+}
+
+#[test]
+fn registry_tool_writes_are_serialized_with_the_api() {
+    run_with(json!({}), async |fleet, registry| {
+        let input = json!({
+            "name": "extra",
+            "plugin": "roles",
+            "config": {},
+            "capabilities": { "roles": true },
+        });
+        let api = json!({ "plugin": "roles", "capabilities": { "roles": "read" } });
+
+        let (output, (status, _)) = future::join(
+            execute(registry, "registry:write_provider", false, input),
+            put_provider(fleet, "extra", None, &api),
+        )
+        .await;
+
+        let output = output.unwrap();
+        let roles = &provider(fleet, "extra").await.unwrap()["capabilities"]["roles"];
+        if output.is_error {
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(
+                text(&output),
+                "Provider extra already exists. List providers to get its version."
+            );
+            assert_eq!(roles, "read");
+        } else {
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(roles, true);
+        }
+    });
+}
+
+#[test]
+fn registry_tools_install_and_remove_plugins() {
+    let directory = temporary_directory();
+    let roles = component("fleet_plugin_roles");
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles)]);
+        let url = format!("{}/roles.wasm", serve(&files).await);
+
+        run_installed(config(json!({})), &directory, async |fleet, registry| {
+            let admin = json!({ "plugin": "registry", "capabilities": { "registry": true } });
+            let (status, _) = put_provider(fleet, "admin", None, &admin).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let output = execute(
+                registry,
+                "admin:preview_plugin",
+                false,
+                json!({ "url": url }),
+            )
+            .await
+            .unwrap();
+            let preview = json_text(&output);
+            assert_eq!(preview["sha256"], sha256(&roles));
+            assert_eq!(preview["imports"], roles_imports());
+
+            let install = json!({ "name": "custom", "url": url, "sha256": sha256(&roles) });
+            for is_retry in [false, true] {
+                let output = execute(registry, "admin:install_plugin", is_retry, install.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(text(&output), "Plugin custom was installed.");
+            }
+            let installed = plugin(fleet, "custom").await.unwrap();
+            let work =
+                json!({ "name": "work", "plugin": "custom", "config": {}, "capabilities": {} });
+            execute(registry, "admin:write_provider", false, work)
+                .await
+                .unwrap();
+            let written = provider(fleet, "work").await.unwrap();
+            let mut upgrade = install.clone();
+            upgrade["version"] = installed["version"].clone();
+            upgrade["providers"] = json!({
+                "work": {
+                    "version": written["version"],
+                    "config": { "write": [] },
+                    "capabilities": { "roles": "read" },
+                },
+            });
+            for is_retry in [false, true] {
+                let output = execute(registry, "admin:install_plugin", is_retry, upgrade.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(text(&output), "Plugin custom was upgraded.");
+            }
+            let upgraded = plugin(fleet, "custom").await.unwrap();
+            assert_ne!(upgraded["version"], installed["version"]);
+            let work = provider(fleet, "work").await.unwrap();
+            assert_eq!(work["capabilities"]["roles"], "read");
+            upgrade["version"] = upgraded["version"].clone();
+            upgrade["providers"]["work"]["capabilities"] = json!({ "roles": true });
+            let output = execute(registry, "admin:install_plugin", false, upgrade)
+                .await
+                .unwrap();
+            assert!(output.is_error);
+            assert_eq!(
+                text(&output),
+                "Provider work changed. List plugins and providers again before upgrading plugin \
+                 custom."
+            );
+            assert_eq!(provider(fleet, "work").await.unwrap(), work);
+
+            let remove = json!({ "name": "custom", "version": upgraded["version"] });
+            let output = execute(registry, "admin:remove_plugin", false, remove.clone())
+                .await
+                .unwrap();
+            assert!(output.is_error);
+            assert_eq!(
+                text(&output),
+                "Could not delete plugin: plugin custom is used by providers work"
+            );
+            let input = json!({ "name": "work", "version": work["version"] });
+            execute(registry, "admin:remove_provider", false, input)
+                .await
+                .unwrap();
+            for (is_retry, message, is_error) in [
+                (false, "Plugin custom was removed.", false),
+                (
+                    true,
+                    "Plugin custom is not installed. An earlier attempt of this call may already \
+                     have removed it.",
+                    false,
+                ),
+                (false, "Plugin custom is not installed.", true),
+            ] {
+                let output = execute(registry, "admin:remove_plugin", is_retry, remove.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(text(&output), message);
+                assert_eq!(output.is_error, is_error);
+            }
+            assert!(plugin(fleet, "custom").await.is_none());
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn registry_tools_have_precise_input_schemas() {
+    run_with(json!({}), async |fleet, registry| {
+        let mut schemas = BTreeMap::new();
+        for tool in [
+            "list_plugins",
+            "list_providers",
+            "preview_plugin",
+            "preview_provider",
+            "install_plugin",
+            "remove_plugin",
+            "write_provider",
+            "remove_provider",
+        ] {
+            let name = format!("registry:{tool}").into();
+            let definition = fleet_core::Tools::get(registry, &name)
+                .await
+                .unwrap()
+                .unwrap();
+            let schema = Value::Object(definition.input_schema);
+            assert_eq!(schema["additionalProperties"], false, "{tool}");
+            schemas.insert(tool, schema);
+        }
+        let required: BTreeMap<_, _> = schemas
+            .iter()
+            .map(|(tool, schema)| (*tool, schema.get("required").cloned()))
+            .collect();
+        assert_eq!(
+            Value::from_iter(
+                required
+                    .into_iter()
+                    .map(|(tool, required)| json!([tool, required]))
+            ),
+            json!([
+                ["install_plugin", ["name", "url", "sha256"]],
+                ["list_plugins", null],
+                ["list_providers", null],
+                ["preview_plugin", ["url"]],
+                ["preview_provider", ["plugin", "config"]],
+                ["remove_plugin", ["name", "version"]],
+                ["remove_provider", ["name", "version"]],
+                [
+                    "write_provider",
+                    ["name", "plugin", "config", "capabilities"]
+                ],
+            ])
+        );
+        let capabilities = &schemas["write_provider"]["properties"]["capabilities"];
+        let sandbox = provider(fleet, "sandbox").await.unwrap();
+        let properties: Vec<_> = capabilities["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        let granted: Vec<_> = sandbox["capabilities"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(properties, granted);
+        let replacement =
+            &schemas["install_plugin"]["properties"]["providers"]["additionalProperties"];
+        assert_eq!(replacement["required"], json!(["version"]));
+        assert_eq!(
+            replacement["properties"]["capabilities"]["properties"],
+            capabilities["properties"]
+        );
+    });
+}
+
+#[test]
+fn scripted_agents_create_providers() {
+    run(async |fleet| {
+        let config = json!({ "write": [] });
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "list_providers", "input": {} }] },
+                {
+                    "tool_calls": [{
+                        "tool": "preview_provider",
+                        "input": { "plugin": "roles", "config": config },
+                    }],
+                },
+                {
+                    "tool_calls": [{
+                        "tool": "write_provider",
+                        "input": {
+                            "name": "reader",
+                            "plugin": "roles",
+                            "config": config,
+                            "capabilities": { "roles": "read" },
+                        },
+                    }],
+                },
+                { "text": "Done." },
+            ],
+        });
+
+        let end = start(fleet, "assistant", &script).await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let results: Vec<_> = events(fleet, "1")
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| event["output"].clone())
+            .collect();
+        assert!(results.iter().all(|output| output["is_error"] == false));
+        let text = |index: usize| results[index]["content"][0]["text"].as_str().unwrap();
+        let listed: Value = serde_json::from_str(text(0)).unwrap();
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|provider| provider["name"] == "registry")
+        );
+        let preview: Value = serde_json::from_str(text(1)).unwrap();
+        assert_eq!(preview["requirements"]["roles"], "read");
+        assert_eq!(text(2), "Provider reader was created.");
+        let reader = provider(fleet, "reader").await.unwrap();
+        assert_eq!(reader["status"], "loaded");
+        assert_eq!(reader["capabilities"]["roles"], "read");
+    });
+}
+
 /// Returns a component that imports a `missing` function Fleet does not provide.
 fn unsatisfiable_component() -> Vec<u8> {
     b"\0asm\x0d\0\x01\0\x07\x05\x01\x40\0\x01\0\x0a\x0c\x01\0\x07missing\x01\0".to_vec()
@@ -2997,6 +3591,42 @@ async fn list_roles(registry: &WasmRegistry, provider: &str) -> Result<ToolOutpu
         role_extensions: JsonObject::new(),
     };
     registry.execute(&context, false, &JsonObject::new()).await
+}
+
+/// Runs a tool with an input object, as a first attempt unless `is_retry`.
+async fn execute(
+    registry: &WasmRegistry,
+    tool: &str,
+    is_retry: bool,
+    input: Value,
+) -> Result<ToolOutput, WasmError> {
+    let context = ToolContext {
+        tool: Configured {
+            name: tool.into(),
+            config: JsonObject::new(),
+        },
+        agent_id: 1.into(),
+        call_id: "call".into(),
+        role_extensions: JsonObject::new(),
+    };
+    let Value::Object(input) = input else {
+        panic!("input must be an object")
+    };
+    registry.execute(&context, is_retry, &input).await
+}
+
+/// Returns the text of a tool output with one text block.
+fn text(output: &ToolOutput) -> &str {
+    let [ContentBlock::Text(text)] = output.content.as_slice() else {
+        panic!("output must be one text block")
+    };
+    text
+}
+
+/// Parses the JSON text of a tool output.
+fn json_text(output: &ToolOutput) -> Value {
+    assert!(!output.is_error, "{}", text(output));
+    serde_json::from_str(text(output)).unwrap()
 }
 
 fn workspace(name: &str, agent: u128) -> WorkspaceContext {

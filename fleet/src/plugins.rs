@@ -1,13 +1,14 @@
 use crate::{
-    Config, ErrorChain, Fleet, PluginRoles, PluginToolCalls, ProviderCredentials, StoredPlugin,
-    TaskHandles,
+    Config, ErrorChain, Fleet, PluginRegistry, PluginRoles, PluginToolCalls, ProviderCredentials,
+    StoredPlugin, TaskHandles, WeakProviders,
 };
 use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
 use fleet_wasm::{
     Wasm, WasmAgents, WasmBlobs, WasmCapabilities, WasmCommand, WasmComponent, WasmCredentials,
-    WasmError, WasmMount, WasmOrigin, WasmProcessAccess, WasmProvider, WasmRegistry,
-    WasmRequirements, WasmRoleAccess, WasmRoles, WasmToolCalls, WasmWorkspaceAccess,
+    WasmError, WasmMount, WasmOrigin, WasmPluginRegistry, WasmProcessAccess, WasmProvider,
+    WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles, WasmToolCalls,
+    WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -96,6 +97,8 @@ pub struct ProviderCapabilities {
     agents: bool,
     #[serde(default)]
     tool_calls: bool,
+    #[serde(default)]
+    registry: RegistryCapability,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -131,6 +134,19 @@ enum RolePermission {
     Read,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+enum RegistryCapability {
+    Enabled(bool),
+    Permission(RegistryPermission),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RegistryPermission {
+    Read,
+}
+
 /// Access a provider config requires, in the shape of its capabilities.
 ///
 /// Filesystem mounts have no host path, and workspace access names no providers.
@@ -150,6 +166,7 @@ pub struct ProviderRequirements {
     roles: RoleCapability,
     agents: bool,
     tool_calls: bool,
+    registry: RegistryCapability,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +220,12 @@ impl ProcessCommand {
 }
 
 impl Default for RoleCapability {
+    fn default() -> Self {
+        Self::Enabled(false)
+    }
+}
+
+impl Default for RegistryCapability {
     fn default() -> Self {
         Self::Enabled(false)
     }
@@ -554,10 +577,15 @@ async fn read(
 /// Returns the capabilities approved for a provider.
 ///
 /// Workspace providers are looked up by name in the registry for each call.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "capabilities draw on each part of Fleet"
+)]
 pub fn capabilities_for(
     capabilities: &ProviderCapabilities,
     registry: &Arc<WasmRegistry>,
     task_handles: &Arc<TaskHandles<WasmRegistry>>,
+    providers: &WeakProviders,
     fleet: &Fleet,
     name: &str,
     directory: &Path,
@@ -623,6 +651,13 @@ pub fn capabilities_for(
         tool_calls: capabilities
             .tool_calls
             .then(|| tool_calls(fleet, task_handles)),
+        registry: match capabilities.registry {
+            RegistryCapability::Enabled(false) => None,
+            RegistryCapability::Enabled(true) => Some(registry_access(providers)),
+            RegistryCapability::Permission(RegistryPermission::Read) => {
+                Some(registry_access(providers).read_only())
+            }
+        },
     })
 }
 
@@ -682,6 +717,13 @@ impl ProviderRequirements {
             },
             agents: requirements.agents,
             tool_calls: requirements.tool_calls,
+            registry: match requirements.registry {
+                WasmRegistryAccess::None => RegistryCapability::Enabled(false),
+                WasmRegistryAccess::Read => {
+                    RegistryCapability::Permission(RegistryPermission::Read)
+                }
+                WasmRegistryAccess::Write => RegistryCapability::Enabled(true),
+            },
         })
     }
 }
@@ -735,6 +777,10 @@ fn roles(fleet: &Fleet, provider: &str) -> WasmRoles {
     let fleet = fleet.clone();
     let provider = provider.to_owned();
     WasmRoles::new(move |id| PluginRoles::new(fleet.clone(), &provider, id))
+}
+
+fn registry_access(providers: &WeakProviders) -> WasmPluginRegistry {
+    WasmPluginRegistry::new(PluginRegistry::new(providers.clone()))
 }
 
 fn agents(fleet: &Fleet) -> WasmAgents {

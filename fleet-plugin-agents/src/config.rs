@@ -1,7 +1,9 @@
 use crate::{
     Agents, ToolContext, ToolsError, ToolsErrorKind,
     bindings::{
-        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        exports::fleet::providers::setup::{
+            self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess,
+        },
         fleet::providers::configuration,
     },
 };
@@ -80,6 +82,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         roles: RoleAccess::Read,
         agents: true,
         tool_calls: true,
+        registry: RegistryAccess::None,
     })
 }
 

@@ -1,0 +1,9 @@
+package fleet:plugin-registry@0.0.0;
+
+/// Tools for managing plugins and providers.
+world plugin {
+    import fleet:providers/configuration@0.0.0;
+    import fleet:providers/registry@0.0.0;
+    export fleet:providers/setup@0.0.0;
+    export fleet:providers/tools@0.0.0;
+}

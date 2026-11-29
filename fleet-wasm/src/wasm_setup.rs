@@ -30,6 +30,8 @@ pub struct WasmRequirements {
     pub agents: bool,
     /// Whether tool calls need access to their agent's tool calls.
     pub tool_calls: bool,
+    /// Registry access tool calls need.
+    pub registry: WasmRegistryAccess,
 }
 
 /// A directory a provider needs, mounted at a host path an administrator chooses.
@@ -50,6 +52,18 @@ pub enum WasmRoleAccess {
     /// Reading roles.
     Read,
     /// Reading, writing and deleting roles.
+    Write,
+}
+
+/// Registry access a provider needs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WasmRegistryAccess {
+    /// No registry access.
+    #[default]
+    None,
+    /// Listing plugins and providers and previewing provider configs.
+    Read,
+    /// Also previewing plugins and writing and deleting plugins and providers.
     Write,
 }
 
@@ -92,6 +106,11 @@ impl From<setup::RequiredAccess> for WasmRequirements {
             },
             agents: requirements.agents,
             tool_calls: requirements.tool_calls,
+            registry: match requirements.registry {
+                setup::RegistryAccess::None => WasmRegistryAccess::None,
+                setup::RegistryAccess::Read => WasmRegistryAccess::Read,
+                setup::RegistryAccess::Write => WasmRegistryAccess::Write,
+            },
         }
     }
 }

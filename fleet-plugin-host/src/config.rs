@@ -1,7 +1,7 @@
 use crate::{
     WorkspacesError, WorkspacesErrorKind,
     bindings::exports::fleet::providers::setup::{
-        self, Mount, ProcessAccess, RequiredAccess, RoleAccess,
+        self, Mount, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess,
     },
     workspaces::Host,
 };
@@ -84,6 +84,7 @@ fn requirements() -> RequiredAccess {
         roles: RoleAccess::None,
         agents: false,
         tool_calls: false,
+        registry: RegistryAccess::None,
     }
 }
 

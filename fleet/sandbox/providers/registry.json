@@ -1,0 +1,6 @@
+{
+  "plugin": "registry",
+  "capabilities": {
+    "registry": true
+  }
+}

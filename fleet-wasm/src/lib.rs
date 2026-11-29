@@ -26,6 +26,8 @@
 //! [`fleet_kit::RoleStore`] through [`WasmRoles`] and are available only to tool calls.
 //! [`WasmAgents`] binds agent access to tool calls or metadata-only workspace resolution.
 //! [`WasmToolCalls`] binds access to an agent's own tool calls to its tool calls.
+//! Registry imports delegate to a [`fleet_kit::Registry`] through [`WasmPluginRegistry`] and are
+//! available only to tool calls.
 //! [`WasmWorkspaceAccess`] binds role-driven workspace access to the acting agent. Workspace
 //! resolvers return references; the host resolves them through its authorized providers.
 //! Components may export `fleet:providers/setup` to describe their configuration with
@@ -104,6 +106,7 @@ mod wasm_credentials;
 mod wasm_error;
 mod wasm_http;
 mod wasm_models;
+mod wasm_plugin_registry;
 mod wasm_process;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod wasm_process_group;
@@ -128,10 +131,11 @@ pub use self::{
     wasm_credentials::WasmCredentials,
     wasm_error::WasmError,
     wasm_http::WasmOrigin,
+    wasm_plugin_registry::WasmPluginRegistry,
     wasm_process::{WasmCommand, WasmProcessAccess},
     wasm_registry::{WasmProvider, WasmRegistry},
     wasm_roles::WasmRoles,
-    wasm_setup::{WasmRequiredMount, WasmRequirements, WasmRoleAccess},
+    wasm_setup::{WasmRegistryAccess, WasmRequiredMount, WasmRequirements, WasmRoleAccess},
     wasm_tool_calls::WasmToolCalls,
     wasm_workspace_access::WasmWorkspaceAccess,
 };

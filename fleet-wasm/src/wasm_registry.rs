@@ -159,6 +159,7 @@ impl WasmProvider {
         };
         let blob_host = capabilities.blobs;
         let roles = capabilities.roles;
+        let registry = capabilities.registry;
         let workers = worker
             .map(|instance| WasmWorkers::new(instance, environment.clone()))
             .transpose()?;
@@ -177,6 +178,7 @@ impl WasmProvider {
         if let Some(tools) = &mut tools {
             tools.set_blobs(blob_host);
             tools.set_roles(roles);
+            tools.set_registry(registry);
         }
         let prompts = component
             .get_export_index(None, "fleet:providers/prompts@0.0.0")

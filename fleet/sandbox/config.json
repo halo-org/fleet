@@ -4,6 +4,9 @@
     "agents": {
       "path": "../../target/wasm32-unknown-unknown/release/fleet_plugin_agents.wasm"
     },
+    "registry": {
+      "path": "../../target/wasm32-unknown-unknown/release/fleet_plugin_registry.wasm"
+    },
     "roles": {
       "path": "../../target/wasm32-unknown-unknown/release/fleet_plugin_roles.wasm"
     },

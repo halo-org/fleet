@@ -10,7 +10,7 @@ use fleet_wasm::{WasmProvider, WasmRegistry};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 /// Why a stored provider or plugin whose record cannot be read is not loaded.
@@ -22,6 +22,10 @@ pub const INVALID_RECORD: &str = "the stored record is not valid for this versio
 /// flight finish on the provider they started with.
 #[derive(Clone)]
 pub struct Providers(Arc<State>);
+
+/// [`Providers`] held by their own providers' capabilities without keeping them alive.
+#[derive(Clone)]
+pub struct WeakProviders(Weak<State>);
 
 /// A stored provider and its status.
 #[derive(Clone)]
@@ -767,6 +771,7 @@ impl Providers {
             &provider.capabilities,
             &state.registry,
             &state.task_handles,
+            &WeakProviders(Arc::downgrade(&self.0)),
             &state.fleet,
             name,
             &state.directory,
@@ -871,6 +876,13 @@ impl ProviderEntry {
             .provider
             .as_ref()
             .is_some_and(|provider| provider.plugin == plugin)
+    }
+}
+
+impl WeakProviders {
+    /// Returns the providers unless they were dropped.
+    pub fn upgrade(&self) -> Option<Providers> {
+        self.0.upgrade().map(Providers)
     }
 }
 

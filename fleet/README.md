@@ -29,8 +29,7 @@ as a `wit-bindgen` plugin built by cargo for `wasm32-unknown-unknown`.
 Fleet compiles each plugin once at startup and shares it between the providers
 using it. A plugin that cannot be read or compiled is reported, and its providers
 fail to load. Restart Fleet after changing bundled plugins. Plugins can also be
-[installed](#installed-plugins) while Fleet runs. `GET /plugins` lists both, as
-described in [Setup](#setup).
+[installed](#installing-plugins) while Fleet runs.
 
 `release_settled_workspaces_after_ms` releases a root agent's workspace once the
 agent has been settled this many milliseconds, as described in
@@ -52,10 +51,11 @@ with a path and no query, fragment or credentials.
 
 ## Providers
 
-A provider is a named instance of a bundled or installed plugin, with its own
-configuration and capabilities. Fleet stores providers in `providers/providers.db` in its data
-directory, which only its owner can access, and they are managed through the API.
-To create one:
+A plugin is a WebAssembly component. A provider is a named instance of a plugin with
+its own configuration and capabilities, so providers of one plugin have their own
+config and approvals. Plugins are bundled in `config.json` or installed through the
+API. Fleet stores providers in `providers/providers.db` in its data directory, which
+only its owner can access on Unix, and they are managed through the API. To create one:
 
 ```sh
 curl -X PUT http://127.0.0.1:1337/providers/work \
@@ -72,88 +72,42 @@ curl -X PUT http://127.0.0.1:1337/providers/work \
   }'
 ```
 
-A provider references a plugin by name, passes it an arbitrary JSON `config`
-object and approves the `capabilities` it may use. Both default to empty. Provider
-names contain ASCII letters, digits, hyphens or underscores. The provider name is
-its namespace and credential scope. A model named `example` from the `work`
-provider is addressed as `work:example`. Providers of one plugin have their own
-config and approvals.
+### Plugins
 
-`PUT /providers/{name}` creates a provider with `If-None-Match: *` or replaces one
-with `If-Match` and the quoted version. Fleet asks the plugin for the
-[requirements](#setup) of the config, loads the provider and asks it for its
-connections before changing anything, so a provider that cannot be loaded is
-rejected with `invalid_request` and the stored and running providers stay as they
-were. When a provider is replaced with the same plugin and that plugin has a schema,
-each top-level property the schema marks `"writeOnly": true` that the `config` omits
-keeps its stored value, so a config read from `GET /providers` can be edited and
-written back. A write-only property given as `null` is removed. Nested properties
-are not merged. A provider replaced with another plugin keeps nothing of its old
-config. Writing the stored provider again, after this merge, succeeds without
-changing its version.
-`DELETE /providers/{name}` requires `If-Match`. A changed or missing provider
-returns `precondition_failed`. Versions are unique within the store, so a
-recreated provider does not match an earlier version.
+`GET /plugins` lists the bundled and installed plugins. Bundled plugins come from
+`plugins` in `config.json` and change when Fleet restarts. Installed plugins are
+installed, upgraded and removed while Fleet runs, as described in
+[Installing plugins](#installing-plugins). Installed plugins cannot take the name of a
+bundled plugin, and bundled plugins cannot be written or deleted through the API.
 
-Changes apply from the next call, and calls already running finish on the
-provider they started with. Replacing or deleting a provider stops its workers,
-so running calls that still need them fail, and ends its access to credentials.
-Pending sign-ins are cancelled. Connections whose names remain keep their saved
-credentials. When a provider loads, at startup or through the API, the saved
-credentials of connections it no longer has are deleted. Deleting a provider
-deletes the saved credentials and client registrations of all its connections.
-Anything a provider created outside Fleet, such as a VM, is left in place.
+The list has each plugin's `name`, its `source` of `bundled` or `installed`, its
+`status` of `loaded` or `failed` with an `error`, and its `schema` when it has one, as
+described in [Setup](#setup). Remote and installed plugins have their `url`, and their
+`sha256` when it is pinned. Installed plugins also have their `version`. A loaded
+plugin lists in `imports` the interfaces its component imports that contain functions,
+named as the component names them, such as `fleet:providers/process@0.0.0` or
+`wasi:http/client@0.3.0`, in order. Interfaces imported only for their types are left
+out. Imports show what a component can ask for, not what it is granted.
+
+### Provider records
+
+A provider references a plugin by name, passes it an arbitrary JSON `config` object
+and approves the [capabilities](#capabilities) it may use. Both default to empty.
+Provider names contain ASCII letters, digits, hyphens or underscores. The provider
+name is its namespace and credential scope. A model named `example` from the `work`
+provider is addressed as `work:example`.
 
 `GET /providers` lists each provider's `name`, `plugin`, `config`, `capabilities`,
-`version` and `status`. Fleet loads every stored provider at startup and starts even if some
-cannot be loaded. A provider that does not describe its connections within ten
-seconds is not loaded, a limit that applies while it waits on the host. Their `status`
-is `failed`, with an `error` explaining why, and calls to them fail as if they did not
-exist. Others have the status `loaded`. Configs can contain secrets, so `config` leaves
-out the top-level properties the plugin's schema marks write-only, and is omitted when
-the plugin has no schema.
-
-A stored provider whose record this version of Fleet cannot read, for example because
-it names a capability that was removed, is reported without its contents and listed as
-failed with only its `name`, `version`, `status` and `error`. It can be replaced or
-deleted with its version like any other.
+`version` and [`status`](#status). Configs can contain secrets, so `config` leaves out
+the top-level properties the plugin's [schema](#setup) marks write-only, and is omitted
+when the plugin has no schema.
 
 ### Setup
 
-A plugin may export `fleet:providers/setup@0.0.0` to describe its providers before
-they are created or changed. `schema` returns a JSON Schema of the provider config,
-and `requirements` returns the access a config needs, or fails with a message if
-the config is invalid. Fleet calls them on a separate instance with nothing granted,
-never on a running provider: `schema` once with an empty config when the plugin
-loads, and `requirements` with the config being written or previewed. Each call has
-ten seconds, a limit that applies while the component waits on the host: a component
-that computes without yielding is not interrupted. Requirements are a proposal. Fleet
-never applies or stores them or compares them with a provider's capabilities, which
-whoever writes the provider still chooses.
-
-`GET /plugins` lists each plugin's `name`, its `source` of `bundled` or
-`installed`, its `status` of `loaded` or `failed` with an `error`, and its `schema`
-when it has one. Remote and installed plugins have their `url`, and their `sha256`
-when it is pinned. Installed plugins also have their `version`. A loaded plugin
-lists in `imports` the interfaces its component imports that contain functions,
-named as the component names them, such as `fleet:providers/process@0.0.0` or
-`wasi:http/client@0.3.0`, in order. Interfaces imported only for their types are
-left out. Imports show what a component can ask for, not what it is granted. As
-with role parameters, schemas guide the form, and Fleet does not validate configs
-against them. A top-level property marked `"writeOnly": true` is a secret that
-`GET /providers` withholds.
-
-Listings withhold the properties the plugin's current schema marks write-only, so a
-stored value is listed once the schema no longer marks it, as after an upgrade. The
-stored config, secrets included, is passed to the provider's own plugin whenever Fleet
-loads the provider or asks for its requirements. That includes a new component of the
-same plugin name, in a [plugin preview](#installed-plugins) with a `name` or an
-upgrade. Text a plugin returns, such as requirements, error messages and the load
-errors in `GET /providers`, is the plugin's own and may reflect its config.
-
-`POST /provider-previews` returns the requirements of a config without changing
-anything. Its body has a `plugin`, a `config` that defaults to empty as in
-`PUT /providers/{name}`, and an optional `name`:
+`POST /provider-previews` returns the access a config requires without changing
+anything, so it can fill in the `capabilities` of a new or changed provider. Its body
+has a `plugin`, a `config` that defaults to empty as in `PUT /providers/{name}`, and an
+optional `name`:
 
 ```json
 {
@@ -178,21 +132,257 @@ anything. Its body has a `plugin`, a `config` that defaults to empty as in
     "workspaces": false,
     "roles": false,
     "agents": false,
-    "tool_calls": false
+    "tool_calls": false,
+    "registry": false
   }
 }
 ```
 
-`requirements` has the shape of `capabilities`, so it can fill in a grant, except
-that `filesystem` mounts have only a `guest_path` and `read_only`, and `workspaces`
-is `true` or `false`. Host paths and workspace providers are the administrator's
-choice. `requirements` is omitted when the plugin does not export setup. Fleet
-checks requirements with the rules for capabilities and reports invalid ones as an
-error naming the plugin. A config the plugin rejects, an unknown plugin and a plugin
-that could not be loaded return `invalid_request`. With the `name` of a stored
+`requirements` has the shape of `capabilities`, except that `filesystem` mounts have
+only a `guest_path` and `read_only`, and `workspaces` is `true` or `false`. Host paths
+and workspace providers are the administrator's choice. With the `name` of a stored
 provider of the same plugin, write-only properties the config omits are first taken
-from that provider, as when replacing it. The secrets of a provider of another
-plugin are never used.
+from that provider, as when replacing it. The secrets of a provider of another plugin
+are never used. A config the plugin rejects, an unknown plugin and a plugin that could
+not be loaded return `invalid_request`.
+
+Plugins describe their providers by exporting `fleet:providers/setup@0.0.0`. `schema`
+returns a JSON Schema of the provider config, and `requirements` returns the access a
+config needs, or fails with a message if the config is invalid. Fleet calls them on a
+separate instance with nothing granted, never on a running provider: `schema` once
+with an empty config when the plugin loads, and `requirements` with the config being
+written or previewed. Each call has ten seconds, a limit that applies while the
+component waits on the host: a component that computes without yielding is not
+interrupted. `requirements` is omitted from a preview when the plugin does not export
+setup. Fleet checks requirements with the
+rules for capabilities and reports invalid ones as an error naming the plugin.
+
+Requirements are a proposal. Fleet never applies or stores them or compares them with
+a provider's capabilities, which whoever writes the provider still chooses. As with
+role parameters, schemas guide the form, and Fleet does not validate configs against
+them. A top-level property marked `"writeOnly": true` is a secret that
+`GET /providers` withholds.
+
+Listings withhold the properties the plugin's current schema marks write-only, so a
+stored value is listed once the schema no longer marks it, as after an upgrade. The
+stored config, secrets included, is passed to the provider's own plugin whenever Fleet
+loads the provider or asks for its requirements.
+That includes a new component of the same plugin name, in a
+[plugin preview](#installing-plugins) with a `name` or an [upgrade](#upgrading-plugins).
+Text a plugin returns, such as requirements, error messages and the load errors in
+`GET /providers`, is the plugin's own and may reflect its config.
+
+### Writing providers
+
+`PUT /providers/{name}` creates a provider with `If-None-Match: *` or replaces one
+with `If-Match` and the quoted version. Fleet asks the plugin for the
+[requirements](#setup) of the config, loads the provider and asks it for its
+connections before changing anything, so a provider that cannot be loaded is
+rejected with `invalid_request` and the stored and running providers stay as they
+were. `DELETE /providers/{name}` requires `If-Match`. A changed or missing provider
+returns `precondition_failed`. Versions are unique within the store, so a recreated
+provider does not match an earlier version.
+
+When a provider is replaced with the same plugin and that plugin has a schema, each
+write-only top-level property that the `config` omits keeps its stored value, so a
+config read from `GET /providers` can be edited and written back. A write-only
+property given as `null` is removed. Nested properties are not merged. A provider
+replaced with another plugin keeps nothing of its old config. Writing the stored
+provider again, after this merge, succeeds without changing its version if the plugin
+still accepts its config.
+
+Changes apply from the next call, and calls already running finish on the
+provider they started with. Replacing or deleting a provider stops its workers,
+so running calls that still need them fail, and ends its access to credentials.
+Pending sign-ins are cancelled. Connections whose names remain keep their saved
+credentials. When a provider loads, at startup or through the API, the saved
+credentials of connections it no longer has are deleted. Deleting a provider
+deletes the saved credentials and client registrations of all its connections.
+Anything a provider created outside Fleet, such as a VM, is left in place.
+
+### Installing plugins
+
+Plugins can be installed while Fleet runs from an HTTP or HTTPS URL or an OCI
+reference, as for [remote plugins](#remote-plugins). Preview the component, install it
+with the SHA-256 the preview returns, then create its providers. Fleet stores
+installed plugins with the providers, each pinned to the SHA-256 of its component,
+and caches components by digest. A plugin keeps its pinned component until it is
+upgraded. Fleet never follows a URL or tag on its own.
+
+`POST /plugin-previews` downloads a component, caches it if it compiles and describes
+it without changing anything else. Its body has a `url` and an optional `name` of a
+plugin whose providers to describe:
+
+```json
+{
+  "url": "oci://ghcr.io/owner/name@sha256:<manifest-digest>",
+  "name": "custom"
+}
+```
+
+```json
+{
+  "sha256": "<component-sha256>",
+  "imports": ["fleet:providers/configuration@0.0.0", "fleet:providers/roles@0.0.0"],
+  "schema": {
+    "type": "object",
+    "properties": {
+      "write": { "type": "array", "items": { "type": "string" } }
+    }
+  },
+  "providers": [
+    {
+      "name": "work",
+      "current": {
+        "blobs": false,
+        "http": [],
+        "filesystem": [],
+        "process": false,
+        "workers": false,
+        "credentials": false,
+        "workspaces": false,
+        "roles": "read",
+        "agents": false,
+        "tool_calls": false,
+        "registry": false
+      },
+      "proposed": {
+        "blobs": true,
+        "http": [],
+        "filesystem": [],
+        "process": false,
+        "workers": false,
+        "credentials": false,
+        "workspaces": false,
+        "roles": "read",
+        "agents": false,
+        "tool_calls": false,
+        "registry": false
+      }
+    }
+  ]
+}
+```
+
+`imports` and `schema` are as in `GET /plugins`, and `providers` is present only
+with a `name`. It lists each stored provider of that plugin with the
+[requirements](#setup) of its config under the plugin as it is, as `current`, and
+under the previewed component, as `proposed`. `current` is omitted when it is not
+available, and `proposed` when the component does not export setup. When the
+component rejects the config, `error` has its message instead of `proposed`. A
+component that cannot be downloaded or compiled returns `invalid_request`.
+
+`PUT /plugins/{name}` installs a plugin with `If-None-Match: *` and a body with its
+`url` and `sha256`. `sha256` is the SHA-256 of the component a preview returned, which
+differs from an OCI manifest digest. Fleet takes the component with that SHA-256 from
+the cache, so a write after a preview installs the previewed component. Otherwise it
+downloads the component from `url` and rejects it if its SHA-256 differs, as when a
+tag has moved since the preview. Fleet downloads again whenever the cache lacks the
+component, such as at startup, so prefer OCI references by digest, which always name
+the same component.
+
+`DELETE /plugins/{name}` requires `If-Match`. It removes an installed plugin only
+when no stored provider uses it, and otherwise returns `invalid_request` listing the
+providers. The component stays in the cache.
+
+As with `fleet lock`, Fleet downloads components on behalf of whoever holds the
+admin token or [registry](#plugin-access) write access, so use HTTPS unless the network
+is trusted. Installing a plugin grants
+nothing, and a component's unapproved imports give it no access.
+
+### Upgrading plugins
+
+`PUT /plugins/{name}` with `If-Match` and the quoted version of an installed plugin
+upgrades it, and can change its providers at the same time:
+
+```sh
+curl -X PUT http://127.0.0.1:1337/plugins/custom \
+  -H "Authorization: Bearer $FLEET_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H 'If-Match: "12"' \
+  -d '{
+    "url": "oci://ghcr.io/owner/name@sha256:<manifest-digest>",
+    "sha256": "<component-sha256>",
+    "providers": {
+      "work": {
+        "version": "7",
+        "capabilities": { "http": ["https://api.example.com"] }
+      }
+    }
+  }'
+```
+
+Every stored provider of the plugin is loaded from the new component as if it
+were written with `PUT /providers/{name}`: Fleet checks its requirements and asks it
+for its connections. `providers` optionally replaces the `config` or `capabilities`
+of some of the plugin's providers. A replacement that omits `config` keeps the
+stored config as it is, and one that omits `capabilities` keeps the stored grants.
+A `config` it gives follows the rules of `PUT /providers/{name}`, judging write-only
+properties by the new component's schema. Each replacement has the `version` of its
+provider from `GET /providers`. If any of them differs, the write returns
+`precondition_failed` naming the provider and nothing changes. Grants change only as
+`providers` says.
+
+If the component or any provider fails, or `providers` names a provider of another
+plugin or none, the write returns `invalid_request` naming what failed and nothing
+changes. Otherwise the plugin and changed providers are stored together with new
+versions, and the providers are swapped as when they are replaced. The store is the
+source of truth: if Fleet stops while swapping an upgrade in, it loads the stored
+plugin and providers when it starts again.
+
+Installing a plugin works the same way for stored providers that already name it,
+such as those of a removed bundled plugin: they are loaded from the new component,
+and `providers` can replace them, for example to fix a config the component rejects.
+Writing the installed plugin again without changes, as when retrying
+a write that succeeded, succeeds whatever the versions and keeps them, and loads the
+plugin and its providers again if any of them failed to load.
+
+### Status
+
+Fleet loads every plugin and stored provider at startup and starts even if some
+cannot be loaded. Those that cannot be loaded have the `status` `failed` in
+`GET /plugins` and `GET /providers`, with an `error` explaining why. Others have the
+status `loaded`. Calls to a failed provider fail as if it did not exist.
+
+A stored provider or installed plugin whose record this version of Fleet cannot read,
+for example because it names a capability that was removed, is reported without its
+contents and listed as failed with only its `name`, `version`, `status`, `error` and,
+for a plugin, `source`. It can be replaced or deleted with its version like any other.
+Providers naming such a plugin fail naming it, unless a bundled plugin of the same name
+shadows it. A provider whose record cannot be read uses no plugin as far as Fleet can
+tell, so it is left as it is when a plugin is upgraded and does not prevent removing
+one.
+
+Fleet loads installed plugins from the cache, downloads those missing from
+their URLs, and verifies each against its SHA-256. A plugin that cannot be downloaded,
+does not match or does not compile is listed as failed with the reason, and its
+providers fail naming it. If `config.json` bundles a plugin with the name of an
+installed one, the bundled plugin is used and the installed one is listed as failed
+because it is shadowed. It can still be deleted. A provider that does not describe its
+connections within ten seconds is not loaded, a limit that applies while it waits on the
+host.
+
+### Plugin access
+
+Approve `"registry": true` in a provider's `capabilities` and have its component import
+`fleet:providers/registry@0.0.0`. Tool calls can then list, preview, install, upgrade and
+remove plugins, and list, preview, create, replace and delete providers. Use
+`"registry": "read"` to allow listing plugins and providers and previewing providers. Previewing
+a plugin needs write access, since it makes Fleet download a URL. Model calls and metadata
+lookups receive no registry access.
+
+Each function is the API's, with its JSON shapes, versions, validation and error messages, and
+writes are serialized with the API's. Listed configs withhold write-only properties as
+`GET /providers` does, and as there, requirements and error messages are a plugin's own
+text and may reflect its config. In the sandbox the capability is allowed,
+and the sandbox's limits on plugins and capabilities still apply. A tool call that replaces or
+deletes its own provider finishes on the old provider and returns its result. Calls in flight
+keep the registry access they started with. The capability applies no further policy.
+[`fleet-plugin-registry`](../fleet-plugin-registry) provides tools on this interface.
+
+Write access lets a provider grant any capability to any provider, including running programs
+on the host, and install any component. It is equivalent to full control of Fleet. Give it only
+to plugins and agents trusted with that.
 
 ### Capabilities
 
@@ -469,7 +659,7 @@ testing clients and changes. It reads `config.json` from the directory in the us
 format and keeps every store in memory, so each start is fresh. Bundled plugins must
 be local, and plugins cannot be installed or previewed from URLs. Providers may use
 only capabilities provided by Fleet: blobs,
-credentials, workers, roles, agents, tool calls and workspace providers. Providers
+credentials, workers, roles, agents, tool calls, the registry and workspace providers. Providers
 approved for HTTP, filesystem or process access are rejected, whether they are
 written through the API or stored on startup. Plugins that only import those
 interfaces still load. Push notifications are unavailable.
@@ -493,7 +683,7 @@ URI as usual, or Fleet listens for the callback on a loopback port. Automatic
 clients return to Fleet's `/oauth/callback`. Callbacks for the resource name the
 provider as their issuer.
 
-[`fleet/sandbox`](sandbox) configures the agents, roles, tools and
+[`fleet/sandbox`](sandbox) configures the agents, registry, roles, tools and
 [sandbox](../fleet-plugin-sandbox) plugins with two roles that follow scripts
 sent as messages. From the repository root:
 
@@ -528,116 +718,6 @@ unapproved imports give it no access.
 
 The plugins in this repository are published for each commit on `main`, for example
 `oci://ghcr.io/halo-org/fleet-plugin-tools:<commit>` with the full commit hash.
-
-## Installed plugins
-
-Plugins can also be installed while Fleet runs, from an HTTP or HTTPS URL or an OCI
-reference as for [remote plugins](#remote-plugins). Fleet stores them with the
-providers, each pinned to the SHA-256 of its component, and caches components by
-digest. A plugin keeps its pinned component until it is upgraded. Fleet never
-follows a URL or tag on its own.
-
-`POST /plugin-previews` downloads a component into the cache and describes it
-without changing anything else. Its body has a `url` and an optional `name` of a
-plugin whose providers to describe:
-
-```json
-{
-  "url": "oci://ghcr.io/owner/name@sha256:<manifest-digest>",
-  "name": "custom"
-}
-```
-
-```json
-{
-  "sha256": "<component-sha256>",
-  "imports": ["fleet:providers/configuration@0.0.0"],
-  "schema": { "type": "object" },
-  "providers": [
-    { "name": "work", "current": { "blobs": false }, "proposed": { "blobs": true } },
-    { "name": "other", "current": { "blobs": false }, "error": "invalid config" }
-  ]
-}
-```
-
-`imports` and `schema` are as in `GET /plugins`, and `providers` is present only
-with a `name`. It lists each stored provider of that plugin with the
-[requirements](#setup) of its config under the plugin as it is, as `current`, and
-under the previewed component, as `proposed`. `current` is omitted when it is not
-available, and `proposed` when the component does not export setup. When the
-component rejects the config, `error` has its message instead of `proposed`. A
-component that cannot be downloaded or compiled returns `invalid_request`.
-
-`PUT /plugins/{name}` installs a plugin with `If-None-Match: *` or upgrades one with
-`If-Match` and the quoted version:
-
-```sh
-curl -X PUT http://127.0.0.1:1337/plugins/custom \
-  -H "Authorization: Bearer $FLEET_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -H 'If-Match: "12"' \
-  -d '{
-    "url": "oci://ghcr.io/owner/name@sha256:<manifest-digest>",
-    "sha256": "<component-sha256>",
-    "providers": {
-      "work": {
-        "version": "7",
-        "capabilities": { "http": ["https://api.example.com"] }
-      }
-    }
-  }'
-```
-
-`sha256` is the SHA-256 of the component a preview returned, which differs from an
-OCI manifest digest. Fleet takes the component with that SHA-256 from the cache, so
-a write after a preview installs the previewed component. Otherwise it downloads
-the component from `url` and rejects it if its SHA-256 differs, as when a tag has
-moved since the preview. Fleet downloads again whenever the cache lacks the
-component, such as at startup, so prefer OCI references by digest, which always
-name the same component.
-
-Every stored provider of the plugin is then loaded from the new component as if it
-were written with `PUT /providers/{name}`: Fleet checks its requirements and asks it
-for its connections. `providers` optionally replaces the `config` or `capabilities`
-of some of the plugin's providers. A replacement that omits `config` keeps the
-stored config as it is, and one that omits `capabilities` keeps the stored grants.
-A `config` it gives follows the rules of `PUT /providers/{name}`, judging write-only
-properties by the new component's schema. Each replacement has the `version` of its
-provider from `GET /providers`. If any of them differs, the write returns
-`precondition_failed` naming the provider and nothing changes. Installing a plugin
-works the same way for stored providers that already name it, such as those of a
-removed bundled plugin: they are loaded from the new component, and `providers` can
-replace them, for example to fix a config the component rejects. If the component
-or any provider fails, or `providers` names a provider of another plugin or none,
-the write returns `invalid_request` naming what failed and nothing changes.
-Otherwise the plugin and changed providers are stored together with new versions,
-and the providers are swapped as when they are replaced. Grants change only as
-`providers` says. Writing the installed plugin again without changes, as when
-retrying a write that succeeded, succeeds whatever the versions and keeps them, and
-loads the plugin and its providers again if any of them failed to load. Installed plugins cannot take
-the name of a bundled plugin, and bundled plugins cannot be written or deleted
-through the API.
-
-`DELETE /plugins/{name}` requires `If-Match`. It removes an installed plugin only
-when no stored provider uses it, and otherwise returns `invalid_request` listing the
-providers. The component stays in the cache.
-
-Fleet loads installed plugins at startup from the cache, downloads those missing
-from their URLs, and verifies each against its SHA-256. A plugin that cannot be
-downloaded, does not match or does not compile is listed as `failed` with the
-reason, and its providers fail naming it, but Fleet still starts. If `config.json`
-bundles a plugin with the name of an installed one, the bundled plugin is used and
-the installed one is listed as failed because it is shadowed. It can still be
-deleted. An installed plugin whose record this version of Fleet cannot read is listed
-as failed with only its `name`, `source`, `version`, `status` and `error`, and its
-providers fail naming it. It can be replaced or deleted with its version like any
-other. A provider whose record cannot be read uses no plugin as far as Fleet can tell,
-so it is left as it is when a plugin is upgraded and does not prevent removing one. The store is the source of truth: if Fleet stops while swapping an upgrade
-in, it loads the stored plugin and providers when it starts again.
-
-As with `fleet lock`, Fleet downloads components on behalf of whoever holds the
-admin token, so use HTTPS unless the network is trusted. Installing a plugin grants
-nothing, and a component's unapproved imports give it no access.
 
 ## Roles
 

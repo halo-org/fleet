@@ -7,7 +7,8 @@ It also exercises startup failure and shutdown of a CPU-bound worker.
 Its setup export describes a write-only `token` property. Its requirements
 name workers, and credentials when the config has a `token`. A `requirements`
 property selects a rejection (`invalid`), a worker connection (`workers`), a
-call that never returns (`slow`) or an invalid origin (`origin`).
+call that never returns (`slow`), an invalid origin (`origin`) or registry read
+access (`registry`).
 
 Run the host tests from the repository root:
 

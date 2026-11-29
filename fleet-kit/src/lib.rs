@@ -10,6 +10,7 @@ mod authentication;
 mod blobs;
 mod extensions;
 mod ports;
+mod registry;
 mod roles;
 mod tool_calls;
 mod types;
@@ -30,6 +31,7 @@ pub use self::{
     blobs::{BlobMetadata, Blobs, BlobsErrorKind, ImageDimensions, NoBlobs},
     extensions::Extension,
     ports::{Queries, QueriesErrorKind},
+    registry::{Registry, RegistryErrorKind},
     roles::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole},
     tool_calls::{
         MessageCounts, PendingToolCall, TaskHandleProperty, TaskStatus, ToolCalls,

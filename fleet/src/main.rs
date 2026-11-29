@@ -28,11 +28,13 @@ mod oauth_challenge;
 mod oauth_client;
 mod oauth_discovery;
 mod oci;
+mod plugin_registry;
 mod plugin_roles;
 mod plugin_tool_calls;
 mod plugins;
 mod provider_store;
 mod providers;
+mod registry;
 mod roles;
 mod sandbox;
 mod sandbox_oauth;
@@ -60,6 +62,7 @@ pub(crate) use self::{
     idle_handler::IdleHandler,
     notifications::Notifications,
     oauth_client::AutomaticClient,
+    plugin_registry::PluginRegistry,
     plugin_roles::PluginRoles,
     plugin_tool_calls::{PluginToolCalls, TaskHandles},
     plugins::{
@@ -69,7 +72,7 @@ pub(crate) use self::{
     provider_store::{ProviderStore, StoredPlugin, StoredProvider},
     providers::{
         PluginPreview, ProviderEntry, ProviderReplacement, ProviderStatus, Providers,
-        ProvidersError,
+        ProvidersError, WeakProviders,
     },
     roles::RoleDefinition,
     sandbox_oauth::SandboxOAuth,
