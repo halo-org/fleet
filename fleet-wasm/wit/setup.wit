@@ -1,0 +1,86 @@
+/// Describes a provider before it is created or changed.
+interface setup {
+    use types.{json-object};
+
+    /// A directory the provider needs, mounted at a host path an administrator chooses.
+    record mount {
+        /// The path visible to the provider.
+        guest-path: string,
+        /// Whether the directory and its contents can be read-only.
+        read-only: bool,
+    }
+
+    /// A program the provider needs to run.
+    record command {
+        /// The executable name or host path.
+        program: string,
+        /// The exact arguments.
+        args: list<string>,
+        /// Names of environment variables the command sets or removes.
+        env: list<string>,
+        /// Whether the command inherits the host environment.
+        inherit-env: bool,
+        /// The host working directory, or none to inherit it.
+        cwd: option<string>,
+    }
+
+    /// Programs the provider needs to run with host permissions.
+    variant process-access {
+        /// No programs.
+        none,
+        /// Any program.
+        any,
+        /// Only these exact commands.
+        commands(list<command>),
+    }
+
+    /// Role access the provider needs.
+    enum role-access {
+        /// No role access.
+        none,
+        /// Reading roles.
+        read,
+        /// Reading, writing and deleting roles.
+        write,
+    }
+
+    /// Access a provider configuration requires.
+    ///
+    /// Each field mirrors a capability grant, without what only an administrator chooses.
+    record required-access {
+        /// Whether model and tool calls need blobs.
+        blobs: bool,
+        /// Origins that outgoing HTTP requests use, in the grammar of the HTTP grant.
+        http: list<string>,
+        /// Directories the provider needs.
+        filesystem: list<mount>,
+        /// Programs the provider needs to run.
+        process: process-access,
+        /// Whether the provider needs private workers.
+        workers: bool,
+        /// Whether the provider needs its saved credentials.
+        credentials: bool,
+        /// Whether tool calls need workspace access.
+        workspaces: bool,
+        /// Role access tool calls need.
+        roles: role-access,
+        /// Whether the provider needs agent access.
+        agents: bool,
+        /// Whether tool calls need access to their agent's tool calls.
+        tool-calls: bool,
+    }
+
+    /// Returns a JSON Schema describing the provider's configuration.
+    schema: async func() -> json-object;
+
+    /// Returns the access the provider's current configuration requires.
+    ///
+    /// Fails with a message when the configuration is invalid.
+    requirements: async func() -> result<required-access, string>;
+}
+
+/// A component that describes its configuration and the access it requires.
+world setup-provider {
+    import configuration;
+    export setup;
+}

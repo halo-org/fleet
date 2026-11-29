@@ -100,6 +100,9 @@ role. Unknown roles or parameters return the available choices to the model.
 Agent metadata reads are restricted to relatives; conversation reads are
 restricted to the caller and its descendants. An agent ID alone grants no access.
 
+The plugin's [setup](../fleet/README.md#setup) schema describes `roles`. Its requirements are
+agents, blobs, tool calls and `"roles": "read"`, and an invalid config is rejected.
+
 Give the calling role a tool:
 
 ```yaml

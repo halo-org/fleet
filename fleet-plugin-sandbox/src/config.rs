@@ -1,5 +1,12 @@
-use crate::bindings::fleet::providers::configuration;
+use crate::{
+    Sandbox,
+    bindings::{
+        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        fleet::providers::configuration,
+    },
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 /// The provider config.
 #[derive(Debug, Default, Deserialize)]
@@ -19,6 +26,48 @@ impl Config {
     }
 }
 
+impl setup::Guest for Sandbox {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        requirements(&configuration::get())
+    }
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "oauth": {
+                "type": ["string", "null"],
+                "title": "OAuth base URL",
+                "description": "An OAuth provider offered for sign-in through its authorize and token endpoints, and a protected resource at resource below it.",
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn requirements(config: &str) -> Result<RequiredAccess, String> {
+    Config::parse(config)?;
+    Ok(RequiredAccess {
+        blobs: false,
+        http: Vec::new(),
+        filesystem: Vec::new(),
+        process: ProcessAccess::None,
+        workers: true,
+        credentials: true,
+        workspaces: false,
+        roles: RoleAccess::None,
+        agents: false,
+        tool_calls: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,5 +83,30 @@ mod tests {
             Some("http://127.0.0.1:1337/sandbox/oauth")
         );
         assert!(Config::parse(r#"{ "oath": "" }"#).is_err());
+    }
+
+    #[test]
+    fn schema_describes_the_provider_config() {
+        let schema = schema();
+
+        assert_eq!(schema["type"], "object");
+        assert_eq!(
+            schema["properties"]["oauth"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn requirements_name_credentials_and_workers() {
+        let access = requirements(r#"{ "oauth": "http://127.0.0.1:1337/sandbox/oauth" }"#).unwrap();
+        assert!(access.credentials && access.workers);
+        assert!(access.http.is_empty() && !access.blobs);
+
+        let error = requirements(r#"{ "oath": "" }"#).unwrap_err();
+        assert!(
+            error.starts_with("invalid config: unknown field `oath`"),
+            "{error}"
+        );
     }
 }

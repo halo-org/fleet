@@ -5,8 +5,8 @@ use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
 use fleet_wasm::{
     Wasm, WasmAgents, WasmBlobs, WasmCapabilities, WasmCommand, WasmComponent, WasmCredentials,
-    WasmError, WasmMount, WasmOrigin, WasmProcessAccess, WasmProvider, WasmRegistry, WasmRoles,
-    WasmToolCalls, WasmWorkspaceAccess,
+    WasmError, WasmMount, WasmOrigin, WasmProcessAccess, WasmProvider, WasmRegistry,
+    WasmRequirements, WasmRoleAccess, WasmRoles, WasmToolCalls, WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -17,6 +17,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// How long a plugin may take to describe its connections, configuration or requirements.
+///
+/// The limit applies while a call waits on the host, so a component that computes without
+/// yielding is not interrupted.
+pub const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // === Configuration ===
 
@@ -117,6 +123,33 @@ enum RolePermission {
     Read,
 }
 
+/// Access a provider config requires, in the shape of its capabilities.
+///
+/// Filesystem mounts have no host path, and workspace access names no providers.
+#[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "requirements mirror independently approved permissions"
+)]
+pub struct ProviderRequirements {
+    blobs: bool,
+    http: Vec<String>,
+    filesystem: Vec<RequiredMount>,
+    process: ProcessCapability,
+    workers: bool,
+    credentials: bool,
+    workspaces: bool,
+    roles: RoleCapability,
+    agents: bool,
+    tool_calls: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RequiredMount {
+    guest_path: String,
+    read_only: bool,
+}
+
 impl ProcessCapability {
     const fn grants(&self) -> bool {
         match self {
@@ -196,15 +229,22 @@ struct LockedPlugin {
 /// The bundled plugins, each compiled once for all of its providers.
 pub struct Plugins {
     wasm: Wasm,
-    components: BTreeMap<String, Result<WasmComponent, String>>,
+    plugins: BTreeMap<String, Result<Plugin, String>>,
+}
+
+/// A bundled plugin that is loaded.
+pub struct Plugin {
+    component: WasmComponent,
+    schema: Option<JsonObject>,
 }
 
 // === Loading ===
 
 impl Plugins {
-    /// Compiles the bundled plugins.
+    /// Compiles the bundled plugins and asks each for its config schema.
     ///
     /// A plugin that cannot be read or compiled is reported, and its providers fail to load.
+    /// A plugin that cannot describe its config is reported and has no schema.
     pub async fn load(
         config: &Config,
         directory: &Path,
@@ -212,18 +252,41 @@ impl Plugins {
     ) -> Result<Self, WasmError> {
         let wasm = Wasm::new()?;
         let lockfile = Lockfile::load(directory);
-        let mut components = BTreeMap::new();
+        let mut plugins = BTreeMap::new();
         for (name, plugin) in &config.plugins {
-            let component = compile(&wasm, name, plugin, directory, cache, lockfile.as_ref())
-                .await
-                .map_err(|error| {
-                    let error = ErrorChain(&*error).to_string();
-                    eprintln!("Could not load plugin {name}: {error}");
-                    error
-                });
-            components.insert(name.clone(), component);
+            let plugin =
+                match compile(&wasm, name, plugin, directory, cache, lockfile.as_ref()).await {
+                    Ok(component) => {
+                        let schema = describe(name, "its config", wasm.schema(&component))
+                            .await
+                            .unwrap_or_else(|error| {
+                                eprintln!(
+                                    "Could not describe the config of plugin {name}: {}",
+                                    ErrorChain(&*error)
+                                );
+                                None
+                            });
+                        Ok(Plugin { component, schema })
+                    }
+                    Err(error) => {
+                        let error = ErrorChain(&*error).to_string();
+                        eprintln!("Could not load plugin {name}: {error}");
+                        Err(error)
+                    }
+                };
+            plugins.insert(name.clone(), plugin);
         }
-        Ok(Self { wasm, components })
+        Ok(Self { wasm, plugins })
+    }
+
+    /// Lists the bundled plugins, with why each one that is not loaded failed.
+    pub const fn list(&self) -> &BTreeMap<String, Result<Plugin, String>> {
+        &self.plugins
+    }
+
+    /// Returns the config schema of a loaded plugin, if it has one.
+    pub fn schema(&self, plugin: &str) -> Option<&JsonObject> {
+        self.plugins.get(plugin)?.as_ref().ok()?.schema()
     }
 
     /// Configures a provider of a bundled plugin.
@@ -233,14 +296,60 @@ impl Plugins {
         config: &JsonObject,
         capabilities: WasmCapabilities,
     ) -> Result<WasmProvider, Box<dyn Error + Send + Sync>> {
-        let component = self
-            .components
+        let component = &self.get(plugin)?.component;
+        Ok(self.wasm.provider(component, config, capabilities)?)
+    }
+
+    /// Returns the access a provider config requires, if the plugin describes it.
+    ///
+    /// The plugin runs with nothing granted. Its requirements are checked like grants.
+    pub async fn requirements(
+        &self,
+        plugin: &str,
+        config: &JsonObject,
+    ) -> Result<Option<ProviderRequirements>, Box<dyn Error + Send + Sync>> {
+        let component = &self.get(plugin)?.component;
+        let requirements = describe(
+            plugin,
+            "its requirements",
+            self.wasm.requirements(component, config),
+        )
+        .await?;
+        requirements
+            .map(|requirements| {
+                ProviderRequirements::new(requirements).map_err(|error| {
+                    format!("plugin {plugin} returned invalid requirements: {error}").into()
+                })
+            })
+            .transpose()
+    }
+
+    fn get(&self, plugin: &str) -> Result<&Plugin, Box<dyn Error + Send + Sync>> {
+        Ok(self
+            .plugins
             .get(plugin)
             .ok_or_else(|| format!("unknown plugin {plugin}"))?
             .as_ref()
-            .map_err(|error| format!("plugin {plugin} could not be loaded: {error}"))?;
-        Ok(self.wasm.provider(component, config, capabilities)?)
+            .map_err(|error| format!("plugin {plugin} could not be loaded: {error}"))?)
     }
+}
+
+impl Plugin {
+    /// Returns the plugin's config schema, if it describes one.
+    pub const fn schema(&self) -> Option<&JsonObject> {
+        self.schema.as_ref()
+    }
+}
+
+/// Waits up to [`DESCRIBE_TIMEOUT`] for a plugin to describe something.
+async fn describe<T>(
+    plugin: &str,
+    what: &str,
+    call: impl Future<Output = Result<T, WasmError>>,
+) -> Result<T, Box<dyn Error + Send + Sync>> {
+    Ok(tokio::time::timeout(DESCRIBE_TIMEOUT, call)
+        .await
+        .map_err(|_| format!("plugin {plugin} did not describe {what} within 10 seconds"))??)
 }
 
 async fn compile(
@@ -372,6 +481,86 @@ impl PluginConfig {
             Self::Local { .. } => None,
         }
     }
+}
+
+impl ProviderRequirements {
+    fn new(requirements: WasmRequirements) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        for origin in &requirements.http {
+            origin.parse::<WasmOrigin>()?;
+        }
+        let process = match requirements.process {
+            WasmProcessAccess::None => ProcessCapability::Enabled(false),
+            WasmProcessAccess::Any => ProcessCapability::Enabled(true),
+            WasmProcessAccess::Commands(commands) => ProcessCapability::Commands(
+                commands
+                    .into_iter()
+                    .map(|command| {
+                        let command = ProcessCommand {
+                            program: command.program,
+                            args: command.args,
+                            env: command.env,
+                            inherit_env: command.inherit_env,
+                            cwd: command.cwd,
+                        };
+                        command.command().map(|_| command)
+                    })
+                    .collect::<io::Result<_>>()?,
+            ),
+        };
+        Ok(Self {
+            blobs: requirements.blobs,
+            http: requirements.http,
+            filesystem: requirements
+                .filesystem
+                .into_iter()
+                .map(|mount| RequiredMount {
+                    guest_path: mount.guest_path,
+                    read_only: mount.read_only,
+                })
+                .collect(),
+            process,
+            workers: requirements.workers,
+            credentials: requirements.credentials,
+            workspaces: requirements.workspaces,
+            roles: match requirements.roles {
+                WasmRoleAccess::None => RoleCapability::Enabled(false),
+                WasmRoleAccess::Read => RoleCapability::Permission(RolePermission::Read),
+                WasmRoleAccess::Write => RoleCapability::Enabled(true),
+            },
+            agents: requirements.agents,
+            tool_calls: requirements.tool_calls,
+        })
+    }
+}
+
+/// Returns a config without the top-level properties its schema marks write-only.
+pub fn withhold_secrets(schema: &JsonObject, config: &JsonObject) -> JsonObject {
+    config
+        .iter()
+        .filter(|(name, _)| !is_secret(schema, name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// Keeps the stored values of write-only top-level properties a config omits.
+///
+/// A write-only property the config gives as `null` is removed.
+pub fn keep_secrets(schema: &JsonObject, stored: &JsonObject, config: &mut JsonObject) {
+    let kept: Vec<_> = stored
+        .iter()
+        .filter(|(name, _)| is_secret(schema, name) && !config.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    config.retain(|name, value| !(value.is_null() && is_secret(schema, name)));
+    config.extend(kept);
+}
+
+fn is_secret(schema: &JsonObject, name: &str) -> bool {
+    schema
+        .get("properties")
+        .and_then(|properties| properties.get(name))
+        .and_then(|property| property.get("writeOnly"))
+        == Some(&true.into())
 }
 
 impl ProviderConfig {

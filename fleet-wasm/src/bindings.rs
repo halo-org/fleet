@@ -55,6 +55,17 @@ pub mod authentication {
     });
 }
 
+pub mod setup {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "setup-provider",
+        with: {
+            "fleet:providers/configuration": super::configuration,
+            "fleet:providers/types": super::types,
+        },
+    });
+}
+
 pub mod credential_host {
     wasmtime::component::bindgen!({
         path: "wit",

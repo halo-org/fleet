@@ -1,8 +1,13 @@
 use crate::{
-    WorkspaceId, WorkspacesError, WorkspacesErrorKind, bindings::fleet::providers::configuration,
+    Sprites, WorkspaceId, WorkspacesError, WorkspacesErrorKind,
+    bindings::{
+        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        fleet::providers::configuration,
+    },
 };
 use percent_encoding::{AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The home directory on each sprite.
@@ -83,6 +88,58 @@ impl ProviderConfig {
         }
         Ok(config)
     }
+}
+
+impl setup::Guest for Sprites {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        requirements(&configuration::get())
+    }
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "connections": {
+                "type": "object",
+                "title": "Connections",
+                "description": "More API key connections by name. Their keys can be passed to workspaces through env. The name sprites is reserved.",
+                "propertyNames": { "not": { "const": crate::sprites::CONNECTION } },
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "title": "Title" },
+                        "description": { "type": ["string", "null"], "title": "Description" },
+                    },
+                    "required": ["title"],
+                    "additionalProperties": false,
+                },
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn requirements(config: &str) -> Result<RequiredAccess, String> {
+    ProviderConfig::parse(config)?;
+    Ok(RequiredAccess {
+        blobs: false,
+        http: vec![format!("https://{}", crate::sprites::AUTHORITY)],
+        filesystem: Vec::new(),
+        process: ProcessAccess::None,
+        workers: false,
+        credentials: true,
+        workspaces: false,
+        roles: RoleAccess::None,
+        agents: false,
+        tool_calls: false,
+    })
 }
 
 impl Config {
@@ -306,6 +363,30 @@ mod tests {
         for config in [sprites, untitled, unknown] {
             ProviderConfig::parse(&config.to_string()).unwrap_err();
         }
+    }
+
+    #[test]
+    fn schema_describes_the_provider_config() {
+        let schema = schema();
+
+        assert_eq!(schema["type"], "object");
+        let connections = &schema["properties"]["connections"];
+        assert_eq!(
+            connections["additionalProperties"]["required"],
+            json!(["title"])
+        );
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn requirements_name_the_sprites_api_and_credentials() {
+        let access = requirements(r#"{"connections": {"github": {"title": "GitHub"}}}"#).unwrap();
+        assert_eq!(access.http, ["https://api.sprites.dev"]);
+        assert!(access.credentials && !access.blobs);
+
+        let error =
+            requirements(r#"{"connections": {"sprites": {"title": "Sprites"}}}"#).unwrap_err();
+        assert_eq!(error, "invalid config: connection sprites is built in");
     }
 
     #[test]

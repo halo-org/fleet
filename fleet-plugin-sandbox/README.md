@@ -93,3 +93,5 @@ Then create the provider with `PUT /providers/sandbox`:
 ```
 
 Give a role the model `sandbox:scripted` and the workspace `sandbox:default`.
+The plugin's [setup](../fleet/README.md#setup) schema describes `oauth`. Its requirements are
+credentials and workers, and an invalid config is rejected.

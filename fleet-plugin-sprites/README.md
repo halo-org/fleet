@@ -44,6 +44,8 @@ Sprites API key before opening a workspace. The optional `connections` object
 declares more API key connections by name, each with a `title` and an optional
 `description`. Their keys are kept with Fleet's other credentials and can be
 passed to workspaces through `env`. The name `sprites` is reserved.
+The plugin's [setup](../fleet/README.md#setup) schema describes this config. Its requirements
+are `https://api.sprites.dev` and credentials, and an invalid config is rejected.
 
 The workspace config accepts these optional fields:
 

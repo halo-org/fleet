@@ -12,7 +12,7 @@ use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 
 /// The connection holding the Sprites API key.
 pub const CONNECTION: &str = "sprites";
-const AUTHORITY: &str = "api.sprites.dev";
+pub const AUTHORITY: &str = "api.sprites.dev";
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')

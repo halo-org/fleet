@@ -56,6 +56,9 @@ Add models to this list as needed. Each model also accepts an `extensions` objec
 Keep `provider_id` stable for compatible saved state, and use a distinct value for
 endpoints or accounts whose state cannot be shared. The base URL must match an
 approved HTTP origin. It receives the connection's bearer credentials.
+The plugin's [setup](../fleet/README.md#setup) schema describes this config. Its requirements
+are the origin of `base_url`, credentials and blobs, and an invalid config is
+rejected with the error a model call would report.
 
 A role selects a model and its runtime options:
 
