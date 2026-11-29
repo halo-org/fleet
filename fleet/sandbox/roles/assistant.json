@@ -13,7 +13,15 @@
     "delegate_async": { "name": "agents:oneshot_agent_async" },
     "wait": { "name": "tasks:wait" },
     "cancel": { "name": "tasks:cancel" },
-    "read_role": { "name": "roles:read_role" }
+    "read_role": { "name": "roles:read_role" },
+    "list_plugins": { "name": "registry:list_plugins" },
+    "list_providers": { "name": "registry:list_providers" },
+    "preview_plugin": { "name": "registry:preview_plugin" },
+    "preview_provider": { "name": "registry:preview_provider" },
+    "install_plugin": { "name": "registry:install_plugin" },
+    "remove_plugin": { "name": "registry:remove_plugin" },
+    "write_provider": { "name": "registry:write_provider" },
+    "remove_provider": { "name": "registry:remove_provider" }
   },
   "workspace": {
     "name": "sandbox:default"

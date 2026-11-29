@@ -1,6 +1,6 @@
 use crate::{
-    WasmAgents, WasmBlobs, WasmCredentials, WasmError, WasmOrigin, WasmProcessAccess, WasmRoles,
-    WasmToolCalls, WasmWorkspaceAccess,
+    WasmAgents, WasmBlobs, WasmCredentials, WasmError, WasmOrigin, WasmPluginRegistry,
+    WasmProcessAccess, WasmRoles, WasmToolCalls, WasmWorkspaceAccess,
 };
 use core::{fmt, mem};
 use std::{path::PathBuf, sync::Arc};
@@ -33,6 +33,8 @@ pub struct WasmCapabilities {
     pub agents: Option<WasmAgents>,
     /// Access to the calling agent's own tool calls, available within tool calls.
     pub tool_calls: Option<WasmToolCalls>,
+    /// Plugins and providers that tool calls can manage.
+    pub registry: Option<WasmPluginRegistry>,
 }
 
 /// A Fleet capability that calls are denied without.
@@ -46,6 +48,7 @@ pub enum WasmCapability {
     WorkspaceAccess,
     Agents,
     ToolCalls,
+    Registry,
 }
 
 /// A host directory exposed to a WebAssembly provider.
@@ -77,6 +80,7 @@ impl WasmCapabilities {
             WasmCapability::WorkspaceAccess => self.workspace_access.is_some(),
             WasmCapability::Agents => self.agents.is_some(),
             WasmCapability::ToolCalls => self.tool_calls.is_some(),
+            WasmCapability::Registry => self.registry.is_some(),
         }
     }
 
@@ -104,7 +108,7 @@ impl WasmCapabilities {
 }
 
 impl WasmCapability {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Blobs,
         Self::Workers,
         Self::Process,
@@ -113,6 +117,7 @@ impl WasmCapability {
         Self::WorkspaceAccess,
         Self::Agents,
         Self::ToolCalls,
+        Self::Registry,
     ];
 
     pub(crate) fn denial(self) -> String {
@@ -131,6 +136,7 @@ impl fmt::Display for WasmCapability {
             Self::WorkspaceAccess => "workspace access",
             Self::Agents => "agents",
             Self::ToolCalls => "tool calls",
+            Self::Registry => "registry",
         })
     }
 }
@@ -140,7 +146,8 @@ mod tests {
     use crate::{
         WasmAgents, WasmCapability, WasmEnvironment, WasmState,
         bindings::{
-            agents, blobs, credentials, roles, tool_calls, types, workers, workspace_access,
+            agents, blobs, credentials, registry, roles, tool_calls, types, workers,
+            workspace_access,
         },
     };
     use core::assert_matches;
@@ -277,6 +284,84 @@ mod tests {
                 let error = error.unwrap_err();
                 assert_matches!(error.kind, roles::RolesErrorKind::Other);
                 assert_eq!(error.message, "this provider was not granted roles");
+            }
+        });
+    }
+
+    #[test]
+    fn ungranted_registry_is_denied() {
+        let version = || registry::Version { high: 0, low: 1 };
+        let calls = async |accessor: &Accessor<WasmState>| {
+            [
+                <Host as registry::HostWithStore<WasmState>>::list_plugins(accessor)
+                    .await
+                    .map(drop),
+                <Host as registry::HostWithStore<WasmState>>::preview_plugin(
+                    accessor,
+                    "https://example.com/plugin.wasm".into(),
+                    None,
+                )
+                .await
+                .map(drop),
+                <Host as registry::HostWithStore<WasmState>>::put_plugin(
+                    accessor,
+                    "custom".into(),
+                    "{}".into(),
+                    None,
+                )
+                .await,
+                <Host as registry::HostWithStore<WasmState>>::delete_plugin(
+                    accessor,
+                    "custom".into(),
+                    version(),
+                )
+                .await,
+                <Host as registry::HostWithStore<WasmState>>::list_providers(accessor)
+                    .await
+                    .map(drop),
+                <Host as registry::HostWithStore<WasmState>>::preview_provider(
+                    accessor,
+                    "roles".into(),
+                    "{}".into(),
+                    None,
+                )
+                .await
+                .map(drop),
+                <Host as registry::HostWithStore<WasmState>>::put_provider(
+                    accessor,
+                    "work".into(),
+                    "{}".into(),
+                    None,
+                )
+                .await,
+                <Host as registry::HostWithStore<WasmState>>::delete_provider(
+                    accessor,
+                    "work".into(),
+                    version(),
+                )
+                .await,
+            ]
+        };
+        run(async |accessor| {
+            for error in calls(accessor).await {
+                let error = error.unwrap_err();
+                assert_matches!(error.kind, registry::RegistryErrorKind::AccessDenied);
+                assert_eq!(error.message, "this provider was not granted registry");
+            }
+        });
+
+        let environment = WasmEnvironment {
+            granted: [WasmCapability::Registry].into(),
+            ..WasmEnvironment::default()
+        };
+        run_with(environment, async |accessor| {
+            for error in calls(accessor).await {
+                let error = error.unwrap_err();
+                assert_matches!(error.kind, registry::RegistryErrorKind::Other);
+                assert_eq!(
+                    error.message,
+                    "the registry is not available in this operation"
+                );
             }
         });
     }

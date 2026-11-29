@@ -15,6 +15,7 @@ const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
 pub struct WasmTools {
     blobs: Option<crate::WasmBlobs>,
     roles: Option<crate::WasmRoles>,
+    registry: Option<crate::WasmPluginRegistry>,
     instance: ToolProviderPre<WasmState>,
     environment: WasmEnvironment,
     workers: Option<WasmWorkers>,
@@ -29,6 +30,7 @@ impl WasmTools {
         Ok(Self {
             blobs: None,
             roles: None,
+            registry: None,
             instance: ToolProviderPre::new(instance).map_err(WasmError::runtime)?,
             environment,
             workers,
@@ -41,6 +43,10 @@ impl WasmTools {
 
     pub(crate) fn set_roles(&mut self, roles: Option<crate::WasmRoles>) {
         self.roles = roles;
+    }
+
+    pub(crate) fn set_registry(&mut self, registry: Option<crate::WasmPluginRegistry>) {
+        self.registry = registry;
     }
 
     fn store(&self) -> Store<WasmState> {
@@ -94,6 +100,7 @@ impl WasmTools {
                 .as_ref()
                 .map(|roles| roles.for_agent(context.agent_id)),
         );
+        store.data_mut().set_registry(self.registry.clone());
         store.data_mut().set_agents(
             self.environment
                 .agents

@@ -7,7 +7,7 @@
 )]
 
 use fleet_core::JsonObject;
-use fleet_wasm::{Wasm, WasmComponent, WasmError, WasmRequirements};
+use fleet_wasm::{Wasm, WasmComponent, WasmError, WasmRegistryAccess, WasmRequirements};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -99,8 +99,12 @@ fn setup_reads_the_config_with_nothing_granted() {
     let empty = requirements(&wasm, &component, json!({})).unwrap();
     assert!(empty.workers);
     assert!(!empty.credentials);
+    assert_eq!(empty.registry, WasmRegistryAccess::None);
     let token = requirements(&wasm, &component, json!({ "token": "secret" })).unwrap();
     assert!(token.credentials);
+    let config = json!({ "requirements": "registry" });
+    let registry = requirements(&wasm, &component, config).unwrap();
+    assert_eq!(registry.registry, WasmRegistryAccess::Read);
     for (requirements, message) in [
         ("workers", "this provider was not granted workers"),
         ("invalid", "fixture rejects this config"),

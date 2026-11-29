@@ -44,6 +44,16 @@ interface setup {
         write,
     }
 
+    /// Registry access the provider needs.
+    enum registry-access {
+        /// No registry access.
+        none,
+        /// Listing plugins and providers and previewing provider configs.
+        read,
+        /// Also previewing plugins and writing and deleting plugins and providers.
+        write,
+    }
+
     /// Access a provider configuration requires.
     ///
     /// Each field mirrors a capability grant, without what only an administrator chooses.
@@ -68,6 +78,8 @@ interface setup {
         agents: bool,
         /// Whether tool calls need access to their agent's tool calls.
         tool-calls: bool,
+        /// Registry access tool calls need.
+        registry: registry-access,
     }
 
     /// Returns a JSON Schema describing the provider's configuration.

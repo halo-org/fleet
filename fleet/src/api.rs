@@ -1,14 +1,12 @@
 use crate::api_types::{
-    AgentsReadQuery, ApiAgentsPage, ApiPlugin, ApiPluginPreview, ApiProviderPreview,
-    PluginPreviewRequest, PluginRequest, ProviderPreviewRequest, ResumeAgentRequest,
-    SetInboxRequest, SetPinnedRequest, SetTitleRequest,
+    AgentsReadQuery, ApiAgentsPage, PluginPreviewRequest, PluginRequest, ProviderPreviewRequest,
+    ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
 };
 use crate::{
-    ApiAgent, ApiAgentActivity, ApiEvent, ApiMessage, ApiMessageRecord, ApiProvider, ApiRole,
-    ApiRoleDefinition, ApiToolCallRecord, CreateAgentRequest, ErrorChain, ErrorDetails,
-    ErrorResponse, EventsQuery, Fleet, FleetError, InterruptAgentRequest,
-    InterruptToolCallsRequest, PinnedPlugin, ProviderConfig, ProviderReplacement, ProvidersError,
-    RoleDefinition, SinceQuery,
+    ApiAgent, ApiAgentActivity, ApiEvent, ApiMessage, ApiMessageRecord, ApiRole, ApiRoleDefinition,
+    ApiToolCallRecord, CreateAgentRequest, ErrorChain, ErrorDetails, ErrorResponse, EventsQuery,
+    Fleet, FleetError, InterruptAgentRequest, InterruptToolCallsRequest, ProviderConfig,
+    ProvidersError, RoleDefinition, SinceQuery,
 };
 use core::{convert::Infallible, error::Error, fmt, str::FromStr};
 use fleet_core::{AgentId, ClientStoreErrorKind, Error as _};
@@ -208,14 +206,10 @@ where
 // === Handlers ===
 
 fn plugins(fleet: &Fleet) -> Response<ResponseBody> {
-    let entries = fleet
+    let plugins = fleet
         .providers()
-        .map(|providers| providers.plugins().list())
+        .map(crate::registry::plugins)
         .unwrap_or_default();
-    let plugins: Vec<_> = entries
-        .iter()
-        .map(|(name, entry)| ApiPlugin::new(name, entry))
-        .collect();
     let mut response = json_response(StatusCode::OK, &plugins);
     response
         .headers_mut()
@@ -234,14 +228,8 @@ where
 {
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let request: PluginPreviewRequest = read_json(headers, body).await?;
-    let preview = providers
-        .preview_plugin(request.url, request.name)
-        .await
-        .map_err(|error| plugin_error("preview", error))?;
-    Ok(json_response(
-        StatusCode::OK,
-        &ApiPluginPreview::new(&preview),
-    ))
+    let preview = crate::registry::preview_plugin(providers, request).await?;
+    Ok(json_response(StatusCode::OK, &preview))
 }
 
 async fn put_plugin<B>(
@@ -257,31 +245,7 @@ where
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version_or_none(headers, "plugin")?;
     let request: PluginRequest = read_json(headers, body).await?;
-    let plugin = PinnedPlugin {
-        url: request.url,
-        sha256: request.sha256,
-    };
-    let replacements = request
-        .providers
-        .into_iter()
-        .map(|(provider, replacement)| {
-            let replacement = ProviderReplacement {
-                version: replacement.version,
-                config: replacement.config,
-                capabilities: replacement.capabilities,
-            };
-            (provider, replacement)
-        })
-        .collect();
-    let action = if expected.is_some() {
-        "upgrade"
-    } else {
-        "install"
-    };
-    providers
-        .put_plugin(name.into(), plugin, replacements, expected)
-        .await
-        .map_err(|error| plugin_error(action, error))?;
+    crate::registry::put_plugin(providers, name, request, expected).await?;
     Ok(match expected {
         Some(_) => empty_response(StatusCode::NO_CONTENT),
         None => created_response(&format!("/plugins/{name}")),
@@ -295,24 +259,8 @@ async fn delete_plugin(
 ) -> Result<Response<ResponseBody>, ApiError> {
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version(headers, "plugin")?;
-    providers
-        .delete_plugin(name.into(), expected)
-        .await
-        .map_err(|error| plugin_error("delete", error))?;
+    crate::registry::delete_plugin(providers, name, expected).await?;
     Ok(empty_response(StatusCode::NO_CONTENT))
-}
-
-fn plugin_error(action: &str, error: ProvidersError) -> ApiError {
-    match error {
-        ProvidersError::InvalidName => ApiError::BadRequest(
-            "Plugin names may contain only ASCII letters, digits, - and _".into(),
-        ),
-        ProvidersError::Load(source) => ApiError::BadRequest(format!(
-            "Could not {action} plugin: {}",
-            ErrorChain(source.as_ref())
-        )),
-        error => error.into(),
-    }
 }
 
 async fn preview_provider<B>(
@@ -326,34 +274,15 @@ where
 {
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let request: ProviderPreviewRequest = read_json(headers, body).await?;
-    let requirements = providers
-        .preview(request.plugin, request.config, request.name)
-        .await
-        .map_err(|error| match error {
-            ProvidersError::Load(source) => ApiError::BadRequest(format!(
-                "Could not preview provider: {}",
-                ErrorChain(source.as_ref())
-            )),
-            error => error.into(),
-        })?;
-    Ok(json_response(
-        StatusCode::OK,
-        &ApiProviderPreview { requirements },
-    ))
+    let preview = crate::registry::preview_provider(providers, request).await?;
+    Ok(json_response(StatusCode::OK, &preview))
 }
 
 fn providers(fleet: &Fleet) -> Response<ResponseBody> {
-    let entries = fleet
+    let providers = fleet
         .providers()
-        .map(crate::Providers::list)
+        .map(crate::registry::providers)
         .unwrap_or_default();
-    let providers: Vec<_> = entries
-        .iter()
-        .map(|(name, (entry, plugin))| {
-            let schema = plugin.as_ref().and_then(|plugin| plugin.schema());
-            ApiProvider::new(name, entry, schema)
-        })
-        .collect();
     let mut response = json_response(StatusCode::OK, &providers);
     response
         .headers_mut()
@@ -374,10 +303,7 @@ where
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version_or_none(headers, "provider")?;
     let provider: ProviderConfig = read_json(headers, body).await?;
-    providers
-        .put(name.into(), provider, expected)
-        .await
-        .map_err(ApiError::from)?;
+    crate::registry::put_provider(providers, name, provider, expected).await?;
     Ok(match expected {
         Some(_) => empty_response(StatusCode::NO_CONTENT),
         None => created_response(&format!("/providers/{name}")),
@@ -391,10 +317,7 @@ async fn delete_provider(
 ) -> Result<Response<ResponseBody>, ApiError> {
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version(headers, "provider")?;
-    providers
-        .delete(name.into(), expected)
-        .await
-        .map_err(ApiError::from)?;
+    crate::registry::delete_provider(providers, name, expected).await?;
     Ok(empty_response(StatusCode::NO_CONTENT))
 }
 
@@ -1009,7 +932,7 @@ impl ApiError {
         clippy::too_many_lines,
         reason = "HTTP status mappings are kept together"
     )]
-    fn details(&self) -> (StatusCode, &'static str, &str) {
+    pub fn details(&self) -> (StatusCode, &'static str, &str) {
         match self {
             Self::Authentication(error) => crate::authentication_api::error_details(error),
             Self::Providers(_) => (
@@ -1156,7 +1079,7 @@ impl ApiError {
         response
     }
 
-    fn log(&self) {
+    pub fn log(&self) {
         match self {
             Self::Fleet(error) => eprintln!("HTTP request failed: {}", ErrorChain(error)),
             Self::Blob(error) => eprintln!("Blob request failed: {}", ErrorChain(error)),

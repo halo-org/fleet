@@ -27,6 +27,16 @@ pub mod role_host {
 
 pub use role_host::fleet::providers::roles;
 
+pub mod registry_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "registry-host",
+        with: { "fleet:providers/types": super::types },
+    });
+}
+
+pub use registry_host::fleet::providers::registry;
+
 pub mod agent_host {
     wasmtime::component::bindgen!({
         path: "wit",

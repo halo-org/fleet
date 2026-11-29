@@ -1,0 +1,101 @@
+/// Manages the host's plugins and providers, as its HTTP API does.
+///
+/// Values are JSON objects in the shapes the HTTP API documents. Listing plugins and providers
+/// and previewing providers need read access. Previewing plugins, which makes the host fetch a
+/// URL, and every write need write access. Writes are serialized with those of the API.
+///
+/// A write rejected with precondition-failed or invalid-request changes nothing. Other errors do
+/// not show whether it took effect. Writing a plugin or provider identical to the stored one
+/// succeeds without changing its version, so retrying a write that succeeded also succeeds. A
+/// provider that is replaced or deleted stops its workers, and its calls in flight finish on the
+/// old instance.
+interface registry {
+    use types.{json-object};
+
+    /// The version of an installed plugin or a stored provider.
+    ///
+    /// Versions are unique within the host, so a recreated plugin or provider has a new version.
+    record version {
+        /// The most significant 64 bits.
+        high: u64,
+        /// The least significant 64 bits.
+        low: u64,
+    }
+
+    /// The kind of error returned by the registry.
+    enum registry-error-kind {
+        /// The plugin's or provider's version does not match the expected version.
+        precondition-failed,
+        /// The host rejects the request, as the HTTP API does with status 400.
+        invalid-request,
+        /// The provider was not granted the access the call needs.
+        access-denied,
+        /// An error not covered by any other kind.
+        other,
+    }
+
+    /// An error returned by the registry.
+    record registry-error {
+        /// The kind of error.
+        kind: registry-error-kind,
+        /// A description of the error, as the HTTP API gives it.
+        message: string,
+    }
+
+    /// Lists plugins, as GET /plugins.
+    list-plugins: async func() -> result<list<json-object>, registry-error>;
+
+    /// Describes the component at a URL, as POST /plugin-previews.
+    ///
+    /// Nothing changes but the host's component cache. With the name of a plugin, the preview
+    /// describes the requirements of its providers under the component.
+    preview-plugin: async func(url: string, name: option<string>)
+        -> result<json-object, registry-error>;
+
+    /// Installs or upgrades a plugin, as PUT /plugins/{name}.
+    ///
+    /// No expected version installs the plugin only if it is not installed. Every provider of
+    /// the plugin is loaded from the new component before anything changes. Each replacement in
+    /// `providers` keeps the config or capabilities it omits and has its provider's version. A
+    /// replacement of a provider with another version fails with precondition-failed, naming the
+    /// provider.
+    put-plugin: async func(name: string, plugin: json-object, expected: option<version>)
+        -> result<_, registry-error>;
+
+    /// Removes an installed plugin, as DELETE /plugins/{name}.
+    ///
+    /// A missing plugin fails with precondition-failed. A plugin that providers use is not
+    /// removed.
+    delete-plugin: async func(name: string, expected: version) -> result<_, registry-error>;
+
+    /// Lists providers, as GET /providers.
+    ///
+    /// Configs leave out the top-level properties their plugin's schema marks write-only.
+    list-providers: async func() -> result<list<json-object>, registry-error>;
+
+    /// Returns what a provider's configuration requires, as POST /provider-previews.
+    ///
+    /// With the name of a stored provider of the same plugin, write-only properties the config
+    /// omits are taken from that provider.
+    preview-provider: async func(plugin: string, config: json-object, name: option<string>)
+        -> result<json-object, registry-error>;
+
+    /// Creates or replaces a provider, as PUT /providers/{name}.
+    ///
+    /// No expected version creates the provider only if it does not exist. A replacement with the
+    /// same plugin keeps the stored values of write-only properties its config omits. The
+    /// provider is loaded before anything changes.
+    put-provider: async func(name: string, provider: json-object, expected: option<version>)
+        -> result<_, registry-error>;
+
+    /// Deletes a provider, as DELETE /providers/{name}.
+    ///
+    /// A missing provider fails with precondition-failed. Its saved credentials are deleted
+    /// with it.
+    delete-provider: async func(name: string, expected: version) -> result<_, registry-error>;
+}
+
+/// A host that manages plugins and providers.
+world registry-host {
+    import registry;
+}

@@ -1,7 +1,9 @@
 use crate::{
     Sprites, WorkspaceId, WorkspacesError, WorkspacesErrorKind,
     bindings::{
-        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        exports::fleet::providers::setup::{
+            self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess,
+        },
         fleet::providers::configuration,
     },
 };
@@ -139,6 +141,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         roles: RoleAccess::None,
         agents: false,
         tool_calls: false,
+        registry: RegistryAccess::None,
     })
 }
 

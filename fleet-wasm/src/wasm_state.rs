@@ -1,6 +1,6 @@
 use crate::{
-    WasmAgents, WasmBlobs, WasmCapability, WasmCredentials, WasmOrigins, WasmProcessAccess,
-    WasmToolCalls, WasmWorkers, WasmWorkspaceAccess,
+    WasmAgents, WasmBlobs, WasmCapability, WasmCredentials, WasmOrigins, WasmPluginRegistry,
+    WasmProcessAccess, WasmToolCalls, WasmWorkers, WasmWorkspaceAccess,
     bindings::{configuration, credentials, process},
     wasm_roles::WasmAgentRoles,
 };
@@ -34,6 +34,7 @@ pub struct WasmState {
     config: Arc<str>,
     credentials: Option<WasmCredentials>,
     roles: Option<WasmAgentRoles>,
+    registry: Option<WasmPluginRegistry>,
     workers: Option<WasmWorkers>,
     limits: StoreLimits,
     wasi: WasiCtx,
@@ -68,6 +69,7 @@ impl WasmState {
             config,
             credentials,
             roles: None,
+            registry: None,
             workers,
             limits: StoreLimits::default(),
             wasi,
@@ -126,6 +128,14 @@ impl WasmState {
 
     pub fn set_roles(&mut self, roles: Option<WasmAgentRoles>) {
         self.roles = roles;
+    }
+
+    pub fn registry(&self) -> Option<WasmPluginRegistry> {
+        self.registry.clone()
+    }
+
+    pub fn set_registry(&mut self, registry: Option<WasmPluginRegistry>) {
+        self.registry = registry;
     }
 
     pub fn workspace_access(&self) -> Option<WasmWorkspaceAccess> {

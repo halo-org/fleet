@@ -30,6 +30,7 @@
         "agents"
         "host"
         "openai"
+        "registry"
         "roles"
         "sandbox"
         "sprites"
