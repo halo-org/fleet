@@ -1,10 +1,6 @@
 //! Exercises the shipped agent and workspace tools through their component interfaces.
 
 #![cfg(test)]
-#![expect(
-    clippy::significant_drop_tightening,
-    reason = "providers remain available through execution and cleanup"
-)]
 
 use core::{convert::Infallible, future::ready, time::Duration};
 use fleet_core::{
@@ -246,7 +242,7 @@ fn providers(
             },
         )
         .unwrap();
-    let mut registry = WasmRegistry::new();
+    let registry = WasmRegistry::new();
     registry.insert("renamed", provider.clone()).unwrap();
     registry.insert("alias", provider).unwrap();
     let providers = Providers {
@@ -277,7 +273,7 @@ fn providers(
             },
         )
         .unwrap();
-    let mut tools_registry = WasmRegistry::new();
+    let tools_registry = WasmRegistry::new();
     tools_registry.insert("tools", tools).unwrap();
 
     (registry, tools_registry)

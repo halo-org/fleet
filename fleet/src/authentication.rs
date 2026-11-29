@@ -4,7 +4,11 @@ use crate::{
     oauth_challenge::Challenge,
     oauth_client::AutomaticClient,
 };
-use core::{pin::pin, time::Duration};
+use core::{
+    pin::pin,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use fleet_kit::{
     AuthenticationKind, Connection, Credential, Credentials, OAuthClient, OAuthConfig,
     OAuthRegisteredClient, OAuthServer,
@@ -30,9 +34,11 @@ pub struct Authentication {
     state: Arc<State>,
 }
 
+#[derive(Clone)]
 pub struct ProviderCredentials {
     authentication: Authentication,
     namespace: String,
+    retired: Arc<AtomicBool>,
 }
 
 struct State {
@@ -49,7 +55,7 @@ struct ConnectionState {
     provider: String,
     origins: Vec<WasmOrigin>,
     definition: Connection,
-    session: Mutex<Session>,
+    session: Arc<Mutex<Session>>,
     probes: std::sync::Mutex<BTreeMap<String, Probe>>,
 }
 
@@ -66,6 +72,8 @@ struct Session {
     record: Record,
     dirty: bool,
     authorization: Option<PendingAuthorization>,
+    /// Whether the connection was unregistered, so its record is no longer saved.
+    removed: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -240,24 +248,15 @@ impl Authentication {
         ProviderCredentials {
             authentication: self.clone(),
             namespace: namespace.into(),
+            retired: Arc::default(),
         }
     }
 
-    /// Registers a provider's connections.
+    /// Checks a provider's connection definitions.
     ///
-    /// The provider's HTTP grant allows discovered servers beyond public HTTPS. Automatic
-    /// clients require a protected resource server.
-    pub fn register(
-        &self,
-        namespace: &str,
-        origins: &[WasmOrigin],
-        definitions: Vec<Connection>,
-    ) -> Result<(), AuthenticationError> {
-        let mut connections = self
-            .state
-            .connections
-            .write()
-            .expect("connection lock is not poisoned");
+    /// Automatic clients require a protected resource server.
+    pub fn check(namespace: &str, definitions: &[Connection]) -> Result<(), AuthenticationError> {
+        let mut connections = BTreeSet::new();
         for definition in definitions {
             if !valid_name(namespace)
                 || !valid_name(&definition.name)
@@ -267,7 +266,7 @@ impl Authentication {
                     "invalid connection definition",
                 ));
             }
-            let mut names = std::collections::BTreeSet::new();
+            let mut names = BTreeSet::new();
             for method in &definition.methods {
                 if !valid_name(&method.name) || !names.insert(&method.name) {
                     return Err(AuthenticationError::Invalid(
@@ -283,28 +282,66 @@ impl Authentication {
                     ));
                 }
             }
-            let id = format!("{namespace}:{}", definition.name);
-            if connections.contains_key(&id) {
+            if !connections.insert(&definition.name) {
                 return Err(AuthenticationError::Invalid("duplicate connection"));
             }
-            let record = self.state.store.get(&id)?.unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Registers a provider's connections in place of those it had.
+    ///
+    /// The provider's HTTP grant allows discovered servers beyond public HTTPS. A connection
+    /// that keeps its name keeps its saved credentials, but pending sign-ins are cancelled.
+    /// Nothing changes if a definition is invalid or saved credentials cannot be read.
+    pub async fn register(
+        &self,
+        namespace: &str,
+        origins: &[WasmOrigin],
+        definitions: Vec<Connection>,
+    ) -> Result<(), AuthenticationError> {
+        Self::check(namespace, &definitions)?;
+        let registered = self.provider_connections(namespace);
+        let mut connections = BTreeMap::new();
+        for definition in definitions {
+            let id = format!("{namespace}:{}", definition.name);
+            let session = match registered.get(&id) {
+                Some(connection) => connection.session.clone(),
+                None => Arc::new(Mutex::new(Session {
+                    record: self.state.store.get(&id)?.unwrap_or_default(),
+                    dirty: false,
+                    authorization: None,
+                    removed: false,
+                })),
+            };
             connections.insert(
                 id,
                 Arc::new(ConnectionState {
                     provider: namespace.into(),
                     origins: origins.to_vec(),
                     definition,
-                    session: Mutex::new(Session {
-                        record,
-                        dirty: false,
-                        authorization: None,
-                    }),
+                    session,
                     probes: std::sync::Mutex::default(),
                 }),
             );
         }
-        drop(connections);
+        self.replace(namespace, connections).await;
         Ok(())
+    }
+
+    /// Unregisters a provider's connections.
+    pub async fn unregister(&self, namespace: &str) {
+        self.replace(namespace, BTreeMap::new()).await;
+    }
+
+    /// Deletes the saved credentials and client registrations of a provider's connections
+    /// that are not registered.
+    pub async fn delete_unregistered(&self, namespace: &str) -> Result<(), AuthenticationError> {
+        let registered = self.provider_connections(namespace).into_keys().collect();
+        self.state
+            .store
+            .delete_provider(namespace, registered)
+            .await
     }
 
     /// Checks in the background whether protected resources offer sign-in.
@@ -931,7 +968,44 @@ impl Authentication {
             .ok_or(AuthenticationError::NotFound)
     }
 
+    fn provider_connections(&self, namespace: &str) -> BTreeMap<String, Arc<ConnectionState>> {
+        self.state
+            .connections
+            .read()
+            .expect("connection lock is not poisoned")
+            .iter()
+            .filter(|(_, connection)| connection.provider == namespace)
+            .map(|(id, connection)| (id.clone(), connection.clone()))
+            .collect()
+    }
+
+    /// Puts a provider's connections in place of those it had.
+    ///
+    /// Pending sign-ins are cancelled, and the sessions of connections that are gone end.
+    async fn replace(&self, namespace: &str, connections: BTreeMap<String, Arc<ConnectionState>>) {
+        let previous: Vec<_> = {
+            let mut registered = self
+                .state
+                .connections
+                .write()
+                .expect("connection lock is not poisoned");
+            let previous = registered
+                .extract_if(.., |_, connection| connection.provider == namespace)
+                .collect();
+            registered.extend(connections.clone());
+            previous
+        };
+        for (id, connection) in previous {
+            let mut session = connection.session.lock().await;
+            session.authorization = None;
+            session.removed |= !connections.contains_key(&id);
+        }
+    }
+
     async fn flush(&self, id: &str, session: &mut Session) -> Result<(), AuthenticationError> {
+        if session.removed {
+            return Err(AuthenticationError::NotFound);
+        }
         if session.dirty {
             self.state.store.put(id.into(), &session.record).await?;
             session.dirty = false;
@@ -1243,10 +1317,25 @@ impl Session {
     }
 }
 
+impl ProviderCredentials {
+    /// Ends this access, as when the provider it was granted to is replaced or removed.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn id(&self, name: &str) -> Result<String, AuthenticationError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AuthenticationError::NotFound);
+        }
+        Ok(format!("{}:{name}", self.namespace))
+    }
+}
+
 impl Credentials for ProviderCredentials {
     type Error = AuthenticationError;
 
     async fn get(&self, name: &str) -> Result<Option<Credential>, Self::Error> {
+        let id = self.id(name)?;
         let guard = self
             .authentication
             .state
@@ -1254,7 +1343,6 @@ impl Credentials for ProviderCredentials {
             .track_mutation()
             .ok_or(AuthenticationError::Cancelled)?;
         let authentication = self.authentication.clone();
-        let id = format!("{}:{name}", self.namespace);
         crate::authentication::finish(async move {
             let _guard = guard;
             authentication.credential(&id).await
@@ -1268,6 +1356,7 @@ impl Credentials for ProviderCredentials {
         token: Option<&str>,
         challenge: Option<&str>,
     ) -> Result<bool, Self::Error> {
+        let id = self.id(name)?;
         let guard = self
             .authentication
             .state
@@ -1275,7 +1364,6 @@ impl Credentials for ProviderCredentials {
             .track_mutation()
             .ok_or(AuthenticationError::Cancelled)?;
         let authentication = self.authentication.clone();
-        let id = format!("{}:{name}", self.namespace);
         let token = token.map(str::to_owned);
         let challenge = challenge.and_then(Challenge::parse);
         crate::authentication::finish(async move {
@@ -1687,9 +1775,11 @@ mod tests {
                 .unwrap();
                 authentication
                     .register("first", &[], vec![connection()])
+                    .await
                     .unwrap();
                 authentication
                     .register("second", &[], vec![connection()])
+                    .await
                     .unwrap();
                 authentication
                     .set_key("first:account", "key", "test-secret".into())
@@ -1717,6 +1807,7 @@ mod tests {
                     .unwrap();
             authentication
                 .register("first", &[], vec![connection()])
+                .await
                 .unwrap();
             let credential = authentication
                 .scope("first")
@@ -1735,6 +1826,57 @@ mod tests {
             assert_eq!(authentication.host_id(), host_id);
         });
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replaced_connections_keep_credentials_until_unregistered() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let authentication = memory().await;
+            let mut other = connection();
+            other.name = "other".into();
+            authentication
+                .register("first", &[], vec![connection(), other.clone()])
+                .await
+                .unwrap();
+            for id in ["first:account", "first:other"] {
+                authentication
+                    .set_key(id, "key", "secret".into())
+                    .await
+                    .unwrap();
+            }
+            let retired = authentication.scope("first");
+            authentication
+                .register("first", &[], vec![connection()])
+                .await
+                .unwrap();
+            authentication.delete_unregistered("first").await.unwrap();
+            retired.retire();
+
+            let error = retired.get("account").await.err().unwrap();
+            assert!(matches!(error, AuthenticationError::NotFound));
+            let credential = authentication.scope("first").get("account").await.unwrap();
+            assert!(matches!(credential, Some(Credential::ApiKey(key)) if key == "secret"));
+            authentication
+                .register("first", &[], vec![connection(), other])
+                .await
+                .unwrap();
+            let credential = authentication.scope("first").get("other").await.unwrap();
+            assert!(credential.is_none());
+
+            authentication.unregister("first").await;
+            authentication.delete_unregistered("first").await.unwrap();
+            authentication
+                .register("first", &[], vec![connection()])
+                .await
+                .unwrap();
+            let credential = authentication.scope("first").get("account").await.unwrap();
+            assert!(credential.is_none());
+        });
     }
 
     #[test]
@@ -1761,6 +1903,7 @@ mod tests {
                     .unwrap();
             authentication
                 .register("first", &[], vec![definition])
+                .await
                 .unwrap();
             let first = authentication
                 .authorize(
@@ -1891,6 +2034,7 @@ mod tests {
             definition.methods = vec![method];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let connections = authentication.connections().await;
             let info = authentication
@@ -1977,6 +2121,7 @@ mod tests {
             ];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let mut scopes = Vec::new();
             for method in ["declared", "advertised", "bare"] {
@@ -2013,6 +2158,7 @@ mod tests {
             definition.methods = vec![resource("mcp", format!("{origin}/mcp"), &[])];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let mut results = Vec::new();
             for (issuer, response) in [
@@ -2079,9 +2225,11 @@ mod tests {
             ungranted.methods = vec![resource("mcp", format!("{origin}/mcp"), &[])];
             authentication
                 .register("first", &grant, vec![granted])
+                .await
                 .unwrap();
             authentication
                 .register("second", &[], vec![ungranted])
+                .await
                 .unwrap();
             let mut errors = Vec::new();
             for (id, method) in [
@@ -2174,6 +2322,7 @@ mod tests {
             });
             authentication
                 .register("first", &[], vec![definition])
+                .await
                 .unwrap();
             let credential = authentication
                 .scope("first")
@@ -2219,6 +2368,7 @@ mod tests {
             }];
             authentication
                 .register("first", &[], vec![definition])
+                .await
                 .unwrap();
             let info = authentication
                 .authorize(
@@ -2269,6 +2419,7 @@ mod tests {
             definition.methods = vec![resource("slow", format!("{origin}/slow"), &[])];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let pending = authentication.clone();
             tokio::spawn(async move {
@@ -2303,6 +2454,7 @@ mod tests {
             definition.methods = vec![automatic("dcr", format!("{origin}/dcr"))];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let connections = authentication.connections().await;
             let first = authentication
@@ -2408,6 +2560,7 @@ mod tests {
                 definition.methods = vec![automatic("dcr", format!("{origin}/dcr"))];
                 authentication
                     .register("first", &grant, vec![definition])
+                    .await
                     .unwrap();
                 let info = authentication
                     .authorize("first:account", "dcr", None)
@@ -2438,6 +2591,7 @@ mod tests {
                 definition.methods = vec![automatic("cimd", format!("{origin}/cimd"))];
                 authentication
                     .register("first", &grant, vec![definition])
+                    .await
                     .unwrap();
                 let info = authentication
                     .authorize("first:account", "cimd", None)
@@ -2501,9 +2655,11 @@ mod tests {
             second.methods = vec![method("oauth", endpoints, client, &[])];
             authentication
                 .register("first", &grant, vec![first])
+                .await
                 .unwrap();
             authentication
                 .register("second", &[], vec![second])
+                .await
                 .unwrap();
             let automatic = authentication
                 .authorize("first:account", "dcr", None)
@@ -2589,6 +2745,7 @@ mod tests {
             let authentication = memory().await;
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let first = authentication
                 .authorize("first:account", "rejected", None)
@@ -2667,6 +2824,7 @@ mod tests {
                 let authentication = open(store, Some(automatic_client())).await;
                 authentication
                     .register("first", &grant, vec![definition.clone()])
+                    .await
                     .unwrap();
                 let pending = authentication
                     .authorize("first:account", "rejected", None)
@@ -2762,6 +2920,7 @@ mod tests {
             }];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let info = authentication
                 .authorize(
@@ -2844,6 +3003,7 @@ mod tests {
             definition.methods = vec![automatic("rejected", issuer.clone())];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let info = authentication
                 .authorize("first:account", "rejected", None)
@@ -2879,6 +3039,7 @@ mod tests {
             record: Record::default(),
             dirty: false,
             authorization: None,
+            removed: false,
         };
         let kept = [
             client("first", "https://a.example.com"),
@@ -2927,6 +3088,7 @@ mod tests {
             declared.methods = vec![method("oauth", endpoints, OAuthClient::Automatic, &[])];
             let error = authentication
                 .register("first", &grant, vec![declared])
+                .await
                 .unwrap_err();
 
             assert_eq!(
@@ -2942,10 +3104,12 @@ mod tests {
             ];
             authentication
                 .register("second", &grant, vec![definition.clone()])
+                .await
                 .unwrap();
             let unconfigured = open(CredentialStore::memory().unwrap(), None).await;
             unconfigured
                 .register("second", &grant, vec![definition])
+                .await
                 .unwrap();
             let mut errors = Vec::new();
             for (authentication, method, redirect_uri) in [
@@ -3043,6 +3207,7 @@ mod tests {
         definition.methods.push(method);
         authentication
             .register("first", &[], vec![definition])
+            .await
             .unwrap();
         authentication
     }
@@ -3113,6 +3278,7 @@ mod tests {
             let authentication = memory().await;
             authentication
                 .register("first", &[], vec![connection()])
+                .await
                 .unwrap();
             let credentials = authentication.scope("first");
             let signed_out = credentials
@@ -3391,6 +3557,7 @@ mod tests {
             ];
             authentication
                 .register("first", &grant, vec![hidden, published, mixed])
+                .await
                 .unwrap();
             let mut retries = Vec::new();
             for (name, path) in [
@@ -3473,11 +3640,13 @@ mod tests {
             ];
             authentication
                 .register("first", &grant, vec![definition])
+                .await
                 .unwrap();
             let mut ungranted = connection();
             ungranted.methods = vec![resource("mcp", format!("{origin}/mcp"), &[])];
             authentication
                 .register("second", &[], vec![ungranted])
+                .await
                 .unwrap();
             let available = async || {
                 let connections = authentication.connections().await;

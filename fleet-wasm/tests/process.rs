@@ -58,7 +58,7 @@ fn commands_require_the_process_grant() {
     drop(fs::remove_dir_all(&directory));
     let wasm = Wasm::new().unwrap();
     let component = wasm.compile(&module()).unwrap();
-    let mut registry = WasmRegistry::new();
+    let registry = WasmRegistry::new();
     let listed = WasmCommand {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), "echo listed >> ran".into()],

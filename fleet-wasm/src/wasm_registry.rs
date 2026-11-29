@@ -16,15 +16,20 @@ use fleet_kit::{
     WorkspaceResolution, WorkspaceResolvers, WorkspaceWrite, Workspaces,
 };
 use futures_util::{Stream, future::Either, stream};
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+};
 use wasmtime::component::{Component, InstancePre, Linker};
 
-/// Named WebAssembly providers.
+/// Named WebAssembly providers that can change while in use.
 ///
-/// Names use `namespace:item`. Only the first colon separates the namespace.
+/// Names use `namespace:item`. Only the first colon separates the namespace. Clones share
+/// providers. Each call uses the provider registered when it starts, so a call in flight
+/// finishes on a provider that is replaced or removed.
 #[derive(Clone, Default)]
 pub struct WasmRegistry {
-    providers: BTreeMap<String, WasmProvider>,
+    providers: Arc<RwLock<BTreeMap<String, Arc<WasmProvider>>>>,
 }
 
 /// A configured WebAssembly provider.
@@ -45,20 +50,23 @@ pub struct WasmProvider {
 impl WasmRegistry {
     /// Creates an empty registry.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            providers: BTreeMap::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Registers a provider under a namespace.
+    /// Registers a provider under a namespace, returning the provider it replaces.
     ///
-    /// Namespaces contain ASCII letters, digits, hyphens or underscores.
+    /// Namespaces contain ASCII letters, digits, hyphens or underscores. The replaced
+    /// provider keeps its workers until it is shut down or dropped.
     ///
     /// # Errors
     ///
-    /// Returns an error if the namespace is invalid or already registered.
-    pub fn insert(&mut self, namespace: &str, provider: WasmProvider) -> Result<(), WasmError> {
+    /// Returns an error if the namespace is invalid.
+    pub fn insert(
+        &self,
+        namespace: &str,
+        provider: WasmProvider,
+    ) -> Result<Option<WasmProvider>, WasmError> {
         if namespace.is_empty()
             || !namespace
                 .bytes()
@@ -67,13 +75,29 @@ impl WasmRegistry {
             return Err(WasmError::invalid_namespace(namespace));
         }
 
-        match self.providers.entry(namespace.into()) {
-            Entry::Vacant(entry) => {
-                entry.insert(provider);
-                Ok(())
-            }
-            Entry::Occupied(entry) => Err(WasmError::duplicate_namespace(entry.key().clone())),
-        }
+        let replaced = self
+            .providers
+            .write()
+            .expect("provider lock is not poisoned")
+            .insert(namespace.into(), Arc::new(provider));
+        Ok(replaced.map(Arc::unwrap_or_clone))
+    }
+
+    /// Removes and returns the provider registered under a namespace.
+    #[must_use]
+    pub fn remove(&self, namespace: &str) -> Option<WasmProvider> {
+        let removed = self
+            .providers
+            .write()
+            .expect("provider lock is not poisoned")
+            .remove(namespace);
+        removed.map(Arc::unwrap_or_clone)
+    }
+
+    /// Returns the provider registered under a namespace.
+    #[must_use]
+    pub fn get(&self, namespace: &str) -> Option<WasmProvider> {
+        self.lookup(namespace).map(Arc::unwrap_or_clone)
     }
 
     /// Stops private workers and waits for their bounded cleanup.
@@ -82,16 +106,31 @@ impl WasmRegistry {
     /// the registry for graceful shutdown. Dropping all provider owners, including
     /// in-flight calls, aborts workers instead.
     pub async fn shutdown(&self) {
-        futures_util::future::join_all(self.providers.values().map(WasmProvider::shutdown)).await;
+        let providers: Vec<_> = self
+            .providers
+            .read()
+            .expect("provider lock is not poisoned")
+            .values()
+            .cloned()
+            .collect();
+        futures_util::future::join_all(providers.iter().map(|provider| provider.shutdown())).await;
     }
 
-    fn provider<'a>(&self, name: &'a str) -> Option<(&'a str, &'a str, &WasmProvider)> {
+    fn provider<'a>(&self, name: &'a str) -> Option<(&'a str, &'a str, Arc<WasmProvider>)> {
         let (namespace, name) = name.split_once(':')?;
         if name.is_empty() {
             return None;
         }
 
-        Some((namespace, name, self.providers.get(namespace)?))
+        Some((namespace, name, self.lookup(namespace)?))
+    }
+
+    fn lookup(&self, namespace: &str) -> Option<Arc<WasmProvider>> {
+        self.providers
+            .read()
+            .expect("provider lock is not poisoned")
+            .get(namespace)
+            .cloned()
     }
 }
 
@@ -552,12 +591,11 @@ impl Workspaces for WasmRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::ptr;
     use fleet_core::{Configured, Error as _};
     use fleet_kit::WorkspacesErrorKind;
     use futures_util::FutureExt as _;
 
-    fn provider() -> WasmProvider {
+    fn provider(config: &str) -> WasmProvider {
         WasmProvider {
             models: None,
             tools: None,
@@ -565,45 +603,58 @@ mod tests {
             workspaces: None,
             workspace_resolvers: None,
             authentication: None,
-            environment: WasmEnvironment::default(),
+            environment: WasmEnvironment {
+                config: config.into(),
+                ..WasmEnvironment::default()
+            },
             workers: None,
         }
     }
 
     #[test]
-    fn insert_rejects_invalid_and_duplicate_namespaces() {
-        let mut registry = WasmRegistry::new();
+    fn insert_rejects_invalid_namespaces() {
+        let registry = WasmRegistry::new();
         for namespace in ["", "a:b", "a b", "a/b"] {
-            let error = registry.insert(namespace, provider()).unwrap_err();
+            let error = registry.insert(namespace, provider("")).err().unwrap();
             assert_eq!(
                 error.to_string(),
                 format!("invalid provider namespace \"{namespace}\"")
             );
         }
-        assert!(registry.providers.is_empty());
+        assert!(registry.providers.read().unwrap().is_empty());
+    }
 
-        registry.insert("example", provider()).unwrap();
-        let error = registry.insert("example", provider()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "provider namespace example is already registered"
-        );
-        assert_eq!(registry.providers.len(), 1);
+    #[test]
+    fn clones_share_replaced_and_removed_providers() {
+        let registry = WasmRegistry::new();
+        let clone = registry.clone();
+
+        let replaced = registry.insert("example", provider("first")).unwrap();
+        assert!(replaced.is_none());
+        let replaced = clone
+            .insert("example", provider("second"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*replaced.environment.config, "first");
+        let current = registry.get("example").unwrap();
+        assert_eq!(&*current.environment.config, "second");
+
+        let removed = registry.remove("example").unwrap();
+        assert_eq!(&*removed.environment.config, "second");
+        assert!(clone.get("example").is_none());
+        assert!(clone.remove("example").is_none());
     }
 
     #[test]
     fn provider_routes_by_first_colon() {
-        let mut registry = WasmRegistry::new();
-        registry.insert("example", provider()).unwrap();
-        registry.insert("other", provider()).unwrap();
+        let registry = WasmRegistry::new();
+        registry.insert("example", provider("example")).unwrap();
+        registry.insert("other", provider("other")).unwrap();
 
         let (namespace, name, provider) = registry.provider("example:server:tool").unwrap();
         assert_eq!(namespace, "example");
         assert_eq!(name, "server:tool");
-        assert!(ptr::eq(
-            provider,
-            registry.providers.get("example").unwrap()
-        ));
+        assert_eq!(&*provider.environment.config, "example");
 
         for name in ["example", "example:", "missing:tool", ":tool"] {
             assert!(registry.provider(name).is_none());
@@ -612,8 +663,8 @@ mod tests {
 
     #[test]
     fn get_returns_none_for_missing_providers_and_interfaces() {
-        let mut registry = WasmRegistry::new();
-        registry.insert("example", provider()).unwrap();
+        let registry = WasmRegistry::new();
+        registry.insert("example", provider("")).unwrap();
 
         for name in ["example:item", "missing:item", "item"] {
             let model = Models::get(&registry, &name.into())
@@ -644,8 +695,8 @@ mod tests {
 
     #[test]
     fn open_reports_missing_workspaces() {
-        let mut registry = WasmRegistry::new();
-        registry.insert("example", provider()).unwrap();
+        let registry = WasmRegistry::new();
+        registry.insert("example", provider("")).unwrap();
 
         for name in ["example:item", "missing:item", "item"] {
             let context = WorkspaceContext {

@@ -6,7 +6,7 @@ use crate::{
     ApiAgent, ApiAgentActivity, ApiEvent, ApiMessage, ApiMessageRecord, ApiProvider, ApiRole,
     ApiRoleDefinition, ApiToolCallRecord, CreateAgentRequest, ErrorChain, ErrorDetails,
     ErrorResponse, EventsQuery, Fleet, FleetError, InterruptAgentRequest,
-    InterruptToolCallsRequest, RoleDefinition, SinceQuery,
+    InterruptToolCallsRequest, ProviderConfig, ProvidersError, RoleDefinition, SinceQuery,
 };
 use core::{convert::Infallible, error::Error, fmt, str::FromStr};
 use fleet_core::{AgentId, ClientStoreErrorKind, Error as _};
@@ -73,6 +73,13 @@ where
 
     match (&parts.method, segments.as_slice()) {
         (&Method::GET, ["", "providers"]) => Ok(providers(fleet)),
+        (&Method::PUT, ["", "providers", name]) => {
+            put_provider(fleet, name, &parts.headers, body).await
+        }
+        (&Method::DELETE, ["", "providers", name]) => {
+            delete_provider(fleet, name, &parts.headers).await
+        }
+        (_, ["", "providers", _]) => Err(ApiError::MethodNotAllowed("PUT, DELETE")),
         (&Method::GET, ["", "roles"]) => roles(fleet).await,
         (&Method::GET, ["", "roles", name]) => role(fleet, name).await,
         (&Method::PUT, ["", "roles", name]) => put_role(fleet, name, &parts.headers, body).await,
@@ -185,16 +192,56 @@ where
 // === Handlers ===
 
 fn providers(fleet: &Fleet) -> Response<ResponseBody> {
-    let providers: Vec<_> = fleet
+    let entries = fleet
         .providers()
-        .into_iter()
-        .map(|(name, plugin)| ApiProvider { name, plugin })
+        .map(crate::Providers::list)
+        .unwrap_or_default();
+    let providers: Vec<_> = entries
+        .iter()
+        .map(|(name, entry)| ApiProvider::new(name, entry))
         .collect();
     let mut response = json_response(StatusCode::OK, &providers);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+async fn put_provider<B>(
+    fleet: &Fleet,
+    name: &str,
+    headers: &HeaderMap,
+    body: B,
+) -> Result<Response<ResponseBody>, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let expected = expected_version_or_none(headers, "provider")?;
+    let provider: ProviderConfig = read_json(headers, body).await?;
+    providers
+        .put(name.into(), provider, expected)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(match expected {
+        Some(_) => empty_response(StatusCode::NO_CONTENT),
+        None => created_response(&format!("/providers/{name}")),
+    })
+}
+
+async fn delete_provider(
+    fleet: &Fleet,
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let expected = expected_version(headers, "provider")?;
+    providers
+        .delete(name.into(), expected)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(empty_response(StatusCode::NO_CONTENT))
 }
 
 async fn roles(fleet: &Fleet) -> Result<Response<ResponseBody>, ApiError> {
@@ -247,7 +294,7 @@ where
         ));
     }
     let key = idempotency_key(headers)?;
-    let expected = expected_role_version(headers)?;
+    let expected = expected_version_or_none(headers, "role")?.map(RoleVersion::from);
     let definition: RoleDefinition = read_json(headers, body).await?;
     let role = definition
         .into_role(name.into())
@@ -320,18 +367,19 @@ fn expected_version(headers: &HeaderMap, resource: &str) -> Result<u128, ApiErro
     parse_id(expected)
 }
 
-fn expected_role_version(headers: &HeaderMap) -> Result<Option<RoleVersion>, ApiError> {
+/// Returns the version in If-Match, or `None` for If-None-Match: * to create.
+fn expected_version_or_none(headers: &HeaderMap, resource: &str) -> Result<Option<u128>, ApiError> {
     let mut values = headers.get_all(header::IF_NONE_MATCH).iter();
     match (
         values.next(),
         values.next(),
         headers.contains_key(header::IF_MATCH),
     ) {
-        (None, _, true) => Ok(Some(expected_version(headers, "role")?.into())),
+        (None, _, true) => Ok(Some(expected_version(headers, resource)?)),
         (Some(value), None, false) if value == "*" => Ok(None),
-        _ => Err(ApiError::BadRequest(
-            "Use If-Match with the quoted role version, or If-None-Match: * to create".into(),
-        )),
+        _ => Err(ApiError::BadRequest(format!(
+            "Use If-Match with the quoted {resource} version, or If-None-Match: * to create"
+        ))),
     }
 }
 
@@ -797,6 +845,8 @@ pub enum ApiError {
     Fleet(FleetError),
     Blob(fleet_store::StoreError),
     Authentication(crate::AuthenticationError),
+    PreconditionFailed,
+    Providers(ProvidersError),
 }
 
 impl ApiError {
@@ -807,6 +857,11 @@ impl ApiError {
     fn details(&self) -> (StatusCode, &'static str, &str) {
         match self {
             Self::Authentication(error) => crate::authentication_api::error_details(error),
+            Self::Providers(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+            ),
             Self::BadRequest(message) => {
                 (StatusCode::BAD_REQUEST, "invalid_request", message.as_str())
             }
@@ -848,7 +903,8 @@ impl ApiError {
                 "agent_denied",
                 "Managed agents require a driving tool call",
             ),
-            Self::Fleet(FleetError::Store(fleet_store::StoreError::PreconditionFailed)) => (
+            Self::PreconditionFailed
+            | Self::Fleet(FleetError::Store(fleet_store::StoreError::PreconditionFailed)) => (
                 StatusCode::PRECONDITION_FAILED,
                 "precondition_failed",
                 "Resource changed",
@@ -944,7 +1000,27 @@ impl ApiError {
         match self {
             Self::Fleet(error) => eprintln!("HTTP request failed: {}", ErrorChain(error)),
             Self::Blob(error) => eprintln!("Blob request failed: {}", ErrorChain(error)),
+            Self::Providers(error) => eprintln!("Provider request failed: {}", ErrorChain(error)),
             _ => {}
+        }
+    }
+}
+
+impl From<ProvidersError> for ApiError {
+    fn from(error: ProvidersError) -> Self {
+        match error {
+            ProvidersError::ShuttingDown => Self::Fleet(FleetError::ShuttingDown),
+            ProvidersError::InvalidName => Self::BadRequest(
+                "Provider names may contain only ASCII letters, digits, - and _".into(),
+            ),
+            ProvidersError::PreconditionFailed => Self::PreconditionFailed,
+            ProvidersError::Load(source) => Self::BadRequest(format!(
+                "Could not load provider: {}",
+                ErrorChain(source.as_ref())
+            )),
+            error @ (ProvidersError::Store(..) | ProvidersError::Authentication(_)) => {
+                Self::Providers(error)
+            }
         }
     }
 }

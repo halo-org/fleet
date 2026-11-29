@@ -18,64 +18,17 @@ Set `FLEET_DIR` to an absolute path to keep everything in one place instead. Fle
     "models": {
       "path": "./plugins/models.wasm"
     }
-  },
-  "providers": {
-    "personal": {
-      "plugin": "models",
-      "config": {},
-      "capabilities": {
-        "http": ["https://api.example.com"],
-        "credentials": true
-      }
-    },
-    "work": {
-      "plugin": "models",
-      "config": {},
-      "capabilities": {
-        "http": ["https://api.example.com"],
-        "credentials": true
-      }
-    }
   }
 }
 ```
 
-Plugin and provider names contain ASCII letters, digits, hyphens or underscores.
-Providers reference a plugin, pass it an arbitrary JSON configuration object and
-approve the capabilities it may use.
-The provider name is its namespace and credential scope. A model named `example`
-from the `work` provider is addressed as `work:example`.
-
-Capabilities are approved per provider and default to no access. A component may
-import every interface Fleet provides, so one plugin can serve providers with
-different approvals. Without approval, Fleet interfaces deny every call, no
-directories are visible and HTTP requests are denied. A component with imports
-Fleet cannot satisfy fails to load. HTTP lists the
-origins that outgoing requests may use, each `http` or `https`, a host and an
-optional port from 1 to 65535 without leading zeros, as in `http://127.0.0.1:8080`.
-A host is a domain name, an IPv4 address or an IPv6 address in brackets. A domain
-name has labels of ASCII letters, digits, hyphens and underscores, ends in a label
-starting with a letter and has no trailing dot.
-A host starting with `*.`, as in `https://*.example.com`, covers subdomains at
-any depth but not the domain itself. Hosts are compared as text, ignoring case.
-Requests to other origins, with userinfo or with hosts that are not domain names
-or IP addresses are denied.
-Credentials enables access to that provider's saved credentials.
-Filesystem access uses a `filesystem` array of mounts:
-
-```json
-{
-  "host_path": "./files",
-  "guest_path": "/files",
-  "read_only": true
-}
-```
-
-Local component paths and host mount paths are relative to the config directory.
+`plugins` lists the bundled plugins. Plugin names contain ASCII letters, digits,
+hyphens or underscores. Local component paths are relative to the config directory.
 A path can name a component or a core module with an embedded component type, such
 as a `wit-bindgen` plugin built by cargo for `wasm32-unknown-unknown`.
-The same compiled component is shared by providers using the same plugin.
-Restart Fleet after changing plugin or provider configuration.
+Fleet compiles each plugin once at startup and shares it between the providers
+using it. A plugin that cannot be read or compiled is reported, and its providers
+fail to load. Restart Fleet after changing plugins.
 
 `release_settled_workspaces_after_ms` releases a root agent's workspace once the
 agent has been settled this many milliseconds, as described in
@@ -95,10 +48,98 @@ browsers and authorization servers.
 `public_url` on 127.0.0.1, as described in [Clients](#clients). It uses `https`
 with a path and no query, fragment or credentials.
 
+## Providers
+
+A provider is a named instance of a bundled plugin, with its own configuration and
+capabilities. Fleet stores providers in `providers/providers.db` in its data
+directory, which only its owner can access, and they are managed through the API.
+To create one:
+
+```sh
+curl -X PUT http://127.0.0.1:1337/providers/work \
+  -H "Authorization: Bearer $FLEET_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "If-None-Match: *" \
+  -d '{
+    "plugin": "models",
+    "config": {},
+    "capabilities": {
+      "http": ["https://api.example.com"],
+      "credentials": true
+    }
+  }'
+```
+
+A provider references a bundled plugin, passes it an arbitrary JSON `config`
+object and approves the `capabilities` it may use. Both default to empty. Provider
+names contain ASCII letters, digits, hyphens or underscores. The provider name is
+its namespace and credential scope. A model named `example` from the `work`
+provider is addressed as `work:example`. Providers of one plugin have their own
+config and approvals.
+
+`PUT /providers/{name}` creates a provider with `If-None-Match: *` or replaces one
+with `If-Match` and the quoted version. Fleet loads the provider and asks it for
+its connections before changing anything, so a provider that cannot be loaded is
+rejected with `invalid_request` and the stored and running providers stay as they
+were. Writing the stored provider again succeeds without changing its version.
+`DELETE /providers/{name}` requires `If-Match`. A changed or missing provider
+returns `precondition_failed`. Versions are unique within the store, so a
+recreated provider does not match an earlier version.
+
+Changes apply from the next call, and calls already running finish on the
+provider they started with. Replacing or deleting a provider stops its workers,
+so running calls that still need them fail, and ends its access to credentials.
+Pending sign-ins are cancelled. Connections whose names remain keep their saved
+credentials. When a provider loads, at startup or through the API, the saved
+credentials of connections it no longer has are deleted. Deleting a provider
+deletes the saved credentials and client registrations of all its connections.
+Anything a provider created outside Fleet, such as a VM, is left in place.
+
+`GET /providers` lists each provider's `name`, `plugin`, `capabilities`, `version`
+and `status`. Fleet loads every stored provider at startup and starts even if some
+cannot be loaded. A provider that does not describe its connections within ten
+seconds is not loaded, a limit that applies while it waits on the host. Their `status`
+is `failed`, with an `error` explaining why, and calls to them fail as if they did not
+exist. Others have the status `loaded`. Provider configs are not listed, since they can
+contain secrets, though an `error` is the plugin's own text and may reflect its config.
+
+A stored provider whose record this version of Fleet cannot read, for example because
+it names a capability that was removed, is reported without its contents and listed as
+failed with only its `name`, `version`, `status` and `error`. It can be replaced or
+deleted with its version like any other.
+
+### Capabilities
+
+Capabilities are approved per provider and default to no access. A component may
+import every interface Fleet provides, so one plugin can serve providers with
+different approvals. Without approval, Fleet interfaces deny every call, no
+directories are visible and HTTP requests are denied. A component with imports
+Fleet cannot satisfy fails to load. HTTP lists the
+origins that outgoing requests may use, each `http` or `https`, a host and an
+optional port from 1 to 65535 without leading zeros, as in `http://127.0.0.1:8080`.
+A host is a domain name, an IPv4 address or an IPv6 address in brackets. A domain
+name has labels of ASCII letters, digits, hyphens and underscores, ends in a label
+starting with a letter and has no trailing dot.
+A host starting with `*.`, as in `https://*.example.com`, covers subdomains at
+any depth but not the domain itself. Hosts are compared as text, ignoring case.
+Requests to other origins, with userinfo or with hosts that are not domain names
+or IP addresses are denied.
+Credentials enables access to that provider's saved credentials.
+Filesystem access uses a `filesystem` array of mounts, whose host paths are
+relative to the config directory:
+
+```json
+{
+  "host_path": "./files",
+  "guest_path": "/files",
+  "read_only": true
+}
+```
+
 Approve `"workers": true` in a provider's capabilities to let it retain private WASM
 workers between calls. The component must import `fleet:providers/workers@0.0.0`
 and export `fleet:providers/worker@0.0.0` alongside its normal provider interfaces.
-Workers belong to a configured provider, not to the compiled plugin or another
+Workers belong to a provider, not to the compiled plugin or another
 namespace. Other plugins continue to use its normal interfaces.
 
 Workers receive their provider's static capabilities, but no blob access or
@@ -342,12 +383,15 @@ testing clients and changes. It reads `config.json` from the directory in the us
 format and keeps every store in memory, so each start is fresh. Plugins must be
 local, and providers may use only capabilities provided by Fleet: blobs,
 credentials, workers, roles, agents, tool calls and workspace providers. Providers
-approved for HTTP, filesystem or process access are rejected. Plugins that only
-import those interfaces still load. Push notifications are unavailable.
+approved for HTTP, filesystem or process access are rejected, whether they are
+written through the API or stored on startup. Plugins that only import those
+interfaces still load. Push notifications are unavailable.
 
-JSON files in the directory's `roles` subdirectory are stored as roles on startup,
-each named after its file. Without `FLEET_ADMIN_TOKEN`, Fleet generates an admin
-token and prints it.
+JSON files in the directory's `providers` and `roles` subdirectories are stored as
+providers and roles on startup, each named after its file. A provider file has the
+body of `PUT /providers/{name}`. A provider that cannot be loaded is listed as
+failed, and a file that cannot be parsed is reported and skipped. Without
+`FLEET_ADMIN_TOKEN`, Fleet generates an admin token and prints it.
 
 Sign-in reaches only the sandbox's OAuth provider, under `/sandbox/oauth` on Fleet's
 own address; authorizations with other endpoints are rejected. Its `authorize`
@@ -386,7 +430,7 @@ validate them, and write their SHA-256 digests to `plugins.lock`.
 Running the command again updates all remote plugins. Locking trusts the
 downloaded component, so use HTTPS unless the network is trusted.
 
-Startup requires a matching lock entry. Components are cached by digest in the
+A remote plugin loads only with a matching lock entry. Components are cached by digest in the
 platform cache directory and verified before compilation. Missing cached files
 are downloaded from the locked URL. Local components are read directly and are
 not locked.
@@ -448,7 +492,7 @@ Compaction accepts `threshold` and `instructions`.
 Role names follow the same naming rules as providers. Agents look up their role
 on each turn, so edits apply to running agents without restarting Fleet.
 
-`GET /providers` lists provider names and their plugin names. `GET /roles` lists
+`GET /providers` lists providers as described in [Providers](#providers). `GET /roles` lists
 roles with their display metadata and parameters. `GET /roles/{name}` returns a
 role's full definition with its `name` and `version`. `GET /connections` includes
 each connection's owning provider. These endpoints do not expose plugin

@@ -1,15 +1,17 @@
-use crate::{Authentication, Config, Fleet, PluginRoles, PluginToolCalls, TaskHandles};
-use core::{error::Error, fmt, time::Duration};
+use crate::{
+    Config, ErrorChain, Fleet, PluginRoles, PluginToolCalls, ProviderCredentials, TaskHandles,
+};
+use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
 use fleet_wasm::{
-    Wasm, WasmAgents, WasmBlobs, WasmCapabilities, WasmCommand, WasmCredentials, WasmMount,
-    WasmOrigin, WasmProcessAccess, WasmProvider, WasmRegistry, WasmRoles, WasmToolCalls,
-    WasmWorkspaceAccess,
+    Wasm, WasmAgents, WasmBlobs, WasmCapabilities, WasmCommand, WasmComponent, WasmCredentials,
+    WasmError, WasmMount, WasmOrigin, WasmProcessAccess, WasmProvider, WasmRegistry, WasmRoles,
+    WasmToolCalls, WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -38,8 +40,8 @@ pub enum PluginConfig {
     },
 }
 
-/// A configured plugin provider and its approved capabilities.
-#[derive(Deserialize)]
+/// A provider of a bundled plugin and its approved capabilities.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// The plugin name.
@@ -53,7 +55,7 @@ pub struct ProviderConfig {
 }
 
 /// Access approved for a provider.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -82,14 +84,14 @@ pub struct ProviderCapabilities {
     tool_calls: bool,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged, expecting = "process takes a boolean or a list of commands")]
 enum ProcessCapability {
     Enabled(bool),
     Commands(Vec<ProcessCommand>),
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ProcessCommand {
     program: String,
@@ -102,14 +104,14 @@ struct ProcessCommand {
     cwd: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 enum RoleCapability {
     Enabled(bool),
     Permission(RolePermission),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RolePermission {
     Read,
@@ -170,7 +172,7 @@ fn is_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PluginMount {
     host_path: PathBuf,
@@ -191,127 +193,113 @@ struct LockedPlugin {
     sha256: String,
 }
 
-#[derive(Debug)]
-struct LoadError {
-    target: String,
-    source: Box<dyn Error + Send + Sync>,
+/// The bundled plugins, each compiled once for all of its providers.
+pub struct Plugins {
+    wasm: Wasm,
+    components: BTreeMap<String, Result<WasmComponent, String>>,
 }
 
 // === Loading ===
 
-/// Loads the configured providers.
-pub async fn load(
-    config: &Config,
-    directory: &Path,
-    cache: Option<&Path>,
-    authentication: &Authentication,
-    fleet: &Fleet,
-) -> Result<Arc<WasmRegistry>, Box<dyn Error + Send + Sync>> {
-    let order = provider_order(config)?;
-    let wasm = Wasm::new()?;
-    let lockfile = Lockfile::load(directory)?;
-    let mut components = BTreeMap::new();
-
-    for (name, plugin) in &config.plugins {
-        let bytes = match plugin {
-            PluginConfig::Local { path } => {
-                let path = directory.join(path);
-                fs::read(&path).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!(
-                            "could not read plugin {name} from {}: {error}",
-                            path.display()
-                        ),
-                    )
-                })?
-            }
-            PluginConfig::Remote { url } => {
-                let cache = cache.ok_or("remote plugins need a cache directory")?;
-                let locked = lockfile.plugin(name, url)?;
-                let path = cache.join(format!("{}.wasm", locked.sha256));
-                let bytes = match fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        let bytes = download(&locked.url).await?;
-                        locked.verify(&bytes)?;
-                        write_file(&path, &bytes)?;
-                        bytes
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                locked.verify(&bytes)?;
-                bytes
-            }
-        };
-        let component = wasm.compile(&bytes).map_err(|source| LoadError {
-            target: format!("plugin {name}"),
-            source: source.into(),
-        })?;
-        components.insert(name, component);
-    }
-
-    let task_handles = Arc::new(TaskHandles::new());
-    let mut loaded = BTreeMap::<&str, WasmProvider>::new();
-    for name in order {
-        let provider = config.providers.get(name).expect("provider exists");
-        let component = components
-            .get(&provider.plugin)
-            .ok_or_else(|| io::Error::other(format!("unknown plugin: {}", provider.plugin)))?;
-        let capabilities = &provider.capabilities;
-        let mut workspaces = WasmRegistry::new();
-        for dependency in &capabilities.workspaces {
-            let provider = loaded
-                .get(dependency.as_str())
-                .expect("dependency is loaded");
-            workspaces.insert(dependency, provider.clone())?;
+impl Plugins {
+    /// Compiles the bundled plugins.
+    ///
+    /// A plugin that cannot be read or compiled is reported, and its providers fail to load.
+    pub async fn load(
+        config: &Config,
+        directory: &Path,
+        cache: Option<&Path>,
+    ) -> Result<Self, WasmError> {
+        let wasm = Wasm::new()?;
+        let lockfile = Lockfile::load(directory);
+        let mut components = BTreeMap::new();
+        for (name, plugin) in &config.plugins {
+            let component = compile(&wasm, name, plugin, directory, cache, lockfile.as_ref())
+                .await
+                .map_err(|error| {
+                    let error = ErrorChain(&*error).to_string();
+                    eprintln!("Could not load plugin {name}: {error}");
+                    error
+                });
+            components.insert(name.clone(), component);
         }
-        let capabilities = capabilities_for(
-            capabilities,
-            workspaces,
-            &task_handles,
-            fleet,
-            name,
-            directory,
-            authentication,
-        )
-        .map_err(|source| LoadError {
-            target: format!("provider {name}"),
-            source,
-        })?;
-        let origins = capabilities.http.clone();
-        let provider = wasm
-            .provider(component, &provider.config, capabilities)
-            .map_err(|source| LoadError {
-                target: format!("provider {name}"),
-                source: source.into(),
-            })?;
-        authentication.register(
-            name,
-            &origins,
-            provider.connections(authentication.host_id()).await?,
-        )?;
-        loaded.insert(name, provider);
+        Ok(Self { wasm, components })
     }
-    authentication.probe();
 
-    let mut providers = WasmRegistry::new();
-    for (name, provider) in loaded {
-        providers.insert(name, provider)?;
+    /// Configures a provider of a bundled plugin.
+    pub fn provider(
+        &self,
+        plugin: &str,
+        config: &JsonObject,
+        capabilities: WasmCapabilities,
+    ) -> Result<WasmProvider, Box<dyn Error + Send + Sync>> {
+        let component = self
+            .components
+            .get(plugin)
+            .ok_or_else(|| format!("unknown plugin {plugin}"))?
+            .as_ref()
+            .map_err(|error| format!("plugin {plugin} could not be loaded: {error}"))?;
+        Ok(self.wasm.provider(component, config, capabilities)?)
     }
-    let providers = Arc::new(providers);
-    task_handles.bind(&providers);
-    Ok(providers)
 }
 
-fn capabilities_for(
+async fn compile(
+    wasm: &Wasm,
+    name: &str,
+    plugin: &PluginConfig,
+    directory: &Path,
+    cache: Option<&Path>,
+    lockfile: Result<&Lockfile, &io::Error>,
+) -> Result<WasmComponent, Box<dyn Error + Send + Sync>> {
+    let bytes = match plugin {
+        PluginConfig::Local { path } => {
+            let path = directory.join(path);
+            fs::read(&path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not read {}: {error}", path.display()),
+                )
+            })?
+        }
+        PluginConfig::Remote { url } => {
+            let cache = cache.ok_or("remote plugins need a cache directory")?;
+            let locked = lockfile
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("could not read plugins.lock: {error}"),
+                    )
+                })?
+                .plugin(name, url)?;
+            let path = cache.join(format!("{}.wasm", locked.sha256));
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let bytes = download(&locked.url).await?;
+                    locked.verify(&bytes)?;
+                    write_file(&path, &bytes)?;
+                    bytes
+                }
+                Err(error) => return Err(error.into()),
+            };
+            locked.verify(&bytes)?;
+            bytes
+        }
+    };
+    Ok(wasm.compile(&bytes)?)
+}
+
+/// Returns the capabilities approved for a provider.
+///
+/// Workspace providers are looked up by name in the registry for each call.
+pub fn capabilities_for(
     capabilities: &ProviderCapabilities,
-    workspaces: WasmRegistry,
+    registry: &Arc<WasmRegistry>,
     task_handles: &Arc<TaskHandles<WasmRegistry>>,
     fleet: &Fleet,
     name: &str,
     directory: &Path,
-    authentication: &Authentication,
+    credentials: &ProviderCredentials,
 ) -> Result<WasmCapabilities, Box<dyn Error + Send + Sync>> {
     let http = capabilities
         .http
@@ -321,12 +309,22 @@ fn capabilities_for(
     let workspace_access = (!capabilities.workspaces.is_empty()).then(|| {
         let store = fleet.blob_store().clone();
         let locks = fleet.workspace_locks().clone();
+        let names = capabilities.workspaces.clone();
+        let registry = Arc::downgrade(registry);
         WasmWorkspaceAccess::new(move |agent| {
+            let workspaces = WasmRegistry::new();
+            for name in &names {
+                if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name)) {
+                    workspaces
+                        .insert(name, provider)
+                        .expect("registered namespaces are valid");
+                }
+            }
             fleet_workspaces::AgentWorkspaces::new(
                 agent,
                 store.agent_access(agent),
                 store.clone(),
-                locks.wrap(workspaces.clone()),
+                locks.wrap(workspaces),
             )
         })
     });
@@ -350,7 +348,7 @@ fn capabilities_for(
         workers: capabilities.workers,
         credentials: capabilities
             .credentials
-            .then(|| WasmCredentials::new(authentication.scope(name))),
+            .then(|| WasmCredentials::new(credentials.clone())),
         workspace_access,
         roles: match capabilities.roles {
             RoleCapability::Enabled(false) => None,
@@ -416,45 +414,9 @@ fn tool_calls(fleet: &Fleet, task_handles: &Arc<TaskHandles<WasmRegistry>>) -> W
     })
 }
 
-fn provider_order(config: &Config) -> io::Result<Vec<&str>> {
-    let mut dependencies = BTreeMap::new();
-    for (name, provider) in &config.providers {
-        for dependency in &provider.capabilities.workspaces {
-            if !config.providers.contains_key(dependency) {
-                return Err(io::Error::other(format!(
-                    "unknown workspace provider: {dependency}",
-                )));
-            }
-        }
-        dependencies.insert(name.as_str(), &provider.capabilities.workspaces);
-    }
-    let mut pending: BTreeSet<_> = dependencies.keys().copied().collect();
-    let mut order = Vec::new();
-    while !pending.is_empty() {
-        let name = pending
-            .iter()
-            .copied()
-            .find(|name| {
-                dependencies
-                    .get(name)
-                    .expect("provider exists")
-                    .iter()
-                    .all(|dependency| !pending.contains(dependency.as_str()))
-            })
-            .ok_or_else(|| io::Error::other("workspace provider dependencies contain a cycle"))?;
-        pending.remove(name);
-        order.push(name);
-    }
-    Ok(order)
-}
-
 // === Locking ===
 
 /// Resolves remote plugins and writes the lockfile.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the WASM compiler is reused across the plugin loop"
-)]
 pub async fn lock(
     config: &Config,
     directory: &Path,
@@ -533,18 +495,6 @@ impl LockedPlugin {
     }
 }
 
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "could not load {}", self.target)
-    }
-}
-
-impl Error for LoadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&*self.source)
-    }
-}
-
 // === Files ===
 
 async fn download(url: &str) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
@@ -586,62 +536,6 @@ mod tests {
     use super::*;
     use core::assert_matches;
     use serde_json::json;
-
-    #[test]
-    fn provider_order_loads_workspaces_first() {
-        let config: Config = serde_json::from_value(json!({
-            "plugins": {
-                "tools": {
-                    "path": "tools.wasm",
-                },
-                "host": {
-                    "path": "host.wasm",
-                },
-            },
-            "providers": {
-                "tools": {
-                    "plugin": "tools",
-                    "capabilities": {
-                        "workspaces": ["workspace"],
-                    },
-                },
-                "workspace": {
-                    "plugin": "host",
-                },
-            },
-        }))
-        .unwrap();
-
-        let order = provider_order(&config).unwrap();
-
-        assert_eq!(order, ["workspace", "tools"]);
-    }
-
-    #[test]
-    fn provider_order_rejects_missing_and_cyclic_dependencies() {
-        for dependency in ["missing", "tools"] {
-            let config: Config = serde_json::from_value(json!({
-                "plugins": {
-                    "tools": {
-                        "path": "tools.wasm",
-                    },
-                },
-                "providers": {
-                    "tools": {
-                        "plugin": "tools",
-                        "capabilities": {
-                            "workspaces": [dependency],
-                        },
-                    },
-                },
-            }))
-            .unwrap();
-
-            let error = provider_order(&config).unwrap_err();
-
-            assert_eq!(error.kind(), io::ErrorKind::Other);
-        }
-    }
 
     #[test]
     fn roles_can_be_read_only() {

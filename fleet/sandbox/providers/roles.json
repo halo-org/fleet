@@ -1,0 +1,6 @@
+{
+  "plugin": "roles",
+  "capabilities": {
+    "roles": true
+  }
+}

@@ -10,7 +10,7 @@ cargo build -p fleet-plugin-sprites --release --target wasm32-unknown-unknown
 ```
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_sprites.wasm` into Fleet's
-config directory as `plugins/sprites.wasm`, then add:
+config directory as `plugins/sprites.wasm`, then add it to `config.json`:
 
 ```json
 {
@@ -18,20 +18,23 @@ config directory as `plugins/sprites.wasm`, then add:
     "sprites": {
       "path": "./plugins/sprites.wasm"
     }
-  },
-  "providers": {
-    "sprites": {
-      "plugin": "sprites",
-      "config": {
-        "connections": {
-          "github": { "title": "GitHub" }
-        }
-      },
-      "capabilities": {
-        "http": ["https://api.sprites.dev"],
-        "credentials": true
-      }
+  }
+}
+```
+
+Then create the provider with `PUT /providers/sprites`:
+
+```json
+{
+  "plugin": "sprites",
+  "config": {
+    "connections": {
+      "github": { "title": "GitHub" }
     }
+  },
+  "capabilities": {
+    "http": ["https://api.sprites.dev"],
+    "credentials": true
   }
 }
 ```

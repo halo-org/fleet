@@ -14,7 +14,6 @@ enum Kind {
     Runtime(wasmtime::Error),
     Json(serde_json::Error),
     InvalidNamespace(String),
-    DuplicateNamespace(String),
     InvalidOrigin(String),
     NoProviderInterfaces,
     ModelNotFound(ModelName),
@@ -44,10 +43,6 @@ impl WasmError {
 
     pub(crate) fn invalid_namespace(namespace: &str) -> Self {
         Self(Kind::InvalidNamespace(namespace.into()))
-    }
-
-    pub(crate) const fn duplicate_namespace(namespace: String) -> Self {
-        Self(Kind::DuplicateNamespace(namespace))
     }
 
     pub(crate) fn invalid_origin(origin: &str) -> Self {
@@ -134,9 +129,6 @@ impl fmt::Display for WasmError {
             Kind::InvalidNamespace(namespace) => {
                 write!(f, "invalid provider namespace \"{namespace}\"")
             }
-            Kind::DuplicateNamespace(namespace) => {
-                write!(f, "provider namespace {namespace} is already registered")
-            }
             Kind::InvalidOrigin(origin) => write!(f, "invalid HTTP origin \"{origin}\""),
             Kind::NoProviderInterfaces => {
                 f.write_str("component does not export models, tools, prompts or workspaces")
@@ -160,7 +152,6 @@ impl core::error::Error for WasmError {
             Kind::Runtime(error) => Some(error.as_ref()),
             Kind::Json(error) => Some(error),
             Kind::InvalidNamespace(_)
-            | Kind::DuplicateNamespace(_)
             | Kind::InvalidOrigin(_)
             | Kind::NoProviderInterfaces
             | Kind::ModelNotFound(_)

@@ -56,32 +56,40 @@ cargo build -p fleet-plugin-agents --release --target wasm32-unknown-unknown
 
 ## Configure
 
-With a `host` workspace provider configured:
+With a `host` workspace provider, add the plugins to `config.json`:
 
 ```json
 {
   "plugins": {
     "agents": { "path": "./plugins/agents.wasm" },
     "tools": { "path": "./plugins/tools.wasm" }
-  },
-  "providers": {
-    "helpers": {
-      "plugin": "agents",
-      "config": { "roles": ["reviewer", "worker-*"] },
-      "capabilities": {
-        "agents": true,
-        "blobs": true,
-        "roles": "read",
-        "tool_calls": true
-      }
-    },
-    "tools": {
-      "plugin": "tools",
-      "capabilities": {
-        "blobs": true,
-        "workspaces": ["host", "helpers"]
-      }
-    }
+  }
+}
+```
+
+Then create the providers with `PUT /providers/helpers`:
+
+```json
+{
+  "plugin": "agents",
+  "config": { "roles": ["reviewer", "worker-*"] },
+  "capabilities": {
+    "agents": true,
+    "blobs": true,
+    "roles": "read",
+    "tool_calls": true
+  }
+}
+```
+
+and `PUT /providers/tools`:
+
+```json
+{
+  "plugin": "tools",
+  "capabilities": {
+    "blobs": true,
+    "workspaces": ["host", "helpers"]
   }
 }
 ```

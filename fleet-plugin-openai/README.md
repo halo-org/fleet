@@ -11,7 +11,7 @@ cargo build -p fleet-plugin-openai --release --target wasm32-unknown-unknown
 ```
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_openai.wasm` into Fleet's
-config directory as `plugins/openai.wasm`, then add:
+config directory as `plugins/openai.wasm`, then add it to `config.json`:
 
 ```json
 {
@@ -19,27 +19,30 @@ config directory as `plugins/openai.wasm`, then add:
     "openai": {
       "path": "./plugins/openai.wasm"
     }
-  },
-  "providers": {
-    "openai": {
-      "plugin": "openai",
-      "config": {
-        "base_url": "https://api.openai.com/v1",
-        "provider_id": "openai",
-        "models": [
-          {
-            "name": "gpt-6.1-sol",
-            "context_window": 1050000,
-            "compaction_threshold": 400000
-          }
-        ]
-      },
-      "capabilities": {
-        "http": ["https://api.openai.com"],
-        "credentials": true,
-        "blobs": true
+  }
+}
+```
+
+Then create the provider with `PUT /providers/openai`:
+
+```json
+{
+  "plugin": "openai",
+  "config": {
+    "base_url": "https://api.openai.com/v1",
+    "provider_id": "openai",
+    "models": [
+      {
+        "name": "gpt-6.1-sol",
+        "context_window": 1050000,
+        "compaction_threshold": 400000
       }
-    }
+    ]
+  },
+  "capabilities": {
+    "http": ["https://api.openai.com"],
+    "credentials": true,
+    "blobs": true
   }
 }
 ```

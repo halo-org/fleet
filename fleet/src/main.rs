@@ -1,3 +1,8 @@
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "Fleet holds providers, which own WebAssembly handles for as long as it runs"
+)]
+
 //! An AI agent harness.
 
 mod admin_auth;
@@ -26,6 +31,8 @@ mod oci;
 mod plugin_roles;
 mod plugin_tool_calls;
 mod plugins;
+mod provider_store;
+mod providers;
 mod roles;
 mod sandbox;
 mod sandbox_oauth;
@@ -43,7 +50,7 @@ pub(crate) use self::{
         ApiToolCallRecord, CreateAgentRequest, ErrorDetails, ErrorResponse, EventsQuery,
         InterruptAgentRequest, InterruptToolCallsRequest, SinceQuery,
     },
-    authentication::Authentication,
+    authentication::{Authentication, ProviderCredentials},
     authentication_error::AuthenticationError,
     config::Config,
     credential_store::CredentialStore,
@@ -55,21 +62,21 @@ pub(crate) use self::{
     oauth_client::AutomaticClient,
     plugin_roles::PluginRoles,
     plugin_tool_calls::{PluginToolCalls, TaskHandles},
-    plugins::{PluginConfig, ProviderConfig},
+    plugins::{PluginConfig, Plugins, ProviderConfig},
+    provider_store::{ProviderStore, StoredProvider},
+    providers::{ProviderEntry, ProviderStatus, Providers, ProvidersError},
     roles::RoleDefinition,
     sandbox_oauth::SandboxOAuth,
     workspace_locks::WorkspaceLocks,
 };
 
 use core::{error::Error, net::SocketAddr, pin::pin, time::Duration};
-use fleet_wasm::WasmRegistry;
 use futures_util::future;
 use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
 };
 
 const ADMIN_TOKEN_VARIABLE: &str = "FLEET_ADMIN_TOKEN";
@@ -150,10 +157,11 @@ async fn start(admin_token: Option<OsString>) -> Result<(), Box<dyn Error + Send
     )
     .await?;
     let notifications = Notifications::open(&data_dir.join("notifications")).await?;
-    let providers = crate::plugins::load(
-        &config,
+    let plugins = Plugins::load(&config, &config_dir, Some(&cache_dir)).await?;
+    let providers = Providers::open(
+        ProviderStore::open(&data_dir.join("providers"))?,
+        plugins,
         &config_dir,
-        Some(&cache_dir),
         &authentication,
         &fleet,
     )
@@ -162,6 +170,7 @@ async fn start(admin_token: Option<OsString>) -> Result<(), Box<dyn Error + Send
     let fleet = fleet
         .with_authentication(authentication)
         .with_notifications(notifications)
+        .with_providers(providers.clone())
         .with_configuration(config);
     serve(admin_token, fleet, providers, address).await
 }
@@ -198,10 +207,11 @@ fn load_config(directory: &Path) -> io::Result<Config> {
 async fn serve(
     admin_token: AdminToken,
     fleet: Fleet,
-    providers: Arc<WasmRegistry>,
+    providers: Providers,
     address: SocketAddr,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let agents = fleet.run(&*providers, &*providers, &*providers);
+    let registry = providers.registry();
+    let agents = fleet.run(registry, registry, registry);
     let result = run(
         admin_token,
         fleet.clone(),
@@ -211,7 +221,6 @@ async fn serve(
     )
     .await;
     providers.shutdown().await;
-    drop(providers);
     result?;
     Ok(())
 }

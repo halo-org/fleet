@@ -26,10 +26,16 @@ pub struct PluginToolCalls<T> {
 
 /// Reads task handles from tool calls with the declarations of their tools.
 ///
-/// The first declaration read for each tool is kept.
+/// The first declaration read for each tool is kept until its provider is forgotten.
 pub struct TaskHandles<T> {
     tools: OnceLock<Weak<T>>,
-    properties: Mutex<BTreeMap<ToolName, Option<String>>>,
+    declarations: Mutex<Declarations>,
+}
+
+/// Task handle properties read from tools, and how often providers were forgotten.
+struct Declarations {
+    properties: BTreeMap<ToolName, Option<String>>,
+    forgotten: u64,
 }
 
 /// An error returned by [`PluginToolCalls`].
@@ -162,7 +168,10 @@ impl<T> TaskHandles<T> {
     pub const fn new() -> Self {
         Self {
             tools: OnceLock::new(),
-            properties: Mutex::new(BTreeMap::new()),
+            declarations: Mutex::new(Declarations {
+                properties: BTreeMap::new(),
+                forgotten: 0,
+            }),
         }
     }
 
@@ -176,6 +185,20 @@ impl<T> TaskHandles<T> {
             self.tools.set(Arc::downgrade(tools)).is_ok(),
             "tools are bound once"
         );
+    }
+
+    /// Forgets the declarations read from a provider's tools.
+    ///
+    /// Declarations still being read are not kept.
+    pub fn forget(&self, provider: &str) {
+        let mut declarations = self.declarations.lock().expect("never poisoned");
+        declarations.properties.retain(|name, _| {
+            name.as_ref()
+                .split_once(':')
+                .map(|(namespace, _)| namespace)
+                != Some(provider)
+        });
+        declarations.forgotten = declarations.forgotten.wrapping_add(1);
     }
 }
 
@@ -201,9 +224,13 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
         &self,
         name: &ToolName,
     ) -> Result<Option<String>, PluginToolCallsError<T::Error>> {
-        if let Some(property) = self.properties.lock().expect("never poisoned").get(name) {
-            return Ok(property.clone());
-        }
+        let forgotten = {
+            let declarations = self.declarations.lock().expect("never poisoned");
+            if let Some(property) = declarations.properties.get(name) {
+                return Ok(property.clone());
+            }
+            declarations.forgotten
+        };
         let tools = self
             .tools
             .get()
@@ -225,10 +252,12 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
             })?
             .flatten()
             .map(|property| property.0);
-        Ok(self
+        let mut declarations = self.declarations.lock().expect("never poisoned");
+        if declarations.forgotten != forgotten {
+            return Ok(property);
+        }
+        Ok(declarations
             .properties
-            .lock()
-            .expect("never poisoned")
             .entry(name.clone())
             .or_insert(property)
             .clone())
@@ -284,8 +313,8 @@ mod tests {
     use futures_util::future;
     use serde_json::json;
 
-    /// Tools where `tasks:run` declares `task_handle` as its task handle property.
-    struct TaskTools;
+    /// Tools where `tasks:run` declares a task handle property.
+    struct TaskTools(Mutex<&'static str>);
 
     #[derive(Debug)]
     struct Unavailable;
@@ -299,18 +328,22 @@ mod tests {
         ) -> impl Future<Output = Result<Option<Tool>, Unavailable>> + Send {
             let mut extensions = JsonObject::new();
             if name.as_ref() == "tasks:run" {
-                TaskHandleProperty("task_handle".into())
+                TaskHandleProperty((*self.0.lock().unwrap()).into())
                     .insert(&mut extensions)
                     .unwrap();
             }
-            future::ready(Ok(Some(Tool {
+            let tool = Tool {
                 name: name.clone(),
                 description: None,
                 is_async: true,
                 input_schema: JsonObject::new(),
                 output_schema: None,
                 extensions,
-            })))
+            };
+            async move {
+                tokio::task::yield_now().await;
+                Ok(Some(tool))
+            }
         }
 
         fn execute(
@@ -422,7 +455,7 @@ mod tests {
     #[test]
     fn task_handles_resolve_within_the_driving_call_context() {
         let store = Store::memory().unwrap();
-        let tools = Arc::new(TaskTools);
+        let tools = Arc::new(TaskTools(Mutex::new("task_handle")));
         let task_handles = Arc::new(TaskHandles::new());
         task_handles.bind(&tools);
         let state = async |call: &str| {
@@ -497,6 +530,36 @@ mod tests {
                     ("third".into(), TaskStatus::Unknown),
                 ])
             );
+        });
+    }
+
+    #[test]
+    fn forgotten_providers_declare_their_tools_again() {
+        let tools = Arc::new(TaskTools(Mutex::new("task_handle")));
+        let task_handles = TaskHandles::new();
+        task_handles.bind(&tools);
+        let name = "tasks:run".into();
+        let property = || async { task_handles.property(&name).await.unwrap() };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(property().await.as_deref(), Some("task_handle"));
+            *tools.0.lock().unwrap() = "handle";
+            task_handles.forget("task");
+            assert_eq!(property().await.as_deref(), Some("task_handle"));
+            task_handles.forget("tasks");
+            assert_eq!(property().await.as_deref(), Some("handle"));
+
+            task_handles.forget("tasks");
+            let (stale, ()) = future::join(property(), async {
+                *tools.0.lock().unwrap() = "task";
+                task_handles.forget("tasks");
+            })
+            .await;
+            assert_eq!(stale.as_deref(), Some("handle"));
+            assert_eq!(property().await.as_deref(), Some("task"));
         });
     }
 }

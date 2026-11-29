@@ -72,7 +72,7 @@ fn provider(wasm: &Wasm, component: &crate::WasmComponent) -> crate::WasmProvide
 }
 
 fn registry(provider: crate::WasmProvider) -> WasmRegistry {
-    let mut registry = WasmRegistry::new();
+    let registry = WasmRegistry::new();
     registry.insert("test", provider).unwrap();
     registry
 }
@@ -137,6 +137,32 @@ fn fresh_calls_share_private_workers_and_stream_with_backpressure() {
 
         first.shutdown().await;
         second.shutdown().await;
+    });
+}
+
+#[test]
+fn calls_in_flight_finish_on_replaced_providers() {
+    let wasm = Wasm::new().unwrap();
+    let component = component(&wasm);
+    let provider = registry(provider(&wasm, &component));
+
+    run(async {
+        assert_eq!(echo(&provider, "first").await, "1:{\"text\":\"first\"}");
+        let (reply, replaced) = future::join(echo(&provider, "second"), async {
+            provider.insert("test", self::provider(&wasm, &component))
+        })
+        .await;
+        assert_eq!(reply, "2:{\"text\":\"second\"}");
+        assert_eq!(echo(&provider, "third").await, "1:{\"text\":\"third\"}");
+
+        replaced.unwrap().unwrap().shutdown().await;
+        assert_eq!(echo(&provider, "fourth").await, "2:{\"text\":\"fourth\"}");
+        provider.remove("test").unwrap().shutdown().await;
+        let error = provider
+            .render(&context(JsonObject::new()), &JsonObject::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "prompt test:echo was not found");
     });
 }
 

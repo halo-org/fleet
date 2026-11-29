@@ -1,4 +1,4 @@
-use crate::{RoleDefinition, roles};
+use crate::{ProviderEntry, ProviderStatus, RoleDefinition, plugins::ProviderCapabilities, roles};
 use core::{num::NonZeroUsize, str::FromStr};
 use fleet_core::{
     Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, Message,
@@ -19,13 +19,37 @@ use std::collections::BTreeMap;
 
 // === Configuration ===
 
-/// A configured provider.
+/// A stored provider.
+///
+/// A provider whose record cannot be read has only its name, version, status and error.
 #[derive(Serialize)]
 pub struct ApiProvider<'a> {
     /// The provider name.
     pub name: &'a str,
     /// The plugin supplying the provider.
-    pub plugin: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<&'a str>,
+    /// Whether the provider is loaded.
+    pub status: ApiProviderStatus,
+    /// Why the provider could not be loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
+    /// The approved capabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<&'a ProviderCapabilities>,
+    /// The provider version, used by edits' If-Match precondition.
+    #[serde(serialize_with = "serialize_id")]
+    pub version: u128,
+}
+
+/// Whether a stored provider is loaded.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProviderStatus {
+    /// The provider is available.
+    Loaded,
+    /// The provider could not be loaded.
+    Failed,
 }
 
 /// An available role.
@@ -991,6 +1015,25 @@ pub struct ErrorDetails<'a> {
 }
 
 // === Impls ===
+
+impl<'a> ApiProvider<'a> {
+    /// Describes a stored provider without its config.
+    pub fn new(name: &'a str, entry: &'a ProviderEntry) -> Self {
+        let (status, error) = match &entry.status {
+            ProviderStatus::Loaded => (ApiProviderStatus::Loaded, None),
+            ProviderStatus::Failed(reason) => (ApiProviderStatus::Failed, Some(reason.as_str())),
+        };
+        let provider = entry.stored.provider.as_ref();
+        Self {
+            name,
+            plugin: provider.map(|provider| provider.plugin.as_str()),
+            status,
+            error,
+            capabilities: provider.map(|provider| &provider.capabilities),
+            version: entry.stored.version,
+        }
+    }
+}
 
 impl TryFrom<Role> for ApiRole {
     type Error = serde_json::Error;

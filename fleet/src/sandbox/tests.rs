@@ -4,13 +4,15 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use fleet_core::{Configured, JsonObject, ToolContext, Tools as _, TurnEnd};
-use fleet_kit::{TurnEndEvent, WorkspaceContext, Workspaces, WorkspacesErrorKind};
+use fleet_core::{Configured, JsonObject, ToolContext, ToolOutput, Tools as _, TurnEnd};
+use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind};
+use fleet_wasm::{WasmError, WasmRegistry};
 use futures_util::future;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode, body::Bytes, header};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Command, sync::OnceLock};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";
 
@@ -71,6 +73,16 @@ fn config(settings: Value) -> Config {
     serde_json::from_value(config).unwrap()
 }
 
+/// Waits until fewer than eight tests have a Fleet open.
+///
+/// With its worker engine, each Fleet reserves about 8 TiB of address space for pooled
+/// WebAssembly instances, and an x86-64 process can address 128 TiB. Drop the permit after the
+/// Fleet and its providers.
+async fn fleet_permit() -> SemaphorePermit<'static> {
+    static FLEETS: Semaphore = Semaphore::const_new(8);
+    FLEETS.acquire().await.unwrap()
+}
+
 fn run(test: impl AsyncFnOnce(&Fleet)) {
     run_with(json!({}), async |fleet, _| test(fleet).await);
 }
@@ -81,11 +93,13 @@ fn run_with(settings: Value, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
         .build()
         .unwrap()
         .block_on(async {
+            let _permit = fleet_permit().await;
             let (fleet, providers) = open(config(settings), &directory()).await.unwrap();
+            let registry = providers.registry();
             tokio::time::timeout(
                 Duration::from_secs(60),
-                future::join(fleet.run(&*providers, &*providers, &*providers), async {
-                    test(&fleet, &providers).await;
+                future::join(fleet.run(registry, registry, registry), async {
+                    test(&fleet, registry).await;
                     fleet.shutdown();
                 }),
             )
@@ -852,120 +866,90 @@ async fn browse_page(fleet: &Fleet, url: &Url) -> (StatusCode, String) {
 }
 
 #[test]
-fn plugins_reaching_outside_fleet_are_rejected() {
+fn remote_plugins_are_rejected() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let provider = |capabilities| {
-                json!({
-                    "plugins": { "host": { "path": "host.wasm" } },
-                    "providers": { "local": { "plugin": "host", "capabilities": capabilities } },
-                })
-            };
-            for (config, access) in [
-                (
-                    json!({ "plugins": { "host": { "url": "https://example.com/host.wasm" } } }),
-                    "plugin host uses a remote URL",
-                ),
-                (
-                    provider(json!({ "process": true })),
-                    "provider local uses process",
-                ),
-                (
-                    provider(json!({ "process": [{ "program": "true" }] })),
-                    "provider local uses process",
-                ),
-                (
-                    provider(json!({ "http": ["https://example.com"] })),
-                    "provider local uses HTTP",
-                ),
-                (
-                    provider(json!({
-                        "filesystem": [{ "host_path": ".", "guest_path": "/", "read_only": true }],
-                    })),
-                    "provider local uses filesystem",
-                ),
-            ] {
-                let error = open(serde_json::from_value(config).unwrap(), &directory())
-                    .await
-                    .err()
-                    .unwrap();
-                assert_eq!(
-                    error.to_string(),
-                    format!("{access}, which the sandbox does not allow")
-                );
-            }
-        });
-}
-
-#[test]
-fn providers_of_one_plugin_have_their_own_capabilities() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let path = plugins().join("fleet_plugin_roles.wasm");
-            let config = json!({
-                "plugins": { "roles": { "path": path.to_str().unwrap() } },
-                "providers": {
-                    "roles": { "plugin": "roles", "capabilities": { "roles": true } },
-                    "unapproved": { "plugin": "roles" },
-                },
-            });
-            let (_fleet, providers) = open(serde_json::from_value(config).unwrap(), &directory())
+            let config =
+                json!({ "plugins": { "host": { "url": "https://example.com/host.wasm" } } });
+            let error = open(serde_json::from_value(config).unwrap(), &directory())
                 .await
+                .err()
                 .unwrap();
-            let context = |name: &str| ToolContext {
-                tool: Configured {
-                    name: name.into(),
-                    config: JsonObject::new(),
-                },
-                agent_id: 1.into(),
-                call_id: "call".into(),
-                role_extensions: JsonObject::new(),
-            };
-
-            let output = providers
-                .execute(&context("roles:list_roles"), false, &JsonObject::new())
-                .await
-                .unwrap();
-            let error = providers
-                .execute(&context("unapproved:list_roles"), false, &JsonObject::new())
-                .await
-                .unwrap_err();
-
-            assert!(!output.is_error);
             assert_eq!(
                 error.to_string(),
-                "failed to list roles: this provider was not granted roles"
+                "plugin host uses a remote URL, which the sandbox does not allow"
             );
         });
 }
 
 #[test]
+fn providers_reaching_outside_fleet_are_rejected() {
+    run(async |fleet| {
+        for (capabilities, access) in [
+            (json!({ "process": true }), "process"),
+            (json!({ "process": [{ "program": "true" }] }), "process"),
+            (json!({ "http": ["https://example.com"] }), "HTTP"),
+            (
+                json!({ "filesystem": [{ "host_path": ".", "guest_path": "/", "read_only": true }] }),
+                "filesystem",
+            ),
+        ] {
+            let provider = json!({ "plugin": "tools", "capabilities": capabilities });
+            let (status, body) = put_provider(fleet, "local", None, &provider).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                format!(
+                    "Could not load provider: provider local uses {access}, which the sandbox does not allow"
+                )
+            );
+        }
+        assert!(provider(fleet, "local").await.is_none());
+    });
+}
+
+#[test]
+fn providers_of_one_plugin_have_their_own_capabilities() {
+    run_with(json!({}), async |fleet, registry| {
+        let (status, _) =
+            put_provider(fleet, "unapproved", None, &json!({ "plugin": "roles" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let output = list_roles(registry, "roles").await.unwrap();
+        let error = list_roles(registry, "unapproved").await.unwrap_err();
+
+        assert!(!output.is_error);
+        assert_eq!(
+            error.to_string(),
+            "failed to list roles: this provider was not granted roles"
+        );
+    });
+}
+
+#[test]
 fn plugins_load_without_outside_access_they_import() {
+    let mut config = config(json!({}));
+    for plugin in ["host", "sprites"] {
+        let path = plugins().join(format!("fleet_plugin_{plugin}.wasm"));
+        config
+            .plugins
+            .insert(plugin.into(), crate::PluginConfig::Local { path });
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let path = |plugin: &str| {
-                let path = plugins().join(format!("fleet_plugin_{plugin}.wasm"));
-                json!({ "path": path })
-            };
-            let config = json!({
-                "plugins": { "host": path("host"), "sprites": path("sprites") },
-                "providers": {
-                    "host": { "plugin": "host" },
-                    "sprites": { "plugin": "sprites" },
-                },
-            });
-            let (_fleet, providers) = open(serde_json::from_value(config).unwrap(), &directory())
-                .await
-                .unwrap();
+            let _permit = fleet_permit().await;
+            let (fleet, providers) = open(config, &directory()).await.unwrap();
+            for plugin in ["host", "sprites"] {
+                let (status, _) =
+                    put_provider(&fleet, plugin, None, &json!({ "plugin": plugin })).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
             let context = WorkspaceContext {
                 workspace: Configured {
                     name: "host:default".into(),
@@ -975,10 +959,481 @@ fn plugins_load_without_outside_access_they_import() {
                 id: 1.into(),
             };
 
-            let error = providers.open(&context).await.unwrap_err();
+            let error = providers.registry().open(&context).await.unwrap_err();
 
             assert_eq!(error.to_string(), "no filesystem mount covers /");
+            providers.shutdown().await;
         });
+}
+
+#[test]
+fn providers_are_listed_without_their_config() {
+    run(async |fleet| {
+        let (status, providers) = call(fleet, "GET", "/providers", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let sandbox = providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["name"] == "sandbox")
+            .unwrap();
+        assert_eq!(
+            sandbox,
+            &json!({
+                "name": "sandbox",
+                "plugin": "sandbox",
+                "status": "loaded",
+                "capabilities": {
+                    "blobs": false,
+                    "http": [],
+                    "filesystem": [],
+                    "process": false,
+                    "workers": true,
+                    "credentials": true,
+                    "workspaces": [],
+                    "roles": false,
+                    "agents": false,
+                    "tool_calls": false,
+                },
+                "version": sandbox["version"],
+            })
+        );
+    });
+}
+
+#[test]
+fn providers_are_created_replaced_and_deleted_while_running() {
+    run_with(json!({}), async |fleet, registry| {
+        let approved = json!({ "plugin": "roles", "capabilities": { "roles": true } });
+        let (status, body) = call(fleet, "PUT", "/providers/extra", Some(&approved)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "Use If-Match with the quoted provider version, or If-None-Match: * to create"
+        );
+        let (status, _) = put_provider(fleet, "extra", None, &approved).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created = provider(fleet, "extra").await.unwrap();
+        assert_eq!(created["status"], "loaded");
+        assert!(!list_roles(registry, "extra").await.unwrap().is_error);
+
+        let (status, _) = put_provider(fleet, "extra", None, &approved).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(provider(fleet, "extra").await.unwrap(), created);
+        let unapproved = json!({ "plugin": "roles" });
+        let (status, _) = put_provider(fleet, "extra", None, &unapproved).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        let (status, _) = put_provider(fleet, "extra", Some("0"), &unapproved).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+        let version = created["version"].as_str();
+        let (status, _) = put_provider(fleet, "extra", version, &unapproved).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let replaced = provider(fleet, "extra").await.unwrap();
+        assert_ne!(replaced["version"], created["version"]);
+        assert_eq!(replaced["capabilities"]["roles"], false);
+        let error = list_roles(registry, "extra").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to list roles: this provider was not granted roles"
+        );
+
+        let stale = format!("\"{}\"", created["version"].as_str().unwrap());
+        let (status, _) = call_with(
+            fleet,
+            "DELETE",
+            "/providers/extra",
+            &[("if-match", &stale)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        let current = format!("\"{}\"", replaced["version"].as_str().unwrap());
+        let (status, _) = call_with(
+            fleet,
+            "DELETE",
+            "/providers/extra",
+            &[("if-match", &current)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(provider(fleet, "extra").await.is_none());
+        let error = list_roles(registry, "extra").await.unwrap_err();
+        assert_eq!(error.to_string(), "tool extra:list_roles was not found");
+    });
+}
+
+#[test]
+fn providers_that_cannot_load_change_nothing() {
+    run_with(json!({}), async |fleet, registry| {
+        let approved = json!({ "plugin": "roles", "capabilities": { "roles": true } });
+        let (status, _) = put_provider(fleet, "extra", None, &approved).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created = provider(fleet, "extra").await.unwrap();
+
+        for (name, provider, message) in [
+            (
+                "extra",
+                json!({ "plugin": "missing" }),
+                "Could not load provider: unknown plugin missing",
+            ),
+            (
+                "extra",
+                json!({ "plugin": "sandbox", "config": { "oath": "" } }),
+                "Could not load provider: WebAssembly operation failed\n  caused by: invalid config: unknown field `oath`, expected `oauth` at line 1 column 7",
+            ),
+            (
+                "extra",
+                json!({ "plugin": "roles", "capabilities": { "roles": "write" } }),
+                "data did not match any variant of untagged enum RoleCapability at line 1 column 33",
+            ),
+            (
+                "extra.json",
+                approved.clone(),
+                "Provider names may contain only ASCII letters, digits, - and _",
+            ),
+        ] {
+            let version = created["version"].as_str();
+            let (status, body) = put_provider(fleet, name, version, &provider).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["message"], message);
+        }
+
+        assert_eq!(provider(fleet, "extra").await.unwrap(), created);
+        assert!(!list_roles(registry, "extra").await.unwrap().is_error);
+    });
+}
+
+#[test]
+fn replaced_and_deleted_providers_stop_their_workers() {
+    run_with(json!({}), async |fleet, registry| {
+        let replaced = WasmRegistry::new();
+        replaced
+            .insert("sandbox", registry.get("sandbox").unwrap())
+            .unwrap();
+        let context = workspace("sandbox:default", 1);
+        let file = WorkspaceWrite {
+            path: "notes.txt".into(),
+            content: b"hello".to_vec(),
+            expected: None,
+            create_parents: false,
+        };
+        registry.write(&context, &file).await.unwrap();
+        let version = provider(fleet, "sandbox").await.unwrap()["version"].clone();
+
+        let sandbox = json!({ "plugin": "sandbox", "capabilities": { "workers": true } });
+        let (status, _) = put_provider(fleet, "sandbox", version.as_str(), &sandbox).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        assert_eq!(workspace_file(registry, "1", "notes.txt").await, None);
+        let error = replaced
+            .read(&context, "notes.txt", 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "worker provider is shutting down");
+
+        registry.write(&context, &file).await.unwrap();
+        let replaced = WasmRegistry::new();
+        replaced
+            .insert("sandbox", registry.get("sandbox").unwrap())
+            .unwrap();
+        let version = provider(fleet, "sandbox").await.unwrap()["version"].clone();
+        let version = format!("\"{}\"", version.as_str().unwrap());
+        let (status, _) = call_with(
+            fleet,
+            "DELETE",
+            "/providers/sandbox",
+            &[("if-match", &version)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let error = replaced
+            .read(&context, "notes.txt", 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "worker provider is shutting down");
+    });
+}
+
+#[test]
+fn workspace_providers_are_found_when_used() {
+    run(async |fleet| {
+        let tools = json!({ "plugin": "tools", "capabilities": { "workspaces": ["later"] } });
+        let (status, _) = put_provider(fleet, "late", None, &tools).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "write": { "name": "late:write" } },
+            "workspace": { "name": "later:default" },
+        });
+        let (status, _) = call_with(
+            fleet,
+            "PUT",
+            "/roles/late",
+            &[("if-none-match", "*")],
+            Some(&role),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "write", "input": { "path": "notes.txt", "content": "hello" } }] },
+                { "text": "Done." },
+            ],
+        });
+
+        start(fleet, "late", &script).await;
+        let sandbox = json!({ "plugin": "sandbox", "capabilities": { "workers": true } });
+        let (status, _) = put_provider(fleet, "later", None, &sandbox).await;
+        assert_eq!(status, StatusCode::CREATED);
+        send(fleet, 2, &script).await;
+
+        let results: Vec<_> = events(fleet, "1")
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| {
+                let output = &event["output"];
+                json!({ "text": output["content"][0]["text"], "is_error": output["is_error"] })
+            })
+            .collect();
+        assert_eq!(
+            Value::from(results),
+            json!([
+                {
+                    "text": "No workspace is available for this agent, so tools that require a workspace cannot run.\n\nDetails: could not open workspace: workspace later:default was not found",
+                    "is_error": true,
+                },
+                { "text": "Wrote 5 bytes to notes.txt.", "is_error": false },
+            ]),
+        );
+    });
+}
+
+#[test]
+fn replaced_providers_keep_credentials_of_their_remaining_connections() {
+    run(async |fleet| {
+        let sandbox = json!({ "plugin": "sandbox", "capabilities": { "credentials": true } });
+        let (status, _) = put_provider(fleet, "second", None, &sandbox).await;
+        assert_eq!(status, StatusCode::CREATED);
+        sign_in(fleet, "second:account").await;
+
+        replace_provider(fleet, "second", &json!({ "plugin": "sandbox" })).await;
+        assert_eq!(connected(fleet, "second:account").await, Some(true));
+        replace_provider(fleet, "second", &json!({ "plugin": "roles" })).await;
+        assert_eq!(connected(fleet, "second:account").await, None);
+        replace_provider(fleet, "second", &sandbox).await;
+        assert_eq!(connected(fleet, "second:account").await, Some(false));
+
+        sign_in(fleet, "second:account").await;
+        let version = provider(fleet, "second").await.unwrap()["version"].clone();
+        let version = format!("\"{}\"", version.as_str().unwrap());
+        let (status, _) = call_with(
+            fleet,
+            "DELETE",
+            "/providers/second",
+            &[("if-match", &version)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(connected(fleet, "second:account").await, None);
+        let (status, _) = put_provider(fleet, "second", None, &sandbox).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(connected(fleet, "second:account").await, Some(false));
+    });
+}
+
+#[test]
+fn stored_providers_that_cannot_load_are_reported() {
+    let directory = std::env::temp_dir().join(format!(
+        "fleet-sandbox-{}",
+        crate::oauth::random_value().unwrap()
+    ));
+    let providers = directory.join("providers");
+    fs::create_dir_all(&providers).unwrap();
+    fs::write(directory.join("invalid.wasm"), b"not a component").unwrap();
+    fs::write(directory.join("imports.wasm"), unsatisfiable_component()).unwrap();
+    for (name, provider) in [
+        (
+            "roles",
+            r#"{ "plugin": "roles", "capabilities": { "roles": true } }"#,
+        ),
+        ("missing", r#"{ "plugin": "missing" }"#),
+        ("unreadable", r#"{ "plugin": "unreadable" }"#),
+        ("invalid", r#"{ "plugin": "invalid" }"#),
+        ("imports", r#"{ "plugin": "imports" }"#),
+        (
+            "outside",
+            r#"{ "plugin": "roles", "capabilities": { "http": ["https://example.com"] } }"#,
+        ),
+        (
+            "connections",
+            r#"{ "plugin": "sandbox", "config": { "oath": "" } }"#,
+        ),
+        ("unparsable", r#"{ "plugin": "#),
+    ] {
+        fs::write(providers.join(format!("{name}.json")), provider).unwrap();
+    }
+    let path =
+        |plugin: &str| json!({ "path": plugins().join(format!("fleet_plugin_{plugin}.wasm")) });
+    let config = json!({
+        "plugins": {
+            "roles": path("roles"),
+            "sandbox": path("sandbox"),
+            "unreadable": { "path": "unreadable.wasm" },
+            "invalid": { "path": "invalid.wasm" },
+            "imports": { "path": "imports.wasm" },
+        },
+    });
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let _permit = fleet_permit().await;
+            let (fleet, providers) = open(serde_json::from_value(config).unwrap(), &directory)
+                .await
+                .unwrap();
+
+            let unreadable = format!(
+                "plugin unreadable could not be loaded: could not read {}: No such file or directory",
+                directory.join("unreadable.wasm").display()
+            );
+            for (name, error) in [
+                ("connections", "invalid config: unknown field `oath`"),
+                (
+                    "imports",
+                    "component imports function `missing`, but a matching implementation was not found",
+                ),
+                (
+                    "invalid",
+                    "plugin invalid could not be loaded: WebAssembly operation failed",
+                ),
+                ("missing", "unknown plugin missing"),
+                (
+                    "outside",
+                    "provider outside uses HTTP, which the sandbox does not allow",
+                ),
+                ("unreadable", &unreadable),
+            ] {
+                let provider = provider(&fleet, name).await.unwrap();
+                assert_eq!(provider["status"], "failed", "{name}");
+                assert!(provider["error"].as_str().unwrap().contains(error), "{name}");
+            }
+            let loaded = provider(&fleet, "roles").await.unwrap();
+            assert_eq!(loaded["status"], "loaded");
+            assert_eq!(loaded.get("error"), None);
+            assert_eq!(provider(&fleet, "unparsable").await, None);
+            let output = list_roles(providers.registry(), "roles").await.unwrap();
+            assert!(!output.is_error);
+            providers.shutdown().await;
+        });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// Returns a component that imports a `missing` function Fleet does not provide.
+fn unsatisfiable_component() -> Vec<u8> {
+    b"\0asm\x0d\0\x01\0\x07\x05\x01\x40\0\x01\0\x0a\x0c\x01\0\x07missing\x01\0".to_vec()
+}
+
+/// Puts a provider, creating it unless a version is given.
+async fn put_provider(
+    fleet: &Fleet,
+    name: &str,
+    version: Option<&str>,
+    provider: &Value,
+) -> (StatusCode, Value) {
+    let path = format!("/providers/{name}");
+    match version {
+        Some(version) => {
+            let version = format!("\"{version}\"");
+            call_with(
+                fleet,
+                "PUT",
+                &path,
+                &[("if-match", &version)],
+                Some(provider),
+            )
+            .await
+        }
+        None => {
+            call_with(
+                fleet,
+                "PUT",
+                &path,
+                &[("if-none-match", "*")],
+                Some(provider),
+            )
+            .await
+        }
+    }
+}
+
+/// Replaces a provider at its current version.
+async fn replace_provider(fleet: &Fleet, name: &str, provider: &Value) {
+    let version = self::provider(fleet, name).await.unwrap()["version"].clone();
+    let (status, _) = put_provider(fleet, name, version.as_str(), provider).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Returns a provider listed by `GET /providers`.
+async fn provider(fleet: &Fleet, name: &str) -> Option<Value> {
+    let (status, providers) = call(fleet, "GET", "/providers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["name"] == name)
+        .cloned()
+}
+
+/// Signs in to a connection with an API key.
+async fn sign_in(fleet: &Fleet, connection: &str) {
+    let key = json!({ "method": "key", "key": "secret" });
+    let path = format!("/connections/{connection}/credential");
+    let (status, _) = call(fleet, "PUT", &path, Some(&key)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Returns whether a registered connection is signed in.
+async fn connected(fleet: &Fleet, connection: &str) -> Option<bool> {
+    let (status, connections) = call(fleet, "GET", "/connections", None).await;
+    assert_eq!(status, StatusCode::OK);
+    connections
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["id"] == connection)
+        .map(|connection| connection["connected"].as_bool().unwrap())
+}
+
+async fn list_roles(registry: &WasmRegistry, provider: &str) -> Result<ToolOutput, WasmError> {
+    let context = ToolContext {
+        tool: Configured {
+            name: format!("{provider}:list_roles").into(),
+            config: JsonObject::new(),
+        },
+        agent_id: 1.into(),
+        call_id: "call".into(),
+        role_extensions: JsonObject::new(),
+    };
+    registry.execute(&context, false, &JsonObject::new()).await
+}
+
+fn workspace(name: &str, agent: u128) -> WorkspaceContext {
+    WorkspaceContext {
+        workspace: Configured {
+            name: name.into(),
+            config: JsonObject::new(),
+        },
+        agent_id: agent.into(),
+        id: agent.into(),
+    }
 }
 
 /// Puts a `broken` role whose `missing` tool does not exist, or the same role without it.
@@ -1130,12 +1585,14 @@ fn stalled_subagents_stay_stalled_across_restarts() {
             let mut chain = None;
 
             for restarted in [false, true] {
+                let _permit = fleet_permit().await;
                 let (fleet, providers) = open_store(config(json!({})), &directory(), store.clone())
                     .await
                     .unwrap();
+                let registry = providers.registry();
                 tokio::time::timeout(
                     Duration::from_secs(60),
-                    future::join(fleet.run(&*providers, &*providers, &*providers), async {
+                    future::join(fleet.run(registry, registry, registry), async {
                         if restarted {
                             let chain = chain.as_ref().unwrap();
                             assert_stalled_chain(&fleet, chain).await;
