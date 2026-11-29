@@ -1,14 +1,16 @@
-use crate::{ProviderConfig, ProvidersError};
-use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use crate::{PinnedPlugin, ProviderConfig, ProvidersError};
+use redb::{ReadableDatabase as _, ReadableTable as _, Table, TableDefinition};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 const PROVIDERS: TableDefinition<&str, (u128, &[u8])> = TableDefinition::new("providers");
+const PLUGINS: TableDefinition<&str, (u128, &[u8])> = TableDefinition::new("plugins");
 const VERSIONS: TableDefinition<&str, u128> = TableDefinition::new("versions");
 const LATEST_VERSION: &str = "latest";
 
-/// Stored providers.
+/// Stored providers and installed plugins.
 ///
 /// Provider configs can contain secrets, so only the owner can access the database.
+/// Versions are unique across providers and plugins.
 #[derive(Clone)]
 pub struct ProviderStore(Arc<redb::Database>);
 
@@ -17,6 +19,15 @@ pub struct ProviderStore(Arc<redb::Database>);
 pub struct StoredProvider {
     /// The provider, or `None` if this version of Fleet cannot read its record.
     pub provider: Option<ProviderConfig>,
+    /// The version, used by edits' preconditions.
+    pub version: u128,
+}
+
+/// A stored installed plugin and its version.
+#[derive(Clone)]
+pub struct StoredPlugin {
+    /// The plugin's pinned component, or `None` if this version of Fleet cannot read its record.
+    pub plugin: Option<PinnedPlugin>,
     /// The version, used by edits' preconditions.
     pub version: u128,
 }
@@ -56,6 +67,7 @@ impl ProviderStore {
     fn new(database: redb::Database) -> Result<Self, ProvidersError> {
         let transaction = database.begin_write().map_err(initialize)?;
         transaction.open_table(PROVIDERS).map_err(initialize)?;
+        transaction.open_table(PLUGINS).map_err(initialize)?;
         transaction.open_table(VERSIONS).map_err(initialize)?;
         transaction.commit().map_err(initialize)?;
         Ok(Self(Arc::new(database)))
@@ -71,6 +83,18 @@ impl ProviderStore {
             providers.insert(name.value().to_owned(), decode(record.value()));
         }
         Ok(providers)
+    }
+
+    /// Lists the installed plugins, including those whose records cannot be read.
+    pub fn plugins(&self) -> Result<BTreeMap<String, StoredPlugin>, ProvidersError> {
+        let transaction = self.0.begin_read().map_err(read_plugins)?;
+        let table = transaction.open_table(PLUGINS).map_err(read_plugins)?;
+        let mut plugins = BTreeMap::new();
+        for entry in table.iter().map_err(read_plugins)? {
+            let (name, record) = entry.map_err(read_plugins)?;
+            plugins.insert(name.value().to_owned(), decode_plugin(record.value()));
+        }
+        Ok(plugins)
     }
 
     /// Creates or replaces a provider if its version matches, returning the stored version.
@@ -100,18 +124,8 @@ impl ProviderStore {
                 return Err(ProvidersError::PreconditionFailed);
             }
             let mut versions = transaction.open_table(VERSIONS).map_err(save)?;
-            let version = versions
-                .get(LATEST_VERSION)
-                .map_err(save)?
-                .map_or(0, |version| version.value())
-                .checked_add(1)
-                .expect("provider versions do not overflow");
-            versions.insert(LATEST_VERSION, version).map_err(save)?;
-            let record = serde_json::to_vec(&provider)
-                .map_err(|error| ProvidersError::store("could not encode provider", error))?;
-            providers
-                .insert(name.as_str(), (version, record.as_slice()))
-                .map_err(save)?;
+            let version = next_version(&mut versions).map_err(save)?;
+            insert_provider(&mut providers, &name, &provider, version)?;
             drop((providers, versions));
             transaction.commit().map_err(save)?;
             Ok(version)
@@ -140,11 +154,120 @@ impl ProviderStore {
         .await
         .expect("provider writer completes")
     }
+
+    /// Creates or replaces an installed plugin and replaces providers in one transaction.
+    ///
+    /// An `expected` version of `None` creates the plugin only if it does not exist. Each
+    /// provider is given with the version it replaces. Writing the stored plugin again without
+    /// providers succeeds regardless and keeps its version. Returns the stored versions of the
+    /// plugin and the providers.
+    pub async fn put_plugin(
+        &self,
+        name: String,
+        plugin: PinnedPlugin,
+        expected: Option<u128>,
+        providers: BTreeMap<String, (ProviderConfig, u128)>,
+    ) -> Result<(u128, BTreeMap<String, u128>), ProvidersError> {
+        let database = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let transaction = database.begin_write().map_err(save_plugin)?;
+            let mut plugins = transaction.open_table(PLUGINS).map_err(save_plugin)?;
+            let current = plugins
+                .get(name.as_str())
+                .map_err(save_plugin)?
+                .map(|record| decode_plugin(record.value()));
+            if let Some(current) = &current
+                && current.plugin.as_ref() == Some(&plugin)
+                && providers.is_empty()
+            {
+                return Ok((current.version, BTreeMap::new()));
+            }
+            if current.map(|current| current.version) != expected {
+                return Err(ProvidersError::PreconditionFailed);
+            }
+            let mut versions = transaction.open_table(VERSIONS).map_err(save_plugin)?;
+            let mut stored = transaction.open_table(PROVIDERS).map_err(save_plugin)?;
+            let mut provider_versions = BTreeMap::new();
+            for (provider_name, (provider, expected)) in providers {
+                let version = stored
+                    .get(provider_name.as_str())
+                    .map_err(save_plugin)?
+                    .map(|record| record.value().0);
+                if version != Some(expected) {
+                    return Err(ProvidersError::PreconditionFailed);
+                }
+                let version = next_version(&mut versions).map_err(save_plugin)?;
+                insert_provider(&mut stored, &provider_name, &provider, version)?;
+                provider_versions.insert(provider_name, version);
+            }
+            let version = next_version(&mut versions).map_err(save_plugin)?;
+            let record = serde_json::to_vec(&plugin)
+                .map_err(|error| ProvidersError::store("could not encode plugin", error))?;
+            plugins
+                .insert(name.as_str(), (version, record.as_slice()))
+                .map_err(save_plugin)?;
+            drop((plugins, versions, stored));
+            transaction.commit().map_err(save_plugin)?;
+            Ok((version, provider_versions))
+        })
+        .await
+        .expect("plugin writer completes")
+    }
+
+    /// Deletes an installed plugin if its version matches.
+    pub async fn delete_plugin(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
+        let database = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let transaction = database.begin_write().map_err(delete_plugin)?;
+            let mut plugins = transaction.open_table(PLUGINS).map_err(delete_plugin)?;
+            let version = plugins
+                .get(name.as_str())
+                .map_err(delete_plugin)?
+                .map(|record| record.value().0);
+            if version != Some(expected) {
+                return Err(ProvidersError::PreconditionFailed);
+            }
+            plugins.remove(name.as_str()).map_err(delete_plugin)?;
+            drop(plugins);
+            transaction.commit().map_err(delete_plugin)
+        })
+        .await
+        .expect("plugin writer completes")
+    }
+}
+
+fn next_version(versions: &mut Table<&str, u128>) -> Result<u128, redb::StorageError> {
+    let version = versions
+        .get(LATEST_VERSION)?
+        .map_or(0, |version| version.value())
+        .checked_add(1)
+        .expect("versions do not overflow");
+    versions.insert(LATEST_VERSION, version)?;
+    Ok(version)
+}
+
+fn insert_provider(
+    providers: &mut Table<&str, (u128, &[u8])>,
+    name: &str,
+    provider: &ProviderConfig,
+    version: u128,
+) -> Result<(), ProvidersError> {
+    let record = serde_json::to_vec(provider)
+        .map_err(|error| ProvidersError::store("could not encode provider", error))?;
+    providers
+        .insert(name, (version, record.as_slice()))
+        .map_err(save)?;
+    Ok(())
 }
 
 fn decode((version, provider): (u128, &[u8])) -> StoredProvider {
     let provider = serde_json::from_slice(provider).ok();
     StoredProvider { provider, version }
+}
+
+fn decode_plugin((version, plugin): (u128, &[u8])) -> StoredPlugin {
+    let plugin = serde_json::from_slice(plugin).ok();
+    StoredPlugin { plugin, version }
 }
 
 fn initialize(error: impl Into<redb::Error>) -> ProvidersError {
@@ -161,6 +284,18 @@ fn save(error: impl Into<redb::Error>) -> ProvidersError {
 
 fn delete(error: impl Into<redb::Error>) -> ProvidersError {
     ProvidersError::store("could not delete provider", error.into())
+}
+
+fn read_plugins(error: impl Into<redb::Error>) -> ProvidersError {
+    ProvidersError::store("could not read plugins", error.into())
+}
+
+fn save_plugin(error: impl Into<redb::Error>) -> ProvidersError {
+    ProvidersError::store("could not save plugin", error.into())
+}
+
+fn delete_plugin(error: impl Into<redb::Error>) -> ProvidersError {
+    ProvidersError::store("could not delete plugin", error.into())
 }
 
 #[cfg(test)]
@@ -227,6 +362,87 @@ mod tests {
     }
 
     #[test]
+    fn plugins_and_their_providers_are_written_together() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let store = ProviderStore::memory().unwrap();
+            let name = || "custom".to_owned();
+            let pinned = |digit: &str| PinnedPlugin {
+                url: "https://example.com/plugin.wasm".into(),
+                sha256: digit.repeat(64),
+            };
+            let replaced =
+                |version| BTreeMap::from([("work".into(), (provider("other"), version))]);
+            let created = store
+                .put("work".into(), provider("custom"), None)
+                .await
+                .unwrap();
+            let (installed, versions) = store
+                .put_plugin(name(), pinned("a"), None, BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(installed > created);
+            assert!(versions.is_empty());
+            let (unchanged, _) = store
+                .put_plugin(name(), pinned("a"), Some(0), BTreeMap::new())
+                .await
+                .unwrap();
+            assert_eq!(unchanged, installed);
+
+            for (expected, provider) in [(None, created), (Some(installed), installed)] {
+                let error = store
+                    .put_plugin(name(), pinned("b"), expected, replaced(provider))
+                    .await;
+                assert_matches!(error, Err(ProvidersError::PreconditionFailed));
+            }
+            let stored = store.plugins().unwrap().remove("custom").unwrap();
+            assert_eq!(stored.plugin, Some(pinned("a")));
+            assert_eq!(stored.version, installed);
+            let work = store.list().unwrap().remove("work").unwrap();
+            assert_eq!(work.provider, Some(provider("custom")));
+            assert_eq!(work.version, created);
+
+            let (upgraded, versions) = store
+                .put_plugin(name(), pinned("b"), Some(installed), replaced(created))
+                .await
+                .unwrap();
+            assert!(upgraded > installed);
+            let work = store.list().unwrap().remove("work").unwrap();
+            assert_eq!(work.provider, Some(provider("other")));
+            assert_eq!(versions, BTreeMap::from([("work".into(), work.version)]));
+            assert_ne!(work.version, upgraded);
+            let stored = store.plugins().unwrap().remove("custom").unwrap();
+            assert_eq!(stored.plugin, Some(pinned("b")));
+            assert_eq!(stored.version, upgraded);
+
+            let (edited, versions) = store
+                .put_plugin(name(), pinned("b"), Some(upgraded), replaced(work.version))
+                .await
+                .unwrap();
+            assert!(edited > upgraded);
+            assert_eq!(versions.len(), 1);
+            let error = store
+                .put_plugin(
+                    name(),
+                    pinned("b"),
+                    Some(upgraded),
+                    replaced(versions["work"]),
+                )
+                .await;
+            assert_matches!(error, Err(ProvidersError::PreconditionFailed));
+
+            let error = store.delete_plugin(name(), upgraded).await;
+            assert_matches!(error, Err(ProvidersError::PreconditionFailed));
+            store.delete_plugin(name(), edited).await.unwrap();
+            assert!(store.plugins().unwrap().is_empty());
+            assert_eq!(store.list().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
     fn unreadable_records_can_be_replaced_and_deleted() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -252,6 +468,32 @@ mod tests {
             invalidate(&store, PROVIDERS, "example");
             store.delete(name(), replaced).await.unwrap();
             assert!(store.list().unwrap().is_empty());
+
+            let pinned = PinnedPlugin {
+                url: "https://example.com/plugin.wasm".into(),
+                sha256: "a".repeat(64),
+            };
+            let (installed, _) = store
+                .put_plugin(name(), pinned.clone(), None, BTreeMap::new())
+                .await
+                .unwrap();
+            invalidate(&store, PLUGINS, "example");
+            let stored = store.plugins().unwrap().remove("example").unwrap();
+            assert_eq!(stored.plugin, None);
+            assert_eq!(stored.version, installed);
+            let error = store
+                .put_plugin(name(), pinned.clone(), None, BTreeMap::new())
+                .await;
+            assert_matches!(error, Err(ProvidersError::PreconditionFailed));
+            let (replaced, _) = store
+                .put_plugin(name(), pinned.clone(), Some(installed), BTreeMap::new())
+                .await
+                .unwrap();
+            let stored = store.plugins().unwrap().remove("example").unwrap();
+            assert_eq!(stored.plugin, Some(pinned));
+            invalidate(&store, PLUGINS, "example");
+            store.delete_plugin(name(), replaced).await.unwrap();
+            assert!(store.plugins().unwrap().is_empty());
         });
     }
 

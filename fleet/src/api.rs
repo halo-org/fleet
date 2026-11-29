@@ -1,12 +1,14 @@
 use crate::api_types::{
-    AgentsReadQuery, ApiAgentsPage, ApiPlugin, ApiProviderPreview, ProviderPreviewRequest,
-    ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
+    AgentsReadQuery, ApiAgentsPage, ApiPlugin, ApiPluginPreview, ApiProviderPreview,
+    PluginPreviewRequest, PluginRequest, ProviderPreviewRequest, ResumeAgentRequest,
+    SetInboxRequest, SetPinnedRequest, SetTitleRequest,
 };
 use crate::{
     ApiAgent, ApiAgentActivity, ApiEvent, ApiMessage, ApiMessageRecord, ApiProvider, ApiRole,
     ApiRoleDefinition, ApiToolCallRecord, CreateAgentRequest, ErrorChain, ErrorDetails,
     ErrorResponse, EventsQuery, Fleet, FleetError, InterruptAgentRequest,
-    InterruptToolCallsRequest, ProviderConfig, ProvidersError, RoleDefinition, SinceQuery,
+    InterruptToolCallsRequest, PinnedPlugin, ProviderConfig, ProviderReplacement, ProvidersError,
+    RoleDefinition, SinceQuery,
 };
 use core::{convert::Infallible, error::Error, fmt, str::FromStr};
 use fleet_core::{AgentId, ClientStoreErrorKind, Error as _};
@@ -73,6 +75,15 @@ where
 
     match (&parts.method, segments.as_slice()) {
         (&Method::GET, ["", "plugins"]) => Ok(plugins(fleet)),
+        (&Method::PUT, ["", "plugins", name]) => {
+            put_plugin(fleet, name, &parts.headers, body).await
+        }
+        (&Method::DELETE, ["", "plugins", name]) => {
+            delete_plugin(fleet, name, &parts.headers).await
+        }
+        (&Method::POST, ["", "plugin-previews"]) => {
+            preview_plugin(fleet, &parts.headers, body).await
+        }
         (&Method::POST, ["", "provider-previews"]) => {
             preview_provider(fleet, &parts.headers, body).await
         }
@@ -83,7 +94,7 @@ where
         (&Method::DELETE, ["", "providers", name]) => {
             delete_provider(fleet, name, &parts.headers).await
         }
-        (_, ["", "providers", _]) => Err(ApiError::MethodNotAllowed("PUT, DELETE")),
+        (_, ["", "plugins" | "providers", _]) => Err(ApiError::MethodNotAllowed("PUT, DELETE")),
         (&Method::GET, ["", "roles"]) => roles(fleet).await,
         (&Method::GET, ["", "roles", name]) => role(fleet, name).await,
         (&Method::PUT, ["", "roles", name]) => put_role(fleet, name, &parts.headers, body).await,
@@ -174,7 +185,7 @@ where
         }
         (
             _,
-            ["", "provider-previews"]
+            ["", "plugin-previews" | "provider-previews"]
             | ["", "agents", _, "interrupts" | "resumes"]
             | ["", "agents", _, "tool-calls", "interrupts"],
         ) => Err(ApiError::MethodNotAllowed("POST")),
@@ -197,22 +208,111 @@ where
 // === Handlers ===
 
 fn plugins(fleet: &Fleet) -> Response<ResponseBody> {
-    let plugins: Vec<_> = fleet
+    let entries = fleet
         .providers()
-        .map(|providers| {
-            providers
-                .plugins()
-                .list()
-                .iter()
-                .map(|(name, plugin)| ApiPlugin::new(name, plugin))
-                .collect()
-        })
+        .map(|providers| providers.plugins().list())
         .unwrap_or_default();
+    let plugins: Vec<_> = entries
+        .iter()
+        .map(|(name, entry)| ApiPlugin::new(name, entry))
+        .collect();
     let mut response = json_response(StatusCode::OK, &plugins);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+async fn preview_plugin<B>(
+    fleet: &Fleet,
+    headers: &HeaderMap,
+    body: B,
+) -> Result<Response<ResponseBody>, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let request: PluginPreviewRequest = read_json(headers, body).await?;
+    let preview = providers
+        .preview_plugin(request.url, request.name)
+        .await
+        .map_err(|error| plugin_error("preview", error))?;
+    Ok(json_response(
+        StatusCode::OK,
+        &ApiPluginPreview::new(&preview),
+    ))
+}
+
+async fn put_plugin<B>(
+    fleet: &Fleet,
+    name: &str,
+    headers: &HeaderMap,
+    body: B,
+) -> Result<Response<ResponseBody>, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let expected = expected_version_or_none(headers, "plugin")?;
+    let request: PluginRequest = read_json(headers, body).await?;
+    let plugin = PinnedPlugin {
+        url: request.url,
+        sha256: request.sha256,
+    };
+    let replacements = request
+        .providers
+        .into_iter()
+        .map(|(provider, replacement)| {
+            let replacement = ProviderReplacement {
+                version: replacement.version,
+                config: replacement.config,
+                capabilities: replacement.capabilities,
+            };
+            (provider, replacement)
+        })
+        .collect();
+    let action = if expected.is_some() {
+        "upgrade"
+    } else {
+        "install"
+    };
+    providers
+        .put_plugin(name.into(), plugin, replacements, expected)
+        .await
+        .map_err(|error| plugin_error(action, error))?;
+    Ok(match expected {
+        Some(_) => empty_response(StatusCode::NO_CONTENT),
+        None => created_response(&format!("/plugins/{name}")),
+    })
+}
+
+async fn delete_plugin(
+    fleet: &Fleet,
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let expected = expected_version(headers, "plugin")?;
+    providers
+        .delete_plugin(name.into(), expected)
+        .await
+        .map_err(|error| plugin_error("delete", error))?;
+    Ok(empty_response(StatusCode::NO_CONTENT))
+}
+
+fn plugin_error(action: &str, error: ProvidersError) -> ApiError {
+    match error {
+        ProvidersError::InvalidName => ApiError::BadRequest(
+            "Plugin names may contain only ASCII letters, digits, - and _".into(),
+        ),
+        ProvidersError::Load(source) => ApiError::BadRequest(format!(
+            "Could not {action} plugin: {}",
+            ErrorChain(source.as_ref())
+        )),
+        error => error.into(),
+    }
 }
 
 async fn preview_provider<B>(
@@ -249,11 +349,8 @@ fn providers(fleet: &Fleet) -> Response<ResponseBody> {
         .unwrap_or_default();
     let providers: Vec<_> = entries
         .iter()
-        .map(|(name, entry)| {
-            let schema = fleet
-                .providers()
-                .zip(entry.stored.provider.as_ref())
-                .and_then(|(providers, provider)| providers.plugins().schema(&provider.plugin));
+        .map(|(name, (entry, plugin))| {
+            let schema = plugin.as_ref().and_then(|plugin| plugin.schema());
             ApiProvider::new(name, entry, schema)
         })
         .collect();
@@ -903,6 +1000,7 @@ pub enum ApiError {
     Blob(fleet_store::StoreError),
     Authentication(crate::AuthenticationError),
     PreconditionFailed,
+    ProviderChanged(String),
     Providers(ProvidersError),
 }
 
@@ -965,6 +1063,11 @@ impl ApiError {
                 StatusCode::PRECONDITION_FAILED,
                 "precondition_failed",
                 "Resource changed",
+            ),
+            Self::ProviderChanged(message) => (
+                StatusCode::PRECONDITION_FAILED,
+                "precondition_failed",
+                message.as_str(),
             ),
             Self::Blob(error)
             | Self::Fleet(FleetError::Store(
@@ -1071,6 +1174,9 @@ impl From<ProvidersError> for ApiError {
                 "Provider names may contain only ASCII letters, digits, - and _".into(),
             ),
             ProvidersError::PreconditionFailed => Self::PreconditionFailed,
+            ProvidersError::ProviderChanged(name) => {
+                Self::ProviderChanged(format!("Provider {name} changed"))
+            }
             ProvidersError::Load(source) => Self::BadRequest(format!(
                 "Could not load provider: {}",
                 ErrorChain(source.as_ref())

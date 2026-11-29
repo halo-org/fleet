@@ -1,5 +1,6 @@
 use crate::{
-    Config, ErrorChain, Fleet, PluginRoles, PluginToolCalls, ProviderCredentials, TaskHandles,
+    Config, ErrorChain, Fleet, PluginRoles, PluginToolCalls, ProviderCredentials, StoredPlugin,
+    TaskHandles,
 };
 use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
@@ -15,14 +16,21 @@ use std::{
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+use url::Url;
 
 /// How long a plugin may take to describe its connections, configuration or requirements.
 ///
 /// The limit applies while a call waits on the host, so a component that computes without
 /// yielding is not interrupted.
 pub const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long each request of a download may take.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The largest response a download reads.
+const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 // === Configuration ===
 
@@ -46,7 +54,7 @@ pub enum PluginConfig {
     },
 }
 
-/// A provider of a bundled plugin and its approved capabilities.
+/// A provider of a plugin and its approved capabilities.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
@@ -216,23 +224,54 @@ struct PluginMount {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Lockfile {
-    plugins: BTreeMap<String, LockedPlugin>,
+    plugins: BTreeMap<String, PinnedPlugin>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+/// A remote component pinned by its SHA-256.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LockedPlugin {
-    url: String,
-    sha256: String,
+pub struct PinnedPlugin {
+    /// The component URL, or an OCI reference prefixed with `oci://`.
+    pub url: String,
+    /// The SHA-256 of the component bytes in lowercase hexadecimal.
+    pub sha256: String,
 }
 
-/// The bundled plugins, each compiled once for all of its providers.
+/// The bundled and installed plugins, each compiled once for all of its providers.
+///
+/// Bundled plugins come from `config.json` and do not change. Installed plugins change while
+/// Fleet runs. A bundled plugin shadows an installed one of the same name.
 pub struct Plugins {
-    wasm: Wasm,
-    plugins: BTreeMap<String, Result<Plugin, String>>,
+    wasm: Arc<Wasm>,
+    cache: Option<PathBuf>,
+    bundled: BTreeMap<String, PluginEntry>,
+    installed: Mutex<BTreeMap<String, PluginEntry>>,
 }
 
-/// A bundled plugin that is loaded.
+/// A plugin, where it comes from and whether it is loaded.
+#[derive(Clone)]
+pub struct PluginEntry {
+    /// Where the plugin comes from.
+    pub source: PluginSource,
+    /// The loaded plugin, or why it could not be loaded.
+    pub plugin: Result<Arc<Plugin>, String>,
+}
+
+/// Where a plugin comes from.
+#[derive(Clone)]
+pub enum PluginSource {
+    /// `config.json`.
+    Bundled {
+        /// The URL of a remote component.
+        url: Option<String>,
+        /// The SHA-256 locked for a remote component.
+        sha256: Option<String>,
+    },
+    /// The API, which stored this record.
+    Installed(StoredPlugin),
+}
+
+/// A plugin that is loaded.
 pub struct Plugin {
     component: WasmComponent,
     schema: Option<JsonObject>,
@@ -241,63 +280,152 @@ pub struct Plugin {
 // === Loading ===
 
 impl Plugins {
-    /// Compiles the bundled plugins and asks each for its config schema.
+    /// Compiles the bundled and installed plugins and asks each for its config schema.
     ///
-    /// A plugin that cannot be read or compiled is reported, and its providers fail to load.
-    /// A plugin that cannot describe its config is reported and has no schema.
+    /// A plugin that cannot be read, downloaded, verified or compiled is reported, and its
+    /// providers fail to load. A plugin that cannot describe its config is reported and has
+    /// no schema. An installed plugin shadowed by a bundled one, or whose record cannot be read,
+    /// is reported and not loaded.
     pub async fn load(
         config: &Config,
         directory: &Path,
         cache: Option<&Path>,
+        installed: BTreeMap<String, StoredPlugin>,
     ) -> Result<Self, WasmError> {
-        let wasm = Wasm::new()?;
+        let mut plugins = Self {
+            wasm: Arc::new(Wasm::new()?),
+            cache: cache.map(Into::into),
+            bundled: BTreeMap::new(),
+            installed: Mutex::default(),
+        };
         let lockfile = Lockfile::load(directory);
-        let mut plugins = BTreeMap::new();
         for (name, plugin) in &config.plugins {
-            let plugin =
-                match compile(&wasm, name, plugin, directory, cache, lockfile.as_ref()).await {
-                    Ok(component) => {
-                        let schema = describe(name, "its config", wasm.schema(&component))
-                            .await
-                            .unwrap_or_else(|error| {
-                                eprintln!(
-                                    "Could not describe the config of plugin {name}: {}",
-                                    ErrorChain(&*error)
-                                );
-                                None
-                            });
-                        Ok(Plugin { component, schema })
-                    }
-                    Err(error) => {
-                        let error = ErrorChain(&*error).to_string();
-                        eprintln!("Could not load plugin {name}: {error}");
-                        Err(error)
-                    }
-                };
-            plugins.insert(name.clone(), plugin);
+            let source = match plugin {
+                PluginConfig::Local { .. } => PluginSource::Bundled {
+                    url: None,
+                    sha256: None,
+                },
+                PluginConfig::Remote { url } => PluginSource::Bundled {
+                    url: Some(url.clone()),
+                    sha256: lockfile
+                        .as_ref()
+                        .ok()
+                        .and_then(|lockfile| lockfile.plugin(name, url).ok())
+                        .map(|locked| locked.sha256.clone()),
+                },
+            };
+            let bytes = read(name, plugin, directory, cache, lockfile.as_ref()).await;
+            let plugin = match bytes {
+                Ok(bytes) => plugins.compile(name, bytes).await,
+                Err(error) => Err(error),
+            };
+            plugins
+                .bundled
+                .insert(name.clone(), PluginEntry::new(name, source, plugin));
         }
-        Ok(Self { wasm, plugins })
+        for (name, stored) in installed {
+            let plugin = if plugins.bundled.contains_key(&name) {
+                Err("shadowed by a bundled plugin of the same name".into())
+            } else if let Some(pinned) = &stored.plugin {
+                plugins.load_pinned(&name, pinned).await
+            } else {
+                Err(crate::providers::INVALID_RECORD.into())
+            };
+            let entry = PluginEntry::new(&name, PluginSource::Installed(stored), plugin);
+            plugins.installed().insert(name, entry);
+        }
+        Ok(plugins)
     }
 
-    /// Lists the bundled plugins, with why each one that is not loaded failed.
-    pub const fn list(&self) -> &BTreeMap<String, Result<Plugin, String>> {
-        &self.plugins
+    /// Lists the plugins by name, with a bundled plugin before an installed one it shadows.
+    pub fn list(&self) -> Vec<(String, PluginEntry)> {
+        let mut plugins: Vec<_> = self
+            .bundled
+            .iter()
+            .chain(self.installed().iter())
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        plugins.sort_by(|(a, _), (b, _)| a.cmp(b));
+        plugins
     }
 
-    /// Returns the config schema of a loaded plugin, if it has one.
-    pub fn schema(&self, plugin: &str) -> Option<&JsonObject> {
-        self.plugins.get(plugin)?.as_ref().ok()?.schema()
+    /// Returns a loaded plugin, preferring a bundled one.
+    pub fn get(&self, plugin: &str) -> Result<Arc<Plugin>, Box<dyn Error + Send + Sync>> {
+        let installed = self.installed();
+        Ok(self
+            .bundled
+            .get(plugin)
+            .or_else(|| installed.get(plugin))
+            .ok_or_else(|| format!("unknown plugin {plugin}"))?
+            .plugin
+            .clone()
+            .map_err(|error| format!("plugin {plugin} could not be loaded: {error}"))?)
     }
 
-    /// Configures a provider of a bundled plugin.
+    /// Returns whether a plugin is bundled.
+    pub fn is_bundled(&self, plugin: &str) -> bool {
+        self.bundled.contains_key(plugin)
+    }
+
+    /// Returns an installed plugin.
+    pub fn installed_plugin(&self, plugin: &str) -> Option<PluginEntry> {
+        self.installed().get(plugin).cloned()
+    }
+
+    /// Puts a loaded plugin in place of any installed plugin of the same name.
+    pub fn install(&self, name: &str, stored: StoredPlugin, plugin: Arc<Plugin>) {
+        let entry = PluginEntry {
+            source: PluginSource::Installed(stored),
+            plugin: Ok(plugin),
+        };
+        self.installed().insert(name.into(), entry);
+    }
+
+    /// Removes an installed plugin.
+    pub fn uninstall(&self, name: &str) {
+        self.installed().remove(name);
+    }
+
+    /// Reads a pinned component from the cache, or downloads it into the cache, and loads it.
+    pub async fn load_pinned(
+        &self,
+        name: &str,
+        pinned: &PinnedPlugin,
+    ) -> Result<Plugin, Box<dyn Error + Send + Sync>> {
+        let cache = self
+            .cache
+            .as_deref()
+            .ok_or("remote plugins need a cache directory")?;
+        let bytes = pinned.read(cache).await?;
+        self.compile(name, bytes).await
+    }
+
+    /// Downloads and loads a component, returning its SHA-256, and caches it if it loads.
+    pub async fn fetch(
+        &self,
+        name: &str,
+        url: &str,
+    ) -> Result<(String, Plugin), Box<dyn Error + Send + Sync>> {
+        let cache = self
+            .cache
+            .as_deref()
+            .ok_or("remote plugins need a cache directory")?;
+        let bytes = download(url).await?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let path = cache.join(format!("{sha256}.wasm"));
+        let plugin = self.compile(name, bytes.clone()).await?;
+        write_file(&path, &bytes)?;
+        Ok((sha256, plugin))
+    }
+
+    /// Configures a provider of a plugin.
     pub fn provider(
         &self,
-        plugin: &str,
+        plugin: &Plugin,
         config: &JsonObject,
         capabilities: WasmCapabilities,
-    ) -> Result<WasmProvider, Box<dyn Error + Send + Sync>> {
-        let component = &self.get(plugin)?.component;
-        Ok(self.wasm.provider(component, config, capabilities)?)
+    ) -> Result<WasmProvider, WasmError> {
+        self.wasm.provider(&plugin.component, config, capabilities)
     }
 
     /// Returns the access a provider config requires, if the plugin describes it.
@@ -305,32 +433,65 @@ impl Plugins {
     /// The plugin runs with nothing granted. Its requirements are checked like grants.
     pub async fn requirements(
         &self,
-        plugin: &str,
+        name: &str,
+        plugin: &Plugin,
         config: &JsonObject,
     ) -> Result<Option<ProviderRequirements>, Box<dyn Error + Send + Sync>> {
-        let component = &self.get(plugin)?.component;
         let requirements = describe(
-            plugin,
+            name,
             "its requirements",
-            self.wasm.requirements(component, config),
+            self.wasm.requirements(&plugin.component, config),
         )
         .await?;
         requirements
             .map(|requirements| {
                 ProviderRequirements::new(requirements).map_err(|error| {
-                    format!("plugin {plugin} returned invalid requirements: {error}").into()
+                    format!("plugin {name} returned invalid requirements: {error}").into()
                 })
             })
             .transpose()
     }
 
-    fn get(&self, plugin: &str) -> Result<&Plugin, Box<dyn Error + Send + Sync>> {
-        Ok(self
-            .plugins
-            .get(plugin)
-            .ok_or_else(|| format!("unknown plugin {plugin}"))?
-            .as_ref()
-            .map_err(|error| format!("plugin {plugin} could not be loaded: {error}"))?)
+    /// Compiles a component on a blocking thread and asks it for its config schema.
+    async fn compile(
+        &self,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Plugin, Box<dyn Error + Send + Sync>> {
+        let wasm = self.wasm.clone();
+        let component = tokio::task::spawn_blocking(move || wasm.compile(&bytes))
+            .await
+            .expect("compilation completes")?;
+        let schema = describe(name, "its config", self.wasm.schema(&component))
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "Could not describe the config of plugin {name}: {}",
+                    ErrorChain(&*error)
+                );
+                None
+            });
+        Ok(Plugin { component, schema })
+    }
+
+    fn installed(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PluginEntry>> {
+        self.installed.lock().expect("plugin lock is not poisoned")
+    }
+}
+
+impl PluginEntry {
+    /// Records whether a plugin loaded, reporting why it did not.
+    fn new(
+        name: &str,
+        source: PluginSource,
+        plugin: Result<Plugin, Box<dyn Error + Send + Sync>>,
+    ) -> Self {
+        let plugin = plugin.map(Arc::new).map_err(|error| {
+            let error = ErrorChain(&*error).to_string();
+            eprintln!("Could not load plugin {name}: {error}");
+            error
+        });
+        Self { source, plugin }
     }
 }
 
@@ -338,6 +499,11 @@ impl Plugin {
     /// Returns the plugin's config schema, if it describes one.
     pub const fn schema(&self) -> Option<&JsonObject> {
         self.schema.as_ref()
+    }
+
+    /// Returns the names of the imported interfaces that contain functions, in order.
+    pub fn imports(&self) -> Vec<String> {
+        self.component.imports()
     }
 }
 
@@ -352,15 +518,14 @@ async fn describe<T>(
         .map_err(|_| format!("plugin {plugin} did not describe {what} within 10 seconds"))??)
 }
 
-async fn compile(
-    wasm: &Wasm,
+async fn read(
     name: &str,
     plugin: &PluginConfig,
     directory: &Path,
     cache: Option<&Path>,
     lockfile: Result<&Lockfile, &io::Error>,
-) -> Result<WasmComponent, Box<dyn Error + Send + Sync>> {
-    let bytes = match plugin {
+) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    Ok(match plugin {
         PluginConfig::Local { path } => {
             let path = directory.join(path);
             fs::read(&path).map_err(|error| {
@@ -372,30 +537,18 @@ async fn compile(
         }
         PluginConfig::Remote { url } => {
             let cache = cache.ok_or("remote plugins need a cache directory")?;
-            let locked = lockfile
+            lockfile
                 .map_err(|error| {
                     io::Error::new(
                         error.kind(),
                         format!("could not read plugins.lock: {error}"),
                     )
                 })?
-                .plugin(name, url)?;
-            let path = cache.join(format!("{}.wasm", locked.sha256));
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let bytes = download(&locked.url).await?;
-                    locked.verify(&bytes)?;
-                    write_file(&path, &bytes)?;
-                    bytes
-                }
-                Err(error) => return Err(error.into()),
-            };
-            locked.verify(&bytes)?;
-            bytes
+                .plugin(name, url)?
+                .read(cache)
+                .await?
         }
-    };
-    Ok(wasm.compile(&bytes)?)
+    })
 }
 
 /// Returns the capabilities approved for a provider.
@@ -624,7 +777,7 @@ pub async fn lock(
         write_file(&cache.join(format!("{sha256}.wasm")), &bytes)?;
         lockfile.plugins.insert(
             name.clone(),
-            LockedPlugin {
+            PinnedPlugin {
                 url: url.clone(),
                 sha256,
             },
@@ -647,7 +800,7 @@ impl Lockfile {
         }
     }
 
-    fn plugin(&self, name: &str, url: &str) -> io::Result<&LockedPlugin> {
+    fn plugin(&self, name: &str, url: &str) -> io::Result<&PinnedPlugin> {
         let plugin = self
             .plugins
             .get(name)
@@ -657,12 +810,7 @@ impl Lockfile {
                     "plugin {name} is not locked for {url}; run fleet lock",
                 ))
             })?;
-        if plugin.sha256.len() != 64
-            || !plugin
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !is_sha256(&plugin.sha256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid SHA-256 for plugin {name}"),
@@ -672,35 +820,109 @@ impl Lockfile {
     }
 }
 
-impl LockedPlugin {
+impl PinnedPlugin {
+    /// Checks that the URL and SHA-256 have valid forms.
+    pub fn check(&self) -> io::Result<()> {
+        check_url(&self.url)?;
+        if !is_sha256(&self.sha256) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sha256 must be 64 lowercase hexadecimal digits",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the component from the cache, or downloads it into the cache if it is missing.
+    ///
+    /// The component is verified either way.
+    async fn read(&self, cache: &Path) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        self.check()?;
+        let path = cache.join(format!("{}.wasm", self.sha256));
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let bytes = download(&self.url).await?;
+                self.verify(&bytes)?;
+                write_file(&path, &bytes)?;
+                return Ok(bytes);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.verify(&bytes)?;
+        Ok(bytes)
+    }
+
     fn verify(&self, bytes: &[u8]) -> io::Result<()> {
-        if format!("{:x}", Sha256::digest(bytes)) != self.sha256 {
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        if sha256 != self.sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("plugin hash does not match the lockfile for {}", self.url),
+                format!(
+                    "the component from {} has SHA-256 {sha256}, not {}",
+                    self.url, self.sha256
+                ),
             ));
         }
         Ok(())
     }
 }
 
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 // === Files ===
 
+/// Downloads a component from a URL or an OCI reference.
+///
+/// Each request has [`DOWNLOAD_TIMEOUT`], and each response at most [`MAX_DOWNLOAD_BYTES`].
 async fn download(url: &str) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    check_url(url)?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(DOWNLOAD_TIMEOUT)
         .build()?;
     if let Some(reference) = url.strip_prefix("oci://") {
         return crate::oci::pull(&client, reference).await;
     }
-    Ok(client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?
-        .to_vec())
+    body(client.get(url).send().await?.error_for_status()?).await
+}
+
+/// Reads a response body of at most [`MAX_DOWNLOAD_BYTES`].
+pub async fn body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    let too_large = || format!("the response exceeds {MAX_DOWNLOAD_BYTES} bytes");
+    if response.content_length().is_some_and(|length| {
+        usize::try_from(length).map_or(true, |length| length > MAX_DOWNLOAD_BYTES)
+    }) {
+        return Err(too_large().into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+            return Err(too_large().into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn check_url(url: &str) -> io::Result<()> {
+    let valid = url.strip_prefix("oci://").map_or_else(
+        || Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")),
+        crate::oci::is_reference,
+    );
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{url:?} is not an HTTP or HTTPS URL or a valid oci:// reference"),
+        ));
+    }
+    Ok(())
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -879,7 +1101,7 @@ mod tests {
         let lockfile = Lockfile {
             plugins: BTreeMap::from([(
                 "example".into(),
-                LockedPlugin {
+                PinnedPlugin {
                     url: "https://example.com/plugin.wasm".into(),
                     sha256: format!("{:x}", Sha256::digest(bytes)),
                 },

@@ -41,6 +41,12 @@ pub struct ProviderCredentials {
     retired: Arc<AtomicBool>,
 }
 
+/// A provider's connections, checked and ready to be registered.
+pub struct PreparedConnections {
+    namespace: String,
+    connections: BTreeMap<String, Arc<ConnectionState>>,
+}
+
 struct State {
     store: CredentialStore,
     oauth: OAuth,
@@ -255,7 +261,7 @@ impl Authentication {
     /// Checks a provider's connection definitions.
     ///
     /// Automatic clients require a protected resource server.
-    pub fn check(namespace: &str, definitions: &[Connection]) -> Result<(), AuthenticationError> {
+    fn check(namespace: &str, definitions: &[Connection]) -> Result<(), AuthenticationError> {
         let mut connections = BTreeSet::new();
         for definition in definitions {
             if !valid_name(namespace)
@@ -289,17 +295,17 @@ impl Authentication {
         Ok(())
     }
 
-    /// Registers a provider's connections in place of those it had.
+    /// Prepares a provider's connections to be registered without changing anything.
     ///
     /// The provider's HTTP grant allows discovered servers beyond public HTTPS. A connection
-    /// that keeps its name keeps its saved credentials, but pending sign-ins are cancelled.
-    /// Nothing changes if a definition is invalid or saved credentials cannot be read.
-    pub async fn register(
+    /// that keeps its name will keep its saved credentials. Fails if a definition is invalid
+    /// or saved credentials cannot be read.
+    pub fn prepare(
         &self,
         namespace: &str,
         origins: &[WasmOrigin],
         definitions: Vec<Connection>,
-    ) -> Result<(), AuthenticationError> {
+    ) -> Result<PreparedConnections, AuthenticationError> {
         Self::check(namespace, &definitions)?;
         let registered = self.provider_connections(namespace);
         let mut connections = BTreeMap::new();
@@ -325,8 +331,18 @@ impl Authentication {
                 }),
             );
         }
-        self.replace(namespace, connections).await;
-        Ok(())
+        Ok(PreparedConnections {
+            namespace: namespace.into(),
+            connections,
+        })
+    }
+
+    /// Registers a provider's prepared connections in place of those it had.
+    ///
+    /// Pending sign-ins of the replaced connections are cancelled.
+    pub async fn register(&self, connections: PreparedConnections) {
+        self.replace(&connections.namespace, connections.connections)
+            .await;
     }
 
     /// Unregisters a provider's connections.
@@ -1493,6 +1509,20 @@ mod tests {
 
     type Requests = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, String>)>>>;
 
+    impl Authentication {
+        /// Prepares and registers a provider's connections.
+        async fn register_connections(
+            &self,
+            namespace: &str,
+            origins: &[WasmOrigin],
+            definitions: Vec<Connection>,
+        ) -> Result<(), AuthenticationError> {
+            let connections = self.prepare(namespace, origins, definitions)?;
+            self.register(connections).await;
+            Ok(())
+        }
+    }
+
     fn connection() -> Connection {
         Connection {
             name: "account".into(),
@@ -1774,11 +1804,11 @@ mod tests {
                 .await
                 .unwrap();
                 authentication
-                    .register("first", &[], vec![connection()])
+                    .register_connections("first", &[], vec![connection()])
                     .await
                     .unwrap();
                 authentication
-                    .register("second", &[], vec![connection()])
+                    .register_connections("second", &[], vec![connection()])
                     .await
                     .unwrap();
                 authentication
@@ -1806,7 +1836,7 @@ mod tests {
                     .await
                     .unwrap();
             authentication
-                .register("first", &[], vec![connection()])
+                .register_connections("first", &[], vec![connection()])
                 .await
                 .unwrap();
             let credential = authentication
@@ -1840,7 +1870,7 @@ mod tests {
             let mut other = connection();
             other.name = "other".into();
             authentication
-                .register("first", &[], vec![connection(), other.clone()])
+                .register_connections("first", &[], vec![connection(), other.clone()])
                 .await
                 .unwrap();
             for id in ["first:account", "first:other"] {
@@ -1851,7 +1881,7 @@ mod tests {
             }
             let retired = authentication.scope("first");
             authentication
-                .register("first", &[], vec![connection()])
+                .register_connections("first", &[], vec![connection()])
                 .await
                 .unwrap();
             authentication.delete_unregistered("first").await.unwrap();
@@ -1862,7 +1892,7 @@ mod tests {
             let credential = authentication.scope("first").get("account").await.unwrap();
             assert!(matches!(credential, Some(Credential::ApiKey(key)) if key == "secret"));
             authentication
-                .register("first", &[], vec![connection(), other])
+                .register_connections("first", &[], vec![connection(), other])
                 .await
                 .unwrap();
             let credential = authentication.scope("first").get("other").await.unwrap();
@@ -1871,7 +1901,7 @@ mod tests {
             authentication.unregister("first").await;
             authentication.delete_unregistered("first").await.unwrap();
             authentication
-                .register("first", &[], vec![connection()])
+                .register_connections("first", &[], vec![connection()])
                 .await
                 .unwrap();
             let credential = authentication.scope("first").get("account").await.unwrap();
@@ -1902,7 +1932,7 @@ mod tests {
                     .await
                     .unwrap();
             authentication
-                .register("first", &[], vec![definition])
+                .register_connections("first", &[], vec![definition])
                 .await
                 .unwrap();
             let first = authentication
@@ -2033,7 +2063,7 @@ mod tests {
             let mut definition = connection();
             definition.methods = vec![method];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let connections = authentication.connections().await;
@@ -2120,7 +2150,7 @@ mod tests {
                 resource("bare", format!("{origin}/bare"), &[]),
             ];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let mut scopes = Vec::new();
@@ -2157,7 +2187,7 @@ mod tests {
             let mut definition = connection();
             definition.methods = vec![resource("mcp", format!("{origin}/mcp"), &[])];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let mut results = Vec::new();
@@ -2224,11 +2254,11 @@ mod tests {
             let mut ungranted = connection();
             ungranted.methods = vec![resource("mcp", format!("{origin}/mcp"), &[])];
             authentication
-                .register("first", &grant, vec![granted])
+                .register_connections("first", &grant, vec![granted])
                 .await
                 .unwrap();
             authentication
-                .register("second", &[], vec![ungranted])
+                .register_connections("second", &[], vec![ungranted])
                 .await
                 .unwrap();
             let mut errors = Vec::new();
@@ -2321,7 +2351,7 @@ mod tests {
                 kind: AuthenticationKind::OAuth(Box::new(config)),
             });
             authentication
-                .register("first", &[], vec![definition])
+                .register_connections("first", &[], vec![definition])
                 .await
                 .unwrap();
             let credential = authentication
@@ -2367,7 +2397,7 @@ mod tests {
                 kind: AuthenticationKind::OAuth(Box::new(config)),
             }];
             authentication
-                .register("first", &[], vec![definition])
+                .register_connections("first", &[], vec![definition])
                 .await
                 .unwrap();
             let info = authentication
@@ -2418,7 +2448,7 @@ mod tests {
             let mut definition = connection();
             definition.methods = vec![resource("slow", format!("{origin}/slow"), &[])];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let pending = authentication.clone();
@@ -2453,7 +2483,7 @@ mod tests {
             let mut definition = connection();
             definition.methods = vec![automatic("dcr", format!("{origin}/dcr"))];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let connections = authentication.connections().await;
@@ -2559,7 +2589,7 @@ mod tests {
                 let mut definition = connection();
                 definition.methods = vec![automatic("dcr", format!("{origin}/dcr"))];
                 authentication
-                    .register("first", &grant, vec![definition])
+                    .register_connections("first", &grant, vec![definition])
                     .await
                     .unwrap();
                 let info = authentication
@@ -2590,7 +2620,7 @@ mod tests {
                 let mut definition = connection();
                 definition.methods = vec![automatic("cimd", format!("{origin}/cimd"))];
                 authentication
-                    .register("first", &grant, vec![definition])
+                    .register_connections("first", &grant, vec![definition])
                     .await
                     .unwrap();
                 let info = authentication
@@ -2654,11 +2684,11 @@ mod tests {
             });
             second.methods = vec![method("oauth", endpoints, client, &[])];
             authentication
-                .register("first", &grant, vec![first])
+                .register_connections("first", &grant, vec![first])
                 .await
                 .unwrap();
             authentication
-                .register("second", &[], vec![second])
+                .register_connections("second", &[], vec![second])
                 .await
                 .unwrap();
             let automatic = authentication
@@ -2744,7 +2774,7 @@ mod tests {
             definition.methods = vec![automatic("rejected", format!("{origin}/rejected"))];
             let authentication = memory().await;
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let first = authentication
@@ -2823,7 +2853,7 @@ mod tests {
                 store.put("first:account".into(), &record).await.unwrap();
                 let authentication = open(store, Some(automatic_client())).await;
                 authentication
-                    .register("first", &grant, vec![definition.clone()])
+                    .register_connections("first", &grant, vec![definition.clone()])
                     .await
                     .unwrap();
                 let pending = authentication
@@ -2919,7 +2949,7 @@ mod tests {
                 kind: AuthenticationKind::OAuth(Box::new(config)),
             }];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let info = authentication
@@ -3002,7 +3032,7 @@ mod tests {
             let mut definition = connection();
             definition.methods = vec![automatic("rejected", issuer.clone())];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let info = authentication
@@ -3087,7 +3117,7 @@ mod tests {
             });
             declared.methods = vec![method("oauth", endpoints, OAuthClient::Automatic, &[])];
             let error = authentication
-                .register("first", &grant, vec![declared])
+                .register_connections("first", &grant, vec![declared])
                 .await
                 .unwrap_err();
 
@@ -3103,12 +3133,12 @@ mod tests {
                 automatic("secret", format!("{origin}/secret")),
             ];
             authentication
-                .register("second", &grant, vec![definition.clone()])
+                .register_connections("second", &grant, vec![definition.clone()])
                 .await
                 .unwrap();
             let unconfigured = open(CredentialStore::memory().unwrap(), None).await;
             unconfigured
-                .register("second", &grant, vec![definition])
+                .register_connections("second", &grant, vec![definition])
                 .await
                 .unwrap();
             let mut errors = Vec::new();
@@ -3206,7 +3236,7 @@ mod tests {
         let mut definition = connection();
         definition.methods.push(method);
         authentication
-            .register("first", &[], vec![definition])
+            .register_connections("first", &[], vec![definition])
             .await
             .unwrap();
         authentication
@@ -3277,7 +3307,7 @@ mod tests {
 
             let authentication = memory().await;
             authentication
-                .register("first", &[], vec![connection()])
+                .register_connections("first", &[], vec![connection()])
                 .await
                 .unwrap();
             let credentials = authentication.scope("first");
@@ -3556,7 +3586,7 @@ mod tests {
                 resource("hidden", format!("{origin}/hidden"), &[]),
             ];
             authentication
-                .register("first", &grant, vec![hidden, published, mixed])
+                .register_connections("first", &grant, vec![hidden, published, mixed])
                 .await
                 .unwrap();
             let mut retries = Vec::new();
@@ -3639,13 +3669,13 @@ mod tests {
                 declared(&origin, "/token"),
             ];
             authentication
-                .register("first", &grant, vec![definition])
+                .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
             let mut ungranted = connection();
             ungranted.methods = vec![resource("mcp", format!("{origin}/mcp"), &[])];
             authentication
-                .register("second", &[], vec![ungranted])
+                .register_connections("second", &[], vec![ungranted])
                 .await
                 .unwrap();
             let available = async || {

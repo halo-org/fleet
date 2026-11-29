@@ -1,21 +1,22 @@
 use crate::{
-    Authentication, AuthenticationError, ErrorChain, Fleet, Plugins, ProviderConfig,
-    ProviderCredentials, ProviderRequirements, ProviderStore, StoredProvider, TaskHandles,
+    Authentication, AuthenticationError, ErrorChain, Fleet, PinnedPlugin, Plugin, PluginEntry,
+    PluginSource, Plugins, PreparedConnections, ProviderConfig, ProviderCredentials,
+    ProviderRequirements, ProviderStore, StoredPlugin, StoredProvider, TaskHandles,
+    plugins::ProviderCapabilities,
 };
 use core::{error::Error, fmt};
 use fleet_core::JsonObject;
-use fleet_kit::Connection;
-use fleet_wasm::{WasmOrigin, WasmProvider, WasmRegistry};
+use fleet_wasm::{WasmProvider, WasmRegistry};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-/// Why a stored provider whose record cannot be read is not loaded.
+/// Why a stored provider or plugin whose record cannot be read is not loaded.
 pub const INVALID_RECORD: &str = "the stored record is not valid for this version of Fleet";
 
-/// Stored providers and the live registry they are loaded into.
+/// Stored providers and installed plugins, and the live registry providers are loaded into.
 ///
 /// The store is the source of truth. Writes take effect for the next call, while calls in
 /// flight finish on the provider they started with.
@@ -40,16 +41,46 @@ pub enum ProviderStatus {
     Failed(String),
 }
 
+/// A plugin fetched for a preview.
+pub struct PluginPreview {
+    /// The SHA-256 of the component.
+    pub sha256: String,
+    /// The fetched plugin.
+    pub plugin: Plugin,
+    /// The requirements of each stored provider of the named plugin, if a name was given.
+    pub providers: Option<BTreeMap<String, ProviderChange>>,
+}
+
+/// The requirements of a stored provider under its plugin and under a previewed one.
+pub struct ProviderChange {
+    /// The requirements under the plugin as it is, if they are available.
+    pub current: Option<ProviderRequirements>,
+    /// The requirements under the previewed plugin, or why it rejects the config.
+    pub proposed: Result<Option<ProviderRequirements>, String>,
+}
+
+/// A replacement for a stored provider of a plugin being installed or upgraded.
+pub struct ProviderReplacement {
+    /// The version of the provider the replacement is based on.
+    pub version: u128,
+    /// The config, or `None` to keep the stored config.
+    pub config: Option<JsonObject>,
+    /// The capabilities, or `None` to keep the stored capabilities.
+    pub capabilities: Option<ProviderCapabilities>,
+}
+
 /// An error returned by [`Providers`].
 #[derive(Debug)]
 pub enum ProvidersError {
     /// Shutdown has begun.
     ShuttingDown,
-    /// The provider name is invalid.
+    /// The provider or plugin name is invalid.
     InvalidName,
-    /// The provider's version does not match.
+    /// The provider's or plugin's version does not match.
     PreconditionFailed,
-    /// The provider could not be loaded or described.
+    /// The version of a provider to replace does not match.
+    ProviderChanged(String),
+    /// The provider or plugin could not be loaded, described or changed.
     Load(Box<dyn Error + Send + Sync>),
     /// The provider store failed.
     Store(&'static str, Box<dyn Error + Send + Sync>),
@@ -74,8 +105,7 @@ struct State {
 struct Loaded {
     provider: WasmProvider,
     credentials: ProviderCredentials,
-    origins: Vec<WasmOrigin>,
-    connections: Vec<Connection>,
+    connections: PreparedConnections,
 }
 
 impl Providers {
@@ -111,14 +141,15 @@ impl Providers {
         let stored = state.store.list()?;
         for (name, stored) in stored {
             let loaded = match &stored.provider {
-                Some(provider) => match providers.load(&name, provider).await {
-                    Ok(loaded) => providers.register(&name, loaded).await,
-                    Err(error) => Err(error),
+                Some(provider) => match state.plugins.get(&provider.plugin) {
+                    Ok(plugin) => providers.load(&name, provider, &plugin).await,
+                    Err(error) => Err(ProvidersError::Load(error)),
                 },
                 None => Err(ProvidersError::Load(INVALID_RECORD.into())),
             };
             let status = match loaded {
-                Ok(()) => {
+                Ok(loaded) => {
+                    providers.register(&name, loaded).await;
                     if let Err(error) = state.authentication.delete_unregistered(&name).await {
                         eprintln!(
                             "Could not delete stale credentials of provider {name}: {}",
@@ -145,14 +176,26 @@ impl Providers {
         &self.0.registry
     }
 
-    /// Returns the bundled plugins.
+    /// Returns the bundled and installed plugins.
     pub fn plugins(&self) -> &Plugins {
         &self.0.plugins
     }
 
-    /// Lists the stored providers.
-    pub fn list(&self) -> BTreeMap<String, ProviderEntry> {
-        self.entries().clone()
+    /// Lists the stored providers, each with its plugin if that is loaded.
+    ///
+    /// A plugin upgrade changes a plugin and its providers together for this list.
+    pub fn list(&self) -> BTreeMap<String, (ProviderEntry, Option<Arc<Plugin>>)> {
+        self.entries()
+            .iter()
+            .map(|(name, entry)| {
+                let plugin = entry
+                    .stored
+                    .provider
+                    .as_ref()
+                    .and_then(|provider| self.0.plugins.get(&provider.plugin).ok());
+                (name.clone(), (entry.clone(), plugin))
+            })
+            .collect()
     }
 
     /// Returns the access a provider config requires, if its plugin describes it.
@@ -207,6 +250,57 @@ impl Providers {
             .map_err(|_| ProvidersError::ShuttingDown)?
     }
 
+    /// Fetches a plugin from a URL and describes it without changing anything but the cache.
+    ///
+    /// With the name of a plugin, each of its stored providers is described under that
+    /// plugin as it is and under the fetched one.
+    pub async fn preview_plugin(
+        &self,
+        url: String,
+        name: Option<String>,
+    ) -> Result<PluginPreview, ProvidersError> {
+        let providers = self.clone();
+        self.0
+            .fleet
+            .spawn_mutation(async move |_| providers.fetch(url, name).await)
+            .await
+            .map_err(|_| ProvidersError::ShuttingDown)?
+    }
+
+    /// Installs or upgrades a plugin if its version and those of the replaced providers match.
+    ///
+    /// An `expected` version of `None` installs the plugin only if it is not installed. The
+    /// component must have the pinned SHA-256, and other writes do not wait while it is downloaded
+    /// and compiled. Every stored provider naming the plugin is loaded from the new component,
+    /// with any of `providers` applied, before anything changes, so nothing changes if any fails.
+    /// Writing the installed plugin again without changes succeeds whatever the versions and
+    /// keeps its version, and loads the plugin and its providers again if any of them failed to
+    /// load.
+    pub async fn put_plugin(
+        &self,
+        name: String,
+        plugin: PinnedPlugin,
+        providers: BTreeMap<String, ProviderReplacement>,
+        expected: Option<u128>,
+    ) -> Result<(), ProvidersError> {
+        let this = self.clone();
+        self.0
+            .fleet
+            .spawn_mutation(async move |_| this.install(name, plugin, providers, expected).await)
+            .await
+            .map_err(|_| ProvidersError::ShuttingDown)?
+    }
+
+    /// Removes an installed plugin if its version matches and no stored provider uses it.
+    pub async fn delete_plugin(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
+        let providers = self.clone();
+        self.0
+            .fleet
+            .spawn_mutation(async move |_| providers.uninstall(name, expected).await)
+            .await
+            .map_err(|_| ProvidersError::ShuttingDown)?
+    }
+
     /// Stops the workers of every loaded provider.
     pub async fn shutdown(&self) {
         self.0.registry.shutdown().await;
@@ -219,21 +313,24 @@ impl Providers {
         name: Option<String>,
     ) -> Result<Option<ProviderRequirements>, ProvidersError> {
         let state = &*self.0;
-        if let Some(name) = name {
-            let entry =
-                self.entries().get(&name).cloned().ok_or_else(|| {
-                    ProvidersError::Load(format!("unknown provider {name}").into())
-                })?;
-            if let Some(stored) = entry.stored.provider
-                && stored.plugin == plugin
-                && let Some(schema) = state.plugins.schema(&plugin)
-            {
-                crate::plugins::keep_secrets(schema, &stored.config, &mut config);
-            }
+        let entry = name
+            .map(|name| {
+                self.entries()
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| ProvidersError::Load(format!("unknown provider {name}").into()))
+            })
+            .transpose()?;
+        let loaded = state.plugins.get(&plugin).map_err(ProvidersError::Load)?;
+        if let Some(stored) = entry.and_then(|entry| entry.stored.provider)
+            && stored.plugin == plugin
+            && let Some(schema) = loaded.schema()
+        {
+            crate::plugins::keep_secrets(schema, &stored.config, &mut config);
         }
         state
             .plugins
-            .requirements(&plugin, &config)
+            .requirements(&plugin, &loaded, &config)
             .await
             .map_err(ProvidersError::Load)
     }
@@ -250,10 +347,13 @@ impl Providers {
         let state = &*self.0;
         let _write = state.writes.lock().await;
         let current = self.entries().get(&name).cloned();
-        if let Some(current) = &current
-            && let Some(stored) = current.stored.provider.as_ref()
+        let plugin = state.plugins.get(&provider.plugin);
+        if let Some(stored) = current
+            .as_ref()
+            .and_then(|current| current.stored.provider.as_ref())
             && stored.plugin == provider.plugin
-            && let Some(schema) = state.plugins.schema(&provider.plugin)
+            && let Ok(plugin) = &plugin
+            && let Some(schema) = plugin.schema()
         {
             crate::plugins::keep_secrets(schema, &stored.config, &mut provider.config);
         }
@@ -264,9 +364,10 @@ impl Providers {
         {
             return Err(ProvidersError::PreconditionFailed);
         }
+        let plugin = plugin.map_err(ProvidersError::Load)?;
         state
             .plugins
-            .requirements(&provider.plugin, &provider.config)
+            .requirements(&provider.plugin, &plugin, &provider.config)
             .await
             .map_err(ProvidersError::Load)?;
         if unchanged.is_some_and(|current| matches!(current.status, ProviderStatus::Loaded)) {
@@ -276,7 +377,7 @@ impl Providers {
                 .await
                 .map_err(ProvidersError::Authentication);
         }
-        let loaded = self.load(&name, &provider).await?;
+        let loaded = self.load(&name, &provider, &plugin).await?;
         let version = match state
             .store
             .put(name.clone(), provider.clone(), expected)
@@ -284,23 +385,18 @@ impl Providers {
         {
             Ok(version) => version,
             Err(error) => {
-                loaded.credentials.retire();
-                loaded.provider.shutdown().await;
+                loaded.discard().await;
                 return Err(error);
             }
         };
-        let result = self.register(&name, loaded).await;
-        let status = match &result {
-            Ok(()) => ProviderStatus::Loaded,
-            Err(error) => ProviderStatus::Failed(error.reason()),
-        };
+        self.register(&name, loaded).await;
         let stored = StoredProvider {
             provider: Some(provider),
             version,
         };
+        let status = ProviderStatus::Loaded;
         self.entries()
             .insert(name.clone(), ProviderEntry { stored, status });
-        result?;
         state
             .authentication
             .delete_unregistered(&name)
@@ -342,8 +438,322 @@ impl Providers {
         result
     }
 
+    async fn fetch(
+        &self,
+        url: String,
+        name: Option<String>,
+    ) -> Result<PluginPreview, ProvidersError> {
+        let state = &*self.0;
+        if let Some(name) = &name
+            && !crate::roles::valid_name(name)
+        {
+            return Err(ProvidersError::InvalidName);
+        }
+        self.check_remote()?;
+        let (sha256, plugin) = state
+            .plugins
+            .fetch(name.as_deref().unwrap_or(&url), &url)
+            .await
+            .map_err(ProvidersError::Load)?;
+        let Some(name) = name else {
+            return Ok(PluginPreview {
+                sha256,
+                plugin,
+                providers: None,
+            });
+        };
+        let mut providers = BTreeMap::new();
+        for (provider, (entry, current)) in self.list() {
+            let Some(stored) = entry.stored.provider.filter(|stored| stored.plugin == name) else {
+                continue;
+            };
+            let config = &stored.config;
+            let current = match &current {
+                Some(current) => state
+                    .plugins
+                    .requirements(&name, current, config)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let proposed = state
+                .plugins
+                .requirements(&name, &plugin, config)
+                .await
+                .map_err(|error| ErrorChain(&*error).to_string());
+            providers.insert(provider, ProviderChange { current, proposed });
+        }
+        Ok(PluginPreview {
+            sha256,
+            plugin,
+            providers: Some(providers),
+        })
+    }
+
+    async fn install(
+        &self,
+        name: String,
+        pinned: PinnedPlugin,
+        replacements: BTreeMap<String, ProviderReplacement>,
+        expected: Option<u128>,
+    ) -> Result<(), ProvidersError> {
+        if !crate::roles::valid_name(&name) {
+            return Err(ProvidersError::InvalidName);
+        }
+        let state = &*self.0;
+        self.check_remote()?;
+        if state.plugins.is_bundled(&name) {
+            return Err(bundled(&name));
+        }
+        pinned
+            .check()
+            .map_err(|error| ProvidersError::Load(error.into()))?;
+        let installed = || match state.plugins.installed_plugin(&name) {
+            Some(PluginEntry {
+                source: PluginSource::Installed(stored),
+                plugin,
+            }) => (Some(stored), plugin.ok()),
+            _ => (None, None),
+        };
+        let fetched = match installed() {
+            (Some(current), Some(plugin)) if current.plugin.as_ref() == Some(&pinned) => Ok(plugin),
+            _ => state
+                .plugins
+                .load_pinned(&name, &pinned)
+                .await
+                .map(Arc::new),
+        };
+        let _write = state.writes.lock().await;
+        let (current, loaded) = installed();
+        let current_version = current.as_ref().map(|current| current.version);
+        let pin_unchanged = current.is_some_and(|current| current.plugin.as_ref() == Some(&pinned));
+        if !pin_unchanged && current_version != expected {
+            return Err(ProvidersError::PreconditionFailed);
+        }
+        let was_loaded = loaded.is_some();
+        let plugin = match loaded.filter(|_| pin_unchanged) {
+            Some(plugin) => plugin,
+            None => fetched.map_err(ProvidersError::Load)?,
+        };
+        let outdated = {
+            let entries = self.entries();
+            replacements
+                .iter()
+                .find(|(provider, replacement)| {
+                    entries
+                        .get(*provider)
+                        .is_some_and(|entry| entry.stored.version != replacement.version)
+                })
+                .map(|(provider, _)| provider.clone())
+        };
+        let providers = self.replace_providers(&name, &plugin, replacements)?;
+        let changed: BTreeMap<_, _> = providers
+            .iter()
+            .filter(|(_, (provider, entry))| entry.stored.provider.as_ref() != Some(provider))
+            .map(|(name, (provider, entry))| {
+                (name.clone(), (provider.clone(), entry.stored.version))
+            })
+            .collect();
+        if pin_unchanged && changed.is_empty() {
+            let loaded =
+                |(_, entry): &(_, ProviderEntry)| matches!(entry.status, ProviderStatus::Loaded);
+            if was_loaded && providers.values().all(loaded) {
+                return self.delete_unregistered(providers.keys()).await;
+            }
+        } else if current_version != expected {
+            return Err(ProvidersError::PreconditionFailed);
+        } else if let Some(provider) = outdated {
+            return Err(ProvidersError::ProviderChanged(provider));
+        }
+
+        let loaded = self.load_all(&name, &plugin, &providers).await?;
+        let (version, versions) = match state
+            .store
+            .put_plugin(name.clone(), pinned.clone(), expected, changed)
+            .await
+        {
+            Ok(versions) => versions,
+            Err(error) => {
+                for loaded in loaded {
+                    loaded.discard().await;
+                }
+                return Err(error);
+            }
+        };
+        for ((provider_name, _), loaded) in providers.iter().zip(loaded) {
+            self.register(provider_name, loaded).await;
+        }
+        let names: Vec<_> = providers.keys().cloned().collect();
+        let stored = StoredPlugin {
+            plugin: Some(pinned),
+            version,
+        };
+        self.publish(&name, stored, plugin, providers, &versions);
+        self.delete_unregistered(&names).await
+    }
+
+    /// Shows an upgraded plugin and its providers' new records together.
+    fn publish(
+        &self,
+        name: &str,
+        stored: StoredPlugin,
+        plugin: Arc<Plugin>,
+        providers: BTreeMap<String, (ProviderConfig, ProviderEntry)>,
+        versions: &BTreeMap<String, u128>,
+    ) {
+        let mut entries = self.entries();
+        self.0.plugins.install(name, stored, plugin);
+        for (provider_name, (provider, entry)) in providers {
+            let version = versions
+                .get(&provider_name)
+                .copied()
+                .unwrap_or(entry.stored.version);
+            let stored = StoredProvider {
+                provider: Some(provider),
+                version,
+            };
+            let status = ProviderStatus::Loaded;
+            entries.insert(provider_name, ProviderEntry { stored, status });
+        }
+    }
+
+    /// Returns the stored providers of a plugin, each with its replacement applied if it has one.
+    ///
+    /// A replacement keeps the stored config or capabilities it omits, and write-only properties
+    /// its config omits keep their stored values.
+    fn replace_providers(
+        &self,
+        plugin_name: &str,
+        plugin: &Plugin,
+        mut replacements: BTreeMap<String, ProviderReplacement>,
+    ) -> Result<BTreeMap<String, (ProviderConfig, ProviderEntry)>, ProvidersError> {
+        let entries = self.entries();
+        if let Some(provider) = replacements.keys().find(|provider| {
+            entries
+                .get(*provider)
+                .is_none_or(|entry| !entry.uses(plugin_name))
+        }) {
+            let error = match entries.get(provider).map(|entry| &entry.stored.provider) {
+                None => format!("unknown provider {provider}"),
+                Some(None) => format!("provider {provider} cannot be read: {INVALID_RECORD}"),
+                Some(Some(stored)) => format!("provider {provider} uses plugin {}", stored.plugin),
+            };
+            return Err(ProvidersError::Load(error.into()));
+        }
+        let mut providers = BTreeMap::new();
+        for (name, entry, stored) in entries.iter().filter_map(|(name, entry)| {
+            let stored = entry.stored.provider.as_ref()?;
+            (stored.plugin == plugin_name).then_some((name, entry, stored))
+        }) {
+            let mut provider = stored.clone();
+            if let Some(replacement) = replacements.remove(name) {
+                if let Some(mut config) = replacement.config {
+                    if let Some(schema) = plugin.schema() {
+                        crate::plugins::keep_secrets(schema, &stored.config, &mut config);
+                    }
+                    provider.config = config;
+                }
+                if let Some(capabilities) = replacement.capabilities {
+                    provider.capabilities = capabilities;
+                }
+            }
+            providers.insert(name.clone(), (provider, entry.clone()));
+        }
+        Ok(providers)
+    }
+
+    /// Loads providers from a plugin after checking their requirements, or none if any fails.
+    async fn load_all(
+        &self,
+        plugin_name: &str,
+        plugin: &Plugin,
+        providers: &BTreeMap<String, (ProviderConfig, ProviderEntry)>,
+    ) -> Result<Vec<Loaded>, ProvidersError> {
+        let mut loaded = Vec::new();
+        for (name, (provider, _)) in providers {
+            let result = match self
+                .0
+                .plugins
+                .requirements(plugin_name, plugin, &provider.config)
+                .await
+            {
+                Ok(_) => self.load(name, provider, plugin).await,
+                Err(error) => Err(ProvidersError::Load(error)),
+            };
+            let error = match result {
+                Ok(provider) => {
+                    loaded.push(provider);
+                    continue;
+                }
+                Err(ProvidersError::Load(error)) => ProvidersError::Load(
+                    format!(
+                        "provider {name} could not be loaded: {}",
+                        ErrorChain(error.as_ref())
+                    )
+                    .into(),
+                ),
+                Err(error) => error,
+            };
+            for provider in loaded {
+                provider.discard().await;
+            }
+            return Err(error);
+        }
+        Ok(loaded)
+    }
+
+    async fn uninstall(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
+        let state = &*self.0;
+        let _write = state.writes.lock().await;
+        let Some(PluginEntry {
+            source: PluginSource::Installed(current),
+            ..
+        }) = state.plugins.installed_plugin(&name)
+        else {
+            if state.plugins.is_bundled(&name) {
+                return Err(bundled(&name));
+            }
+            return Err(ProvidersError::PreconditionFailed);
+        };
+        if current.version != expected {
+            return Err(ProvidersError::PreconditionFailed);
+        }
+        if !state.plugins.is_bundled(&name) {
+            let users: Vec<_> = self
+                .entries()
+                .iter()
+                .filter(|(_, entry)| entry.uses(&name))
+                .map(|(provider, _)| provider.clone())
+                .collect();
+            if !users.is_empty() {
+                return Err(ProvidersError::Load(
+                    format!("plugin {name} is used by providers {}", users.join(", ")).into(),
+                ));
+            }
+        }
+        state.store.delete_plugin(name.clone(), expected).await?;
+        state.plugins.uninstall(&name);
+        Ok(())
+    }
+
+    /// Rejects plugins from URLs in the sandbox.
+    fn check_remote(&self) -> Result<(), ProvidersError> {
+        if self.0.fleet.sandbox().is_some() {
+            return Err(ProvidersError::Load(
+                "plugins from a remote URL are not allowed in the sandbox".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Builds a provider and describes its connections without changing anything.
-    async fn load(&self, name: &str, provider: &ProviderConfig) -> Result<Loaded, ProvidersError> {
+    async fn load(
+        &self,
+        name: &str,
+        provider: &ProviderConfig,
+        plugin: &Plugin,
+    ) -> Result<Loaded, ProvidersError> {
         let state = &*self.0;
         if state.fleet.sandbox().is_some()
             && let Some(access) = provider.outside_access()
@@ -366,30 +776,38 @@ impl Providers {
         let origins = capabilities.http.clone();
         let provider = state
             .plugins
-            .provider(&provider.plugin, &provider.config, capabilities)
-            .map_err(ProvidersError::Load)?;
+            .provider(plugin, &provider.config, capabilities)
+            .map_err(|error| ProvidersError::Load(error.into()))?;
         let connections = tokio::time::timeout(
             crate::plugins::DESCRIBE_TIMEOUT,
             provider.connections(state.authentication.host_id()),
         )
         .await
-        .map_err(|_| "the provider did not describe its connections within 10 seconds".into())
-        .and_then(|connections| Ok(connections?))
+        .map_err(|_| {
+            ProvidersError::Load(
+                "the provider did not describe its connections within 10 seconds".into(),
+            )
+        })
+        .and_then(|connections| connections.map_err(|error| ProvidersError::Load(error.into())))
         .and_then(|connections| {
-            Authentication::check(name, &connections)?;
-            Ok(connections)
+            state
+                .authentication
+                .prepare(name, &origins, connections)
+                .map_err(|error| match error {
+                    AuthenticationError::Invalid(_) => ProvidersError::Load(error.into()),
+                    error => ProvidersError::Authentication(error),
+                })
         });
         let connections = match connections {
             Ok(connections) => connections,
             Err(error) => {
                 provider.shutdown().await;
-                return Err(ProvidersError::Load(error));
+                return Err(error);
             }
         };
         Ok(Loaded {
             provider,
             credentials,
-            origins,
             connections,
         })
     }
@@ -397,29 +815,15 @@ impl Providers {
     /// Puts a loaded provider and its connections in place of any it replaces.
     ///
     /// The replaced provider loses access to credentials, its workers stop and the task handle
-    /// declarations read from its tools are forgotten. If the connections cannot be
-    /// registered, the provider is removed instead.
-    async fn register(&self, name: &str, loaded: Loaded) -> Result<(), ProvidersError> {
+    /// declarations read from its tools are forgotten.
+    async fn register(&self, name: &str, loaded: Loaded) {
         let state = &*self.0;
-        let registered = state
-            .authentication
-            .register(name, &loaded.origins, loaded.connections)
-            .await;
-        let (replaced, credentials) = if registered.is_ok() {
-            let replaced = state
-                .registry
-                .insert(name, loaded.provider)
-                .expect("provider names are valid");
-            (
-                replaced,
-                self.credentials().insert(name.into(), loaded.credentials),
-            )
-        } else {
-            state.authentication.unregister(name).await;
-            loaded.credentials.retire();
-            loaded.provider.shutdown().await;
-            (state.registry.remove(name), self.credentials().remove(name))
-        };
+        state.authentication.register(loaded.connections).await;
+        let replaced = state
+            .registry
+            .insert(name, loaded.provider)
+            .expect("provider names are valid");
+        let credentials = self.credentials().insert(name.into(), loaded.credentials);
         state.task_handles.forget(name);
         if let Some(credentials) = credentials {
             credentials.retire();
@@ -428,7 +832,21 @@ impl Providers {
             replaced.shutdown().await;
         }
         state.authentication.probe();
-        registered.map_err(ProvidersError::Authentication)
+    }
+
+    /// Deletes the saved credentials of connections that providers no longer have.
+    async fn delete_unregistered<'a>(
+        &self,
+        providers: impl IntoIterator<Item = &'a String>,
+    ) -> Result<(), ProvidersError> {
+        for name in providers {
+            self.0
+                .authentication
+                .delete_unregistered(name)
+                .await
+                .map_err(ProvidersError::Authentication)?;
+        }
+        Ok(())
     }
 
     fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ProviderEntry>> {
@@ -444,6 +862,30 @@ impl Providers {
             .lock()
             .expect("credential lock is not poisoned")
     }
+}
+
+impl ProviderEntry {
+    /// Returns whether the provider's record can be read and names a plugin.
+    fn uses(&self, plugin: &str) -> bool {
+        self.stored
+            .provider
+            .as_ref()
+            .is_some_and(|provider| provider.plugin == plugin)
+    }
+}
+
+impl Loaded {
+    /// Stops a provider that will not be registered.
+    async fn discard(self) {
+        self.credentials.retire();
+        self.provider.shutdown().await;
+    }
+}
+
+fn bundled(name: &str) -> ProvidersError {
+    ProvidersError::Load(
+        format!("plugin {name} is bundled and cannot be changed through the API").into(),
+    )
 }
 
 impl ProvidersError {
@@ -464,8 +906,9 @@ impl fmt::Display for ProvidersError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ShuttingDown => f.write_str("shutdown has begun"),
-            Self::InvalidName => f.write_str("invalid provider name"),
-            Self::PreconditionFailed => f.write_str("provider version does not match"),
+            Self::InvalidName => f.write_str("invalid name"),
+            Self::PreconditionFailed => f.write_str("version does not match"),
+            Self::ProviderChanged(name) => write!(f, "version of provider {name} does not match"),
             Self::Load(_) => f.write_str("could not load provider"),
             Self::Store(context, _) => f.write_str(context),
             Self::Authentication(_) => f.write_str("could not update provider connections"),
@@ -478,7 +921,10 @@ impl Error for ProvidersError {
         match self {
             Self::Load(source) | Self::Store(_, source) => Some(source.as_ref()),
             Self::Authentication(source) => Some(source),
-            Self::ShuttingDown | Self::InvalidName | Self::PreconditionFailed => None,
+            Self::ShuttingDown
+            | Self::InvalidName
+            | Self::PreconditionFailed
+            | Self::ProviderChanged(_) => None,
         }
     }
 }
