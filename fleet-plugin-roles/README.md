@@ -101,6 +101,10 @@ limits, and give each role the tools it needs, such as `roles:read_role` or
 `roles-admin:write_role`. Limits come only from provider config, so an agent
 cannot widen them by editing a role. Future approval settings belong there too.
 
+The plugin's [setup](../fleet/README.md#setup) schema describes `write`. Its requirements are
+`"roles": "read"` when `write` is empty and `"roles": true` otherwise, and an
+invalid config is rejected.
+
 Agents look up their role on every turn. An agent that can write its own role
 can change its own model, tools and prompt from its next turn. Writable roles
 can include any configured tool, so give write access only to agents trusted

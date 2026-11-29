@@ -1,5 +1,12 @@
-use crate::{ToolContext, ToolsError, ToolsErrorKind, bindings::fleet::providers::configuration};
+use crate::{
+    ToolContext, Tools, ToolsError, ToolsErrorKind,
+    bindings::{
+        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        fleet::providers::configuration,
+    },
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +32,67 @@ impl Config {
             read_limit: tool.read_limit.or(provider.read_limit),
         })
     }
+}
+
+impl setup::Guest for Tools {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        requirements(&configuration::get())
+    }
+}
+
+fn schema() -> Value {
+    let limit = |title: &str, description: &str| {
+        json!({
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "title": title,
+            "description": description,
+            "default": 65536,
+        })
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "shell": {
+                "type": ["string", "null"],
+                "title": "Shell",
+                "description": "The shell that runs bash commands.",
+                "default": "bash",
+            },
+            "timeout_ms": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "title": "Timeout",
+                "description": "How long a bash command may run, in milliseconds. Bash input may select a shorter timeout.",
+                "default": 3_600_000,
+            },
+            "output_limit": limit("Output limit", "The bytes of bash output kept, around a note of the omitted bytes."),
+            "read_limit": limit("Read limit", "The largest UTF-8 file read or edited, in bytes. It does not apply to images."),
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn requirements(config: &str) -> Result<RequiredAccess, String> {
+    Config::parse(config, "{}").map_err(|error| error.message)?;
+    Ok(RequiredAccess {
+        blobs: true,
+        http: Vec::new(),
+        filesystem: Vec::new(),
+        process: ProcessAccess::None,
+        workers: false,
+        credentials: false,
+        workspaces: true,
+        roles: RoleAccess::None,
+        agents: false,
+        tool_calls: false,
+    })
 }
 
 fn error(error: impl core::fmt::Display) -> ToolsError {
@@ -57,5 +125,30 @@ mod tests {
         assert_eq!(config.shell.as_deref(), Some("/bin/bash"));
         assert_eq!(config.timeout_ms, Some(2000));
         assert_eq!(config.output_limit, Some(512));
+    }
+
+    #[test]
+    fn schema_describes_the_provider_config() {
+        let schema = schema();
+
+        assert_eq!(schema["type"], "object");
+        let properties: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(
+            properties,
+            ["output_limit", "read_limit", "shell", "timeout_ms"]
+        );
+    }
+
+    #[test]
+    fn requirements_name_blobs_and_workspaces() {
+        let access = requirements(r#"{ "shell": "/bin/bash" }"#).unwrap();
+        assert!(access.blobs && access.workspaces);
+        assert!(!access.credentials && matches!(access.process, ProcessAccess::None));
+
+        let error = requirements(r#"{ "timeout_ms": "long" }"#).unwrap_err();
+        assert!(
+            error.starts_with("invalid type: string \"long\""),
+            "{error}"
+        );
     }
 }

@@ -62,7 +62,7 @@ pub(crate) use self::{
     oauth_client::AutomaticClient,
     plugin_roles::PluginRoles,
     plugin_tool_calls::{PluginToolCalls, TaskHandles},
-    plugins::{PluginConfig, Plugins, ProviderConfig},
+    plugins::{Plugin, PluginConfig, Plugins, ProviderConfig, ProviderRequirements},
     provider_store::{ProviderStore, StoredProvider},
     providers::{ProviderEntry, ProviderStatus, Providers, ProvidersError},
     roles::RoleDefinition,

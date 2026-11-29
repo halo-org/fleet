@@ -56,6 +56,9 @@ Then create the provider with `PUT /providers/tasks`:
 }
 ```
 
+The plugin's [setup](../fleet/README.md#setup) schema describes no provider config, and its
+requirements are tool call access.
+
 Give the calling role the tools:
 
 ```yaml

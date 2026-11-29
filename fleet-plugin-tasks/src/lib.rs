@@ -3,7 +3,10 @@
 mod bindings;
 
 pub(crate) use self::bindings::{
-    exports::fleet::providers::tools::{Guest, ToolsError, ToolsErrorKind},
+    exports::fleet::providers::{
+        setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        tools::{Guest, ToolsError, ToolsErrorKind},
+    },
     fleet::providers::{
         tool_calls::{self, TaskStatus, ToolCallsError, ToolCallsErrorKind, ToolCallsState},
         types::{ContentBlock, Tool, ToolContext, ToolOutput},
@@ -292,6 +295,37 @@ fn metadata(name: &str, title: &str, description: &str, properties: &Value) -> T
     }
 }
 
+impl setup::Guest for Tasks {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        Ok(requirements())
+    }
+}
+
+fn schema() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+
+const fn requirements() -> RequiredAccess {
+    RequiredAccess {
+        blobs: false,
+        http: Vec::new(),
+        filesystem: Vec::new(),
+        process: ProcessAccess::None,
+        workers: false,
+        credentials: false,
+        workspaces: false,
+        roles: RoleAccess::None,
+        agents: false,
+        tool_calls: true,
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 bindings::export!(Tasks with_types_in bindings);
 
@@ -372,5 +406,13 @@ mod tests {
             "Error: No call in this conversation uses these task names: build.\nMore than one \
              call in this conversation uses these task names: tests."
         );
+    }
+
+    #[test]
+    fn setup_describes_no_config_and_tool_call_access() {
+        assert_eq!(schema(), json!({ "type": "object", "properties": {} }));
+        let access = requirements();
+        assert!(access.tool_calls);
+        assert!(!access.agents && access.roles == RoleAccess::None);
     }
 }

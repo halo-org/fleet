@@ -1,4 +1,7 @@
-use crate::{ProviderEntry, ProviderStatus, RoleDefinition, plugins::ProviderCapabilities, roles};
+use crate::{
+    Plugin, ProviderEntry, ProviderRequirements, ProviderStatus, RoleDefinition,
+    plugins::ProviderCapabilities, roles,
+};
 use core::{num::NonZeroUsize, str::FromStr};
 use fleet_core::{
     Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, Message,
@@ -19,6 +22,21 @@ use std::collections::BTreeMap;
 
 // === Configuration ===
 
+/// A bundled plugin.
+#[derive(Serialize)]
+pub struct ApiPlugin<'a> {
+    /// The plugin name.
+    pub name: &'a str,
+    /// Whether the plugin is loaded.
+    pub status: ApiProviderStatus,
+    /// Why the plugin could not be loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
+    /// The JSON Schema of its providers' config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<&'a JsonObject>,
+}
+
 /// A stored provider.
 ///
 /// A provider whose record cannot be read has only its name, version, status and error.
@@ -34,6 +52,9 @@ pub struct ApiProvider<'a> {
     /// Why the provider could not be loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'a str>,
+    /// The config without the properties its plugin's schema marks write-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<JsonObject>,
     /// The approved capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<&'a ProviderCapabilities>,
@@ -42,14 +63,22 @@ pub struct ApiProvider<'a> {
     pub version: u128,
 }
 
-/// Whether a stored provider is loaded.
+/// Whether a stored provider or bundled plugin is loaded.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiProviderStatus {
-    /// The provider is available.
+    /// It is available.
     Loaded,
-    /// The provider could not be loaded.
+    /// It could not be loaded.
     Failed,
+}
+
+/// The access a provider config requires.
+#[derive(Serialize)]
+pub struct ApiProviderPreview {
+    /// The requirements its plugin describes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<ProviderRequirements>,
 }
 
 /// An available role.
@@ -100,6 +129,20 @@ pub struct ApiRoleParameter {
 }
 
 // === Requests ===
+
+/// A request to preview a provider.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPreviewRequest {
+    /// The plugin name.
+    pub plugin: String,
+    /// The configuration passed to the plugin.
+    #[serde(default)]
+    pub config: JsonObject,
+    /// A stored provider whose write-only properties fill those the config omits.
+    #[serde(default)]
+    pub name: Option<String>,
+}
 
 /// A request to create an agent.
 #[derive(Debug, Deserialize)]
@@ -1016,9 +1059,25 @@ pub struct ErrorDetails<'a> {
 
 // === Impls ===
 
+impl<'a> ApiPlugin<'a> {
+    /// Describes a bundled plugin.
+    pub const fn new(name: &'a str, plugin: &'a Result<Plugin, String>) -> Self {
+        let (status, error, schema) = match plugin {
+            Ok(plugin) => (ApiProviderStatus::Loaded, None, plugin.schema()),
+            Err(error) => (ApiProviderStatus::Failed, Some(error.as_str()), None),
+        };
+        Self {
+            name,
+            status,
+            error,
+            schema,
+        }
+    }
+}
+
 impl<'a> ApiProvider<'a> {
-    /// Describes a stored provider without its config.
-    pub fn new(name: &'a str, entry: &'a ProviderEntry) -> Self {
+    /// Describes a stored provider, with its config only if its plugin has a schema.
+    pub fn new(name: &'a str, entry: &'a ProviderEntry, schema: Option<&JsonObject>) -> Self {
         let (status, error) = match &entry.status {
             ProviderStatus::Loaded => (ApiProviderStatus::Loaded, None),
             ProviderStatus::Failed(reason) => (ApiProviderStatus::Failed, Some(reason.as_str())),
@@ -1029,6 +1088,9 @@ impl<'a> ApiProvider<'a> {
             plugin: provider.map(|provider| provider.plugin.as_str()),
             status,
             error,
+            config: schema.zip(provider).map(|(schema, provider)| {
+                crate::plugins::withhold_secrets(schema, &provider.config)
+            }),
             capabilities: provider.map(|provider| &provider.capabilities),
             version: entry.stored.version,
         }

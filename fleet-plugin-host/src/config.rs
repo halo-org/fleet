@@ -1,5 +1,12 @@
-use crate::{WorkspacesError, WorkspacesErrorKind};
+use crate::{
+    WorkspacesError, WorkspacesErrorKind,
+    bindings::exports::fleet::providers::setup::{
+        self, Mount, ProcessAccess, RequiredAccess, RoleAccess,
+    },
+    workspaces::Host,
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +47,43 @@ impl Config {
         } else {
             format!("{}/{path}", self.cwd.trim_end_matches('/'))
         })
+    }
+}
+
+impl setup::Guest for Host {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        Ok(requirements())
+    }
+}
+
+fn schema() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+
+/// Commands agents request, and the provider's state directory.
+///
+/// Mounts for workspace directories are chosen by the administrator.
+fn requirements() -> RequiredAccess {
+    RequiredAccess {
+        blobs: false,
+        http: Vec::new(),
+        filesystem: vec![Mount {
+            guest_path: "/state".into(),
+            read_only: false,
+        }],
+        process: ProcessAccess::Any,
+        workers: false,
+        credentials: false,
+        workspaces: false,
+        roles: RoleAccess::None,
+        agents: false,
+        tool_calls: false,
     }
 }
 
@@ -129,5 +173,21 @@ mod tests {
 
         let path = config.path("C:\\other\\file").unwrap();
         assert_eq!(path, "C:/other/file");
+    }
+
+    #[test]
+    fn schema_describes_no_provider_config() {
+        assert_eq!(schema(), json!({ "type": "object", "properties": {} }));
+    }
+
+    #[test]
+    fn requirements_name_processes_and_the_state_directory() {
+        let access = requirements();
+
+        assert!(matches!(access.process, ProcessAccess::Any));
+        assert_eq!(access.filesystem.len(), 1);
+        assert_eq!(access.filesystem[0].guest_path, "/state");
+        assert!(!access.filesystem[0].read_only);
+        assert!(access.http.is_empty() && !access.credentials);
     }
 }

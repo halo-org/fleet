@@ -1,6 +1,6 @@
 use crate::api_types::{
-    AgentsReadQuery, ApiAgentsPage, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest,
-    SetTitleRequest,
+    AgentsReadQuery, ApiAgentsPage, ApiPlugin, ApiProviderPreview, ProviderPreviewRequest,
+    ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
 };
 use crate::{
     ApiAgent, ApiAgentActivity, ApiEvent, ApiMessage, ApiMessageRecord, ApiProvider, ApiRole,
@@ -72,6 +72,10 @@ where
     }
 
     match (&parts.method, segments.as_slice()) {
+        (&Method::GET, ["", "plugins"]) => Ok(plugins(fleet)),
+        (&Method::POST, ["", "provider-previews"]) => {
+            preview_provider(fleet, &parts.headers, body).await
+        }
         (&Method::GET, ["", "providers"]) => Ok(providers(fleet)),
         (&Method::PUT, ["", "providers", name]) => {
             put_provider(fleet, name, &parts.headers, body).await
@@ -170,13 +174,14 @@ where
         }
         (
             _,
-            ["", "agents", _, "interrupts" | "resumes"]
+            ["", "provider-previews"]
+            | ["", "agents", _, "interrupts" | "resumes"]
             | ["", "agents", _, "tool-calls", "interrupts"],
         ) => Err(ApiError::MethodNotAllowed("POST")),
         (_, ["", "agents", _]) => Err(ApiError::MethodNotAllowed("GET, DELETE")),
         (
             _,
-            ["", "providers" | "roles"]
+            ["", "plugins" | "providers" | "roles"]
             | [
                 "",
                 "agents",
@@ -191,6 +196,52 @@ where
 
 // === Handlers ===
 
+fn plugins(fleet: &Fleet) -> Response<ResponseBody> {
+    let plugins: Vec<_> = fleet
+        .providers()
+        .map(|providers| {
+            providers
+                .plugins()
+                .list()
+                .iter()
+                .map(|(name, plugin)| ApiPlugin::new(name, plugin))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut response = json_response(StatusCode::OK, &plugins);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn preview_provider<B>(
+    fleet: &Fleet,
+    headers: &HeaderMap,
+    body: B,
+) -> Result<Response<ResponseBody>, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let request: ProviderPreviewRequest = read_json(headers, body).await?;
+    let requirements = providers
+        .preview(request.plugin, request.config, request.name)
+        .await
+        .map_err(|error| match error {
+            ProvidersError::Load(source) => ApiError::BadRequest(format!(
+                "Could not preview provider: {}",
+                ErrorChain(source.as_ref())
+            )),
+            error => error.into(),
+        })?;
+    Ok(json_response(
+        StatusCode::OK,
+        &ApiProviderPreview { requirements },
+    ))
+}
+
 fn providers(fleet: &Fleet) -> Response<ResponseBody> {
     let entries = fleet
         .providers()
@@ -198,7 +249,13 @@ fn providers(fleet: &Fleet) -> Response<ResponseBody> {
         .unwrap_or_default();
     let providers: Vec<_> = entries
         .iter()
-        .map(|(name, entry)| ApiProvider::new(name, entry))
+        .map(|(name, entry)| {
+            let schema = fleet
+                .providers()
+                .zip(entry.stored.provider.as_ref())
+                .and_then(|(providers, provider)| providers.plugins().schema(&provider.plugin));
+            ApiProvider::new(name, entry, schema)
+        })
         .collect();
     let mut response = json_response(StatusCode::OK, &providers);
     response

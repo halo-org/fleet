@@ -98,3 +98,7 @@ Defaults are `bash`, 3600000 milliseconds, 65536 bytes of output and a
 65536-byte read limit. Bash input may select a shorter timeout and a
 working directory. `read_limit` also limits the file size for editing. It does not
 apply to images.
+
+The plugin's [setup](../fleet/README.md#setup) schema describes the provider settings and their
+defaults. Its requirements are blobs and workspace access, leaving the choice of
+workspace providers to you, and an invalid config is rejected.

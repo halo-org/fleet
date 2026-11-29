@@ -43,7 +43,7 @@ fn build() -> PathBuf {
         .args(["-p", "fleet-plugin-agents", "-p", "fleet-plugin-host"])
         .args(["-p", "fleet-plugin-roles", "-p", "fleet-plugin-sandbox"])
         .args(["-p", "fleet-plugin-sprites", "-p", "fleet-plugin-tasks"])
-        .args(["-p", "fleet-plugin-tools"])
+        .args(["-p", "fleet-plugin-tools", "-p", "fleet-wasm-test-worker"])
         .arg("--target-dir")
         .arg(&target)
         .output()
@@ -87,14 +87,31 @@ fn run(test: impl AsyncFnOnce(&Fleet)) {
     run_with(json!({}), async |fleet, _| test(fleet).await);
 }
 
+/// Returns the example config with the test worker as the `fixture` plugin.
+///
+/// Its schema marks `token` write-only, and its requirements include credentials when the
+/// config has a `token`.
+fn fixture_config() -> Config {
+    let mut config = config(json!({}));
+    let path = plugins().join("fleet_wasm_test_worker.wasm");
+    config
+        .plugins
+        .insert("fixture".into(), crate::PluginConfig::Local { path });
+    config
+}
+
 fn run_with(settings: Value, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
+    run_config(config(settings), test);
+}
+
+fn run_config(config: Config, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
             let _permit = fleet_permit().await;
-            let (fleet, providers) = open(config(settings), &directory()).await.unwrap();
+            let (fleet, providers) = open(config, &directory()).await.unwrap();
             let registry = providers.registry();
             tokio::time::timeout(
                 Duration::from_secs(60),
@@ -967,7 +984,7 @@ fn plugins_load_without_outside_access_they_import() {
 }
 
 #[test]
-fn providers_are_listed_without_their_config() {
+fn providers_are_listed_with_their_config() {
     run(async |fleet| {
         let (status, providers) = call(fleet, "GET", "/providers", None).await;
 
@@ -984,6 +1001,7 @@ fn providers_are_listed_without_their_config() {
                 "name": "sandbox",
                 "plugin": "sandbox",
                 "status": "loaded",
+                "config": { "oauth": "http://127.0.0.1:1337/sandbox/oauth" },
                 "capabilities": {
                     "blobs": false,
                     "http": [],
@@ -1082,7 +1100,12 @@ fn providers_that_cannot_load_change_nothing() {
             (
                 "extra",
                 json!({ "plugin": "sandbox", "config": { "oath": "" } }),
-                "Could not load provider: WebAssembly operation failed\n  caused by: invalid config: unknown field `oath`, expected `oauth` at line 1 column 7",
+                "Could not load provider: invalid config: unknown field `oath`, expected `oauth` at line 1 column 7",
+            ),
+            (
+                "extra",
+                json!({ "plugin": "roles", "config": { "writes": [] } }),
+                "Could not load provider: invalid provider config: unknown field `writes`, expected `write` at line 1 column 9",
             ),
             (
                 "extra",
@@ -1327,12 +1350,405 @@ fn stored_providers_that_cannot_load_are_reported() {
             let loaded = provider(&fleet, "roles").await.unwrap();
             assert_eq!(loaded["status"], "loaded");
             assert_eq!(loaded.get("error"), None);
+            assert_eq!(loaded["config"], json!({}));
+            let missing = provider(&fleet, "missing").await.unwrap();
+            assert_eq!(missing.get("config"), None);
+
             assert_eq!(provider(&fleet, "unparsable").await, None);
             let output = list_roles(providers.registry(), "roles").await.unwrap();
             assert!(!output.is_error);
             providers.shutdown().await;
         });
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn plugins_are_listed_with_their_schemas() {
+    let directory = std::env::temp_dir().join(format!(
+        "fleet-plugins-{}",
+        crate::oauth::random_value().unwrap()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("empty.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let mut config = fixture_config();
+    for (name, path) in [("empty", "empty.wasm"), ("missing", "missing.wasm")] {
+        let path = directory.join(path);
+        config
+            .plugins
+            .insert(name.into(), crate::PluginConfig::Local { path });
+    }
+
+    run_config(config, async |fleet, _| {
+        let (status, plugins) = call(fleet, "GET", "/plugins", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let plugins = plugins.as_array().unwrap();
+        let names: Vec<_> = plugins.iter().map(|plugin| &plugin["name"]).collect();
+        assert_eq!(
+            names,
+            [
+                "agents", "empty", "fixture", "missing", "roles", "sandbox", "tasks", "tools"
+            ]
+        );
+        assert_eq!(plugins[1], json!({ "name": "empty", "status": "loaded" }));
+        assert_eq!(
+            plugins[2],
+            json!({
+                "name": "fixture",
+                "status": "loaded",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "token": { "type": "string", "writeOnly": true },
+                    },
+                },
+            })
+        );
+        assert_eq!(plugins[3]["status"], "failed");
+        assert!(
+            plugins[3]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("could not read ")
+        );
+        assert_eq!(plugins[3].get("schema"), None);
+        for plugin in [0, 4, 5, 6, 7] {
+            assert_eq!(plugins[plugin]["schema"]["type"], "object");
+        }
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn previews_return_requirements_without_changing_anything() {
+    run_config(fixture_config(), async |fleet, _| {
+        let (status, _) = put_provider(
+            fleet,
+            "secret",
+            None,
+            &json!({ "plugin": "fixture", "config": { "token": "secret" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let providers = call(fleet, "GET", "/providers", None).await;
+
+        for (request, credentials) in [
+            (json!({ "plugin": "fixture" }), false),
+            (json!({ "plugin": "fixture", "name": "secret" }), true),
+            (
+                json!({ "plugin": "fixture", "config": { "token": null }, "name": "secret" }),
+                false,
+            ),
+        ] {
+            let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["requirements"]["workers"], true);
+            assert_eq!(
+                body["requirements"]["credentials"], credentials,
+                "{request}"
+            );
+        }
+        let request = json!({ "plugin": "roles", "config": { "write": [] } });
+        let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "requirements": {
+                    "blobs": false,
+                    "http": [],
+                    "filesystem": [],
+                    "process": false,
+                    "workers": false,
+                    "credentials": false,
+                    "workspaces": false,
+                    "roles": "read",
+                    "agents": false,
+                    "tool_calls": false,
+                },
+            })
+        );
+
+        for (request, message) in [
+            (
+                json!({ "plugin": "roles", "config": { "writes": [] } }),
+                "invalid provider config: unknown field `writes`, expected `write` at line 1 column 9",
+            ),
+            (
+                json!({ "plugin": "fixture", "config": { "requirements": "invalid" } }),
+                "fixture rejects this config",
+            ),
+            (
+                json!({ "plugin": "fixture", "config": { "requirements": "workers" } }),
+                "this provider was not granted workers",
+            ),
+            (
+                json!({ "plugin": "fixture", "config": { "requirements": "origin" } }),
+                "plugin fixture returned invalid requirements: invalid HTTP origin \"example.com\"",
+            ),
+            (json!({ "plugin": "missing" }), "unknown plugin missing"),
+            (
+                json!({ "plugin": "fixture", "name": "missing" }),
+                "unknown provider missing",
+            ),
+        ] {
+            let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                format!("Could not preview provider: {message}")
+            );
+        }
+        assert_eq!(call(fleet, "GET", "/providers", None).await, providers);
+    });
+}
+
+#[test]
+fn previews_of_plugins_without_setup_have_no_requirements() {
+    let directory = std::env::temp_dir().join(format!(
+        "fleet-plugins-{}",
+        crate::oauth::random_value().unwrap()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("empty.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let mut config = config(json!({}));
+    let path = directory.join("empty.wasm");
+    config
+        .plugins
+        .insert("empty".into(), crate::PluginConfig::Local { path });
+
+    run_config(config, async |fleet, _| {
+        let request = json!({ "plugin": "empty", "config": { "any": true } });
+        let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({}));
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn replacing_providers_keeps_omitted_secrets() {
+    run_config(fixture_config(), async |fleet, _| {
+        let stored = || {
+            let providers = fleet.providers().unwrap().list();
+            Value::Object(
+                providers["secret"]
+                    .stored
+                    .provider
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .clone(),
+            )
+        };
+        let config = json!({ "token": "first", "label": "a" });
+        let created = json!({ "plugin": "fixture", "config": config });
+        let (status, _) = put_provider(fleet, "secret", None, &created).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let listed = provider(fleet, "secret").await.unwrap();
+        assert_eq!(listed["config"], json!({ "label": "a" }));
+
+        replace_provider(
+            fleet,
+            "secret",
+            &json!({ "plugin": "fixture", "config": listed["config"] }),
+        )
+        .await;
+        assert_eq!(provider(fleet, "secret").await.unwrap(), listed);
+        assert_eq!(stored(), config);
+
+        let version = listed["version"].as_str();
+        let renamed = json!({ "plugin": "fixture", "config": { "label": "b" } });
+        let (status, _) = put_provider(fleet, "secret", version, &renamed).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(stored(), json!({ "token": "first", "label": "b" }));
+
+        let replaced = json!({ "plugin": "fixture", "config": { "token": "second" } });
+        replace_provider(fleet, "secret", &replaced).await;
+        assert_eq!(stored(), json!({ "token": "second" }));
+
+        let removed = json!({ "plugin": "fixture", "config": { "token": null } });
+        replace_provider(fleet, "secret", &removed).await;
+        assert_eq!(stored(), json!({}));
+
+        let roles = json!({ "plugin": "roles", "config": { "write": ["a"] } });
+        replace_provider(fleet, "secret", &roles).await;
+        replace_provider(fleet, "secret", &json!({ "plugin": "roles" })).await;
+        assert_eq!(stored(), json!({}));
+
+        let unset = json!({ "plugin": "fixture", "config": { "token": null } });
+        let (status, _) = put_provider(fleet, "unset", None, &unset).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let listed = provider(fleet, "unset").await.unwrap();
+        replace_provider(
+            fleet,
+            "unset",
+            &json!({ "plugin": "fixture", "config": {} }),
+        )
+        .await;
+        assert_eq!(provider(fleet, "unset").await.unwrap(), listed);
+    });
+}
+
+#[test]
+fn secrets_stay_with_their_plugin() {
+    let mut config = fixture_config();
+    let path = plugins().join("fleet_wasm_test_worker.wasm");
+    config
+        .plugins
+        .insert("copy".into(), crate::PluginConfig::Local { path });
+
+    run_config(config, async |fleet, _| {
+        let created = json!({ "plugin": "fixture", "config": { "token": "secret" } });
+        let (status, _) = put_provider(fleet, "secret", None, &created).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        for (plugin, credentials) in [("fixture", true), ("copy", false)] {
+            let request = json!({ "plugin": plugin, "name": "secret" });
+            let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["requirements"]["credentials"], credentials, "{plugin}");
+        }
+        replace_provider(fleet, "secret", &json!({ "plugin": "copy" })).await;
+        let providers = fleet.providers().unwrap().list();
+        assert!(
+            providers["secret"]
+                .stored
+                .provider
+                .as_ref()
+                .unwrap()
+                .config
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn rejected_requirements_change_nothing() {
+    run_config(fixture_config(), async |fleet, registry| {
+        let (status, _) =
+            put_provider(fleet, "fixture", None, &json!({ "plugin": "fixture" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created = provider(fleet, "fixture").await.unwrap();
+
+        let rejected = json!({ "plugin": "fixture", "config": { "requirements": "invalid" } });
+        let (status, body) =
+            put_provider(fleet, "fixture", created["version"].as_str(), &rejected).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "Could not load provider: fixture rejects this config"
+        );
+        assert_eq!(provider(fleet, "fixture").await.unwrap(), created);
+        let stored = fleet.providers().unwrap().list();
+        assert!(
+            stored["fixture"]
+                .stored
+                .provider
+                .as_ref()
+                .unwrap()
+                .config
+                .is_empty()
+        );
+        assert!(registry.get("fixture").is_some());
+    });
+}
+
+#[test]
+fn stored_providers_are_checked_when_written_again() {
+    let directory = std::env::temp_dir().join(format!(
+        "fleet-sandbox-{}",
+        crate::oauth::random_value().unwrap()
+    ));
+    fs::create_dir_all(directory.join("providers")).unwrap();
+    let stored = json!({ "plugin": "fixture", "config": { "requirements": "invalid" } });
+    fs::write(
+        directory.join("providers/rejected.json"),
+        stored.to_string(),
+    )
+    .unwrap();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let _permit = fleet_permit().await;
+            let (fleet, providers) = open(fixture_config(), &directory).await.unwrap();
+            let rejected = provider(&fleet, "rejected").await.unwrap();
+            assert_eq!(rejected["status"], "loaded");
+
+            let version = rejected["version"].as_str();
+            let (status, body) = put_provider(&fleet, "rejected", version, &stored).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not load provider: fixture rejects this config"
+            );
+            assert_eq!(provider(&fleet, "rejected").await.unwrap(), rejected);
+            providers.shutdown().await;
+        });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn plugins_describe_requirements_within_ten_seconds() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let _permit = fleet_permit().await;
+            let (fleet, providers) = open(fixture_config(), &directory()).await.unwrap();
+            let slow = json!({ "plugin": "fixture", "config": { "requirements": "slow" } });
+
+            let (status, body) = call(&fleet, "POST", "/provider-previews", Some(&slow)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not preview provider: plugin fixture did not describe its requirements within 10 seconds"
+            );
+            let (status, body) = put_provider(&fleet, "slow", None, &slow).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not load provider: plugin fixture did not describe its requirements within 10 seconds"
+            );
+            assert!(provider(&fleet, "slow").await.is_none());
+            providers.shutdown().await;
+        });
+}
+
+#[test]
+fn providers_are_created_from_previews() {
+    run(async |fleet| {
+        let (_, plugins) = call(fleet, "GET", "/plugins", None).await;
+        let roles = plugins
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["name"] == "roles")
+            .unwrap();
+        assert!(roles["schema"]["properties"]["write"].is_object());
+        let config = json!({ "write": ["drafts-*"] });
+        let preview = json!({ "plugin": "roles", "config": config });
+        let (_, preview) = call(fleet, "POST", "/provider-previews", Some(&preview)).await;
+        let mut capabilities = preview["requirements"].clone();
+        capabilities["workspaces"] = json!([]);
+
+        let provider = json!({ "plugin": "roles", "config": config, "capabilities": capabilities });
+        let (status, _) = put_provider(fleet, "drafts", None, &provider).await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        let created = self::provider(fleet, "drafts").await.unwrap();
+        assert_eq!(created["status"], "loaded");
+        assert_eq!(created["config"], config);
+        assert_eq!(created["capabilities"]["roles"], true);
+    });
 }
 
 /// Returns a component that imports a `missing` function Fleet does not provide.

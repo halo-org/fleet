@@ -757,6 +757,7 @@ name = "fleet-wasm-test-worker"
 version = "0.0.0"
 dependencies = [
  "futures-util",
+ "serde_json",
  "wit-bindgen",
 ]
 

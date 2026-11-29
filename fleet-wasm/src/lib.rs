@@ -28,6 +28,9 @@
 //! [`WasmToolCalls`] binds access to an agent's own tool calls to its tool calls.
 //! [`WasmWorkspaceAccess`] binds role-driven workspace access to the acting agent. Workspace
 //! resolvers return references; the host resolves them through its authorized providers.
+//! Components may export `fleet:providers/setup` to describe their configuration with
+//! [`Wasm::schema`] and the access a configuration requires with [`Wasm::requirements`].
+//! Both run with nothing granted, and requirements grant nothing.
 //!
 //! # Private workers
 //!
@@ -107,6 +110,7 @@ mod wasm_process_group;
 mod wasm_prompts;
 mod wasm_registry;
 mod wasm_roles;
+mod wasm_setup;
 mod wasm_state;
 mod wasm_tool_calls;
 mod wasm_tools;
@@ -127,6 +131,7 @@ pub use self::{
     wasm_process::{WasmCommand, WasmProcessAccess},
     wasm_registry::{WasmProvider, WasmRegistry},
     wasm_roles::WasmRoles,
+    wasm_setup::{WasmRequiredMount, WasmRequirements, WasmRoleAccess},
     wasm_tool_calls::WasmToolCalls,
     wasm_workspace_access::WasmWorkspaceAccess,
 };

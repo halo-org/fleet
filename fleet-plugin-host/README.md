@@ -51,6 +51,9 @@ the same host and guest paths so file operations and commands agree.
 Use forward slashes in configuration, including Windows paths such as `C:/project`.
 Each provider needs its own persistent directory mounted at `/state`.
 Clocks and randomness are supplied by the host. HTTP and credentials are not needed.
+The plugin's [setup](../fleet/README.md#setup) schema describes no provider config. Its
+requirements are `"process": true` and a writable `/state` mount. The mounts for
+workspace directories are yours to choose.
 
 This registers `host:default`. The workspace config must supply `cwd` as an
 absolute path covered by a workspace mount. Set it in the role's

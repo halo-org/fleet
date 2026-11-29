@@ -1,8 +1,9 @@
 use crate::{
     Authentication, AuthenticationError, ErrorChain, Fleet, Plugins, ProviderConfig,
-    ProviderCredentials, ProviderStore, StoredProvider, TaskHandles,
+    ProviderCredentials, ProviderRequirements, ProviderStore, StoredProvider, TaskHandles,
 };
-use core::{error::Error, fmt, time::Duration};
+use core::{error::Error, fmt};
+use fleet_core::JsonObject;
 use fleet_kit::Connection;
 use fleet_wasm::{WasmOrigin, WasmProvider, WasmRegistry};
 use std::{
@@ -48,15 +49,13 @@ pub enum ProvidersError {
     InvalidName,
     /// The provider's version does not match.
     PreconditionFailed,
-    /// The provider could not be loaded.
+    /// The provider could not be loaded or described.
     Load(Box<dyn Error + Send + Sync>),
     /// The provider store failed.
     Store(&'static str, Box<dyn Error + Send + Sync>),
     /// The provider's connections could not be updated.
     Authentication(AuthenticationError),
 }
-
-const CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct State {
     store: ProviderStore,
@@ -146,16 +145,41 @@ impl Providers {
         &self.0.registry
     }
 
+    /// Returns the bundled plugins.
+    pub fn plugins(&self) -> &Plugins {
+        &self.0.plugins
+    }
+
     /// Lists the stored providers.
     pub fn list(&self) -> BTreeMap<String, ProviderEntry> {
         self.entries().clone()
     }
 
+    /// Returns the access a provider config requires, if its plugin describes it.
+    ///
+    /// Nothing changes. With the name of a stored provider of the same plugin, write-only
+    /// properties the config omits are first taken from that provider, as when replacing it.
+    pub async fn preview(
+        &self,
+        plugin: String,
+        config: JsonObject,
+        name: Option<String>,
+    ) -> Result<Option<ProviderRequirements>, ProvidersError> {
+        let providers = self.clone();
+        self.0
+            .fleet
+            .spawn_mutation(async move |_| providers.describe(plugin, config, name).await)
+            .await
+            .map_err(|_| ProvidersError::ShuttingDown)?
+    }
+
     /// Creates or replaces a provider if its version matches.
     ///
-    /// An `expected` version of `None` creates the provider only if it does not exist. The
-    /// provider is loaded before anything changes, so nothing changes if it cannot be loaded.
-    /// Writing a loaded provider again succeeds and changes nothing.
+    /// An `expected` version of `None` creates the provider only if it does not exist. When
+    /// replacing a provider of the same plugin, write-only properties the config omits keep their
+    /// stored values. The provider's requirements are checked and the provider is loaded before
+    /// anything changes, so nothing changes if either fails. Writing a loaded provider again
+    /// checks its requirements without replacing it or changing its version.
     pub async fn put(
         &self,
         name: String,
@@ -188,10 +212,36 @@ impl Providers {
         self.0.registry.shutdown().await;
     }
 
+    async fn describe(
+        &self,
+        plugin: String,
+        mut config: JsonObject,
+        name: Option<String>,
+    ) -> Result<Option<ProviderRequirements>, ProvidersError> {
+        let state = &*self.0;
+        if let Some(name) = name {
+            let entry =
+                self.entries().get(&name).cloned().ok_or_else(|| {
+                    ProvidersError::Load(format!("unknown provider {name}").into())
+                })?;
+            if let Some(stored) = entry.stored.provider
+                && stored.plugin == plugin
+                && let Some(schema) = state.plugins.schema(&plugin)
+            {
+                crate::plugins::keep_secrets(schema, &stored.config, &mut config);
+            }
+        }
+        state
+            .plugins
+            .requirements(&plugin, &config)
+            .await
+            .map_err(ProvidersError::Load)
+    }
+
     async fn write(
         &self,
         name: String,
-        provider: ProviderConfig,
+        mut provider: ProviderConfig,
         expected: Option<u128>,
     ) -> Result<(), ProvidersError> {
         if !crate::roles::valid_name(&name) {
@@ -201,17 +251,30 @@ impl Providers {
         let _write = state.writes.lock().await;
         let current = self.entries().get(&name).cloned();
         if let Some(current) = &current
-            && current.stored.provider.as_ref() == Some(&provider)
+            && let Some(stored) = current.stored.provider.as_ref()
+            && stored.plugin == provider.plugin
+            && let Some(schema) = state.plugins.schema(&provider.plugin)
         {
-            if matches!(current.status, ProviderStatus::Loaded) {
-                return state
-                    .authentication
-                    .delete_unregistered(&name)
-                    .await
-                    .map_err(ProvidersError::Authentication);
-            }
-        } else if current.map(|current| current.stored.version) != expected {
+            crate::plugins::keep_secrets(schema, &stored.config, &mut provider.config);
+        }
+        let unchanged = current
+            .as_ref()
+            .filter(|current| current.stored.provider.as_ref() == Some(&provider));
+        if unchanged.is_none() && current.as_ref().map(|current| current.stored.version) != expected
+        {
             return Err(ProvidersError::PreconditionFailed);
+        }
+        state
+            .plugins
+            .requirements(&provider.plugin, &provider.config)
+            .await
+            .map_err(ProvidersError::Load)?;
+        if unchanged.is_some_and(|current| matches!(current.status, ProviderStatus::Loaded)) {
+            return state
+                .authentication
+                .delete_unregistered(&name)
+                .await
+                .map_err(ProvidersError::Authentication);
         }
         let loaded = self.load(&name, &provider).await?;
         let version = match state
@@ -306,7 +369,7 @@ impl Providers {
             .provider(&provider.plugin, &provider.config, capabilities)
             .map_err(ProvidersError::Load)?;
         let connections = tokio::time::timeout(
-            CONNECTIONS_TIMEOUT,
+            crate::plugins::DESCRIBE_TIMEOUT,
             provider.connections(state.authentication.host_id()),
         )
         .await

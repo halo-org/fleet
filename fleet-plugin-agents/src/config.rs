@@ -1,5 +1,12 @@
-use crate::{ToolContext, ToolsError, ToolsErrorKind, bindings::fleet::providers::configuration};
+use crate::{
+    Agents, ToolContext, ToolsError, ToolsErrorKind,
+    bindings::{
+        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        fleet::providers::configuration,
+    },
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 /// The provider or tool config.
 #[derive(Debug, Default, Deserialize)]
@@ -33,6 +40,49 @@ impl Config {
     }
 }
 
+impl setup::Guest for Agents {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        requirements(&configuration::get())
+    }
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "roles": {
+                "type": ["array", "null"],
+                "title": "Roles",
+                "description": "Role names agents may be created with. A trailing * matches a prefix. Tool config overrides this list, and no list allows every role.",
+                "items": { "type": "string" },
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn requirements(config: &str) -> Result<RequiredAccess, String> {
+    Config::parse(config, "{}").map_err(|error| error.message)?;
+    Ok(RequiredAccess {
+        blobs: true,
+        http: Vec::new(),
+        filesystem: Vec::new(),
+        process: ProcessAccess::None,
+        workers: false,
+        credentials: false,
+        workspaces: false,
+        roles: RoleAccess::Read,
+        agents: true,
+        tool_calls: true,
+    })
+}
+
 fn error(error: impl core::fmt::Display) -> ToolsError {
     ToolsError {
         kind: ToolsErrorKind::Other,
@@ -57,5 +107,31 @@ mod tests {
         assert!(config.allows("work-review"));
         assert!(!config.allows("reviewer"));
         assert!(Config::parse("{}", "{}").unwrap().allows("assistant"));
+    }
+
+    #[test]
+    fn schema_describes_the_provider_config() {
+        let schema = schema();
+
+        assert_eq!(schema["type"], "object");
+        assert_eq!(
+            schema["properties"]["roles"]["type"],
+            json!(["array", "null"])
+        );
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn requirements_name_agents_blobs_tool_calls_and_role_reads() {
+        let access = requirements(r#"{ "roles": ["reviewer"] }"#).unwrap();
+        assert!(access.agents && access.blobs && access.tool_calls);
+        assert_eq!(access.roles, RoleAccess::Read);
+        assert!(!access.workspaces && access.http.is_empty());
+
+        let error = requirements(r#"{ "role": [] }"#).unwrap_err();
+        assert!(
+            error.starts_with("invalid config: unknown field `role`"),
+            "{error}"
+        );
     }
 }

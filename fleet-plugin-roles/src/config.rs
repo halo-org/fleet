@@ -1,5 +1,12 @@
-use crate::{ToolsError, ToolsErrorKind, bindings::fleet::providers::configuration};
+use crate::{
+    Roles, ToolsError, ToolsErrorKind,
+    bindings::{
+        exports::fleet::providers::setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+        fleet::providers::configuration,
+    },
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 /// The provider config.
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +39,53 @@ impl Config {
     }
 }
 
+impl setup::Guest for Roles {
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn schema() -> String {
+        schema().to_string()
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+    async fn requirements() -> Result<RequiredAccess, String> {
+        requirements(&configuration::get())
+    }
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "write": {
+                "type": ["array", "null"],
+                "title": "Writable roles",
+                "description": "Roles the provider may write and delete, by exact name or by a prefix ending in *. Without a list every role is writable, and an empty list makes the provider read-only.",
+                "items": { "type": "string" },
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn requirements(config: &str) -> Result<RequiredAccess, String> {
+    let config = Config::parse(config).map_err(|error| error.message)?;
+    Ok(RequiredAccess {
+        blobs: false,
+        http: Vec::new(),
+        filesystem: Vec::new(),
+        process: ProcessAccess::None,
+        workers: false,
+        credentials: false,
+        workspaces: false,
+        roles: if config.write.as_ref().is_some_and(Vec::is_empty) {
+            RoleAccess::Read
+        } else {
+            RoleAccess::Write
+        },
+        agents: false,
+        tool_calls: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +107,37 @@ mod tests {
             !Config::parse(r#"{ "write": [] }"#)
                 .unwrap()
                 .writable("assistant")
+        );
+    }
+
+    #[test]
+    fn schema_describes_the_provider_config() {
+        let schema = schema();
+
+        assert_eq!(schema["type"], "object");
+        assert_eq!(
+            schema["properties"]["write"]["type"],
+            json!(["array", "null"])
+        );
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn requirements_need_writes_unless_no_role_is_writable() {
+        for (config, roles) in [
+            ("{}", RoleAccess::Write),
+            (r#"{ "write": ["drafts-*"] }"#, RoleAccess::Write),
+            (r#"{ "write": [] }"#, RoleAccess::Read),
+        ] {
+            let access = requirements(config).unwrap();
+            assert_eq!(access.roles, roles, "{config}");
+            assert!(!access.blobs && access.http.is_empty());
+        }
+
+        let error = requirements(r#"{ "writes": [] }"#).unwrap_err();
+        assert!(
+            error.starts_with("invalid provider config: unknown field `writes`"),
+            "{error}"
         );
     }
 }

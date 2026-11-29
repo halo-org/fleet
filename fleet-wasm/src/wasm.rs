@@ -1,8 +1,9 @@
 use crate::{
-    WasmCapabilities, WasmError, WasmProvider, WasmState,
+    WasmCapabilities, WasmEnvironment, WasmError, WasmProvider, WasmRequirements, WasmState,
     bindings::{
-        agents, blobs, configuration, credentials, process, roles, tool_calls, workers,
-        workspace_access,
+        agents, blobs, configuration, credentials, process, roles,
+        setup::{SetupProvider, SetupProviderPre},
+        tool_calls, workers, workspace_access,
     },
 };
 use fleet_core::JsonObject;
@@ -138,6 +139,87 @@ impl Wasm {
             config,
             capabilities,
         )
+    }
+
+    /// Returns the JSON Schema of a component's provider configuration.
+    ///
+    /// Returns `None` if the component does not export `setup`. The component runs with an
+    /// empty configuration and nothing granted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the component cannot run or returns an invalid JSON object.
+    pub async fn schema(&self, component: &WasmComponent) -> Result<Option<JsonObject>, WasmError> {
+        let Some((mut store, setup)) = self.setup(component, &JsonObject::new()).await? else {
+            return Ok(None);
+        };
+        let schema = store
+            .run_concurrent(async |accessor| {
+                setup.fleet_providers_setup().call_schema(accessor).await
+            })
+            .await
+            .flatten()
+            .map_err(WasmError::runtime)?;
+        Ok(Some(serde_json::from_str(&schema)?))
+    }
+
+    /// Returns the access a provider configuration requires.
+    ///
+    /// Returns `None` if the component does not export `setup`. The component runs with the
+    /// configuration and nothing granted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the component cannot run or rejects the configuration.
+    pub async fn requirements(
+        &self,
+        component: &WasmComponent,
+        config: &JsonObject,
+    ) -> Result<Option<WasmRequirements>, WasmError> {
+        let Some((mut store, setup)) = self.setup(component, config).await? else {
+            return Ok(None);
+        };
+        let requirements = store
+            .run_concurrent(async |accessor| {
+                setup
+                    .fleet_providers_setup()
+                    .call_requirements(accessor)
+                    .await
+            })
+            .await
+            .flatten()
+            .map_err(WasmError::runtime)?
+            .map_err(WasmError::provider)?;
+        Ok(Some(requirements.into()))
+    }
+
+    async fn setup(
+        &self,
+        component: &WasmComponent,
+        config: &JsonObject,
+    ) -> Result<Option<(wasmtime::Store<WasmState>, SetupProvider)>, WasmError> {
+        if component
+            .component
+            .get_export_index(None, "fleet:providers/setup@0.0.0")
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let instance = self
+            .linker
+            .instantiate_pre(&component.component)
+            .and_then(SetupProviderPre::new)
+            .map_err(WasmError::runtime)?;
+        let environment = WasmEnvironment {
+            config: serde_json::to_string(config)?.into(),
+            ..WasmEnvironment::default()
+        };
+        let mut store = WasmState::new(environment, None).into_store(&self.engine);
+        let setup = instance
+            .instantiate_async(&mut store)
+            .await
+            .map_err(WasmError::runtime)?;
+        Ok(Some((store, setup)))
     }
 
     fn linker(engine: &Engine) -> Result<Linker<WasmState>, WasmError> {

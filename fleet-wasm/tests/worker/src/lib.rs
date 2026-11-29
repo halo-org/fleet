@@ -1,4 +1,4 @@
-//! A component exercising private workers through ordinary prompt calls.
+//! A component exercising private workers through ordinary prompt calls, and setup.
 
 #[cfg(target_arch = "wasm32")]
 mod component {
@@ -16,11 +16,17 @@ mod component {
     }
 
     use bindings::{
-        exports::fleet::providers::{prompts, worker},
+        exports::fleet::providers::{
+            prompts,
+            setup::{self, ProcessAccess, RequiredAccess, RoleAccess},
+            worker,
+        },
         fleet::providers::{
+            configuration,
             types::{ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse},
             workers::{self, Connection, Listener},
         },
+        wasi::clocks::monotonic_clock,
     };
     use futures_util::future;
     use wit_bindgen::{StreamReader, StreamResult};
@@ -125,6 +131,43 @@ mod component {
                 }));
             }
             Ok(())
+        }
+    }
+
+    impl setup::Guest for Component {
+        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+        async fn schema() -> String {
+            r#"{"type":"object","properties":{"token":{"type":"string","writeOnly":true}}}"#.into()
+        }
+
+        async fn requirements() -> Result<RequiredAccess, String> {
+            let config: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&configuration::get()).map_err(|error| error.to_string())?;
+            let requirements = config.get("requirements").and_then(|value| value.as_str());
+            match requirements {
+                Some("invalid") => return Err("fixture rejects this config".into()),
+                Some("workers") => {
+                    workers::connect("setup".into(), Vec::new()).await?;
+                }
+                Some("slow") => monotonic_clock::wait_for(u64::MAX).await,
+                _ => {}
+            }
+            Ok(RequiredAccess {
+                blobs: false,
+                http: if requirements == Some("origin") {
+                    vec!["example.com".into()]
+                } else {
+                    Vec::new()
+                },
+                filesystem: Vec::new(),
+                process: ProcessAccess::None,
+                workers: true,
+                credentials: config.contains_key("token"),
+                workspaces: false,
+                roles: RoleAccess::None,
+                agents: false,
+                tool_calls: false,
+            })
         }
     }
 
