@@ -10,7 +10,7 @@ use fleet_core::JsonObject;
 use std::sync::Mutex;
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy,
-    component::{Component, HasSelf, Linker},
+    component::{Component, HasSelf, Linker, types::ComponentItem},
 };
 
 /// A host for WebAssembly providers.
@@ -248,6 +248,32 @@ impl Wasm {
         tool_calls::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;
         Ok(linker)
+    }
+}
+
+impl WasmComponent {
+    /// Returns the names of the imported interfaces that contain functions, in order.
+    ///
+    /// Names are as the component gives them, such as `wasi:http/client@0.3.0`.
+    #[must_use]
+    pub fn imports(&self) -> Vec<String> {
+        let engine = self.component.engine();
+        let mut imports: Vec<_> = self
+            .component
+            .component_type()
+            .imports(engine)
+            .filter(|(_, import)| {
+                let ComponentItem::ComponentInstance(instance) = &import.ty else {
+                    return false;
+                };
+                instance
+                    .exports(engine)
+                    .any(|(_, export)| matches!(export.ty, ComponentItem::ComponentFunc(_)))
+            })
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        imports.sort();
+        imports
     }
 }
 

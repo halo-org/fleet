@@ -50,7 +50,7 @@ pub(crate) use self::{
         ApiToolCallRecord, CreateAgentRequest, ErrorDetails, ErrorResponse, EventsQuery,
         InterruptAgentRequest, InterruptToolCallsRequest, SinceQuery,
     },
-    authentication::{Authentication, ProviderCredentials},
+    authentication::{Authentication, PreparedConnections, ProviderCredentials},
     authentication_error::AuthenticationError,
     config::Config,
     credential_store::CredentialStore,
@@ -62,9 +62,15 @@ pub(crate) use self::{
     oauth_client::AutomaticClient,
     plugin_roles::PluginRoles,
     plugin_tool_calls::{PluginToolCalls, TaskHandles},
-    plugins::{Plugin, PluginConfig, Plugins, ProviderConfig, ProviderRequirements},
-    provider_store::{ProviderStore, StoredProvider},
-    providers::{ProviderEntry, ProviderStatus, Providers, ProvidersError},
+    plugins::{
+        PinnedPlugin, Plugin, PluginConfig, PluginEntry, PluginSource, Plugins, ProviderConfig,
+        ProviderRequirements,
+    },
+    provider_store::{ProviderStore, StoredPlugin, StoredProvider},
+    providers::{
+        PluginPreview, ProviderEntry, ProviderReplacement, ProviderStatus, Providers,
+        ProvidersError,
+    },
     roles::RoleDefinition,
     sandbox_oauth::SandboxOAuth,
     workspace_locks::WorkspaceLocks,
@@ -146,8 +152,22 @@ async fn start(admin_token: Option<OsString>) -> Result<(), Box<dyn Error + Send
     let admin_token = AdminToken::new(&admin_token)?;
 
     let data_dir = directories::create_data_dir()?;
+    let address = config.listen;
+    let (fleet, providers) = open(config, &config_dir, &cache_dir, &data_dir).await?;
+    serve(admin_token, fleet, providers, address).await
+}
+
+/// Opens Fleet with its stores in `data_dir`.
+///
+/// Plugins and providers that cannot be loaded are reported instead of failing.
+async fn open(
+    config: Config,
+    config_dir: &Path,
+    cache_dir: &Path,
+    data_dir: &Path,
+) -> Result<(Fleet, Providers), Box<dyn Error + Send + Sync>> {
     let store = fleet_store::Store::open(data_dir.join("fleet.db"))?;
-    let fleet = Fleet::new(store.clone(), None);
+    let fleet = Fleet::new(store, None);
     let authentication = Authentication::open(
         &data_dir.join("authentication"),
         config.public_url().map(|public_url| {
@@ -157,22 +177,17 @@ async fn start(admin_token: Option<OsString>) -> Result<(), Box<dyn Error + Send
     )
     .await?;
     let notifications = Notifications::open(&data_dir.join("notifications")).await?;
-    let plugins = Plugins::load(&config, &config_dir, Some(&cache_dir)).await?;
-    let providers = Providers::open(
-        ProviderStore::open(&data_dir.join("providers"))?,
-        plugins,
-        &config_dir,
-        &authentication,
-        &fleet,
-    )
-    .await?;
-    let address = config.listen;
+    let provider_store = ProviderStore::open(&data_dir.join("providers"))?;
+    let installed = provider_store.plugins()?;
+    let plugins = Plugins::load(&config, config_dir, Some(cache_dir), installed).await?;
+    let providers =
+        Providers::open(provider_store, plugins, config_dir, &authentication, &fleet).await?;
     let fleet = fleet
         .with_authentication(authentication)
         .with_notifications(notifications)
         .with_providers(providers.clone())
         .with_configuration(config);
-    serve(admin_token, fleet, providers, address).await
+    Ok((fleet, providers))
 }
 
 async fn sandbox(

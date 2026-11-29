@@ -8,6 +8,7 @@ use core::{
 };
 use fleet_store::Store;
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -46,7 +47,7 @@ async fn open_store(
     });
     let authentication =
         Authentication::sandbox(provider, client, fleet.idle_handler().clone()).await?;
-    let plugins = Plugins::load(&config, directory, None).await?;
+    let plugins = Plugins::load(&config, directory, None, BTreeMap::new()).await?;
     let store = ProviderStore::memory()?;
     seed_providers(&store, &directory.join("providers")).await?;
     let providers = Providers::open(store, plugins, directory, &authentication, &fleet).await?;

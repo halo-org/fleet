@@ -45,6 +45,11 @@ struct Registry<'a> {
     token: Option<String>,
 }
 
+/// Returns whether a reference such as `ghcr.io/owner/name:tag` is valid.
+pub fn is_reference(reference: &str) -> bool {
+    Reference::parse(reference).is_some()
+}
+
 /// Pulls a Wasm component from a reference such as `ghcr.io/owner/name:tag`.
 pub async fn pull(
     client: &Client,
@@ -126,7 +131,7 @@ impl Registry<'_> {
             self.token = Some(self.token(&response).await?);
             response = self.send(&url, accept).await?;
         }
-        Ok(response.error_for_status()?.bytes().await?.to_vec())
+        crate::plugins::body(response.error_for_status()?).await
     }
 
     async fn send(&self, url: &Url, accept: &str) -> reqwest::Result<Response> {
@@ -155,14 +160,8 @@ impl Registry<'_> {
                 .into_iter()
                 .filter_map(|key| Some((key, challenge.get(key)?))),
         );
-        let bytes = self
-            .client
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let response = self.client.get(url).send().await?.error_for_status()?;
+        let bytes = crate::plugins::body(response).await?;
         Ok(serde_json::from_slice::<TokenResponse>(&bytes)?.token)
     }
 }

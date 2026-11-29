@@ -1,6 +1,7 @@
 use super::*;
-use crate::AdminToken;
+use crate::{AdminToken, PinnedPlugin};
 use core::{
+    convert::Infallible,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -9,10 +10,21 @@ use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, Work
 use fleet_wasm::{WasmError, WasmRegistry};
 use futures_util::future;
 use http_body_util::{BodyExt as _, Full};
-use hyper::{Request, StatusCode, body::Bytes, header};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header,
+};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, process::Command, sync::OnceLock};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";
 
@@ -1390,12 +1402,17 @@ fn plugins_are_listed_with_their_schemas() {
                 "agents", "empty", "fixture", "missing", "roles", "sandbox", "tasks", "tools"
             ]
         );
-        assert_eq!(plugins[1], json!({ "name": "empty", "status": "loaded" }));
+        assert_eq!(
+            plugins[1],
+            json!({ "name": "empty", "source": "bundled", "status": "loaded", "imports": [] })
+        );
         assert_eq!(
             plugins[2],
             json!({
                 "name": "fixture",
+                "source": "bundled",
                 "status": "loaded",
+                "imports": worker_imports(),
                 "schema": {
                     "type": "object",
                     "properties": {
@@ -1534,6 +1551,7 @@ fn replacing_providers_keeps_omitted_secrets() {
             let providers = fleet.providers().unwrap().list();
             Value::Object(
                 providers["secret"]
+                    .0
                     .stored
                     .provider
                     .as_ref()
@@ -1614,6 +1632,7 @@ fn secrets_stay_with_their_plugin() {
         let providers = fleet.providers().unwrap().list();
         assert!(
             providers["secret"]
+                .0
                 .stored
                 .provider
                 .as_ref()
@@ -1645,6 +1664,7 @@ fn rejected_requirements_change_nothing() {
         let stored = fleet.providers().unwrap().list();
         assert!(
             stored["fixture"]
+                .0
                 .stored
                 .provider
                 .as_ref()
@@ -1751,9 +1771,1126 @@ fn providers_are_created_from_previews() {
     });
 }
 
+#[test]
+fn plugins_from_urls_are_rejected_in_the_sandbox() {
+    run(async |fleet| {
+        let url = "https://example.com/plugin.wasm";
+        let preview = json!({ "url": url });
+        let (status, body) = call(fleet, "POST", "/plugin-previews", Some(&preview)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "Could not preview plugin: plugins from a remote URL are not allowed in the sandbox"
+        );
+        let installed = json!({ "url": url, "sha256": "a".repeat(64) });
+        let (status, body) = put_plugin(fleet, "custom", None, &installed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "Could not install plugin: plugins from a remote URL are not allowed in the sandbox"
+        );
+
+        let roles = plugin(fleet, "roles").await.unwrap();
+        assert_eq!(roles["source"], "bundled");
+        assert_eq!(roles["imports"], roles_imports());
+        assert!(plugin(fleet, "custom").await.is_none());
+    });
+}
+
+#[test]
+fn installed_plugins_load_from_the_cache_or_their_url() {
+    let directory = temporary_directory();
+    let roles = component("fleet_plugin_roles");
+    let cached = directory.join(format!("cache/{}.wasm", sha256(&roles)));
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles)]);
+        let url = format!("{}/roles.wasm", serve(&files).await);
+        let loads = async |fleet: &Fleet, registry: &WasmRegistry| {
+            assert_eq!(plugin(fleet, "custom").await.unwrap()["status"], "loaded");
+            assert!(!list_roles(registry, "work").await.unwrap().is_error);
+        };
+
+        run_installed(config(json!({})), &directory, async |fleet, registry| {
+            let plugin = json!({ "url": url, "sha256": sha256(&roles) });
+            let (status, _) = put_plugin(fleet, "custom", None, &plugin).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let provider = json!({ "plugin": "custom", "capabilities": { "roles": true } });
+            let (status, _) = put_provider(fleet, "work", None, &provider).await;
+            assert_eq!(status, StatusCode::CREATED);
+            loads(fleet, registry).await;
+        })
+        .await;
+        assert_eq!(fs::read(&cached).unwrap(), roles);
+
+        files.lock().unwrap().clear();
+        run_installed(config(json!({})), &directory, loads).await;
+
+        fs::remove_file(&cached).unwrap();
+        files
+            .lock()
+            .unwrap()
+            .insert("/roles.wasm".into(), roles.clone());
+        run_installed(config(json!({})), &directory, loads).await;
+        assert_eq!(fs::read(&cached).unwrap(), roles);
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn installed_plugins_that_cannot_load_are_reported() {
+    let directory = temporary_directory();
+    let [roles, tasks, tools] = [
+        "fleet_plugin_roles",
+        "fleet_plugin_tasks",
+        "fleet_plugin_tools",
+    ]
+    .map(component);
+    let invalid = b"not a component";
+    fs::write(
+        directory.join(format!("cache/{}.wasm", sha256(invalid))),
+        invalid,
+    )
+    .unwrap();
+    runtime().block_on(async {
+        let files = served(&[("/moved.wasm", &roles), ("/roles.wasm", &roles)]);
+        let origin = serve(&files).await;
+        let store = ProviderStore::open(&directory.join("data/providers")).unwrap();
+        for (name, url, bytes) in [
+            ("moved", format!("{origin}/moved.wasm"), &*tools),
+            (
+                "unreachable",
+                "http://127.0.0.1:1/plugin.wasm".into(),
+                &tasks,
+            ),
+            ("invalid", format!("{origin}/invalid.wasm"), invalid),
+            ("roles", format!("{origin}/roles.wasm"), &roles),
+        ] {
+            let plugin = PinnedPlugin {
+                url,
+                sha256: sha256(bytes),
+            };
+            store
+                .put_plugin(name.into(), plugin, None, BTreeMap::new())
+                .await
+                .unwrap();
+        }
+        for (name, plugin) in [("work", "unreachable"), ("elsewhere", "roles")] {
+            let provider = serde_json::from_value(json!({ "plugin": plugin })).unwrap();
+            store.put(name.into(), provider, None).await.unwrap();
+        }
+        drop(store);
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let (_, plugins) = call(fleet, "GET", "/plugins", None).await;
+            let installed: BTreeMap<_, _> = plugins
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|plugin| plugin["source"] == "installed")
+                .map(|plugin| (plugin["name"].as_str().unwrap(), plugin))
+                .collect();
+            let error = |name: &str| {
+                let plugin = installed[name];
+                assert_eq!(plugin["status"], "failed");
+                assert_eq!(plugin.get("imports"), None);
+                plugin["error"].as_str().unwrap()
+            };
+            assert_eq!(installed.len(), 4);
+            assert!(error("invalid").contains("failed to parse WebAssembly module"));
+            assert_eq!(
+                error("moved"),
+                format!(
+                    "the component from {origin}/moved.wasm has SHA-256 {}, not {}",
+                    sha256(&roles),
+                    sha256(&tools),
+                )
+            );
+            assert_eq!(
+                error("roles"),
+                "shadowed by a bundled plugin of the same name"
+            );
+            assert!(error("unreachable").starts_with("error sending request"));
+
+            let work = provider(fleet, "work").await.unwrap();
+            assert_eq!(work["status"], "failed");
+            assert_eq!(
+                work["error"],
+                format!(
+                    "plugin unreachable could not be loaded: {}",
+                    error("unreachable")
+                )
+            );
+            let elsewhere = provider(fleet, "elsewhere").await.unwrap();
+            assert_eq!(elsewhere["status"], "loaded");
+            let version = &installed["roles"]["version"];
+            let (status, _) = delete(fleet, "/plugins/roles", version).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(plugin(fleet, "roles").await.unwrap()["source"], "bundled");
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn unreadable_records_are_reported_and_can_be_replaced_or_deleted() {
+    let directory = temporary_directory();
+    let roles = component("fleet_plugin_roles");
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles)]);
+        let plugin_body = json!({
+            "url": format!("{}/roles.wasm", serve(&files).await),
+            "sha256": sha256(&roles),
+        });
+        let sandbox = json!({ "plugin": "sandbox", "capabilities": { "credentials": true } });
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            for name in ["custom", "spare"] {
+                let (status, _) = put_plugin(fleet, name, None, &plugin_body).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+            for (name, provider) in [
+                ("old", json!({ "plugin": "roles" })),
+                ("gone", sandbox.clone()),
+                ("user", json!({ "plugin": "custom" })),
+            ] {
+                let (status, _) = put_provider(fleet, name, None, &provider).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+            sign_in(fleet, "gone:account").await;
+        })
+        .await;
+        for (table, name) in [
+            ("providers", "old"),
+            ("providers", "gone"),
+            ("plugins", "custom"),
+            ("plugins", "spare"),
+        ] {
+            invalidate(&directory, table, name);
+        }
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let invalid = "the stored record is not valid for this version of Fleet";
+            let mut versions = BTreeMap::new();
+            for name in ["old", "gone"] {
+                let provider = provider(fleet, name).await.unwrap();
+                let version = provider["version"].clone();
+                assert_eq!(
+                    provider,
+                    json!({ "name": name, "status": "failed", "error": invalid, "version": version })
+                );
+                versions.insert(name, version);
+            }
+            for name in ["custom", "spare"] {
+                let plugin = plugin(fleet, name).await.unwrap();
+                let version = plugin["version"].clone();
+                assert_eq!(
+                    plugin,
+                    json!({
+                        "name": name,
+                        "source": "installed",
+                        "status": "failed",
+                        "error": invalid,
+                        "version": version,
+                    })
+                );
+                versions.insert(name, version);
+            }
+            let user = provider(fleet, "user").await.unwrap();
+            assert_eq!(user["status"], "failed");
+            assert_eq!(
+                user["error"],
+                format!("plugin custom could not be loaded: {invalid}")
+            );
+
+            let (status, _) =
+                put_provider(fleet, "old", versions["old"].as_str(), &json!({ "plugin": "roles" }))
+                    .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(provider(fleet, "old").await.unwrap()["status"], "loaded");
+            let (status, _) = delete(fleet, "/providers/gone", &versions["gone"]).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(provider(fleet, "gone").await, None);
+            let (status, _) = put_provider(fleet, "gone", None, &sandbox).await;
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(connected(fleet, "gone:account").await, Some(false));
+
+            let version = versions["custom"].as_str();
+            let (status, _) = put_plugin(fleet, "custom", version, &plugin_body).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(plugin(fleet, "custom").await.unwrap()["status"], "loaded");
+            assert_eq!(provider(fleet, "user").await.unwrap()["status"], "loaded");
+            let (status, _) = delete(fleet, "/plugins/spare", &versions["spare"]).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(plugin(fleet, "spare").await, None);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn plugins_are_listed_with_their_source() {
+    let directory = temporary_directory();
+    let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles), ("/worker.wasm", &worker)]);
+        let origin = serve(&files).await;
+        let remote = format!("{origin}/roles.wasm");
+        let lock = json!({ "plugins": { "remote": { "url": remote, "sha256": sha256(&roles) } } });
+        fs::write(directory.join("config/plugins.lock"), lock.to_string()).unwrap();
+        let mut config = config(json!({}));
+        config.plugins.insert(
+            "remote".into(),
+            crate::PluginConfig::Remote {
+                url: remote.clone(),
+            },
+        );
+
+        run_installed(config, &directory, async |fleet, _| {
+            let installed =
+                json!({ "url": format!("{origin}/worker.wasm"), "sha256": sha256(&worker) });
+            let (status, _) = put_plugin(fleet, "custom", None, &installed).await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let mut local = plugin(fleet, "roles").await.unwrap();
+            assert!(local.as_object_mut().unwrap().remove("schema").is_some());
+            assert_eq!(
+                local,
+                json!({
+                    "name": "roles",
+                    "source": "bundled",
+                    "status": "loaded",
+                    "imports": roles_imports(),
+                })
+            );
+            let mut remote_plugin = plugin(fleet, "remote").await.unwrap();
+            assert!(
+                remote_plugin
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("schema")
+                    .is_some()
+            );
+            assert_eq!(
+                remote_plugin,
+                json!({
+                    "name": "remote",
+                    "source": "bundled",
+                    "status": "loaded",
+                    "url": remote,
+                    "sha256": sha256(&roles),
+                    "imports": roles_imports(),
+                })
+            );
+            let custom = plugin(fleet, "custom").await.unwrap();
+            assert_eq!(
+                custom,
+                json!({
+                    "name": "custom",
+                    "source": "installed",
+                    "status": "loaded",
+                    "url": installed["url"],
+                    "sha256": sha256(&worker),
+                    "version": custom["version"],
+                    "imports": worker_imports(),
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "token": { "type": "string", "writeOnly": true },
+                        },
+                    },
+                })
+            );
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn plugin_previews_describe_providers_without_changing_anything() {
+    let directory = temporary_directory();
+    let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles), ("/worker.wasm", &worker), ("/invalid.wasm", b"not a component")]);
+        let origin = serve(&files).await;
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let installed = json!({ "url": format!("{origin}/worker.wasm"), "sha256": sha256(&worker) });
+            let (status, _) = put_plugin(fleet, "custom", None, &installed).await;
+            assert_eq!(status, StatusCode::CREATED);
+            for (name, provider) in [
+                ("plain", json!({ "plugin": "custom" })),
+                ("secret", json!({ "plugin": "custom", "config": { "token": "secret" } })),
+                ("elsewhere", json!({ "plugin": "roles" })),
+            ] {
+                let (status, _) = put_provider(fleet, name, None, &provider).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+            let plugins = call(fleet, "GET", "/plugins", None).await;
+            let providers = call(fleet, "GET", "/providers", None).await;
+
+            let url = format!("{origin}/roles.wasm");
+            let (status, preview) =
+                call(fleet, "POST", "/plugin-previews", Some(&json!({ "url": url }))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(preview["sha256"], sha256(&roles));
+            assert_eq!(preview["imports"], roles_imports());
+            assert!(preview["schema"]["properties"]["write"].is_object());
+            assert_eq!(preview.get("providers"), None);
+
+            let request = json!({ "url": url, "name": "custom" });
+            let (status, preview) = call(fleet, "POST", "/plugin-previews", Some(&request)).await;
+            assert_eq!(status, StatusCode::OK);
+            let requirements = |workers, credentials, roles: Value| {
+                json!({
+                    "blobs": false,
+                    "http": [],
+                    "filesystem": [],
+                    "process": false,
+                    "workers": workers,
+                    "credentials": credentials,
+                    "workspaces": false,
+                    "roles": roles,
+                    "agents": false,
+                    "tool_calls": false,
+                })
+            };
+            assert_eq!(
+                preview["providers"],
+                json!([
+                    {
+                        "name": "plain",
+                        "current": requirements(true, false, false.into()),
+                        "proposed": requirements(false, false, true.into()),
+                    },
+                    {
+                        "name": "secret",
+                        "current": requirements(true, true, false.into()),
+                        "error": "invalid provider config: unknown field `token`, expected `write` at line 1 column 8",
+                    },
+                ])
+            );
+
+            for (request, message) in [
+                (
+                    json!({ "url": format!("{origin}/missing.wasm") }),
+                    format!("HTTP status client error (404 Not Found) for url ({origin}/missing.wasm)"),
+                ),
+                (
+                    json!({ "url": "file:///etc/passwd" }),
+                    r#""file:///etc/passwd" is not an HTTP or HTTPS URL or a valid oci:// reference"#.into(),
+                ),
+            ] {
+                let (status, body) = call(fleet, "POST", "/plugin-previews", Some(&request)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    body["error"]["message"],
+                    format!("Could not preview plugin: {message}")
+                );
+            }
+            let invalid = json!({ "url": format!("{origin}/invalid.wasm") });
+            let (status, body) = call(fleet, "POST", "/plugin-previews", Some(&invalid)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("Could not preview plugin: "), "{message}");
+            assert_eq!(call(fleet, "GET", "/plugins", None).await, plugins);
+            assert_eq!(call(fleet, "GET", "/providers", None).await, providers);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn plugins_are_installed_with_a_matching_hash() {
+    let directory = temporary_directory();
+    let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
+    runtime().block_on(async {
+        let files = served(&[("/worker.wasm", &worker)]);
+        let url = format!("{}/worker.wasm", serve(&files).await);
+        let store = ProviderStore::open(&directory.join("data/providers")).unwrap();
+        let orphan = serde_json::from_value(json!({ "plugin": "custom" })).unwrap();
+        store.put("orphan".into(), orphan, None).await.unwrap();
+        drop(store);
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let plugin_body = json!({ "url": url, "sha256": sha256(&worker) });
+            let (status, body) = call(fleet, "PUT", "/plugins/custom", Some(&plugin_body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Use If-Match with the quoted plugin version, or If-None-Match: * to create"
+            );
+            for (name, plugin, message) in [
+                (
+                    "custom",
+                    json!({ "url": url, "sha256": sha256(&roles) }),
+                    format!(
+                        "Could not install plugin: the component from {url} has SHA-256 {}, not {}",
+                        sha256(&worker),
+                        sha256(&roles)
+                    ),
+                ),
+                (
+                    "custom",
+                    json!({ "url": "oci://", "sha256": sha256(&worker) }),
+                    r#"Could not install plugin: "oci://" is not an HTTP or HTTPS URL or a valid oci:// reference"#.into(),
+                ),
+                (
+                    "custom",
+                    json!({ "url": url, "sha256": "ABC" }),
+                    "Could not install plugin: sha256 must be 64 lowercase hexadecimal digits".into(),
+                ),
+                (
+                    "roles",
+                    plugin_body.clone(),
+                    "Could not install plugin: plugin roles is bundled and cannot be changed through the API".into(),
+                ),
+                (
+                    "custom",
+                    json!({ "url": url, "sha256": sha256(&worker), "providers": { "missing": { "version": "1" } } }),
+                    "Could not install plugin: unknown provider missing".into(),
+                ),
+                (
+                    "custom.wasm",
+                    plugin_body.clone(),
+                    "Plugin names may contain only ASCII letters, digits, - and _".into(),
+                ),
+            ] {
+                let (status, body) = put_plugin(fleet, name, None, &plugin).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(body["error"]["message"], message);
+            }
+            assert!(plugin(fleet, "custom").await.is_none());
+            assert_eq!(plugin(fleet, "roles").await.unwrap()["source"], "bundled");
+            let orphan = provider(fleet, "orphan").await.unwrap();
+            assert_eq!(orphan["error"], "unknown plugin custom");
+
+            let (status, _) = put_plugin(fleet, "custom", None, &plugin_body).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let installed = plugin(fleet, "custom").await.unwrap();
+            assert_eq!(installed["status"], "loaded");
+            let adopted = provider(fleet, "orphan").await.unwrap();
+            assert_eq!(adopted["status"], "loaded");
+            assert_eq!(adopted["version"], orphan["version"]);
+            assert_eq!(installed["sha256"], sha256(&worker));
+            let (status, _) = put_plugin(fleet, "custom", None, &plugin_body).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, _) = put_plugin(fleet, "custom", Some("0"), &plugin_body).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(plugin(fleet, "custom").await.unwrap(), installed);
+            let moved = json!({ "url": format!("{url}?v=2"), "sha256": sha256(&worker) });
+            let (status, _) = put_plugin(fleet, "custom", None, &moved).await;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn installs_can_replace_the_providers_waiting_for_them() {
+    let directory = temporary_directory();
+    let worker = component("fleet_wasm_test_worker");
+    runtime().block_on(async {
+        let files = served(&[("/worker.wasm", &worker)]);
+        let url = format!("{}/worker.wasm", serve(&files).await);
+        let store = ProviderStore::open(&directory.join("data/providers")).unwrap();
+        let waiting = json!({ "plugin": "custom", "config": { "requirements": "invalid" } });
+        let waiting = serde_json::from_value(waiting).unwrap();
+        store.put("waiting".into(), waiting, None).await.unwrap();
+        drop(store);
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let body = json!({ "url": url, "sha256": sha256(&worker) });
+            let (status, body) = put_plugin(fleet, "custom", None, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not install plugin: provider waiting could not be loaded: fixture rejects this config"
+            );
+            assert!(plugin(fleet, "custom").await.is_none());
+
+            let version = provider(fleet, "waiting").await.unwrap()["version"].clone();
+            let body = json!({
+                "url": url,
+                "sha256": sha256(&worker),
+                "providers": { "waiting": { "version": version, "config": {} } },
+            });
+            let (status, _) = put_plugin(fleet, "custom", None, &body).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let waiting = provider(fleet, "waiting").await.unwrap();
+            assert_eq!(waiting["status"], "loaded");
+            assert_eq!(waiting["config"], json!({}));
+            assert_ne!(waiting["version"], version);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn provider_writes_do_not_wait_for_plugin_downloads() {
+    let directory = temporary_directory();
+    let roles = component("fleet_plugin_roles");
+    runtime().block_on(async {
+        let (url, mut requests) = serve_held(roles.clone()).await;
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let plugin = json!({ "url": url, "sha256": sha256(&roles) });
+            let install = put_plugin(fleet, "custom", None, &plugin);
+            let write = async {
+                let release = requests.recv().await.unwrap();
+                let provider = json!({ "plugin": "roles", "capabilities": { "roles": true } });
+                let write = put_provider(fleet, "work", None, &provider);
+                let (status, _) = tokio::time::timeout(Duration::from_secs(10), write)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::CREATED);
+                release.send(()).unwrap();
+            };
+            let ((status, _), ()) = Box::pin(future::join(install, write)).await;
+            assert_eq!(status, StatusCode::CREATED);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn upgrades_rebuild_providers_on_the_new_component() {
+    let directory = temporary_directory();
+    let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles), ("/worker.wasm", &worker)]);
+        let origin = serve(&files).await;
+
+        run_installed(config(json!({})), &directory, async |fleet, registry| {
+            let installed =
+                json!({ "url": format!("{origin}/roles.wasm"), "sha256": sha256(&roles) });
+            let (status, _) = put_plugin(fleet, "custom", None, &installed).await;
+            assert_eq!(status, StatusCode::CREATED);
+            for (name, provider) in [
+                (
+                    "work",
+                    json!({ "plugin": "custom", "capabilities": { "roles": true } }),
+                ),
+                ("spare", json!({ "plugin": "custom" })),
+                ("elsewhere", json!({ "plugin": "roles" })),
+            ] {
+                let (status, _) = put_provider(fleet, name, None, &provider).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+            let old = WasmRegistry::new();
+            old.insert("work", registry.get("work").unwrap()).unwrap();
+            let plugins = call(fleet, "GET", "/plugins", None).await;
+            let providers = call(fleet, "GET", "/providers", None).await;
+            let work_version = provider(fleet, "work").await.unwrap()["version"].clone();
+            let spare_version = provider(fleet, "spare").await.unwrap()["version"].clone();
+            let version = plugin(fleet, "custom").await.unwrap()["version"].clone();
+            let upgrade = |providers: Value| {
+                json!({
+                    "url": format!("{origin}/worker.wasm"),
+                    "sha256": sha256(&worker),
+                    "providers": providers,
+                })
+            };
+
+            for (providers, message) in [
+                (
+                    json!({ "work": { "version": work_version, "config": { "requirements": "invalid" } } }),
+                    "provider work could not be loaded: fixture rejects this config",
+                ),
+                (
+                    json!({ "missing": { "version": "1" } }),
+                    "unknown provider missing",
+                ),
+                (
+                    json!({ "elsewhere": { "version": "1" } }),
+                    "provider elsewhere uses plugin roles",
+                ),
+            ] {
+                let (status, body) =
+                    put_plugin(fleet, "custom", version.as_str(), &upgrade(providers)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    body["error"]["message"],
+                    format!("Could not upgrade plugin: {message}")
+                );
+            }
+            let (status, _) = put_plugin(fleet, "custom", Some("0"), &upgrade(json!({}))).await;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(call(fleet, "GET", "/plugins", None).await, plugins);
+            assert_eq!(call(fleet, "GET", "/providers", None).await, providers);
+            assert!(!list_roles(registry, "work").await.unwrap().is_error);
+
+            let replaced = json!({
+                "work": {
+                    "version": work_version,
+                    "config": { "token": "secret" },
+                    "capabilities": { "workers": true },
+                },
+            });
+            let (status, _) =
+                put_plugin(fleet, "custom", version.as_str(), &upgrade(replaced)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+
+            let upgraded = plugin(fleet, "custom").await.unwrap();
+            assert_eq!(upgraded["sha256"], sha256(&worker));
+            assert_ne!(upgraded["version"], version);
+            let work = provider(fleet, "work").await.unwrap();
+            assert_eq!(work["status"], "loaded");
+            assert_eq!(work["config"], json!({}));
+            assert_eq!(work["capabilities"]["workers"], true);
+            assert_ne!(work["version"], work_version);
+            let stored = fleet.providers().unwrap().list();
+            assert_eq!(
+                Value::Object(stored["work"].0.stored.provider.as_ref().unwrap().config.clone()),
+                json!({ "token": "secret" })
+            );
+            let spare = provider(fleet, "spare").await.unwrap();
+            assert_eq!(spare["status"], "loaded");
+            assert_eq!(spare["version"], spare_version);
+
+            for name in ["work", "spare"] {
+                let error = list_roles(registry, name).await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("tool {name}:list_roles was not found")
+                );
+            }
+            assert!(!list_roles(&old, "work").await.unwrap().is_error);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn upgrades_keep_omitted_secrets_by_the_new_schema() {
+    let directory = temporary_directory();
+    let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles), ("/worker.wasm", &worker)]);
+        let origin = serve(&files).await;
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let worker_url = format!("{origin}/worker.wasm");
+            let worker_plugin = json!({ "url": worker_url, "sha256": sha256(&worker) });
+            let (status, _) = put_plugin(fleet, "custom", None, &worker_plugin).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let secret = json!({ "plugin": "custom", "config": { "token": "secret" } });
+            let (status, _) = put_provider(fleet, "secret", None, &secret).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let stored = || {
+                let providers = fleet.providers().unwrap().list();
+                Value::Object(
+                    providers["secret"]
+                        .0
+                        .stored
+                        .provider
+                        .as_ref()
+                        .unwrap()
+                        .config
+                        .clone(),
+                )
+            };
+            let version = || async { plugin(fleet, "custom").await.unwrap()["version"].clone() };
+            let secret_version = provider(fleet, "secret").await.unwrap()["version"].clone();
+            let replace = |url: &str, bytes: &[u8], version: &Value, config: Value| {
+                let providers = json!({ "secret": { "version": version, "config": config } });
+                json!({ "url": url, "sha256": sha256(bytes), "providers": providers })
+            };
+
+            let installed = version().await;
+            let kept = replace(&worker_url, &worker, &secret_version, json!({}));
+            let (status, _) = put_plugin(fleet, "custom", installed.as_str(), &kept).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(version().await, installed);
+            assert_eq!(stored(), json!({ "token": "secret" }));
+            for (label, status) in [
+                ("a", StatusCode::NO_CONTENT),
+                ("b", StatusCode::PRECONDITION_FAILED),
+            ] {
+                let labelled = replace(
+                    &worker_url,
+                    &worker,
+                    &secret_version,
+                    json!({ "label": label }),
+                );
+                let (actual, _) = put_plugin(fleet, "custom", installed.as_str(), &labelled).await;
+                assert_eq!(actual, status);
+            }
+            assert_eq!(stored(), json!({ "token": "secret", "label": "a" }));
+
+            let secret_version = provider(fleet, "secret").await.unwrap()["version"].clone();
+            let upgrade = replace(
+                &format!("{origin}/roles.wasm"),
+                &roles,
+                &secret_version,
+                json!({}),
+            );
+            let (status, _) = put_plugin(fleet, "custom", version().await.as_str(), &upgrade).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(stored(), json!({}));
+            assert_eq!(provider(fleet, "secret").await.unwrap()["status"], "loaded");
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn upgrade_replacements_need_their_provider_version() {
+    let directory = temporary_directory();
+    let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles), ("/worker.wasm", &worker)]);
+        let origin = serve(&files).await;
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let installed =
+                json!({ "url": format!("{origin}/roles.wasm"), "sha256": sha256(&roles) });
+            let (status, _) = put_plugin(fleet, "custom", None, &installed).await;
+            assert_eq!(status, StatusCode::CREATED);
+            for name in ["work", "spare"] {
+                let (status, _) =
+                    put_provider(fleet, name, None, &json!({ "plugin": "custom" })).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+            let version = plugin(fleet, "custom").await.unwrap()["version"].clone();
+            let work = provider(fleet, "work").await.unwrap()["version"].clone();
+            let plugins = call(fleet, "GET", "/plugins", None).await;
+            let providers = call(fleet, "GET", "/providers", None).await;
+            let upgrade = |providers: Value| {
+                json!({
+                    "url": format!("{origin}/worker.wasm"),
+                    "sha256": sha256(&worker),
+                    "providers": providers,
+                })
+            };
+
+            for (replacements, status, error) in [
+                (
+                    json!({ "spare": { "version": work }, "work": { "version": work } }),
+                    StatusCode::PRECONDITION_FAILED,
+                    json!({ "code": "precondition_failed", "message": "Provider spare changed" }),
+                ),
+                (
+                    json!({ "work": { "config": { "label": "b" } } }),
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "code": "invalid_request",
+                        "message": "missing field `version` at line 1 column 45",
+                    }),
+                ),
+                (
+                    json!({ "work": { "version": work, "config": null } }),
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "code": "invalid_request",
+                        "message": "invalid type: null, expected a map at line 1 column 35",
+                    }),
+                ),
+            ] {
+                let (actual, body) =
+                    put_plugin(fleet, "custom", version.as_str(), &upgrade(replacements)).await;
+                assert_eq!(actual, status);
+                assert_eq!(body["error"], error);
+            }
+            assert_eq!(call(fleet, "GET", "/plugins", None).await, plugins);
+            assert_eq!(call(fleet, "GET", "/providers", None).await, providers);
+
+            let replaced =
+                upgrade(json!({ "work": { "version": work, "config": { "label": "b" } } }));
+            let (status, _) = put_plugin(fleet, "custom", version.as_str(), &replaced).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let upgraded = call(fleet, "GET", "/providers", None).await;
+            assert_eq!(
+                provider(fleet, "work").await.unwrap()["config"],
+                json!({ "label": "b" })
+            );
+            let (status, _) = put_plugin(fleet, "custom", version.as_str(), &replaced).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(call(fleet, "GET", "/providers", None).await, upgraded);
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn upgrade_replacements_keep_what_they_omit() {
+    let directory = temporary_directory();
+    let worker = component("fleet_wasm_test_worker");
+    runtime().block_on(async {
+        let files = served(&[("/worker.wasm", &worker)]);
+        let url = format!("{}/worker.wasm", serve(&files).await);
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let installed = json!({ "url": url, "sha256": sha256(&worker) });
+            let (status, _) = put_plugin(fleet, "custom", None, &installed).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let secret = json!({
+                "plugin": "custom",
+                "config": { "token": "secret", "label": "a" },
+                "capabilities": { "blobs": true },
+            });
+            let (status, _) = put_provider(fleet, "secret", None, &secret).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let stored = || {
+                let providers = fleet.providers().unwrap().list();
+                Value::Object(
+                    providers["secret"]
+                        .0
+                        .stored
+                        .provider
+                        .as_ref()
+                        .unwrap()
+                        .config
+                        .clone(),
+                )
+            };
+            let upgrade = async |mut replacement: Value| {
+                let version = plugin(fleet, "custom").await.unwrap()["version"].clone();
+                replacement["version"] =
+                    provider(fleet, "secret").await.unwrap()["version"].clone();
+                let mut upgrade = installed.clone();
+                upgrade["providers"] = json!({ "secret": replacement });
+                let (status, _) = put_plugin(fleet, "custom", version.as_str(), &upgrade).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+                provider(fleet, "secret").await.unwrap()
+            };
+
+            let replaced = upgrade(json!({ "capabilities": { "workers": true } })).await;
+            assert_eq!(stored(), json!({ "token": "secret", "label": "a" }));
+            assert_eq!(replaced["capabilities"]["blobs"], false);
+            assert_eq!(replaced["capabilities"]["workers"], true);
+
+            let replaced = upgrade(json!({ "config": { "label": "b" } })).await;
+            assert_eq!(stored(), json!({ "token": "secret", "label": "b" }));
+            assert_eq!(replaced["capabilities"]["workers"], true);
+
+            let unchanged = upgrade(json!({})).await;
+            assert_eq!(unchanged, replaced);
+            assert_eq!(stored(), json!({ "token": "secret", "label": "b" }));
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn installed_plugins_are_deleted_once_unused() {
+    let directory = temporary_directory();
+    let roles = component("fleet_plugin_roles");
+    runtime().block_on(async {
+        let files = served(&[("/roles.wasm", &roles)]);
+        let url = format!("{}/roles.wasm", serve(&files).await);
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            let installed = json!({ "url": url, "sha256": sha256(&roles) });
+            let (status, _) = put_plugin(fleet, "custom", None, &installed).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, _) =
+                put_provider(fleet, "work", None, &json!({ "plugin": "custom" })).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let version = plugin(fleet, "custom").await.unwrap()["version"].clone();
+
+            let (status, body) = delete(fleet, "/plugins/custom", &version).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not delete plugin: plugin custom is used by providers work"
+            );
+            let work = provider(fleet, "work").await.unwrap();
+            let (status, _) = delete(fleet, "/providers/work", &work["version"]).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (status, _) = delete(fleet, "/plugins/custom", &json!("0")).await;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+            let (status, _) = delete(fleet, "/plugins/custom", &version).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert!(plugin(fleet, "custom").await.is_none());
+            let (status, _) = delete(fleet, "/plugins/custom", &version).await;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+            let (status, body) = delete(fleet, "/plugins/roles", &json!("1")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not delete plugin: plugin roles is bundled and cannot be changed through the API"
+            );
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
 /// Returns a component that imports a `missing` function Fleet does not provide.
 fn unsatisfiable_component() -> Vec<u8> {
     b"\0asm\x0d\0\x01\0\x07\x05\x01\x40\0\x01\0\x0a\x0c\x01\0\x07missing\x01\0".to_vec()
+}
+
+/// Files served over HTTP by path, which a test can change while they are served.
+type Files = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+/// Returns files to serve.
+fn served(files: &[(&str, &[u8])]) -> Files {
+    let files = files
+        .iter()
+        .map(|(path, bytes)| ((*path).to_owned(), bytes.to_vec()))
+        .collect();
+    Arc::new(Mutex::new(files))
+}
+
+/// Serves files on a loopback port and returns its origin.
+async fn serve(files: &Files) -> String {
+    let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let files = files.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let files = files.clone();
+            let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                let file = files.lock().unwrap().get(request.uri().path()).cloned();
+                let mut response = Response::new(Full::new(Bytes::from(file.unwrap_or_default())));
+                if !files.lock().unwrap().contains_key(request.uri().path()) {
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                }
+                future::ready(Ok::<_, Infallible>(response))
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    origin
+}
+
+/// Serves `bytes` on a loopback port and returns their URL and the requests it receives, each
+/// answered once its sender is used or dropped.
+async fn serve_held(bytes: Vec<u8>) -> (String, mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+    let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/plugin.wasm", listener.local_addr().unwrap());
+    let (requests, received) = mpsc::unbounded_channel();
+    let bytes = Bytes::from(bytes);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (bytes, requests) = (bytes.clone(), requests.clone());
+            let service = hyper::service::service_fn(move |_: Request<Incoming>| {
+                let (release, held) = oneshot::channel();
+                drop(requests.send(release));
+                let bytes = bytes.clone();
+                async move {
+                    drop(held.await);
+                    Ok::<_, Infallible>(Response::new(Full::new(bytes)))
+                }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    (url, received)
+}
+
+/// Replaces a record in Fleet's provider store with one this version of Fleet cannot read,
+/// keeping its version.
+fn invalidate(directory: &Path, table: &str, name: &str) {
+    use redb::ReadableTable as _;
+    let database = redb::Database::open(directory.join("data/providers/providers.db")).unwrap();
+    let transaction = database.begin_write().unwrap();
+    let mut records = transaction
+        .open_table(redb::TableDefinition::<&str, (u128, &[u8])>::new(table))
+        .unwrap();
+    let version = records.get(name).unwrap().unwrap().value().0;
+    records
+        .insert(name, (version, br#"{ "removed": true }"#.as_slice()))
+        .unwrap();
+    drop(records);
+    transaction.commit().unwrap();
+}
+
+/// Creates a directory with the `config`, `cache` and `data` directories of Fleet.
+fn temporary_directory() -> PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "fleet-installed-{}",
+        crate::oauth::random_value().unwrap()
+    ));
+    for name in ["config", "cache", "data"] {
+        fs::create_dir_all(directory.join(name)).unwrap();
+    }
+    directory
+}
+
+/// Runs a test against Fleet outside the sandbox, with its directories in `directory`.
+async fn run_installed(
+    config: Config,
+    directory: &Path,
+    test: impl AsyncFnOnce(&Fleet, &WasmRegistry),
+) {
+    let _permit = fleet_permit().await;
+    let (fleet, providers) = crate::open(
+        config,
+        &directory.join("config"),
+        &directory.join("cache"),
+        &directory.join("data"),
+    )
+    .await
+    .unwrap();
+    let registry = providers.registry();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        future::join(fleet.run(registry, registry, registry), async {
+            test(&fleet, registry).await;
+            fleet.shutdown();
+        }),
+    )
+    .await
+    .unwrap();
+    providers.shutdown().await;
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Reads a fixture component.
+fn component(name: &str) -> Vec<u8> {
+    fs::read(plugins().join(format!("{name}.wasm"))).unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Returns the imports of the roles plugin, which also imports `fleet:providers/types@0.0.0`
+/// for types alone.
+fn roles_imports() -> Value {
+    json!([
+        "fleet:providers/configuration@0.0.0",
+        "fleet:providers/roles@0.0.0"
+    ])
+}
+
+/// Returns the imports of the test worker, which also imports `fleet:providers/types@0.0.0`
+/// and `wasi:clocks/types@0.3.0` for types alone.
+fn worker_imports() -> Value {
+    json!([
+        "fleet:providers/configuration@0.0.0",
+        "fleet:providers/workers@0.0.0",
+        "wasi:clocks/monotonic-clock@0.3.0",
+    ])
 }
 
 /// Puts a provider, creating it unless a version is given.
@@ -1763,30 +2900,39 @@ async fn put_provider(
     version: Option<&str>,
     provider: &Value,
 ) -> (StatusCode, Value) {
-    let path = format!("/providers/{name}");
+    put(fleet, &format!("/providers/{name}"), version, provider).await
+}
+
+/// Puts a plugin, installing it unless a version is given.
+async fn put_plugin(
+    fleet: &Fleet,
+    name: &str,
+    version: Option<&str>,
+    plugin: &Value,
+) -> (StatusCode, Value) {
+    put(fleet, &format!("/plugins/{name}"), version, plugin).await
+}
+
+/// Puts a resource, creating it unless a version is given.
+async fn put(
+    fleet: &Fleet,
+    path: &str,
+    version: Option<&str>,
+    body: &Value,
+) -> (StatusCode, Value) {
     match version {
         Some(version) => {
             let version = format!("\"{version}\"");
-            call_with(
-                fleet,
-                "PUT",
-                &path,
-                &[("if-match", &version)],
-                Some(provider),
-            )
-            .await
+            call_with(fleet, "PUT", path, &[("if-match", &version)], Some(body)).await
         }
-        None => {
-            call_with(
-                fleet,
-                "PUT",
-                &path,
-                &[("if-none-match", "*")],
-                Some(provider),
-            )
-            .await
-        }
+        None => call_with(fleet, "PUT", path, &[("if-none-match", "*")], Some(body)).await,
     }
+}
+
+/// Deletes a resource at a version.
+async fn delete(fleet: &Fleet, path: &str, version: &Value) -> (StatusCode, Value) {
+    let version = format!("\"{}\"", version.as_str().unwrap());
+    call_with(fleet, "DELETE", path, &[("if-match", &version)], None).await
 }
 
 /// Replaces a provider at its current version.
@@ -1794,6 +2940,18 @@ async fn replace_provider(fleet: &Fleet, name: &str, provider: &Value) {
     let version = self::provider(fleet, name).await.unwrap()["version"].clone();
     let (status, _) = put_provider(fleet, name, version.as_str(), provider).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Returns the first plugin of a name listed by `GET /plugins`.
+async fn plugin(fleet: &Fleet, name: &str) -> Option<Value> {
+    let (status, plugins) = call(fleet, "GET", "/plugins", None).await;
+    assert_eq!(status, StatusCode::OK);
+    plugins
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == name)
+        .cloned()
 }
 
 /// Returns a provider listed by `GET /providers`.

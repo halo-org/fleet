@@ -1,6 +1,6 @@
 use crate::{
-    Plugin, ProviderEntry, ProviderRequirements, ProviderStatus, RoleDefinition,
-    plugins::ProviderCapabilities, roles,
+    PluginEntry, PluginPreview, PluginSource, ProviderEntry, ProviderRequirements, ProviderStatus,
+    RoleDefinition, plugins::ProviderCapabilities, roles,
 };
 use core::{num::NonZeroUsize, str::FromStr};
 use fleet_core::{
@@ -22,19 +22,46 @@ use std::collections::BTreeMap;
 
 // === Configuration ===
 
-/// A bundled plugin.
+/// A bundled or installed plugin.
 #[derive(Serialize)]
 pub struct ApiPlugin<'a> {
     /// The plugin name.
     pub name: &'a str,
+    /// Where the plugin comes from.
+    pub source: ApiPluginSource,
     /// Whether the plugin is loaded.
     pub status: ApiProviderStatus,
     /// Why the plugin could not be loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'a str>,
+    /// The component URL, or an OCI reference prefixed with `oci://`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<&'a str>,
+    /// The SHA-256 the component is pinned to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<&'a str>,
+    /// The version of an installed plugin, used by edits' If-Match precondition.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_id"
+    )]
+    pub version: Option<u128>,
+    /// The imported interfaces that contain functions, if the plugin is loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imports: Option<Vec<String>>,
     /// The JSON Schema of its providers' config.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<&'a JsonObject>,
+}
+
+/// Where a plugin comes from.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiPluginSource {
+    /// `config.json`.
+    Bundled,
+    /// The API.
+    Installed,
 }
 
 /// A stored provider.
@@ -63,7 +90,7 @@ pub struct ApiProvider<'a> {
     pub version: u128,
 }
 
-/// Whether a stored provider or bundled plugin is loaded.
+/// Whether a stored provider or a plugin is loaded.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiProviderStatus {
@@ -71,6 +98,37 @@ pub enum ApiProviderStatus {
     Loaded,
     /// It could not be loaded.
     Failed,
+}
+
+/// A plugin fetched for a preview.
+#[derive(Serialize)]
+pub struct ApiPluginPreview<'a> {
+    /// The SHA-256 of the component.
+    pub sha256: &'a str,
+    /// The imported interfaces that contain functions.
+    pub imports: Vec<String>,
+    /// The JSON Schema of its providers' config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<&'a JsonObject>,
+    /// The stored providers of the named plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<ApiProviderChange<'a>>>,
+}
+
+/// The requirements of a stored provider under its plugin and under a previewed one.
+#[derive(Serialize)]
+pub struct ApiProviderChange<'a> {
+    /// The provider name.
+    pub name: &'a str,
+    /// The requirements under the plugin as it is, if they are available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<&'a ProviderRequirements>,
+    /// The requirements under the previewed plugin, if it describes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<&'a ProviderRequirements>,
+    /// Why the previewed plugin rejects the provider's config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
 }
 
 /// The access a provider config requires.
@@ -129,6 +187,45 @@ pub struct ApiRoleParameter {
 }
 
 // === Requests ===
+
+/// A request to preview a plugin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPreviewRequest {
+    /// The component URL, or an OCI reference prefixed with `oci://`.
+    pub url: String,
+    /// A plugin whose stored providers are described.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A request to install or upgrade a plugin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRequest {
+    /// The component URL, or an OCI reference prefixed with `oci://`.
+    pub url: String,
+    /// The SHA-256 the component must have.
+    pub sha256: String,
+    /// Replacements for stored providers of the plugin, by name.
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderReplacementRequest>,
+}
+
+/// A replacement for a stored provider of a plugin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderReplacementRequest {
+    /// The version of the provider the replacement is based on.
+    #[serde(deserialize_with = "deserialize_id")]
+    pub version: u128,
+    /// The configuration passed to the plugin, if it replaces the stored one.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub config: Option<JsonObject>,
+    /// The approved capabilities, if they replace the stored ones.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub capabilities: Option<ProviderCapabilities>,
+}
 
 /// A request to preview a provider.
 #[derive(Debug, Deserialize)]
@@ -1060,17 +1157,69 @@ pub struct ErrorDetails<'a> {
 // === Impls ===
 
 impl<'a> ApiPlugin<'a> {
-    /// Describes a bundled plugin.
-    pub const fn new(name: &'a str, plugin: &'a Result<Plugin, String>) -> Self {
-        let (status, error, schema) = match plugin {
-            Ok(plugin) => (ApiProviderStatus::Loaded, None, plugin.schema()),
-            Err(error) => (ApiProviderStatus::Failed, Some(error.as_str()), None),
+    /// Describes a bundled or installed plugin.
+    pub fn new(name: &'a str, entry: &'a PluginEntry) -> Self {
+        let (status, error, imports, schema) = match &entry.plugin {
+            Ok(plugin) => (
+                ApiProviderStatus::Loaded,
+                None,
+                Some(plugin.imports()),
+                plugin.schema(),
+            ),
+            Err(error) => (ApiProviderStatus::Failed, Some(error.as_str()), None, None),
+        };
+        let (source, url, sha256, version) = match &entry.source {
+            PluginSource::Bundled { url, sha256 } => (
+                ApiPluginSource::Bundled,
+                url.as_deref(),
+                sha256.as_deref(),
+                None,
+            ),
+            PluginSource::Installed(stored) => (
+                ApiPluginSource::Installed,
+                stored.plugin.as_ref().map(|plugin| plugin.url.as_str()),
+                stored.plugin.as_ref().map(|plugin| plugin.sha256.as_str()),
+                Some(stored.version),
+            ),
         };
         Self {
             name,
+            source,
             status,
             error,
+            url,
+            sha256,
+            version,
+            imports,
             schema,
+        }
+    }
+}
+
+impl<'a> ApiPluginPreview<'a> {
+    /// Describes a plugin fetched for a preview.
+    pub fn new(preview: &'a PluginPreview) -> Self {
+        Self {
+            sha256: &preview.sha256,
+            imports: preview.plugin.imports(),
+            schema: preview.plugin.schema(),
+            providers: preview.providers.as_ref().map(|providers| {
+                providers
+                    .iter()
+                    .map(|(name, change)| {
+                        let (proposed, error) = match &change.proposed {
+                            Ok(proposed) => (proposed.as_ref(), None),
+                            Err(error) => (None, Some(error.as_str())),
+                        };
+                        ApiProviderChange {
+                            name,
+                            current: change.current.as_ref(),
+                            proposed,
+                            error,
+                        }
+                    })
+                    .collect()
+            }),
         }
     }
 }
@@ -1699,6 +1848,17 @@ fn serialize_id<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Err
     serializer.collect_str(id)
 }
 
+#[expect(clippy::ref_option, reason = "serde passes fields by reference")]
+fn serialize_optional_id<S: Serializer>(
+    id: &Option<u128>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match id {
+        Some(id) => serializer.collect_str(id),
+        None => serializer.serialize_none(),
+    }
+}
+
 fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
     String::deserialize(deserializer)?
         .parse()
@@ -1709,6 +1869,12 @@ fn deserialize_optional_id<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u128>, D::Error> {
     deserialize_id(deserializer).map(Some)
+}
+
+fn deserialize_some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsize, D::Error> {
