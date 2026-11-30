@@ -62,7 +62,7 @@ where
     let response = match (&parts.method, segments) {
         (&Method::GET, ["", "connections"]) => {
             authentication.probe();
-            crate::api::json_response(StatusCode::OK, &authentication.connections().await)
+            crate::api::json_response(StatusCode::OK, &authentication.connections())
         }
         (&Method::POST, ["", "connections", _, "authorizations"]) => {
             let request: AuthorizeRequest = crate::api::read_json(&parts.headers, body).await?;
