@@ -160,6 +160,7 @@ impl<'sim> ToolsSimulator<'sim> {
                     "output".into(),
                     content::generate_text(rng, &self.config.output_content).into(),
                 )])
+                .into()
             }),
             is_error: false,
         })
@@ -586,7 +587,9 @@ mod tests {
         let text = "👩‍💻".repeat(1 << MAX_OUTPUT_TEXT_LENGTH_LOG2);
         let output = ToolOutput {
             content: vec![ContentBlock::Text(text.clone()); 5],
-            structured_content: Some(JsonObject::from_iter([("output".into(), text.into())])),
+            structured_content: Some(
+                JsonObject::from_iter([("output".into(), text.into())]).into(),
+            ),
             is_error: false,
         };
 

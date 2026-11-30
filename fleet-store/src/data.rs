@@ -1,4 +1,4 @@
-use fleet_core::JsonObject;
+use fleet_core::{JsonObject, JsonValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -128,7 +128,9 @@ pub struct ToolResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: Vec<ContentBlock>,
-    pub structured_content: Option<JsonObject>,
+    /// Null when absent, as in earlier records, and omitted when present but null.
+    #[serde(default = "present_null", skip_serializing_if = "is_present_null")]
+    pub structured_content: Option<JsonValue>,
     pub is_error: bool,
 }
 
@@ -804,6 +806,76 @@ impl<N: From<String>> From<Configured> for fleet_core::Configured<N> {
         Self {
             name: value.name.into(),
             config: value.config,
+        }
+    }
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "serde requires this signature")]
+const fn present_null() -> Option<JsonValue> {
+    Some(JsonValue::Null)
+}
+
+#[expect(clippy::ref_option, reason = "serde requires this signature")]
+const fn is_present_null(value: &Option<JsonValue>) -> bool {
+    matches!(value, Some(JsonValue::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_output_stores_absent_as_null_and_null_as_omitted() {
+        let values = [
+            json!({
+                "ok": true,
+            }),
+            json!(["a", "b"]),
+            json!("done"),
+            json!(1.5),
+            json!(false),
+        ];
+        let cases = values
+            .into_iter()
+            .map(|value| {
+                let stored = json!({
+                    "content": [],
+                    "structured_content": value,
+                    "is_error": false,
+                });
+                (Some(value), stored)
+            })
+            .chain([
+                (
+                    None,
+                    json!({
+                        "content": [],
+                        "structured_content": null,
+                        "is_error": false,
+                    }),
+                ),
+                (
+                    Some(JsonValue::Null),
+                    json!({
+                        "content": [],
+                        "is_error": false,
+                    }),
+                ),
+            ]);
+
+        for (structured_content, stored) in cases {
+            let output = ToolOutput {
+                content: vec![],
+                structured_content,
+                is_error: false,
+            };
+
+            assert_eq!(serde_json::to_value(&output).unwrap(), stored);
+            assert_eq!(
+                serde_json::from_value::<ToolOutput>(stored).unwrap(),
+                output
+            );
         }
     }
 }

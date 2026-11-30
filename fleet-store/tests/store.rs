@@ -8,6 +8,7 @@ use fleet_core::{
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{StreamExt as _, TryStreamExt as _};
+use serde_json::json;
 use std::collections::BTreeSet;
 
 fn agent() -> Agent {
@@ -144,6 +145,71 @@ fn open_preserves_records_and_idempotency() {
     });
 
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn append_tool_result_preserves_structured_content() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let message = message(1, MessageMode::Steer);
+    let results = [
+        None,
+        Some(json!({
+            "ok": true,
+        })),
+        Some(json!(["a", "b"])),
+        Some(json!("done")),
+        Some(json!(1.5)),
+        Some(json!(false)),
+        Some(json!(null)),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, structured_content)| ToolResult {
+        call_id: index.to_string().into(),
+        output: ToolOutput {
+            content: vec![],
+            structured_content,
+            is_error: false,
+        },
+    })
+    .collect::<Vec<_>>();
+    let response = response(
+        results
+            .iter()
+            .map(|result| ModelOutput::ToolCall(tool_call(result.call_id.as_ref(), true)))
+            .collect(),
+    );
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), false, &response)
+            .await
+            .unwrap();
+        for result in &results {
+            store.append_tool_result(agent.id, result).await.unwrap();
+        }
+
+        let events = store
+            .events(agent.id, 8.into(), Some(1.into()))
+            .map_ok(|event| event.payload)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            results
+                .into_iter()
+                .rev()
+                .map(EventPayload::ToolResult)
+                .collect::<Vec<_>>()
+        );
+    });
 }
 
 #[test]
