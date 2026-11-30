@@ -1,4 +1,4 @@
-use crate::{AdminToken, ErrorChain, Fleet};
+use crate::{AdminToken, Fleet};
 use core::{net::SocketAddr, pin::pin, time::Duration};
 use futures_util::future::{self, Either};
 use hyper_util::{
@@ -50,7 +50,7 @@ async fn serve(
     eprintln!("Listening on http://{address}");
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, _) = listener.accept().await?;
         let io = TokioIo::new(stream);
         let http = http.clone();
         let watcher = connections.watcher();
@@ -64,12 +64,7 @@ async fn serve(
 
             let connection = http.serve_connection(io, service);
 
-            if let Err(error) = watcher.watch(connection).await {
-                eprintln!(
-                    "HTTP connection from {peer} failed: {}",
-                    ErrorChain(error.as_ref()),
-                );
-            }
+            drop(watcher.watch(connection).await);
         });
     }
 }
