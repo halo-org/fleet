@@ -62,6 +62,7 @@ struct ConnectionState {
     origins: Vec<WasmOrigin>,
     definition: Connection,
     session: Arc<Mutex<Session>>,
+    snapshot: Arc<std::sync::Mutex<Record>>,
     probes: std::sync::Mutex<BTreeMap<String, Probe>>,
 }
 
@@ -76,6 +77,8 @@ struct Probe {
 
 struct Session {
     record: Record,
+    /// The record as of its last change, which listing reads without waiting for the session.
+    snapshot: Arc<std::sync::Mutex<Record>>,
     dirty: bool,
     authorization: Option<PendingAuthorization>,
     /// Whether the connection was unregistered, so its record is no longer saved.
@@ -311,14 +314,19 @@ impl Authentication {
         let mut connections = BTreeMap::new();
         for definition in definitions {
             let id = format!("{namespace}:{}", definition.name);
-            let session = match registered.get(&id) {
-                Some(connection) => connection.session.clone(),
-                None => Arc::new(Mutex::new(Session {
-                    record: self.state.store.get(&id)?.unwrap_or_default(),
+            let (session, snapshot) = if let Some(connection) = registered.get(&id) {
+                (connection.session.clone(), connection.snapshot.clone())
+            } else {
+                let record: Record = self.state.store.get(&id)?.unwrap_or_default();
+                let snapshot = Arc::new(std::sync::Mutex::new(record.clone()));
+                let session = Session {
+                    record,
+                    snapshot: snapshot.clone(),
                     dirty: false,
                     authorization: None,
                     removed: false,
-                })),
+                };
+                (Arc::new(Mutex::new(session)), snapshot)
             };
             connections.insert(
                 id,
@@ -327,6 +335,7 @@ impl Authentication {
                     origins: origins.to_vec(),
                     definition,
                     session,
+                    snapshot,
                     probes: std::sync::Mutex::default(),
                 }),
             );
@@ -412,7 +421,10 @@ impl Authentication {
     }
 
     /// Lists connections without exposing credentials.
-    pub async fn connections(&self) -> Vec<ConnectionInfo> {
+    ///
+    /// Each connection is listed as of its last change, without waiting for operations in
+    /// progress.
+    pub fn connections(&self) -> Vec<ConnectionInfo> {
         let connections = self
             .state
             .connections
@@ -421,10 +433,10 @@ impl Authentication {
             .clone();
         let mut result = Vec::new();
         for (id, connection) in connections {
-            let session = connection.session.lock().await;
-            let credential = session.record.credential.as_ref();
+            let record = connection.snapshot();
+            let credential = record.credential.as_ref();
             let email = credential
-                .and_then(|credential| session.record.registrations.get(&credential.method))
+                .and_then(|credential| record.registrations.get(&credential.method))
                 .and_then(|registration| registration.email.clone());
             let connected = credential.is_some_and(|credential| match &credential.secret {
                 Secret::ApiKey(_) => true,
@@ -437,20 +449,18 @@ impl Authentication {
                 }
             });
             let granted = credential.map_or(&[][..], SavedCredential::scopes);
-            let requested_scopes = session
-                .record
+            let requested_scopes = record
                 .requested_scopes
                 .iter()
                 .filter(|scope| !granted.contains(scope))
                 .cloned()
                 .collect();
-            let challenged = session
-                .record
+            let challenged = record
                 .resource_metadata
                 .keys()
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            drop(session);
+            drop(record);
             let probes = connection.probes();
             result.push(ConnectionInfo {
                 id,
@@ -1023,6 +1033,10 @@ impl Authentication {
             return Err(AuthenticationError::NotFound);
         }
         if session.dirty {
+            *session
+                .snapshot
+                .lock()
+                .expect("snapshot lock is not poisoned") = session.record.clone();
             self.state.store.put(id.into(), &session.record).await?;
             session.dirty = false;
         }
@@ -1171,6 +1185,10 @@ impl Authentication {
 }
 
 impl ConnectionState {
+    fn snapshot(&self) -> std::sync::MutexGuard<'_, Record> {
+        self.snapshot.lock().expect("snapshot lock is not poisoned")
+    }
+
     fn probes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Probe>> {
         self.probes.lock().expect("probe lock is not poisoned")
     }
@@ -1506,6 +1524,7 @@ mod tests {
     };
     use hyper_util::rt::TokioIo;
     use serde_json::{Value, json};
+    use tokio::sync::Notify;
 
     type Requests = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, String>)>>>;
 
@@ -1822,8 +1841,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let second = authentication.scope("second").get("account").await.unwrap();
-                let connections =
-                    serde_json::to_string(&authentication.connections().await).unwrap();
+                let connections = serde_json::to_string(&authentication.connections()).unwrap();
 
                 assert!(matches!(first, Credential::ApiKey(key) if key == "test-secret"));
                 assert!(second.is_none());
@@ -2066,7 +2084,7 @@ mod tests {
                 .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
-            let connections = authentication.connections().await;
+            let connections = authentication.connections();
             let info = authentication
                 .authorize(
                     "first:account",
@@ -2462,10 +2480,62 @@ mod tests {
                     .await
             });
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let connections =
-                tokio::time::timeout(Duration::from_secs(5), authentication.connections()).await;
+            let connections = authentication.connections();
 
-            assert_eq!(connections.unwrap().len(), 1);
+            assert_eq!(connections.len(), 1);
+        });
+    }
+
+    #[test]
+    fn renewals_leave_connections_readable() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let listener = TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (received, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let server = (received.clone(), release.clone());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = hyper::service::service_fn(move |_| {
+                    let (received, release) = server.clone();
+                    async move {
+                        received.notify_one();
+                        release.notified().await;
+                        let body = json!({ "error": "invalid_grant" }).to_string();
+                        let mut response = Response::new(Full::new(Bytes::from(body)));
+                        *response.status_mut() = StatusCode::BAD_REQUEST;
+                        Ok::<_, hyper::Error>(response)
+                    }
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+            });
+            let authentication =
+                signed_in(declared(&origin, "/token"), Some("saved-refresh"), None).await;
+            let credentials = authentication.scope("first");
+            let renewal =
+                tokio::spawn(
+                    async move { credentials.reject("account", Some("saved"), None).await },
+                );
+
+            tokio::time::timeout(Duration::from_secs(5), received.notified())
+                .await
+                .unwrap();
+            let waiting = authentication.connections();
+            release.notify_one();
+            let retry = renewal.await.unwrap().unwrap();
+            let renewed = authentication.connections();
+
+            assert!(waiting[0].connected);
+            assert!(!retry);
+            assert!(!renewed[0].connected);
         });
     }
 
@@ -2486,7 +2556,7 @@ mod tests {
                 .register_connections("first", &grant, vec![definition])
                 .await
                 .unwrap();
-            let connections = authentication.connections().await;
+            let connections = authentication.connections();
             let first = authentication
                 .authorize("first:account", "dcr", None)
                 .await
@@ -3067,6 +3137,7 @@ mod tests {
         };
         let mut session = Session {
             record: Record::default(),
+            snapshot: Arc::default(),
             dirty: false,
             authorization: None,
             removed: false,
@@ -3354,7 +3425,7 @@ mod tests {
                     .await
                     .unwrap();
                 let credential = credentials.get("account").await.unwrap();
-                let connections = authentication.connections().await;
+                let connections = authentication.connections();
                 let record = stored(&authentication);
 
                 assert!(!retry);
@@ -3405,7 +3476,7 @@ mod tests {
                     .await
                     .map(access_token)
                     .map_err(|error| error.to_string());
-                let connections = authentication.connections().await;
+                let connections = authentication.connections();
                 let record = stored(&authentication);
 
                 assert_eq!(record["registrations"]["oauth"]["client_id"], "fleet");
@@ -3453,7 +3524,7 @@ mod tests {
             ] {
                 let method = declared("https://auth.example.com", "/token");
                 let authentication = signed_in(method, refresh_token, expires_at).await;
-                connected.push(authentication.connections().await[0].connected);
+                connected.push(authentication.connections()[0].connected);
 
                 assert_eq!(stored(&authentication)["credential"]["method"], "oauth");
             }
@@ -3488,7 +3559,7 @@ mod tests {
                     .unwrap(),
             );
             let credential = credentials.get("account").await.unwrap();
-            let connections = authentication.connections().await;
+            let connections = authentication.connections();
 
             assert_eq!(retries, [false, false, false, false, true]);
             assert_eq!(access_token(credential).as_deref(), Some("saved"));
@@ -3519,20 +3590,20 @@ mod tests {
                 .callback("first:account", &info.id, &callback)
                 .await
                 .unwrap();
-            let signed_in = authentication.connections().await;
+            let signed_in = authentication.connections();
             let challenge = "Bearer error=\"insufficient_scope\", scope=\"admin files\"";
             credentials
                 .reject("account", Some("access-1"), Some(challenge))
                 .await
                 .unwrap();
-            let challenged = authentication.connections().await;
+            let challenged = authentication.connections();
             let again = authorize().await.unwrap();
             authentication.sign_out("first:account").await.unwrap();
             credentials
                 .reject("account", Some("access-1"), Some(challenge))
                 .await
                 .unwrap();
-            let signed_out = authentication.connections().await;
+            let signed_out = authentication.connections();
             credentials
                 .reject("account", None, Some(challenge))
                 .await
@@ -3541,7 +3612,7 @@ mod tests {
                 .set_key("first:account", "key", "key".into())
                 .await
                 .unwrap();
-            let keyed = authentication.connections().await;
+            let keyed = authentication.connections();
 
             assert_eq!(repeated.id, info.id);
             assert_eq!(query(&info.url)["scope"], "admin read write");
@@ -3602,7 +3673,7 @@ mod tests {
                 let retry = credentials.reject(name, None, Some(&challenge)).await;
                 retries.push(retry.unwrap());
             }
-            let connections = authentication.connections().await;
+            let connections = authentication.connections();
             let available: Vec<_> = connections
                 .iter()
                 .map(|connection| {
@@ -3678,17 +3749,17 @@ mod tests {
                 .register_connections("second", &[], vec![ungranted])
                 .await
                 .unwrap();
-            let available = async || {
-                let connections = authentication.connections().await;
+            let available = || {
+                let connections = authentication.connections();
                 let methods = connections[0].methods.iter();
                 methods.map(|method| method.available).collect::<Vec<_>>()
             };
             authentication.probe();
             authentication.probe();
-            let pending = tokio::time::timeout(Duration::from_secs(5), available()).await;
+            let pending = available();
             let answered = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let answered = available().await;
+                    let answered = available();
                     if answered[..2].iter().all(Option::is_some)
                         && requests.lock().unwrap().len() == 5
                     {
@@ -3700,9 +3771,9 @@ mod tests {
             .await;
             authentication.probe();
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let ungranted = authentication.connections().await;
+            let ungranted = authentication.connections();
 
-            assert_eq!(pending.unwrap(), [None; 5]);
+            assert_eq!(pending, [None; 5]);
             assert_eq!(ungranted[1].methods[0].available, None);
             assert_eq!(
                 answered.unwrap(),
