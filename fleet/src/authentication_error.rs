@@ -19,6 +19,8 @@ pub enum AuthenticationError {
     GrantRejected,
     /// The callback listener could not be started.
     Callback(std::io::Error),
+    /// Saved credentials could not be decoded.
+    Unreadable,
     /// An authentication operation failed.
     Other(&'static str, Box<dyn Error + Send + Sync>),
 }
@@ -44,6 +46,7 @@ impl fmt::Display for AuthenticationError {
                 f.write_str("authorization server no longer accepts the grant; sign in again")
             }
             Self::Callback(_) => f.write_str("could not start sign-in callback listener"),
+            Self::Unreadable => f.write_str("could not read saved credentials"),
         }
     }
 }
