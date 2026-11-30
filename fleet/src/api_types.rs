@@ -4,10 +4,10 @@ use crate::{
 };
 use core::{num::NonZeroUsize, str::FromStr};
 use fleet_core::{
-    Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, Message,
-    MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance, ModelProviderToolCall,
-    ModelReasoning, ModelResponse, ModelUsage, Role, RoleParameterTarget, StallReason, ToolCall,
-    ToolOutput, ToolResult, TurnEnd,
+    Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, JsonValue,
+    Message, MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
+    ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, Role, RoleParameterTarget,
+    StallReason, ToolCall, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
@@ -974,7 +974,8 @@ pub struct ApiToolOutput {
     /// The content blocks.
     pub content: Vec<ApiContentBlock>,
     /// The structured output.
-    pub structured_content: Option<JsonObject>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<JsonValue>,
     /// Whether the tool returned an error.
     pub is_error: bool,
 }
@@ -2088,6 +2089,45 @@ mod tests {
     }
 
     #[test]
+    fn serialize_tool_output_omits_only_absent_structured_content() {
+        let output = |structured_content| {
+            serde_json::to_value(ApiToolOutput::from(ToolOutput {
+                content: vec![],
+                structured_content,
+                is_error: false,
+            }))
+            .unwrap()
+        };
+
+        for value in [
+            json!({
+                "ok": true,
+            }),
+            json!(["a", "b"]),
+            json!("done"),
+            json!(1.5),
+            json!(false),
+            JsonValue::Null,
+        ] {
+            assert_eq!(
+                output(Some(value.clone())),
+                json!({
+                    "content": [],
+                    "structured_content": value,
+                    "is_error": false,
+                })
+            );
+        }
+        assert_eq!(
+            output(None),
+            json!({
+                "content": [],
+                "is_error": false,
+            })
+        );
+    }
+
+    #[test]
     fn serialize_event_preserves_compaction_inputs_and_pending_tools() {
         let provenance = ModelProvenance {
             provider_id: "provider".into(),
@@ -2097,12 +2137,9 @@ mod tests {
             call_id: "call-1".into(),
             output: ToolOutput {
                 content: vec![ContentBlock::Text("result".into())],
-                structured_content: Some(
-                    serde_json::from_value(json!({
-                        "success": false,
-                    }))
-                    .unwrap(),
-                ),
+                structured_content: Some(json!({
+                    "success": false,
+                })),
                 is_error: true,
             },
         };

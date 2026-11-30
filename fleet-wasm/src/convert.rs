@@ -415,7 +415,7 @@ impl From<&ToolOutput> for types::ToolOutput {
     fn from(value: &ToolOutput) -> Self {
         Self {
             content: value.content.iter().map(Into::into).collect(),
-            structured_content: value.structured_content.as_ref().map(json),
+            structured_content: value.structured_content.as_ref().map(ToString::to_string),
             is_error: value.is_error,
         }
     }
@@ -591,6 +591,7 @@ impl From<types::CapturedOutput> for CapturedOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::error::Error as _;
     use fleet_core::Configured;
     use serde_json::json;
 
@@ -639,5 +640,47 @@ mod tests {
         assert_eq!(context.id.high, u64::MAX);
         assert_eq!(context.id.low, u64::MAX);
         assert_eq!(config["cwd"], "/project");
+    }
+
+    #[test]
+    fn tool_output_preserves_structured_values() {
+        for (structured_content, encoded) in [
+            (None, None),
+            (
+                Some(json!({
+                    "ok": true,
+                })),
+                Some(r#"{"ok":true}"#),
+            ),
+            (Some(json!(["a", "b"])), Some(r#"["a","b"]"#)),
+            (Some(json!("done")), Some(r#""done""#)),
+            (Some(json!(1.5)), Some("1.5")),
+            (Some(json!(false)), Some("false")),
+            (Some(json!(null)), Some("null")),
+        ] {
+            let output = ToolOutput {
+                content: vec![],
+                structured_content,
+                is_error: false,
+            };
+
+            let converted = types::ToolOutput::from(&output);
+
+            assert_eq!(converted.structured_content.as_deref(), encoded);
+            assert_eq!(ToolOutput::try_from(converted).unwrap(), output);
+        }
+    }
+
+    #[test]
+    fn tool_output_rejects_invalid_structured_content() {
+        let output = types::ToolOutput {
+            content: vec![],
+            structured_content: Some("done".into()),
+            is_error: false,
+        };
+
+        let error = ToolOutput::try_from(output).unwrap_err();
+
+        assert!(error.source().unwrap().is::<serde_json::Error>());
     }
 }
