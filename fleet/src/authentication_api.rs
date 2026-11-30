@@ -207,6 +207,7 @@ pub const fn error_details(
         crate::AuthenticationError::Rejected(_)
         | crate::AuthenticationError::ClientRejected
         | crate::AuthenticationError::GrantRejected
+        | crate::AuthenticationError::Unreadable
         | crate::AuthenticationError::Other(_, _) => (
             StatusCode::BAD_GATEWAY,
             "authentication_failed",

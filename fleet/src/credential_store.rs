@@ -67,7 +67,7 @@ impl CredentialStore {
             .map_err(|error| AuthenticationError::source("could not read credentials", error))?
             .map(|record| serde_json::from_slice(record.value()))
             .transpose()
-            .map_err(|error| AuthenticationError::source("could not decode credentials", error))
+            .map_err(|_| AuthenticationError::Unreadable)
     }
 
     pub async fn put(
@@ -124,5 +124,28 @@ impl CredentialStore {
         })
         .await
         .expect("credential writer completes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorChain;
+
+    #[test]
+    fn unreadable_records_are_not_quoted() {
+        let store = CredentialStore::memory().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.put("record".into(), &"leaked-secret"))
+            .unwrap();
+
+        let error = store.get::<u64>("record").unwrap_err();
+
+        assert_eq!(
+            ErrorChain(&error).to_string(),
+            "could not read saved credentials"
+        );
     }
 }

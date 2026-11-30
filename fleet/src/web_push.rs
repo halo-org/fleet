@@ -137,7 +137,7 @@ impl WebPush {
             .body(body)
             .send()
             .await
-            .map_err(WebPushError::Transport)?;
+            .map_err(|error| WebPushError::Transport(error.without_url()))?;
         match response.status() {
             status if status.is_success() => Ok(()),
             StatusCode::NOT_FOUND | StatusCode::GONE => Err(WebPushError::Gone),

@@ -66,7 +66,7 @@ impl Notifications {
         let key = if let Some(key) = store.get::<String>("web_push_key")? {
             URL_SAFE_NO_PAD
                 .decode(key)
-                .map_err(|error| AuthenticationError::source("could not decode push key", error))?
+                .map_err(|_| AuthenticationError::Invalid("could not decode push key"))?
         } else {
             let key = WebPush::generate_key()
                 .map_err(|_| AuthenticationError::Invalid("could not generate push key"))?;
@@ -135,15 +135,9 @@ impl Notifications {
         topic: &str,
         message: &Message,
     ) {
-        let device = match serde_json::from_value::<Device>(value.clone().into()) {
-            Ok(device) => device,
-            Err(error) => {
-                eprintln!(
-                    "Could not read notification device {id}: {}",
-                    ErrorChain(&error)
-                );
-                return;
-            }
+        let Ok(device) = serde_json::from_value::<Device>(value.clone().into()) else {
+            eprintln!("Could not read notification device {id}");
+            return;
         };
         let Transport::WebPush {
             origin,
