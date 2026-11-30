@@ -15,7 +15,8 @@ pub trait Credentials {
 
     /// Refreshes rejected credentials and returns whether the request can be retried.
     ///
-    /// `rejected` contains the headers used by the unauthorized request.
+    /// `rejected` contains the headers used by the rejected request, and `challenge` is
+    /// the response's `WWW-Authenticate` value, if any.
     ///
     /// # Errors
     ///
@@ -23,6 +24,7 @@ pub trait Credentials {
     fn refresh(
         &self,
         _rejected: &HeaderMap,
+        _challenge: Option<&str>,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         core::future::ready(Ok(false))
     }

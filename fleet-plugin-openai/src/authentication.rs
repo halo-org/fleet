@@ -94,7 +94,11 @@ impl Credentials for HostCredentials {
         Ok(headers)
     }
 
-    async fn refresh(&self, rejected: &HeaderMap) -> Result<bool, Self::Error> {
+    async fn refresh(
+        &self,
+        rejected: &HeaderMap,
+        challenge: Option<&str>,
+    ) -> Result<bool, Self::Error> {
         let Some(token) = rejected
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -102,9 +106,13 @@ impl Credentials for HostCredentials {
         else {
             return Ok(false);
         };
-        credentials::reject(CONNECTION.into(), Some(token.into()), None)
-            .await
-            .map_err(CredentialsError::Host)
+        credentials::reject(
+            CONNECTION.into(),
+            Some(token.into()),
+            challenge.map(Into::into),
+        )
+        .await
+        .map_err(CredentialsError::Host)
     }
 }
 
