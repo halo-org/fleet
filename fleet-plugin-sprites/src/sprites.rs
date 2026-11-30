@@ -40,6 +40,7 @@ struct Timeouts {
 
 struct Response {
     status: u16,
+    challenge: Option<String>,
     body: StreamReader<u8>,
     trailers: FutureReader<Result<Option<Fields>, ErrorCode>>,
 }
@@ -209,6 +210,7 @@ impl Response {
     async fn read(self, limit: usize) -> Result<Vec<u8>, WorkspacesError> {
         let Self {
             status: _,
+            challenge: _,
             mut body,
             trailers,
         } = self;
@@ -261,23 +263,24 @@ pub fn query(pairs: &[(&str, &str)]) -> String {
 
 async fn send(request: &Request) -> Result<Response, WorkspacesError> {
     let key = key().await?;
-    let response = send_with(request, &key).await?;
-    if response.status != 401 {
+    let mut response = send_with(request, &key).await?;
+    if !rejected(response.status, response.challenge.as_deref()) {
         return Ok(response);
     }
-    if credentials::reject(CONNECTION.into(), Some(key), None)
+    if credentials::reject(CONNECTION.into(), Some(key), response.challenge.take())
         .await
         .map_err(other)?
     {
-        let response = send_with(request, &self::key().await?).await?;
-        if response.status != 401 {
-            return Ok(response);
-        }
+        drop(response);
+        response = send_with(request, &self::key().await?).await?;
     }
-    Err(crate::error(
-        WorkspacesErrorKind::Other,
-        "Sprites rejected the API key",
-    ))
+    if response.status == 401 {
+        return Err(crate::error(
+            WorkspacesErrorKind::Other,
+            "Sprites rejected the API key",
+        ));
+    }
+    Ok(response)
 }
 
 async fn key() -> Result<String, WorkspacesError> {
@@ -339,13 +342,39 @@ async fn send_with(request: &Request, key: &str) -> Result<Response, WorkspacesE
         )
     })?;
     let status = response.get_status_code();
+    let challenge = challenge(response.get_headers().get("www-authenticate"));
     let (_, result) = bindings::wit_future::new(|| Ok(()));
     let (body, trailers) = bindings::wasi::http::types::Response::consume_body(response, result);
     Ok(Response {
         status,
+        challenge,
         body,
         trailers,
     })
+}
+
+/// Returns whether a response rejected the request's credentials.
+///
+/// A 403 does so only when it asks for a Bearer token, as when the token lacks scopes.
+fn rejected(status: u16, challenge: Option<&str>) -> bool {
+    let bearer = |challenge: &str| {
+        challenge.split(',').any(|item| {
+            item.trim_start_matches([' ', '\t'])
+                .split([' ', '\t'])
+                .next()
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+        })
+    };
+    status == 401 || status == 403 && challenge.is_some_and(bearer)
+}
+
+/// Joins `WWW-Authenticate` values unless one is not UTF-8.
+fn challenge(values: Vec<Vec<u8>>) -> Option<String> {
+    let values = values
+        .into_iter()
+        .map(|value| String::from_utf8(value).ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 fn other(message: String) -> WorkspacesError {
@@ -364,5 +393,49 @@ mod tests {
             query,
             "path=%2Fhome%2Fsprite%2Fa%20b%26c%3Dd%2B%C3%A9&mkdir=true",
         );
+    }
+
+    #[test]
+    fn challenges_join_header_values() {
+        let cases: [(&[&[u8]], _); 4] = [
+            (&[], None),
+            (&[b"Bearer"], Some("Bearer")),
+            (
+                &[b"Basic realm=\"files\"", b"Bearer scope=\"files\""],
+                Some("Basic realm=\"files\", Bearer scope=\"files\""),
+            ),
+            (&[b"Bearer", b"Bearer realm=\"\xff\""], None),
+        ];
+
+        for (values, expected) in cases {
+            let values = values.iter().map(|value| value.to_vec()).collect();
+            assert_eq!(challenge(values).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn rejections_are_401s_and_403s_asking_for_bearer_tokens() {
+        let insufficient = "Bearer error=\"insufficient_scope\", scope=\"files\"";
+        let cases = [
+            (401, None, true),
+            (401, Some("Basic realm=\"files\""), true),
+            (403, Some(insufficient), true),
+            (
+                403,
+                Some("Basic realm=\"files\", bearer scope=\"files\""),
+                true,
+            ),
+            (403, Some("Basic realm=\"bearer\""), false),
+            (403, None, false),
+            (404, Some(insufficient), false),
+        ];
+
+        for (status, challenge, expected) in cases {
+            assert_eq!(
+                rejected(status, challenge),
+                expected,
+                "{status} {challenge:?}"
+            );
+        }
     }
 }

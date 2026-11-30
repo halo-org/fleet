@@ -306,13 +306,7 @@ mod tests {
     use super::{OpenAiConfig, OpenAiModels};
     use crate::{ApiKey, Credentials, Http};
     use bytes::Bytes;
-    use core::{
-        assert_matches,
-        convert::Infallible,
-        fmt::Write as _,
-        future::Future,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use core::{assert_matches, convert::Infallible, fmt::Write as _, future::Future};
     use fleet_core::{
         Configured, ContentBlock, Error as _, JsonObject, Model, ModelCompaction, ModelContext,
         ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelProviderToolCall,
@@ -320,14 +314,15 @@ mod tests {
         ModelsErrorKind, ToolCall, ToolOutput, ToolResult,
     };
     use futures_util::{StreamExt as _, TryStreamExt as _, stream};
-    use http::{HeaderMap, Request, Response, StatusCode, header};
+    use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
     use serde_json::{Value, json};
     use std::{
         collections::VecDeque,
+        io,
         sync::{Arc, Mutex},
     };
 
-    type Body = stream::Iter<std::vec::IntoIter<Result<Bytes, Infallible>>>;
+    type Body = stream::Iter<std::vec::IntoIter<Result<Bytes, io::Error>>>;
 
     #[derive(Clone, Default)]
     struct TestHttp(Arc<Mutex<HttpState>>);
@@ -352,7 +347,7 @@ mod tests {
     }
 
     impl Http for TestHttp {
-        type Error = Infallible;
+        type Error = io::Error;
         type Body = Body;
 
         fn send(
@@ -1341,8 +1336,9 @@ mod tests {
             ),
             response(&[message("Running the tests.", None)], false),
         ]);
-        let credentials = RefreshingCredentials(AtomicBool::new(false));
-        let models = OpenAiModels::new(http.clone(), credentials, OpenAiConfig::default()).unwrap();
+        let credentials = RefreshingCredentials::new(true);
+        let models =
+            OpenAiModels::new(http.clone(), &credentials, OpenAiConfig::default()).unwrap();
         let mut context = context();
         context.model.config = json!({
             "effort": "high",
@@ -1736,13 +1732,29 @@ mod tests {
         );
     }
 
-    struct RefreshingCredentials(AtomicBool);
+    struct RefreshingCredentials {
+        retry: bool,
+        challenges: Mutex<Vec<Option<String>>>,
+    }
 
-    impl Credentials for RefreshingCredentials {
+    impl RefreshingCredentials {
+        const fn new(retry: bool) -> Self {
+            Self {
+                retry,
+                challenges: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn challenges(&self) -> Vec<Option<String>> {
+            self.challenges.lock().unwrap().clone()
+        }
+    }
+
+    impl Credentials for &RefreshingCredentials {
         type Error = Infallible;
 
         fn get(&self) -> impl Future<Output = Result<HeaderMap, Self::Error>> + Send {
-            let key = if self.0.load(Ordering::Relaxed) {
+            let key = if self.retry && !self.challenges().is_empty() {
                 "new"
             } else {
                 "old"
@@ -1758,33 +1770,152 @@ mod tests {
         fn refresh(
             &self,
             rejected: &HeaderMap,
+            challenge: Option<&str>,
         ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
             assert_eq!(rejected[header::AUTHORIZATION], "Bearer old");
-            self.0.store(true, Ordering::Relaxed);
-            core::future::ready(Ok(true))
+            self.challenges
+                .lock()
+                .unwrap()
+                .push(challenge.map(Into::into));
+            core::future::ready(Ok(self.retry))
         }
+    }
+
+    fn rejection(status: StatusCode, challenges: &[&[u8]]) -> Response<Body> {
+        let mut response = json_response(status, &json!({ "error": { "message": "denied" } }));
+        for challenge in challenges {
+            response.headers_mut().append(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_bytes(challenge).unwrap(),
+            );
+        }
+        response
     }
 
     #[test]
     fn generate_refreshes_rejected_credentials_once() {
-        let http = TestHttp::new([
-            json_response(StatusCode::UNAUTHORIZED, &json!({})),
-            json_response(StatusCode::UNAUTHORIZED, &json!({})),
-        ]);
-        let credentials = RefreshingCredentials(AtomicBool::new(false));
-        let models = OpenAiModels::new(http.clone(), credentials, OpenAiConfig::default()).unwrap();
-        let context = context();
+        let insufficient = "Bearer error=\"insufficient_scope\", scope=\"files\"";
+        let cases = [
+            (StatusCode::UNAUTHORIZED, None),
+            (StatusCode::FORBIDDEN, Some(insufficient)),
+        ];
+
+        for (status, challenge) in cases {
+            let challenges = Vec::from_iter(challenge.map(str::as_bytes));
+            let http = TestHttp::new([
+                rejection(status, &challenges),
+                rejection(status, &challenges),
+            ]);
+            let credentials = RefreshingCredentials::new(true);
+            let models =
+                OpenAiModels::new(http.clone(), &credentials, OpenAiConfig::default()).unwrap();
+
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ModelsErrorKind::Other);
+            let requests = http.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].headers()[header::AUTHORIZATION], "Bearer old");
+            assert_eq!(requests[1].headers()[header::AUTHORIZATION], "Bearer new");
+            assert_eq!(requests[0].body(), requests[1].body());
+            assert_eq!(credentials.challenges(), [challenge.map(str::to_owned)]);
+        }
+    }
+
+    #[test]
+    fn rejections_report_their_challenges() {
+        let insufficient = "Bearer error=\"insufficient_scope\", scope=\"files\"";
+        let cases: [(_, &[&[u8]], &[_]); 8] = [
+            (StatusCode::UNAUTHORIZED, &[], &[None]),
+            (
+                StatusCode::UNAUTHORIZED,
+                &[b"Bearer realm=\"\xff\""],
+                &[None],
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                &[insufficient.as_bytes()],
+                &[Some(insufficient)],
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                &[b"Basic realm=\"files\"", b"Bearer"],
+                &[Some("Basic realm=\"files\", Bearer")],
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                &[insufficient.as_bytes()],
+                &[Some(insufficient)],
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                &[b"Basic realm=\"files\", bearer scope=\"files\""],
+                &[Some("Basic realm=\"files\", bearer scope=\"files\"")],
+            ),
+            (StatusCode::FORBIDDEN, &[b"Basic realm=\"bearer\""], &[]),
+            (StatusCode::FORBIDDEN, &[], &[]),
+        ];
+
+        for (status, challenges, reported) in cases {
+            let http = TestHttp::new([rejection(status, challenges)]);
+            let credentials = RefreshingCredentials::new(false);
+            let models =
+                OpenAiModels::new(http.clone(), &credentials, OpenAiConfig::default()).unwrap();
+
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "OpenAI request failed with HTTP {status} for request request-test: denied"
+                ),
+            );
+            assert_eq!(http.requests().len(), 1);
+            assert_eq!(
+                credentials.challenges(),
+                Vec::from_iter(
+                    reported
+                        .iter()
+                        .map(|challenge| challenge.map(str::to_owned))
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn rejections_are_reported_when_their_body_cannot_be_read() {
+        let challenge = "Bearer error=\"insufficient_scope\", scope=\"files\"";
+        let response = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(header::WWW_AUTHENTICATE, challenge)
+            .body(stream::iter(vec![Err(io::ErrorKind::UnexpectedEof.into())]))
+            .unwrap();
+        let credentials = RefreshingCredentials::new(false);
+        let models = OpenAiModels::new(
+            TestHttp::new([response]),
+            &credentials,
+            OpenAiConfig::default(),
+        )
+        .unwrap();
 
         let error = futures_executor::block_on(
-            models.generate(&context, None, &[]).try_collect::<Vec<_>>(),
+            models
+                .generate(&context(), None, &[])
+                .try_collect::<Vec<_>>(),
         )
         .unwrap_err();
-        assert_eq!(error.kind(), ModelsErrorKind::Other);
 
-        let requests = http.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].headers()[header::AUTHORIZATION], "Bearer old");
-        assert_eq!(requests[1].headers()[header::AUTHORIZATION], "Bearer new");
-        assert_eq!(requests[0].body(), requests[1].body());
+        assert_eq!(error.to_string(), "failed to read model response body");
+        assert_eq!(credentials.challenges(), [Some(challenge.into())]);
     }
 }

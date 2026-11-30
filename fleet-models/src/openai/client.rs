@@ -4,7 +4,7 @@ use bytes::Bytes;
 use core::pin::Pin;
 use fleet_core::ModelsErrorKind;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
-use http::{Request, Response, StatusCode, Uri, header};
+use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
 
 pub type Events = Pin<Box<dyn Stream<Item = Result<api::Event, OpenAiError>> + Send>>;
@@ -165,23 +165,28 @@ where
 
             let status = response.status();
             let request_id = request_id(&response);
-            let body = read_body(response.into_body(), 65_536).await?;
-            let mut detail = serde_json::from_slice::<ErrorResponse>(&body)
-                .map(|response| api::ApiError {
-                    message: response.error.message.or(response.detail),
-                    ..response.error
-                })
-                .unwrap_or_default();
-            if detail.message.is_none() && !body.is_empty() {
-                detail.message = Some(String::from_utf8_lossy(&body).into_owned());
-            }
-            let error = api_error(detail, Some(status), request_id, scope);
-            if status == StatusCode::UNAUTHORIZED
+            let challenge = challenge(response.headers());
+            let error = match read_body(response.into_body(), 65_536).await {
+                Ok(body) => {
+                    let mut detail = serde_json::from_slice::<ErrorResponse>(&body)
+                        .map(|response| api::ApiError {
+                            message: response.error.message.or(response.detail),
+                            ..response.error
+                        })
+                        .unwrap_or_default();
+                    if detail.message.is_none() && !body.is_empty() {
+                        detail.message = Some(String::from_utf8_lossy(&body).into_owned());
+                    }
+                    api_error(detail, Some(status), request_id, scope)
+                }
+                Err(error) => error,
+            };
+            if rejected(status, challenge.as_deref())
                 && !refreshed
                 && !error.is_unsupported_route()
                 && self
                     .credentials
-                    .refresh(&credentials)
+                    .refresh(&credentials, challenge.as_deref())
                     .await
                     .map_err(|error| {
                         OpenAiError::source("failed to refresh model credentials", error)
@@ -203,6 +208,32 @@ fn api_error(
 ) -> OpenAiError {
     let kind = detail.kind(scope.continuation, scope.compaction);
     OpenAiError::api(status, detail.code, detail.message, request_id, kind)
+}
+
+/// Returns whether a response rejected the request's credentials.
+///
+/// A 403 does so only when it asks for a Bearer token, as when the token lacks scopes.
+fn rejected(status: StatusCode, challenge: Option<&str>) -> bool {
+    let bearer = |challenge: &str| {
+        challenge.split(',').any(|item| {
+            item.trim_start_matches([' ', '\t'])
+                .split([' ', '\t'])
+                .next()
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+        })
+    };
+    status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN && challenge.is_some_and(bearer)
+}
+
+/// Joins a response's `WWW-Authenticate` values unless one is not UTF-8.
+fn challenge(headers: &HeaderMap) -> Option<String> {
+    let values = headers
+        .get_all(header::WWW_AUTHENTICATE)
+        .iter()
+        .map(|value| str::from_utf8(value.as_bytes()).ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 fn request_id<T>(response: &Response<T>) -> Option<String> {
