@@ -284,6 +284,7 @@ fn limit_output(output: ToolOutput) -> ToolOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_core::JsonValue;
 
     fn text(output: &ToolOutput) -> Vec<&str> {
         output
@@ -305,10 +306,9 @@ mod tests {
                 ContentBlock::Image(1.into()),
                 ContentBlock::Text(format!("{}d", "é".repeat(OUTPUT_LIMIT))),
             ],
-            structured_content: Some(JsonObject::from_iter([(
-                "text".into(),
-                "x".repeat(OUTPUT_LIMIT).into(),
-            )])),
+            structured_content: Some(
+                JsonObject::from_iter([("text".into(), "x".repeat(OUTPUT_LIMIT).into())]).into(),
+            ),
             is_error: true,
         };
 
@@ -327,5 +327,23 @@ mod tests {
         assert_eq!(output.structured_content, None);
         assert!(output.is_error);
         assert_eq!(limit_output(output.clone()), output);
+    }
+
+    #[test]
+    fn limit_output_measures_structured_values_as_json() {
+        let limit = |structured_content| {
+            limit_output(ToolOutput {
+                content: vec![],
+                structured_content,
+                is_error: false,
+            })
+            .structured_content
+        };
+        let fits = JsonValue::from("x".repeat(OUTPUT_LIMIT - 2));
+
+        assert_eq!(limit(Some(fits.clone())), Some(fits));
+        assert_eq!(limit(Some("x".repeat(OUTPUT_LIMIT - 1).into())), None);
+        assert_eq!(limit(Some(JsonValue::Null)), Some(JsonValue::Null));
+        assert_eq!(limit(None), None);
     }
 }

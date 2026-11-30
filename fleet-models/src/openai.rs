@@ -1703,7 +1703,9 @@ mod tests {
                     ContentBlock::Text("Screenshot".into()),
                     ContentBlock::Image(1.into()),
                 ],
-                structured_content: Some(JsonObject::from_iter([("ok".into(), false.into())])),
+                structured_content: Some(json!({
+                    "ok": false,
+                })),
                 is_error: true,
             },
         })];
@@ -1728,6 +1730,33 @@ mod tests {
                         "image_url": "fleet-blob:1",
                     },
                 ],
+            }])
+        );
+    }
+
+    #[test]
+    fn request_sends_tool_output_content_without_structured_values() {
+        let models = models(TestHttp::default());
+        let context = context();
+        let input = [ModelInput::ToolResult(ToolResult {
+            call_id: "list".into(),
+            output: ToolOutput {
+                content: vec![ContentBlock::Text("Two files".into())],
+                structured_content: Some(json!(["a", "b"])),
+                is_error: false,
+            },
+        })];
+
+        let request = models.request(&context, None, &input).unwrap();
+        assert_eq!(
+            Value::from(request.input),
+            json!([{
+                "type": "function_call_output",
+                "call_id": "list",
+                "output": [{
+                    "type": "input_text",
+                    "text": "Two files",
+                }],
             }])
         );
     }

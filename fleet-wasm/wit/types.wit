@@ -5,6 +5,9 @@ interface types {
     /// A JSON object encoded as a string.
     type json-object = string;
 
+    /// A JSON value encoded as a string.
+    type json-value = string;
+
     // === Agents ===
 
     /// The ID of an agent.
@@ -251,7 +254,7 @@ interface types {
         /// The output content.
         content: list<content-block>,
         /// The output structured content.
-        structured-content: option<json-object>,
+        structured-content: option<json-value>,
         /// Whether the tool returned an error.
         is-error: bool,
     }

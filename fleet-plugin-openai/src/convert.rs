@@ -174,7 +174,11 @@ impl From<ToolResult> for types::ToolResult {
             call_id: value.call_id.into(),
             output: types::ToolOutput {
                 content: value.output.content.into_iter().map(Into::into).collect(),
-                structured_content: value.output.structured_content.as_ref().map(json),
+                structured_content: value
+                    .output
+                    .structured_content
+                    .as_ref()
+                    .map(ToString::to_string),
                 is_error: value.output.is_error,
             },
         }

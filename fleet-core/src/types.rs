@@ -412,7 +412,7 @@ pub struct ToolOutput {
     /// The output content.
     pub content: Vec<ContentBlock>,
     /// The output structured content.
-    pub structured_content: Option<JsonObject>,
+    pub structured_content: Option<JsonValue>,
     /// Whether the tool returned an error.
     pub is_error: bool,
 }
