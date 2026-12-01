@@ -641,6 +641,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-plugin-mcp"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "fleet-models",
+ "futures-util",
+ "http",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "fleet-plugin-openai"
 version = "0.0.0"
 dependencies = [
