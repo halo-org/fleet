@@ -2,8 +2,9 @@ use crate::bindings::{
     models::exports::fleet::providers::models, tools::exports::fleet::providers::tools, types,
 };
 use core::fmt;
-use fleet_core::{ModelName, ModelsErrorKind, PromptName, ToolName, ToolsErrorKind};
+use fleet_core::{ModelName, ModelsErrorKind, PromptName, ToolName, ToolkitName, ToolsErrorKind};
 use fleet_kit::{WorkspaceName, WorkspacesErrorKind};
+use std::sync::Arc;
 
 /// An error returned by the WebAssembly host or a provider.
 #[derive(Debug)]
@@ -20,7 +21,15 @@ enum Kind {
     ToolNotFound(ToolName),
     PromptNotFound(PromptName),
     WorkspaceNotFound(WorkspaceName),
-    Toolkit(String),
+    InvalidToolList(String),
+    ListTools {
+        namespace: String,
+        source: Arc<WasmError>,
+    },
+    ResolveToolkit {
+        toolkit: ToolkitName,
+        source: Arc<WasmError>,
+    },
     Provider(String),
     Model {
         kind: ModelsErrorKind,
@@ -70,8 +79,22 @@ impl WasmError {
         Self(Kind::WorkspaceNotFound(name.clone()))
     }
 
-    pub(crate) fn toolkit(name: &str) -> Self {
-        Self(Kind::Toolkit(name.into()))
+    pub(crate) const fn invalid_tool_list(message: String) -> Self {
+        Self(Kind::InvalidToolList(message))
+    }
+
+    pub(crate) fn list_tools(namespace: &str, source: Arc<Self>) -> Self {
+        Self(Kind::ListTools {
+            namespace: namespace.into(),
+            source,
+        })
+    }
+
+    pub(crate) fn resolve_toolkit(toolkit: &ToolkitName, source: Arc<Self>) -> Self {
+        Self(Kind::ResolveToolkit {
+            toolkit: toolkit.clone(),
+            source,
+        })
     }
 
     pub(crate) const fn provider(message: String) -> Self {
@@ -142,10 +165,14 @@ impl fmt::Display for WasmError {
             Kind::ToolNotFound(name) => write!(f, "tool {name} was not found"),
             Kind::PromptNotFound(name) => write!(f, "prompt {name} was not found"),
             Kind::WorkspaceNotFound(name) => write!(f, "workspace {name} was not found"),
-            Kind::Toolkit(name) => write!(
-                f,
-                "toolkit {name} cannot be passed to WebAssembly providers",
-            ),
+            Kind::InvalidToolList(message) => write!(f, "invalid tool list: {message}"),
+            Kind::ListTools {
+                namespace,
+                source: _,
+            } => write!(f, "could not list the tools of provider {namespace}"),
+            Kind::ResolveToolkit { toolkit, source: _ } => {
+                write!(f, "could not resolve toolkit {toolkit}")
+            }
             Kind::Provider(message)
             | Kind::Model { message, kind: _ }
             | Kind::Tool { message, kind: _ }
@@ -160,6 +187,11 @@ impl core::error::Error for WasmError {
         match &self.0 {
             Kind::Runtime(error) => Some(error.as_ref()),
             Kind::Json(error) => Some(error),
+            Kind::ListTools {
+                namespace: _,
+                source,
+            }
+            | Kind::ResolveToolkit { toolkit: _, source } => Some(&**source),
             Kind::InvalidNamespace(_)
             | Kind::InvalidOrigin(_)
             | Kind::NoProviderInterfaces
@@ -167,7 +199,7 @@ impl core::error::Error for WasmError {
             | Kind::ToolNotFound(_)
             | Kind::PromptNotFound(_)
             | Kind::WorkspaceNotFound(_)
-            | Kind::Toolkit(_)
+            | Kind::InvalidToolList(_)
             | Kind::Provider(_)
             | Kind::Model {
                 kind: _,
@@ -199,7 +231,16 @@ impl fleet_core::Error<ToolsErrorKind> for WasmError {
     fn kind(&self) -> ToolsErrorKind {
         match &self.0 {
             Kind::Tool { kind, message: _ } => *kind,
-            Kind::Toolkit(_) => ToolsErrorKind::Rejected,
+            Kind::ListTools {
+                namespace: _,
+                source,
+            }
+            | Kind::ResolveToolkit { toolkit: _, source } => {
+                match fleet_core::Error::<ToolsErrorKind>::kind(&**source) {
+                    ToolsErrorKind::Rejected => ToolsErrorKind::Rejected,
+                    ToolsErrorKind::UnsafeToRetry | ToolsErrorKind::Other => ToolsErrorKind::Other,
+                }
+            }
             Kind::Workspace {
                 kind: WorkspacesErrorKind::UnsafeToRetry,
                 message: _,
@@ -242,5 +283,32 @@ mod tests {
         assert_eq!(kind, WorkspacesErrorKind::UnsafeToRetry);
         assert_eq!(tool_kind, ToolsErrorKind::UnsafeToRetry);
         assert_eq!(error.to_string(), "The command may still be running");
+    }
+
+    #[test]
+    fn listing_errors_keep_rejections() {
+        let kinds = [
+            tools::ToolsErrorKind::Rejected,
+            tools::ToolsErrorKind::UnsafeToRetry,
+        ]
+        .map(|kind| {
+            let source = Arc::new(WasmError::from_tool(tools::ToolsError {
+                kind,
+                message: "Sign in".into(),
+            }));
+            let errors = [
+                WasmError::list_tools("linear", source.clone()),
+                WasmError::resolve_toolkit(&"linear:default".into(), source),
+            ];
+            errors.map(|error| fleet_core::Error::<ToolsErrorKind>::kind(&error))
+        });
+
+        assert_eq!(
+            kinds,
+            [
+                [ToolsErrorKind::Rejected, ToolsErrorKind::Rejected],
+                [ToolsErrorKind::Other, ToolsErrorKind::Other],
+            ]
+        );
     }
 }

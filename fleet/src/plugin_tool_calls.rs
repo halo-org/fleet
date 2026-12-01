@@ -1,7 +1,7 @@
-use core::{error::Error, fmt, slice};
+use core::{error::Error, fmt};
 use fleet_core::{
-    AgentId, JsonValue, Role, RoleName, Roles as _, RuntimeStore as _, ToolCall, ToolCallId,
-    ToolKey, ToolName, ToolkitAlias, Tools,
+    AgentId, JsonValue, Role, RoleName, Roles as _, RuntimeStore as _, ToolCallId, ToolKey,
+    ToolName, Tools,
 };
 use fleet_kit::{
     Extension as _, PendingToolCall, Revision, TaskHandleProperty, TaskStatus, ToolCalls,
@@ -9,8 +9,8 @@ use fleet_kit::{
 };
 use fleet_store::{ContextToolCall, Store, StoreError, ToolCallAccess};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock, Weak},
 };
 
 /// Access to an agent's own tool calls for a plugin's tool call.
@@ -23,18 +23,11 @@ pub struct PluginToolCalls<T> {
     task_handles: Arc<TaskHandles<T>>,
 }
 
-/// Reads task handles from tool calls with the declarations of their tools.
+/// Reads task handles from tool calls with the definitions of their tools.
 ///
-/// The first declaration read for each tool is kept until its provider is forgotten.
+/// Definitions are looked up in the tools each time task handles are read.
 pub struct TaskHandles<T> {
     tools: OnceLock<Weak<T>>,
-    declarations: Mutex<Declarations>,
-}
-
-/// Task handle properties read from tools, and how often providers were forgotten.
-struct Declarations {
-    properties: BTreeMap<ToolName, Option<String>>,
-    forgotten: u64,
 }
 
 /// An error returned by [`PluginToolCalls`].
@@ -46,10 +39,10 @@ pub enum PluginToolCallsError<E> {
     RoleNotFound(RoleName),
     /// The tools are not available.
     ToolsUnavailable,
-    /// A tool could not be loaded.
-    LoadTool {
-        /// The tool that could not be loaded.
-        tool: ToolName,
+    /// The tools of the agent's role could not be loaded.
+    LoadTools {
+        /// The agent's role.
+        role: RoleName,
         /// The error from the tools provider.
         source: E,
     },
@@ -60,8 +53,6 @@ pub enum PluginToolCallsError<E> {
         /// The error reading the declaration.
         source: serde_json::Error,
     },
-    /// A tool call uses a toolkit, whose task handles cannot be read.
-    Toolkit(ToolkitAlias),
 }
 
 impl<T> PluginToolCalls<T> {
@@ -116,11 +107,18 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
             .collect::<BTreeMap<_, _>>();
         if !calls.is_empty() {
             let role = self.role().await?;
+            let properties = self
+                .task_handles
+                .properties(&role, &snapshot.context)
+                .await?;
             for call in &snapshot.context {
-                let Some(handle) = self.task_handles.get(&role, &call.call).await? else {
+                let Some(JsonValue::String(handle)) = properties
+                    .get(&call.call.tool)
+                    .and_then(|property| call.call.input.get(property))
+                else {
                     continue;
                 };
-                if let Some(calls) = calls.get_mut(&handle) {
+                if let Some(calls) = calls.get_mut(handle) {
                     calls.push(call);
                 }
             }
@@ -159,14 +157,10 @@ impl<T> TaskHandles<T> {
     pub const fn new() -> Self {
         Self {
             tools: OnceLock::new(),
-            declarations: Mutex::new(Declarations {
-                properties: BTreeMap::new(),
-                forgotten: 0,
-            }),
         }
     }
 
-    /// Binds the tools whose declarations are read.
+    /// Binds the tools whose definitions are read.
     ///
     /// # Panics
     ///
@@ -177,89 +171,81 @@ impl<T> TaskHandles<T> {
             "tools are bound once"
         );
     }
-
-    /// Forgets the declarations read from a provider's tools.
-    ///
-    /// Declarations still being read are not kept.
-    pub fn forget(&self, provider: &str) {
-        let mut declarations = self.declarations.lock().expect("never poisoned");
-        declarations.properties.retain(|name, _| {
-            name.as_ref()
-                .split_once(':')
-                .map(|(namespace, _)| namespace)
-                != Some(provider)
-        });
-        declarations.forgotten = declarations.forgotten.wrapping_add(1);
-    }
 }
 
 impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
-    async fn get(
+    /// Returns the task handle properties of the role's tools that calls refer to, by their keys.
+    async fn properties<'a>(
         &self,
         role: &Role,
-        call: &ToolCall,
-    ) -> Result<Option<String>, PluginToolCallsError<T::Error>> {
-        let tool = match &call.tool {
-            ToolKey::Tool(alias) => role.tools.get(alias),
-            ToolKey::Toolkit(toolkit, _) if role.toolkits.contains_key(toolkit) => {
-                return Err(PluginToolCallsError::Toolkit(toolkit.clone()));
+        calls: &'a [ContextToolCall],
+    ) -> Result<BTreeMap<&'a ToolKey, String>, PluginToolCallsError<T::Error>> {
+        let keys = calls
+            .iter()
+            .map(|call| &call.call.tool)
+            .collect::<BTreeSet<_>>();
+        let mut tools = BTreeSet::new();
+        let mut toolkits = BTreeSet::new();
+        for key in &keys {
+            match key {
+                ToolKey::Tool(alias) => {
+                    tools.extend(role.tools.get(alias).map(|tool| &tool.name));
+                }
+                ToolKey::Toolkit(toolkit, _) => {
+                    toolkits.extend(role.toolkits.get(toolkit).map(|toolkit| &toolkit.name));
+                }
             }
-            ToolKey::Toolkit(..) => None,
-        };
-        let Some(tool) = tool else {
-            return Ok(None);
-        };
-        let property = self.property(&tool.name).await?;
-        Ok(
-            property.and_then(|property| match call.input.get(&property) {
-                Some(JsonValue::String(handle)) => Some(handle.clone()),
-                _ => None,
-            }),
-        )
-    }
-
-    async fn property(
-        &self,
-        name: &ToolName,
-    ) -> Result<Option<String>, PluginToolCallsError<T::Error>> {
-        let forgotten = {
-            let declarations = self.declarations.lock().expect("never poisoned");
-            if let Some(property) = declarations.properties.get(name) {
-                return Ok(property.clone());
-            }
-            declarations.forgotten
-        };
-        let tools = self
+        }
+        if tools.is_empty() && toolkits.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let tools = tools.into_iter().cloned().collect::<Vec<_>>();
+        let toolkits = toolkits.into_iter().cloned().collect::<Vec<_>>();
+        let provider = self
             .tools
             .get()
             .and_then(Weak::upgrade)
             .ok_or(PluginToolCallsError::ToolsUnavailable)?;
-        let (mut loaded, _) = tools
-            .load(slice::from_ref(name), &[])
-            .await
-            .map_err(|source| PluginToolCallsError::LoadTool {
-                tool: name.clone(),
+        let (tools, toolkits) = provider.load(&tools, &toolkits).await.map_err(|source| {
+            PluginToolCallsError::LoadTools {
+                role: role.name.clone(),
                 source,
+            }
+        })?;
+        let tool_definitions = tools
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool))
+            .collect::<BTreeMap<_, _>>();
+        let toolkit_definitions = toolkits
+            .into_iter()
+            .map(|toolkit| (toolkit.name, toolkit.tools))
+            .collect::<BTreeMap<_, _>>();
+
+        let mut properties = BTreeMap::new();
+        for key in keys {
+            let definition = match key {
+                ToolKey::Tool(alias) => role
+                    .tools
+                    .get(alias)
+                    .and_then(|tool| tool_definitions.get(&tool.name)),
+                ToolKey::Toolkit(toolkit, alias) => role
+                    .toolkits
+                    .get(toolkit)
+                    .and_then(|toolkit| toolkit_definitions.get(&toolkit.name))
+                    .and_then(|tools| tools.get(alias)),
+            };
+            let Some(definition) = definition else {
+                continue;
+            };
+            let property = TaskHandleProperty::get(&definition.extensions).map_err(|source| {
+                PluginToolCallsError::InvalidTaskHandleProperty {
+                    tool: definition.name.clone(),
+                    source,
+                }
             })?;
-        let property = loaded
-            .pop()
-            .map(|tool| TaskHandleProperty::get(&tool.extensions))
-            .transpose()
-            .map_err(|source| PluginToolCallsError::InvalidTaskHandleProperty {
-                tool: name.clone(),
-                source,
-            })?
-            .flatten()
-            .map(|property| property.0);
-        let mut declarations = self.declarations.lock().expect("never poisoned");
-        if declarations.forgotten != forgotten {
-            return Ok(property);
+            properties.extend(property.map(|property| (key, property.0)));
         }
-        Ok(declarations
-            .properties
-            .entry(name.clone())
-            .or_insert(property)
-            .clone())
+        Ok(properties)
     }
 }
 
@@ -286,11 +272,12 @@ impl<E> fmt::Display for PluginToolCallsError<E> {
             Self::Store(_) => f.write_str("tool call store operation failed"),
             Self::RoleNotFound(role) => write!(f, "role not found: {role}"),
             Self::ToolsUnavailable => f.write_str("tools are not available"),
-            Self::LoadTool { tool, source: _ } => write!(f, "could not load tool {tool}"),
+            Self::LoadTools { role, source: _ } => {
+                write!(f, "could not load the tools of role {role}")
+            }
             Self::InvalidTaskHandleProperty { tool, source: _ } => {
                 write!(f, "invalid task handle property for tool {tool}")
             }
-            Self::Toolkit(toolkit) => write!(f, "task handles of toolkit {toolkit} cannot be read"),
         }
     }
 }
@@ -299,9 +286,9 @@ impl<E: Error + 'static> Error for PluginToolCallsError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Store(source) => Some(source),
-            Self::LoadTool { source, .. } => Some(source),
+            Self::LoadTools { source, .. } => Some(source),
             Self::InvalidTaskHandleProperty { source, .. } => Some(source),
-            Self::RoleNotFound(_) | Self::ToolsUnavailable | Self::Toolkit(_) => None,
+            Self::RoleNotFound(_) | Self::ToolsUnavailable => None,
         }
     }
 }
@@ -312,9 +299,8 @@ impl<E: Error + 'static> fleet_core::Error<ToolCallsErrorKind> for PluginToolCal
             Self::Store(error) => fleet_core::Error::<ToolCallsErrorKind>::kind(error),
             Self::RoleNotFound(_)
             | Self::ToolsUnavailable
-            | Self::LoadTool { .. }
-            | Self::InvalidTaskHandleProperty { .. }
-            | Self::Toolkit(_) => ToolCallsErrorKind::Other,
+            | Self::LoadTools { .. }
+            | Self::InvalidTaskHandleProperty { .. } => ToolCallsErrorKind::Other,
         }
     }
 }
@@ -322,17 +308,18 @@ impl<E: Error + 'static> fleet_core::Error<ToolCallsErrorKind> for PluginToolCal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::assert_matches;
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Tool, ToolContext, ToolOutput,
-        ToolResult, Toolkit, ToolkitName, ToolsErrorKind,
+        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Tool, ToolCall, ToolContext,
+        ToolOutput, ToolResult, Toolkit, ToolkitName, ToolsErrorKind,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::future;
     use serde_json::json;
+    use std::sync::Mutex;
 
-    /// Tools where `tasks:run` declares a task handle property.
+    /// Tools where `tasks:run` declares a task handle property, and the toolkit `tasks:default`
+    /// has `tasks:run` as `start` and `tasks:wait` as `wait`.
     struct TaskTools(Mutex<&'static str>);
 
     #[derive(Debug)]
@@ -344,30 +331,39 @@ mod tests {
         fn load(
             &self,
             tools: &[ToolName],
-            _: &[ToolkitName],
+            toolkits: &[ToolkitName],
         ) -> impl Future<Output = Result<(Vec<Tool>, Vec<Toolkit>), Unavailable>> + Send {
-            let tools = tools
+            let tool = |name: &str| {
+                let mut extensions = JsonObject::new();
+                if name == "tasks:run" {
+                    TaskHandleProperty((*self.0.lock().unwrap()).into())
+                        .insert(&mut extensions)
+                        .unwrap();
+                }
+                Tool {
+                    name: name.into(),
+                    description: None,
+                    is_async: true,
+                    input_schema: JsonObject::new(),
+                    output_schema: None,
+                    extensions,
+                }
+            };
+            let tools = tools.iter().map(|name| tool(name.as_ref())).collect();
+            let toolkits = toolkits
                 .iter()
-                .map(|name| {
-                    let mut extensions = JsonObject::new();
-                    if name.as_ref() == "tasks:run" {
-                        TaskHandleProperty((*self.0.lock().unwrap()).into())
-                            .insert(&mut extensions)
-                            .unwrap();
-                    }
-                    Tool {
-                        name: name.clone(),
-                        description: None,
-                        is_async: true,
-                        input_schema: JsonObject::new(),
-                        output_schema: None,
-                        extensions,
-                    }
+                .filter(|name| name.as_ref() == "tasks:default")
+                .map(|name| Toolkit {
+                    name: name.clone(),
+                    tools: BTreeMap::from([
+                        ("start".into(), tool("tasks:run")),
+                        ("wait".into(), tool("tasks:wait")),
+                    ]),
                 })
                 .collect();
             async move {
                 tokio::task::yield_now().await;
-                Ok((tools, Vec::new()))
+                Ok((tools, toolkits))
             }
         }
 
@@ -419,7 +415,7 @@ mod tests {
     }
 
     /// Creates a role that runs `tasks:run` as `run`, `tasks:wait` as `wait` and has the toolkit
-    /// `mcp:linear` as `linear`.
+    /// `tasks:default` as `kit`.
     fn role() -> Role {
         Role {
             name: "assistant".into(),
@@ -429,7 +425,7 @@ mod tests {
                 ("run".into(), configured("tasks:run")),
                 ("wait".into(), configured("tasks:wait")),
             ]),
-            toolkits: BTreeMap::from([("linear".into(), configured("mcp:linear"))]),
+            toolkits: BTreeMap::from([("kit".into(), configured("tasks:default"))]),
             system_prompt: String::new(),
             compaction: None,
             extensions: JsonObject::new(),
@@ -457,14 +453,20 @@ mod tests {
         store.consume_messages(agent.id, None, true).await.unwrap();
     }
 
+    /// Returns a response with tool calls, where a tool `kit.start` is `start` in the toolkit
+    /// `kit`.
     fn response(calls: &[(&str, &str, serde_json::Value)]) -> ModelResponse {
         ModelResponse {
             output: calls
                 .iter()
                 .map(|(id, tool, input)| {
+                    let tool = tool.split_once('.').map_or_else(
+                        || ToolKey::Tool((*tool).into()),
+                        |(toolkit, alias)| ToolKey::Toolkit(toolkit.into(), alias.into()),
+                    );
                     ModelOutput::ToolCall(ToolCall {
                         id: (*id).into(),
-                        tool: ToolKey::Tool((*tool).into()),
+                        tool,
                         is_async: true,
                         input: input.as_object().unwrap().clone(),
                     })
@@ -585,59 +587,64 @@ mod tests {
     }
 
     #[test]
-    fn task_handles_of_toolkit_tools_cannot_be_read() {
+    fn toolkit_tools_declare_task_handles_when_read() {
+        let store = Store::memory().unwrap();
         let tools = Arc::new(TaskTools(Mutex::new("task_handle")));
-        let task_handles = TaskHandles::new();
+        let task_handles = Arc::new(TaskHandles::new());
         task_handles.bind(&tools);
-        let call = |toolkit: &str| ToolCall {
-            id: "call".into(),
-            tool: ToolKey::Toolkit(toolkit.into(), "create_issue".into()),
-            is_async: true,
-            input: json!({ "task_handle": "first" })
-                .as_object()
+        let state = async || {
+            PluginToolCalls::new(store.clone(), 1.into(), "late".into(), task_handles.clone())
+                .state(None, &["first".into(), "second".into(), "third".into()])
+                .await
                 .unwrap()
-                .clone(),
+                .task_handles
         };
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let error = task_handles.get(&role(), &call("linear")).await.unwrap_err();
-            let unknown = task_handles.get(&role(), &call("missing")).await.unwrap();
+            agent(&store).await;
+            store
+                .append_model_response(
+                    1.into(),
+                    0.into(),
+                    false,
+                    &response(&[
+                        (
+                            "a",
+                            "kit.start",
+                            json!({ "task_handle": "first", "handle": "third" }),
+                        ),
+                        ("b", "kit.wait", json!({ "task_handle": "second" })),
+                        ("c", "kit.other", json!({ "task_handle": "second" })),
+                        ("d", "run", json!({ "task_handle": "second" })),
+                        ("late", "wait", json!({})),
+                    ]),
+                )
+                .await
+                .unwrap();
 
-            assert_matches!(error, PluginToolCallsError::Toolkit(toolkit) if toolkit == "linear".into());
-            assert_eq!(unknown, None);
-        });
-    }
-
-    #[test]
-    fn forgotten_providers_declare_their_tools_again() {
-        let tools = Arc::new(TaskTools(Mutex::new("task_handle")));
-        let task_handles = TaskHandles::new();
-        task_handles.bind(&tools);
-        let name = "tasks:run".into();
-        let property = || async { task_handles.property(&name).await.unwrap() };
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            assert_eq!(property().await.as_deref(), Some("task_handle"));
+            let declared = state().await;
             *tools.0.lock().unwrap() = "handle";
-            task_handles.forget("task");
-            assert_eq!(property().await.as_deref(), Some("task_handle"));
-            task_handles.forget("tasks");
-            assert_eq!(property().await.as_deref(), Some("handle"));
+            let changed = state().await;
 
-            task_handles.forget("tasks");
-            let (stale, ()) = future::join(property(), async {
-                *tools.0.lock().unwrap() = "task";
-                task_handles.forget("tasks");
-            })
-            .await;
-            assert_eq!(stale.as_deref(), Some("handle"));
-            assert_eq!(property().await.as_deref(), Some("task"));
+            assert_eq!(
+                declared,
+                BTreeMap::from([
+                    ("first".into(), TaskStatus::Pending("a".into())),
+                    ("second".into(), TaskStatus::Pending("d".into())),
+                    ("third".into(), TaskStatus::Unknown),
+                ])
+            );
+            assert_eq!(
+                changed,
+                BTreeMap::from([
+                    ("first".into(), TaskStatus::Unknown),
+                    ("second".into(), TaskStatus::Unknown),
+                    ("third".into(), TaskStatus::Pending("a".into())),
+                ])
+            );
         });
     }
 }

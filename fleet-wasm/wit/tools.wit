@@ -4,7 +4,7 @@
 /// execute and interrupted-output, the host keeps the start and end of text content over
 /// 128 KiB across all blocks. It drops structured content over 128 KiB of JSON.
 interface tools {
-    use types.{json-object, tool, tool-name, tool-context, tool-output};
+    use types.{json-object, tool, tool-alias, tool-name, toolkit-name, tool-context, tool-output};
 
     /// The kind of error returned by a tools provider.
     enum tools-error-kind {
@@ -24,10 +24,49 @@ interface tools {
         message: string,
     }
 
-    /// Returns the tool with the given name.
-    get: async func(name: tool-name) -> result<option<tool>, tools-error>;
+    /// A collection of a provider's tools, each with an alias.
+    record toolkit {
+        /// The name of the toolkit, relative to the provider.
+        name: toolkit-name,
+        /// The toolkit's tools, each an alias and the name of a listed tool.
+        ///
+        /// Aliases are unique within the toolkit. A toolkit may be empty.
+        tools: list<tuple<tool-alias, tool-name>>,
+    }
+
+    /// How long the host may reuse a tool list.
+    variant max-age {
+        /// Until the provider is replaced.
+        until-replaced,
+        /// A number of milliseconds. Zero means the host lists again for each lookup.
+        ///
+        /// The host may still run tools with definitions from an expired list, and use an expired
+        /// list while listing fails.
+        milliseconds(u64),
+    }
+
+    /// All of a provider's tools and toolkits.
+    record tool-list {
+        /// The tools, with unique names relative to the provider.
+        tools: list<tool>,
+        /// The toolkits, with unique names.
+        toolkits: list<toolkit>,
+        /// How long the host may reuse this list.
+        ///
+        /// The host may list again sooner, such as when a credential of the provider changes.
+        max-age: max-age,
+    }
+
+    /// Returns all of the provider's tools and toolkits.
+    ///
+    /// The host looks tools and toolkits up in the latest list. A list with a toolkit that names
+    /// an unlisted tool or repeats an alias, or with a repeated name, is invalid, and the host
+    /// treats it as a failed call.
+    list-tools: async func() -> result<tool-list, tools-error>;
 
     /// Executes a tool.
+    ///
+    /// The context names one tool, also when a model called it through a toolkit.
     ///
     /// is-retry indicates whether this call may have been attempted before.
     /// An earlier attempt may still be running or may already have completed.

@@ -6,8 +6,8 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    AgentId, Configured, ConfiguredTool, ContentBlock, JsonObject, Tool, ToolCall, ToolContext,
-    ToolName, ToolOutput, ToolkitName, Tools, TurnEnd,
+    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolOutput, ToolkitName,
+    Tools, TurnEnd,
 };
 use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind};
 use fleet_wasm::{WasmError, WasmRegistry};
@@ -307,129 +307,174 @@ fn scripted_agents_use_tools_in_an_in_memory_workspace() {
     });
 }
 
-/// The registry's tools and the toolkit `test:kit` of `first` and `second`, which records the
-/// tools it executes.
-struct Toolkit<'a> {
-    registry: &'a WasmRegistry,
-    executed: Mutex<Vec<ConfiguredTool>>,
-}
+#[test]
+fn scripted_agents_call_toolkit_tools_by_their_presented_names() {
+    run(async |fleet| {
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "write": { "name": "tools:write" } },
+            "toolkits": {
+                "files": { "name": "tools:default", "config": { "read_limit": 4 } },
+            },
+            "workspace": { "name": "sandbox:default" },
+        });
+        let (status, _) = put(fleet, "/roles/files", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let call =
+            |tool: &str, input: Value| json!({ "tool_calls": [{ "tool": tool, "input": input }] });
+        let script = json!({
+            "steps": [
+                call("write", json!({ "path": "notes.txt", "content": "hello" })),
+                call("files__read", json!({ "path": "notes.txt" })),
+                call("files__write", json!({ "path": "short.txt", "content": "hi" })),
+                call("files__read", json!({ "path": "short.txt" })),
+                call("files__list", json!({})),
+                { "text": "Done." },
+            ],
+        });
 
-impl Tools for Toolkit<'_> {
-    type Error = WasmError;
+        start(fleet, "files", &script).await;
 
-    async fn load(
-        &self,
-        tools: &[ToolName],
-        toolkits: &[ToolkitName],
-    ) -> Result<(Vec<Tool>, Vec<fleet_core::Toolkit>), WasmError> {
-        let tool = |name: &str| Tool {
-            name: format!("test:kit:{name}").into(),
-            description: None,
-            is_async: false,
-            input_schema: JsonObject::new(),
-            output_schema: None,
-            extensions: JsonObject::new(),
-        };
-        let (tools, mut loaded) = Tools::load(self.registry, tools, toolkits).await?;
-        if toolkits.iter().any(|name| name.as_ref() == "test:kit") {
-            loaded.push(fleet_core::Toolkit {
-                name: "test:kit".into(),
-                tools: BTreeMap::from([
-                    ("first".into(), tool("first")),
-                    ("second".into(), tool("second")),
-                ]),
-            });
-        }
-        Ok((tools, loaded))
-    }
-
-    async fn execute(
-        &self,
-        context: &ToolContext,
-        is_retry: bool,
-        input: &JsonObject,
-    ) -> Result<ToolOutput, WasmError> {
-        let ConfiguredTool::Toolkit(toolkit, alias) = &context.tool else {
-            return Tools::execute(self.registry, context, is_retry, input).await;
-        };
-        self.executed.lock().unwrap().push(context.tool.clone());
-        Ok(ToolOutput {
-            content: vec![ContentBlock::Text(format!(
-                "Called {alias} of {}.",
-                toolkit.name
-            ))],
-            structured_content: None,
-            is_error: false,
-        })
-    }
-
-    async fn interrupted_output(
-        &self,
-        context: &ToolContext,
-        input: &JsonObject,
-    ) -> Result<ToolOutput, WasmError> {
-        Tools::interrupted_output(self.registry, context, input).await
-    }
-
-    async fn unknown_tool_output(
-        &self,
-        agent_id: AgentId,
-        call: &ToolCall,
-    ) -> Result<ToolOutput, WasmError> {
-        Tools::unknown_tool_output(self.registry, agent_id, call).await
-    }
+        let events = events(fleet, "1").await;
+        let calls: Value = events
+            .iter()
+            .filter(|event| event["type"] == "model_response")
+            .map(|event| &event["output"][0])
+            .filter(|call| call["type"] == "tool_call")
+            .map(|call| json!([call["toolkit"], call["tool"]]))
+            .collect();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| &event["output"]["content"][0]["text"])
+            .collect();
+        assert_eq!(
+            calls,
+            json!([
+                [null, "write"],
+                ["files", "read"],
+                ["files", "write"],
+                ["files", "read"],
+                [null, "files__list"],
+            ])
+        );
+        assert_eq!(
+            results,
+            [
+                "Wrote 5 bytes to notes.txt.",
+                "The file exceeds the read limit. Use Bash to read sections of larger files.",
+                "Wrote 2 bytes to short.txt.",
+                "hi",
+                "Unknown tool: files__list",
+            ]
+        );
+        assert_eq!(reply(fleet).await, "Done.");
+    });
 }
 
 #[test]
-fn scripted_agents_call_toolkit_tools_by_their_presented_names() {
-    runtime().block_on(async {
-        let _permit = fleet_permit().await;
-        let (fleet, providers) = open(config(json!({})), &directory()).await.unwrap();
-        let registry = providers.registry();
-        let tools = Toolkit {
-            registry,
-            executed: Mutex::new(Vec::new()),
-        };
-        let test = async {
-            let role = json!({
-                "model": { "name": "sandbox:scripted" },
-                "toolkits": { "kit": { "name": "test:kit", "config": { "team": "fleet" } } },
-            });
-            let (status, _) = put(&fleet, "/roles/kit", None, &role).await;
-            assert_eq!(status, StatusCode::CREATED);
-            let call = json!({ "tool_calls": [{ "tool": "kit__second" }] });
-            let script = json!({ "steps": [call, { "text": "Done." }] });
+fn agents_stall_on_undeclared_toolkits() {
+    run(async |fleet| {
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "toolkits": { "files": { "name": "tools:files" } },
+        });
+        let (status, _) = put(fleet, "/roles/undeclared", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let agent = json!({ "id": "1", "role": "undeclared", "message": message(1, &json!({})) });
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
 
-            start(&fleet, "kit", &script).await;
-
-            let events = events(&fleet, "1").await;
-            let call = &events[1]["output"][0];
-            assert_eq!(call["toolkit"], "kit");
-            assert_eq!(call["tool"], "second");
-            assert_eq!(
-                events[2]["output"]["content"][0]["text"],
-                "Called second of test:kit."
-            );
-            assert_eq!(reply(&fleet).await, "Done.");
-            fleet.shutdown();
-        };
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            future::join(fleet.run(registry, &tools, registry), test),
-        )
+        let stalled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, activity) = call(fleet, "GET", "/agents/1/activity", None).await;
+                if !activity["stalled"].is_null() {
+                    return activity["stalled"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
         .unwrap();
-        providers.shutdown().await;
 
         assert_eq!(
-            tools.executed.into_inner().unwrap(),
-            [ConfiguredTool::Toolkit(
-                Configured {
-                    name: "test:kit".into(),
-                    config: JsonObject::from_iter([("team".into(), "fleet".into())]),
-                },
-                "second".into(),
-            )],
+            stalled,
+            json!({
+                "kind": "toolkit_not_found",
+                "role": "undeclared",
+                "alias": "files",
+                "toolkit": "tools:files",
+            })
+        );
+    });
+}
+
+#[test]
+fn plugins_declare_toolkits() {
+    run_with(json!({}), async |_, registry| {
+        let toolkits = [
+            "agents:default",
+            "registry:default",
+            "registry:read",
+            "roles:default",
+            "tasks:default",
+            "tools:default",
+        ];
+
+        let names = toolkits.map(ToolkitName::from);
+        let (_, loaded) = Tools::load(registry, &[], &names).await.unwrap();
+        let declared = loaded
+            .into_iter()
+            .map(|toolkit| {
+                let tools = toolkit
+                    .tools
+                    .into_iter()
+                    .map(|(alias, tool)| json!([alias.to_string(), tool.name.to_string()]))
+                    .collect::<Vec<_>>();
+                (toolkit.name.to_string(), tools)
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(
+            json!(declared),
+            json!({
+                "agents:default": [
+                    ["oneshot_agent", "agents:oneshot_agent"],
+                    ["oneshot_agent_async", "agents:oneshot_agent_async"],
+                ],
+                "registry:default": [
+                    ["install_plugin", "registry:install_plugin"],
+                    ["list_plugins", "registry:list_plugins"],
+                    ["list_providers", "registry:list_providers"],
+                    ["preview_plugin", "registry:preview_plugin"],
+                    ["preview_provider", "registry:preview_provider"],
+                    ["remove_plugin", "registry:remove_plugin"],
+                    ["remove_provider", "registry:remove_provider"],
+                    ["write_provider", "registry:write_provider"],
+                ],
+                "registry:read": [
+                    ["list_plugins", "registry:list_plugins"],
+                    ["list_providers", "registry:list_providers"],
+                    ["preview_provider", "registry:preview_provider"],
+                ],
+                "roles:default": [
+                    ["delete_role", "roles:delete_role"],
+                    ["edit_role", "roles:edit_role"],
+                    ["list_roles", "roles:list_roles"],
+                    ["read_role", "roles:read_role"],
+                    ["write_role", "roles:write_role"],
+                ],
+                "tasks:default": [
+                    ["cancel", "tasks:cancel"],
+                    ["wait", "tasks:wait"],
+                ],
+                "tools:default": [
+                    ["bash", "tools:bash"],
+                    ["edit", "tools:edit"],
+                    ["read", "tools:read"],
+                    ["write", "tools:write"],
+                ],
+            })
         );
     });
 }
@@ -1569,6 +1614,47 @@ fn plugins_are_listed_with_their_schemas() {
 }
 
 #[test]
+fn credential_changes_drop_tool_lists() {
+    run_config(fixture_config(), async |fleet, registry| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["read"], "account": true },
+            "capabilities": { "workers": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let listed = async || {
+            let (tools, _) = Tools::load(registry, &["fixture:read".into()], &[])
+                .await
+                .unwrap();
+            let [tool] = tools.as_slice() else {
+                panic!("expected one tool");
+            };
+            tool.description.clone().unwrap()
+        };
+
+        let first = listed().await;
+        let reused = listed().await;
+        sign_in(fleet, "fixture:account").await;
+        let signed_in = listed().await;
+        let path = "/connections/fixture:account/credential";
+        let (status, _) = call(fleet, "DELETE", path, None).await;
+        let signed_out = listed().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            [first, reused, signed_in, signed_out],
+            [
+                "Listed 1 times",
+                "Listed 1 times",
+                "Listed 2 times",
+                "Listed 3 times",
+            ]
+        );
+    });
+}
+
+#[test]
 fn previews_return_requirements_without_changing_anything() {
     run_config(fixture_config(), async |fleet, _| {
         let (status, _) = put_provider(
@@ -2592,11 +2678,11 @@ fn upgrades_rebuild_providers_on_the_new_component() {
             assert_eq!(spare["version"], spare_version);
 
             for name in ["work", "spare"] {
-                let error = list_roles(registry, name).await.unwrap_err();
-                assert_eq!(
-                    error.to_string(),
-                    format!("tool {name}:list_roles was not found")
-                );
+                let output = list_roles(registry, name).await.unwrap();
+                let [ContentBlock::Text(text)] = output.content.as_slice() else {
+                    panic!("expected text");
+                };
+                assert!(text.contains(r#""executed":"list_roles""#), "{text}");
             }
             assert!(!list_roles(&old, "work").await.unwrap().is_error);
         })

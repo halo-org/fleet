@@ -112,8 +112,18 @@ impl<'sim> ToolsSimulator<'sim> {
         is_retry: bool,
         input: &JsonObject,
     ) -> Result<ToolOutput, ToolsSimulatorError> {
-        let ConfiguredTool::Tool(tool) = &context.tool else {
-            return Err(ToolsSimulatorError::rejected("toolkits are not supported"));
+        let tool = match &context.tool {
+            ConfiguredTool::Tool(tool) => tool,
+            ConfiguredTool::Toolkit(toolkit, tool) => {
+                return Ok(ToolOutput {
+                    content: vec![ContentBlock::Text(format!(
+                        "Unknown tool: {tool} in toolkit {}",
+                        toolkit.name,
+                    ))],
+                    structured_content: None,
+                    is_error: true,
+                });
+            }
         };
 
         if let Some(kind) = self
@@ -276,12 +286,6 @@ impl ToolsSimulatorError {
     const fn unsafe_to_retry(message: &'static str) -> Self {
         Self {
             inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::UnsafeToRetry, message),
-        }
-    }
-
-    const fn rejected(message: &'static str) -> Self {
-        Self {
-            inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::Rejected, message),
         }
     }
 

@@ -1,4 +1,4 @@
-//! A component exercising private workers through ordinary prompt calls, and setup.
+//! A component exercising private workers through ordinary prompt and tool calls, and setup.
 
 #[cfg(target_arch = "wasm32")]
 mod component {
@@ -17,18 +17,26 @@ mod component {
 
     use bindings::{
         exports::fleet::providers::{
+            authentication::{
+                self, AuthenticationKind, AuthenticationMethod, Connection as Account,
+            },
             prompts,
             setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
+            tools::{self, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind},
             worker,
         },
         fleet::providers::{
             configuration,
-            types::{ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse},
+            types::{
+                ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
+                ToolContext, ToolOutput,
+            },
             workers::{self, Connection, Listener},
         },
         wasi::clocks::monotonic_clock,
     };
     use futures_util::future;
+    use serde_json::{Map, Value, json};
     use wit_bindgen::{StreamReader, StreamResult};
 
     struct Component;
@@ -107,6 +115,147 @@ mod component {
         )
         .await?;
         Ok(())
+    }
+
+    /// Returns how many times the tools have been listed, counted by the `tools` worker.
+    async fn list_count() -> Result<u64, String> {
+        let connection = workers::connect("tools".into(), Vec::new()).await?;
+        let output = connection.read()?;
+        let (writer, reader) = bindings::wit_stream::new();
+        let written = connection.write(reader)?;
+        drop(writer);
+        let ((), bytes) = future::try_join(async { written.await }, async move {
+            let bytes = read(output.data).await;
+            output.result.await?;
+            Ok(bytes)
+        })
+        .await?;
+        String::from_utf8(bytes)
+            .map_err(|error| error.to_string())?
+            .trim_end_matches(':')
+            .parse()
+            .map_err(|error: core::num::ParseIntError| error.to_string())
+    }
+
+    fn tool(name: String, count: u64) -> Tool {
+        Tool {
+            name,
+            description: Some(format!("Listed {count} times")),
+            is_async: false,
+            input_schema: r#"{"type":"object"}"#.into(),
+            output_schema: None,
+            extensions: "{}".into(),
+        }
+    }
+
+    fn output(context: ToolContext, kind: &str) -> ToolOutput {
+        let config: Value = serde_json::from_str(&context.tool.config).unwrap_or_default();
+        let definition = context.definition.map(|definition| {
+            json!({
+                "name": definition.name,
+                "description": definition.description,
+                "input_schema": serde_json::from_str::<Value>(&definition.input_schema).ok(),
+            })
+        });
+        let output = json!({
+            kind: context.tool.name,
+            "config": config,
+            "definition": definition,
+        });
+        ToolOutput {
+            content: vec![ContentBlock::Text(output.to_string())],
+            structured_content: None,
+            is_error: false,
+        }
+    }
+
+    impl tools::Guest for Component {
+        async fn list_tools() -> Result<ToolList, ToolsError> {
+            let error = |message| ToolsError {
+                kind: ToolsErrorKind::Other,
+                message,
+            };
+            let config: Map<String, Value> = serde_json::from_str(&configuration::get())
+                .map_err(|error| error.to_string())
+                .map_err(error)?;
+            let count = list_count().await.map_err(error)?;
+            if config
+                .get("fail_after")
+                .and_then(Value::as_u64)
+                .is_some_and(|after| count > after)
+            {
+                return Err(error("fixture list failure".into()));
+            }
+            let names = config.get("tools").and_then(Value::as_array);
+            let toolkits = config.get("toolkits").and_then(Value::as_object);
+            Ok(ToolList {
+                tools: names
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|name| tool(name.into(), count))
+                    .collect(),
+                toolkits: toolkits
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, tools)| Toolkit {
+                        name: name.clone(),
+                        tools: tools
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(alias, tool)| {
+                                Some((alias.clone(), tool.as_str()?.into()))
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                max_age: config
+                    .get("max_age_ms")
+                    .and_then(Value::as_u64)
+                    .map_or(MaxAge::UntilReplaced, MaxAge::Milliseconds),
+            })
+        }
+
+        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+        async fn execute(
+            context: ToolContext,
+            _is_retry: bool,
+            _input: String,
+        ) -> Result<ToolOutput, ToolsError> {
+            Ok(output(context, "executed"))
+        }
+
+        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+        async fn interrupted_output(
+            context: ToolContext,
+            _input: String,
+        ) -> Result<ToolOutput, ToolsError> {
+            Ok(output(context, "interrupted"))
+        }
+    }
+
+    impl authentication::Guest for Component {
+        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+        async fn connections(_host_id: String) -> Result<Vec<Account>, String> {
+            let config: Map<String, Value> =
+                serde_json::from_str(&configuration::get()).map_err(|error| error.to_string())?;
+            Ok(config
+                .contains_key("account")
+                .then(|| Account {
+                    name: "account".into(),
+                    title: "Account".into(),
+                    description: None,
+                    manage_url: None,
+                    methods: vec![AuthenticationMethod {
+                        name: "key".into(),
+                        title: "API key".into(),
+                        kind: AuthenticationKind::ApiKey,
+                    }],
+                })
+                .into_iter()
+                .collect())
+        }
     }
 
     impl worker::Guest for Component {

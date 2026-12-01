@@ -808,6 +808,48 @@ curl -X PUT http://127.0.0.1:1337/roles/assistant \
 Role definitions, including model and tool config and system prompts, are visible
 to API clients. Keep credentials in connections, not in roles.
 
+### Toolkits
+
+A toolkit is a named collection of a provider's tools that gives each of them an
+alias. Tools exist on their own: a toolkit lists some of them, and a tool can be
+in several toolkits. A role lists its toolkits in `toolkits`, next to its `tools`:
+
+```json
+{
+  "tools": {
+    "read": { "name": "tools:read" }
+  },
+  "toolkits": {
+    "linear": { "name": "linear:default", "config": { "team": "fleet" } }
+  }
+}
+```
+
+Providers declare their toolkits by name, as they do their tools, and Fleet looks
+a name up as written. By convention, the toolkit with all of a provider's tools is
+named `default`, like workspaces such as `sprites:default`. Each tools plugin
+describes the toolkits it declares.
+
+Models see a toolkit's tool as the toolkit's alias and the tool's alias in the
+toolkit. Model plugins join them with `__`, so OpenAI models see
+`linear__create_issue`. The config of a toolkit entry is passed to every tool
+called through it. A toolkit offers whatever its provider puts in it, including
+tools added later, so listing tools in `tools` remains the least-privilege choice.
+
+Fleet looks tools and toolkits up in a list each provider returns, which says how
+long it may be reused: until the provider is replaced, or for a number of
+milliseconds. A tool or toolkit missing from the list makes Fleet list the
+provider again, at most once every 10 seconds. When listing fails, Fleet keeps
+using an earlier list and does not list the provider again for 10 seconds.
+Without an earlier list, loading the role's tools fails, and the next attempt
+lists again. Fleet retries the load with backoff, unless the provider rejected
+the listing, which stalls the agent with `tools_error`. Replacing a provider drops its list, as does signing in, signing out or saving an
+API key for one of its connections, or losing a credential the service no longer
+accepts, since another account may see other tools. A tool runs with its
+definition from the latest list, however old, and Fleet lists before a call only
+when it has no list. A call to a toolkit or alias missing from the list gets the
+output for an unknown tool.
+
 ### Role selection
 
 Roles and parameters have optional titles and descriptions. Hidden roles remain
@@ -955,8 +997,9 @@ excluded. Access closes once the driving call is absent, resolved or being inter
 A tool declares the input property that names its calls with the `fleet.task_handle` extension,
 for example `{"fleet.task_handle": "task_handle"}`. A call whose input holds a string in that
 property has that handle. Fleet resolves handles when the state is read, using the agent's
-current role and the declarations of its tools. Handles only need to be unique among unresolved
-calls, including those being interrupted, so a handle can be reused once its call has a result.
+current role and the declarations of its tools and of its toolkits' tools. Handles only need to
+be unique among unresolved calls, including those being interrupted, so a handle can be reused
+once its call has a result.
 A handle resolves among the calls in the driving call's context: the pending calls of the latest
 compaction before the driving call's response, and the calls of the responses since, up to and
 including that response. It is unknown when none of those calls has it, duplicate when more than
@@ -967,9 +1010,9 @@ own handle is unique when it runs. Calls in the same response see each other.
 The state reports each requested handle as unknown, pending, completed or duplicate. Fleet
 does not reject duplicates. A tool that declares a handle can read its own handle and return
 an error, and a tool that waits on or cancels handles reports duplicate and unknown handles in
-its own words. Handles are recomputed from stored history after a restart. Changing a role or
-updating a plugin can change how handles resolve, like any other change to a running agent's
-configuration, and does not wake waiting calls.
+its own words. Handles are recomputed from stored history after a restart. Changing a role,
+updating a plugin or a provider listing other tools can change how handles resolve, like any
+other change to a running agent's configuration, and does not wake waiting calls.
 
 The state also counts the messages the agent had not seen when the driving call was made,
 including those sent since. While access is open, the counts never decrease, even as messages

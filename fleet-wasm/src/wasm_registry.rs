@@ -4,13 +4,14 @@ use crate::{
     bindings::authentication::{
         AuthenticationProviderPre, exports::fleet::providers::authentication as auth,
     },
+    wasm_tool_list::{Reuse, ToolList},
 };
-use core::future;
+use core::{fmt, future};
 use fleet_core::{
-    AgentId, Configured, ContentBlock, JsonObject, Model, ModelCompactionResponse, ModelContext,
-    ModelContinuation, ModelInput, ModelName, ModelResponseChunk, Models, Prompt, PromptContext,
-    PromptName, PromptResponse, Prompts, Tool, ToolCall, ToolContext, ToolKey, ToolName,
-    ToolOutput, Toolkit, ToolkitName, Tools,
+    AgentId, Configured, ConfiguredTool, ContentBlock, JsonObject, Model, ModelCompactionResponse,
+    ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponseChunk, Models, Prompt,
+    PromptContext, PromptName, PromptResponse, Prompts, Tool, ToolCall, ToolContext, ToolKey,
+    ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
 };
 use fleet_kit::{
     Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
@@ -28,6 +29,19 @@ use wasmtime::component::{Component, InstancePre, Linker};
 /// Names use `namespace:item`. Only the first colon separates the namespace. Clones share
 /// providers. Each call uses the provider registered when it starts, so a call in flight
 /// finishes on a provider that is replaced or removed.
+///
+/// # Tools
+///
+/// Tools and toolkits are looked up in the list each provider returns, and each [`Tool`] is named
+/// with its namespace, such as `namespace:tool`, also when it is part of a toolkit. A provider's
+/// list is reused for as long as the provider allows. A tool or toolkit missing from it is looked
+/// for again at most once every 10 seconds. When listing fails, an earlier list is used for 10
+/// seconds. Without one, loading fails as a whole. Concurrent needs share one call.
+///
+/// Executing a tool passes the provider the tool's definition from the latest list, listing only
+/// when there is none. A tool called through a toolkit runs as the tool its alias names, with the
+/// toolkit's config. A call to a toolkit or alias missing from the list gets the output for an
+/// unknown tool.
 #[derive(Clone, Default)]
 pub struct WasmRegistry {
     providers: Arc<RwLock<BTreeMap<String, Arc<WasmProvider>>>>,
@@ -35,7 +49,8 @@ pub struct WasmRegistry {
 
 /// A configured WebAssembly provider.
 ///
-/// A provider can export models, tools, prompts, workspaces or any combination of them.
+/// A provider can export models, tools, prompts, workspaces or any combination of them. Clones
+/// share the provider's tool list.
 #[derive(Clone)]
 pub struct WasmProvider {
     models: Option<WasmModels>,
@@ -48,6 +63,22 @@ pub struct WasmProvider {
     workers: Option<WasmWorkers>,
 }
 
+/// The provider's tool that a tool call runs.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a target only lives until its tool is called"
+)]
+enum Target {
+    /// A tool of a provider and its definition from the provider's list.
+    Tool {
+        tools: WasmTools,
+        name: String,
+        definition: Option<Tool>,
+    },
+    /// No tool, with the output for an unknown tool.
+    Unknown(ToolOutput),
+}
+
 impl WasmRegistry {
     /// Creates an empty registry.
     #[must_use]
@@ -58,7 +89,8 @@ impl WasmRegistry {
     /// Registers a provider under a namespace, returning the provider it replaces.
     ///
     /// Namespaces contain ASCII letters, digits, hyphens or underscores. The replaced
-    /// provider keeps its workers until it is shut down or dropped.
+    /// provider keeps its workers until it is shut down or dropped. The registered provider's
+    /// tools are listed again when they are next needed.
     ///
     /// # Errors
     ///
@@ -76,6 +108,9 @@ impl WasmRegistry {
             return Err(WasmError::invalid_namespace(namespace));
         }
 
+        if let Some(tools) = &provider.tools {
+            tools.forget_list();
+        }
         let replaced = self
             .providers
             .write()
@@ -101,6 +136,18 @@ impl WasmRegistry {
         self.lookup(namespace).map(Arc::unwrap_or_clone)
     }
 
+    /// Drops the tool list of the provider registered under a namespace.
+    ///
+    /// The provider's tools are listed again when they are next needed.
+    pub fn forget_tool_list(&self, namespace: &str) {
+        if let Some(tools) = self
+            .lookup(namespace)
+            .and_then(|provider| provider.tools.clone())
+        {
+            tools.forget_list();
+        }
+    }
+
     /// Stops private workers and waits for their bounded cleanup.
     ///
     /// New worker connections are rejected after shutdown begins. Call before dropping
@@ -118,12 +165,59 @@ impl WasmRegistry {
     }
 
     fn provider<'a>(&self, name: &'a str) -> Option<(&'a str, &'a str, Arc<WasmProvider>)> {
-        let (namespace, name) = name.split_once(':')?;
-        if name.is_empty() {
-            return None;
-        }
-
+        let (namespace, name) = split_name(name)?;
         Some((namespace, name, self.lookup(namespace)?))
+    }
+
+    /// Returns the provider's tool that a call runs with its definition.
+    async fn target(&self, context: &ToolContext) -> Result<Target, WasmError> {
+        match &context.tool {
+            ConfiguredTool::Tool(tool) => {
+                let Some((_, name, provider)) = self.provider(tool.name.as_ref()) else {
+                    return Err(WasmError::tool_not_found(&tool.name));
+                };
+                let Some(tools) = provider.tools.clone() else {
+                    return Err(WasmError::tool_not_found(&tool.name));
+                };
+                let definition = tools
+                    .list(Reuse::Any)
+                    .await
+                    .ok()
+                    .and_then(|list| list.tool(name).cloned());
+                Ok(Target::Tool {
+                    tools,
+                    name: name.into(),
+                    definition,
+                })
+            }
+            ConfiguredTool::Toolkit(toolkit, alias) => {
+                let unknown = || {
+                    Target::Unknown(unknown_tool(format_args!(
+                        "{alias} in toolkit {}",
+                        toolkit.name,
+                    )))
+                };
+                let Some((_, name, provider)) = self.provider(toolkit.name.as_ref()) else {
+                    return Ok(unknown());
+                };
+                let Some(tools) = provider.tools.clone() else {
+                    return Ok(unknown());
+                };
+                let list = tools
+                    .list(Reuse::Any)
+                    .await
+                    .map_err(|source| WasmError::resolve_toolkit(&toolkit.name, source))?;
+                let Some(definition) = list.toolkit(name).and_then(|toolkit| toolkit.get(alias))
+                else {
+                    return Ok(unknown());
+                };
+                Ok(Target::Tool {
+                    tools,
+                    name: definition.name.to_string(),
+                    definition: Some(Tool::clone(definition)),
+                })
+            }
+        }
     }
 
     fn lookup(&self, namespace: &str) -> Option<Arc<WasmProvider>> {
@@ -391,27 +485,62 @@ impl Tools for WasmRegistry {
 
     async fn load(
         &self,
-        names: &[ToolName],
-        _toolkits: &[ToolkitName],
+        tools: &[ToolName],
+        toolkits: &[ToolkitName],
     ) -> Result<(Vec<Tool>, Vec<Toolkit>), Self::Error> {
-        let providers = names
-            .iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|name| self.provider(name.as_ref()))
-            .collect::<Vec<_>>();
-        let mut loaded = Vec::new();
-
-        for (namespace, name, provider) in providers {
-            if let Some(tools) = &provider.tools
-                && let Some(mut tool) = tools.get(name).await?
-            {
-                tool.name = format!("{namespace}:{}", tool.name).into();
-                loaded.push(tool);
-            }
+        let mut names = BTreeMap::<_, (BTreeSet<_>, BTreeSet<_>)>::new();
+        for (namespace, name) in tools.iter().filter_map(|name| split_name(name.as_ref())) {
+            names.entry(namespace).or_default().0.insert(name);
         }
+        for (namespace, name) in toolkits.iter().filter_map(|name| split_name(name.as_ref())) {
+            names.entry(namespace).or_default().1.insert(name);
+        }
+        let providers = {
+            let providers = self
+                .providers
+                .read()
+                .expect("provider lock is not poisoned");
+            names
+                .into_iter()
+                .filter_map(|(namespace, names)| {
+                    Some((namespace, providers.get(namespace)?.tools.clone()?, names))
+                })
+                .collect::<Vec<_>>()
+        };
+        let lists = futures_util::future::join_all(providers.into_iter().map(
+            async |(namespace, tools, (tool_names, toolkit_names))| {
+                let list = tool_list(&tools, &tool_names, &toolkit_names)
+                    .await
+                    .map_err(|source| WasmError::list_tools(namespace, source))?;
+                Ok((namespace, list, tool_names, toolkit_names))
+            },
+        ))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, WasmError>>()?;
 
-        Ok((loaded, Vec::new()))
+        let mut loaded = (Vec::new(), Vec::new());
+        for (namespace, list, tool_names, toolkit_names) in lists {
+            loaded.0.extend(
+                tool_names
+                    .into_iter()
+                    .filter_map(|name| list.tool(name))
+                    .map(|tool| named(namespace, tool)),
+            );
+            loaded
+                .1
+                .extend(toolkit_names.into_iter().filter_map(|name| {
+                    Some(Toolkit {
+                        name: format!("{namespace}:{name}").into(),
+                        tools: list
+                            .toolkit(name)?
+                            .iter()
+                            .map(|(alias, tool)| (alias.clone(), named(namespace, tool)))
+                            .collect(),
+                    })
+                }));
+        }
+        Ok(loaded)
     }
 
     async fn execute(
@@ -420,14 +549,18 @@ impl Tools for WasmRegistry {
         is_retry: bool,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
-        let tool = crate::convert::tool(context)?;
-
-        if let Some((_, name, provider)) = self.provider(tool.name.as_ref())
-            && let Some(tools) = &provider.tools
-        {
-            tools.execute(name, context, is_retry, input).await
-        } else {
-            Err(WasmError::tool_not_found(&tool.name))
+        let target = self.target(context).await?;
+        match target {
+            Target::Tool {
+                tools,
+                name,
+                definition,
+            } => {
+                tools
+                    .execute(&name, definition.as_ref(), context, is_retry, input)
+                    .await
+            }
+            Target::Unknown(output) => Ok(output),
         }
     }
 
@@ -436,14 +569,18 @@ impl Tools for WasmRegistry {
         context: &ToolContext,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
-        let tool = crate::convert::tool(context)?;
-
-        if let Some((_, name, provider)) = self.provider(tool.name.as_ref())
-            && let Some(tools) = &provider.tools
-        {
-            tools.interrupted_output(name, context, input).await
-        } else {
-            Err(WasmError::tool_not_found(&tool.name))
+        let target = self.target(context).await?;
+        match target {
+            Target::Tool {
+                tools,
+                name,
+                definition,
+            } => {
+                tools
+                    .interrupted_output(&name, definition.as_ref(), context, input)
+                    .await
+            }
+            Target::Unknown(output) => Ok(output),
         }
     }
 
@@ -452,18 +589,14 @@ impl Tools for WasmRegistry {
         _agent_id: AgentId,
         call: &ToolCall,
     ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send {
-        let text = match &call.tool {
-            ToolKey::Tool(alias) => format!("Unknown tool: {alias}"),
+        let output = match &call.tool {
+            ToolKey::Tool(alias) => unknown_tool(alias),
             ToolKey::Toolkit(toolkit, alias) => {
-                format!("Unknown tool: {alias} in toolkit {toolkit}")
+                unknown_tool(format_args!("{alias} in toolkit {toolkit}"))
             }
         };
 
-        future::ready(Ok(ToolOutput {
-            content: vec![ContentBlock::Text(text)],
-            structured_content: None,
-            is_error: true,
-        }))
+        future::ready(Ok(output))
     }
 }
 
@@ -610,6 +743,47 @@ impl Workspaces for WasmRegistry {
         } else {
             Err(WasmError::workspace_not_found(&context.workspace.name))
         }
+    }
+}
+
+/// Splits a name into its namespace and item.
+fn split_name(name: &str) -> Option<(&str, &str)> {
+    name.split_once(':').filter(|(_, item)| !item.is_empty())
+}
+
+/// Returns a provider's list to look tools and toolkits up in.
+///
+/// A name missing from the list makes the provider list its tools again, unless it did so
+/// recently.
+async fn tool_list(
+    tools: &WasmTools,
+    tool_names: &BTreeSet<&str>,
+    toolkit_names: &BTreeSet<&str>,
+) -> Result<Arc<ToolList>, Arc<WasmError>> {
+    let list = tools.list(Reuse::Fresh).await?;
+    if tool_names.iter().any(|name| list.tool(name).is_none())
+        || toolkit_names
+            .iter()
+            .any(|name| list.toolkit(name).is_none())
+    {
+        return tools.list(Reuse::Recent).await;
+    }
+    Ok(list)
+}
+
+/// Returns a listed tool named with its provider's namespace.
+fn named(namespace: &str, tool: &Tool) -> Tool {
+    Tool {
+        name: format!("{namespace}:{}", tool.name).into(),
+        ..tool.clone()
+    }
+}
+
+fn unknown_tool(tool: impl fmt::Display) -> ToolOutput {
+    ToolOutput {
+        content: vec![ContentBlock::Text(format!("Unknown tool: {tool}"))],
+        structured_content: None,
+        is_error: true,
     }
 }
 

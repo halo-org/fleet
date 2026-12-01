@@ -36,9 +36,9 @@ struct Edit {
     new: String,
 }
 
-pub fn metadata(name: &str) -> Option<Tool> {
-    Some(match name {
-        "read" => crate::metadata(
+pub fn metadata() -> [Tool; 3] {
+    [
+        crate::metadata(
             "read",
             "Read",
             "Reads a UTF-8 file or a PNG, JPEG, GIF or WebP image in the workspace. Text files exceeding the configured read limit are rejected. Use Bash to read sections of larger files.",
@@ -55,7 +55,7 @@ pub fn metadata(name: &str) -> Option<Tool> {
                 "additionalProperties": false,
             }),
         ),
-        "write" => crate::metadata(
+        crate::metadata(
             "write",
             "Write",
             "Creates or completely replaces a file in the workspace with UTF-8 content or a blob's bytes. Creates missing parent directories.",
@@ -80,7 +80,7 @@ pub fn metadata(name: &str) -> Option<Tool> {
                 "additionalProperties": false,
             }),
         ),
-        "edit" => crate::metadata(
+        crate::metadata(
             "edit",
             "Edit",
             "Applies exact text replacements in order to one UTF-8 file. Each old text must occur exactly once at that step. The file is unchanged if any replacement fails.",
@@ -115,8 +115,7 @@ pub fn metadata(name: &str) -> Option<Tool> {
                 "additionalProperties": false,
             }),
         ),
-        _ => return None,
-    })
+    ]
 }
 
 pub async fn read(
