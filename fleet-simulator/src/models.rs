@@ -7,7 +7,7 @@ use fleet_core::{
     JsonObject, JsonValue, Model, ModelCompaction, ModelCompactionResponse, ModelContext,
     ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance, ModelReasoning,
     ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models, ModelsErrorKind, ToolCall,
-    ToolCallId,
+    ToolCallId, ToolKey,
 };
 use futures_util::{Stream, StreamExt as _, stream};
 use std::{
@@ -755,21 +755,24 @@ fn generate_tool_call(
     let tool = rng.choice(tools).expect("tools is not empty");
     let id = ToolCallId::from(format!("{:032x}", rng.u128(..)));
 
-    let name = if config.generate_unknown_tool.sample(rng) {
-        let mut name = "unknown-tool".to_owned();
+    let key = if config.generate_unknown_tool.sample(rng) {
+        let mut alias = "unknown-tool".to_owned();
 
-        while tools.iter().any(|tool| tool.name.as_ref() == name) {
-            name.push('_');
+        while tools
+            .iter()
+            .any(|tool| tool.key == ToolKey::Tool(alias.as_str().into()))
+        {
+            alias.push('_');
         }
 
-        name.into()
+        ToolKey::Tool(alias.into())
     } else {
-        tool.name.clone()
+        tool.key.clone()
     };
 
     ToolCall {
         id,
-        tool: name,
+        tool: key,
         is_async: tool.is_async,
         input: generate_tool_input(rng, config),
     }
@@ -832,7 +835,7 @@ mod tests {
             agent_id: 1.into(),
             system_prompt: String::new(),
             tools: vec![ModelTool {
-                name: "unknown-tool".into(),
+                key: ToolKey::Tool("unknown-tool".into()),
                 description: None,
                 is_async: true,
                 input_schema: tools::input_schema(),
@@ -1106,7 +1109,7 @@ mod tests {
 
         let valid = chunks(&simulator, &[]);
         let call = calls(completed(&valid))[0];
-        assert_eq!(call.tool, context().tools[0].name);
+        assert_eq!(call.tool, context().tools[0].key);
         assert!(call.is_async);
         assert_eq!(call.input.len(), 1);
         assert!(call.input["input"].is_string());
@@ -1125,7 +1128,7 @@ mod tests {
             let invalid = chunks(&simulator, &[]);
             let call = calls(completed(&invalid))[0];
 
-            assert_ne!(call.tool, context().tools[0].name);
+            assert_ne!(call.tool, context().tools[0].key);
             assert!(
                 call.input.len() != 1 || !call.input.get("input").is_some_and(JsonValue::is_string)
             );

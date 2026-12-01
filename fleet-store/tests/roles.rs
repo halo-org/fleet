@@ -19,6 +19,7 @@ mod tests {
                 config: JsonObject::new(),
             },
             tools: BTreeMap::new(),
+            toolkits: BTreeMap::new(),
             system_prompt: system_prompt.into(),
             compaction: None,
             extensions: JsonObject::new(),

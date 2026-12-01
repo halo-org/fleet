@@ -7,7 +7,7 @@ use core::{assert_matches, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore as _, Configured, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
-    ToolCall, ToolOutput, ToolResult, Wake,
+    ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
 use fleet_kit::{AgentCollection as _, Agents as _, AgentsQuery, Queries as _, QueryUpdate};
 use fleet_store::{Store, StoreError};
@@ -56,7 +56,7 @@ fn response(output: Vec<ModelOutput>) -> ModelResponse {
 async fn drive(store: &Store, id: AgentId) {
     let call = ModelOutput::ToolCall(ToolCall {
         id: "drive".into(),
-        tool: "drive".into(),
+        tool: ToolKey::Tool("drive".into()),
         is_async: true,
         input: JsonObject::new(),
     });

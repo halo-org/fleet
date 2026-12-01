@@ -83,6 +83,7 @@ impl WasmTools {
         is_retry: bool,
         input: &JsonObject,
     ) -> Result<ToolOutput, WasmError> {
+        let tool_context = types::ToolContext::new(name, context)?;
         let mut store = self.store();
         let instance = self
             .instance
@@ -123,12 +124,7 @@ impl WasmTools {
             .run_concurrent(async |accessor| {
                 instance
                     .fleet_providers_tools()
-                    .call_execute(
-                        accessor,
-                        types::ToolContext::new(name, context),
-                        is_retry,
-                        input,
-                    )
+                    .call_execute(accessor, tool_context, is_retry, input)
                     .await
             })
             .await
@@ -146,6 +142,7 @@ impl WasmTools {
         context: &ToolContext,
         input: &JsonObject,
     ) -> Result<ToolOutput, WasmError> {
+        let tool_context = types::ToolContext::new(name, context)?;
         let mut store = self.store();
         let instance = self
             .instance
@@ -162,11 +159,7 @@ impl WasmTools {
             .run_concurrent(async |accessor| {
                 instance
                     .fleet_providers_tools()
-                    .call_interrupted_output(
-                        accessor,
-                        types::ToolContext::new(name, context),
-                        input,
-                    )
+                    .call_interrupted_output(accessor, tool_context, input)
                     .await
             })
             .await

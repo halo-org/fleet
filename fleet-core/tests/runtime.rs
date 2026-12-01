@@ -4,7 +4,8 @@ use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
     EventPayload, JsonObject, Message, MessageMode, ModelOutput, ModelProvenance, ModelResponse,
-    ModelUsage, RoleName, RuntimeStore as _, StallReason, ToolCall, ToolsErrorKind, TurnEnd,
+    ModelUsage, RoleName, RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolsErrorKind,
+    TurnEnd,
 };
 use fleet_simulator::{Scheduler, Simulator};
 use std::collections::{BTreeMap, BTreeSet};
@@ -266,7 +267,7 @@ fn run_interrupts_a_turn_without_its_async_tool_calls() {
         let tool_call = |id: &str, is_async| {
             ModelOutput::ToolCall(ToolCall {
                 id: id.into(),
-                tool: "missing".into(),
+                tool: ToolKey::Tool("missing".into()),
                 is_async,
                 input: JsonObject::new(),
             })
@@ -426,7 +427,7 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
         let response = ModelResponse {
             output: vec![ModelOutput::ToolCall(ToolCall {
                 id: "call".into(),
-                tool: "tool".into(),
+                tool: ToolKey::Tool("tool".into()),
                 is_async: false,
                 input: JsonObject::from_iter([("input".into(), "input".into())]),
             })],

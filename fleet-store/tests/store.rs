@@ -4,7 +4,8 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload, JsonObject,
     Message, MessageMode, ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning,
-    ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolOutput, ToolResult, TurnEnd, Wake,
+    ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult,
+    TurnEnd, Wake,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -50,7 +51,7 @@ fn response(output: Vec<ModelOutput>) -> ModelResponse {
 fn tool_call(id: &str, is_async: bool) -> ToolCall {
     ToolCall {
         id: id.into(),
-        tool: "shell".into(),
+        tool: ToolKey::Tool("shell".into()),
         is_async,
         input: JsonObject::new(),
     }

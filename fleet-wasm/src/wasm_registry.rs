@@ -9,7 +9,8 @@ use core::future;
 use fleet_core::{
     AgentId, Configured, ContentBlock, JsonObject, Model, ModelCompactionResponse, ModelContext,
     ModelContinuation, ModelInput, ModelName, ModelResponseChunk, Models, Prompt, PromptContext,
-    PromptName, PromptResponse, Prompts, Tool, ToolCall, ToolContext, ToolName, ToolOutput, Tools,
+    PromptName, PromptResponse, Prompts, Tool, ToolCall, ToolContext, ToolKey, ToolName,
+    ToolOutput, Toolkit, ToolkitName, Tools,
 };
 use fleet_kit::{
     Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
@@ -17,7 +18,7 @@ use fleet_kit::{
 };
 use futures_util::{Stream, future::Either, stream};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
 };
 use wasmtime::component::{Component, InstancePre, Linker};
@@ -388,18 +389,29 @@ impl Models for WasmRegistry {
 impl Tools for WasmRegistry {
     type Error = WasmError;
 
-    async fn get(&self, name: &ToolName) -> Result<Option<Tool>, Self::Error> {
-        if let Some((namespace, name, provider)) = self.provider(name.as_ref())
-            && let Some(tools) = &provider.tools
-        {
-            let mut tool = tools.get(name).await?;
-            if let Some(tool) = &mut tool {
+    async fn load(
+        &self,
+        names: &[ToolName],
+        _toolkits: &[ToolkitName],
+    ) -> Result<(Vec<Tool>, Vec<Toolkit>), Self::Error> {
+        let providers = names
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|name| self.provider(name.as_ref()))
+            .collect::<Vec<_>>();
+        let mut loaded = Vec::new();
+
+        for (namespace, name, provider) in providers {
+            if let Some(tools) = &provider.tools
+                && let Some(mut tool) = tools.get(name).await?
+            {
                 tool.name = format!("{namespace}:{}", tool.name).into();
+                loaded.push(tool);
             }
-            Ok(tool)
-        } else {
-            Ok(None)
         }
+
+        Ok((loaded, Vec::new()))
     }
 
     async fn execute(
@@ -408,12 +420,14 @@ impl Tools for WasmRegistry {
         is_retry: bool,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
-        if let Some((_, name, provider)) = self.provider(context.tool.name.as_ref())
+        let tool = crate::convert::tool(context)?;
+
+        if let Some((_, name, provider)) = self.provider(tool.name.as_ref())
             && let Some(tools) = &provider.tools
         {
             tools.execute(name, context, is_retry, input).await
         } else {
-            Err(WasmError::tool_not_found(&context.tool.name))
+            Err(WasmError::tool_not_found(&tool.name))
         }
     }
 
@@ -422,12 +436,14 @@ impl Tools for WasmRegistry {
         context: &ToolContext,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
-        if let Some((_, name, provider)) = self.provider(context.tool.name.as_ref())
+        let tool = crate::convert::tool(context)?;
+
+        if let Some((_, name, provider)) = self.provider(tool.name.as_ref())
             && let Some(tools) = &provider.tools
         {
             tools.interrupted_output(name, context, input).await
         } else {
-            Err(WasmError::tool_not_found(&context.tool.name))
+            Err(WasmError::tool_not_found(&tool.name))
         }
     }
 
@@ -436,8 +452,15 @@ impl Tools for WasmRegistry {
         _agent_id: AgentId,
         call: &ToolCall,
     ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send {
+        let text = match &call.tool {
+            ToolKey::Tool(alias) => format!("Unknown tool: {alias}"),
+            ToolKey::Toolkit(toolkit, alias) => {
+                format!("Unknown tool: {alias} in toolkit {toolkit}")
+            }
+        };
+
         future::ready(Ok(ToolOutput {
-            content: vec![ContentBlock::Text(format!("Unknown tool: {}", call.tool))],
+            content: vec![ContentBlock::Text(text)],
             structured_content: None,
             is_error: true,
         }))
@@ -675,11 +698,12 @@ mod tests {
                 .unwrap();
             assert_eq!(model, None);
 
-            let tool = Tools::get(&registry, &name.into())
+            let (tools, toolkits) = Tools::load(&registry, &[name.into()], &[name.into()])
                 .now_or_never()
                 .unwrap()
                 .unwrap();
-            assert_eq!(tool, None);
+            assert_eq!(tools, []);
+            assert_eq!(toolkits, []);
 
             let prompt = Prompts::get(&registry, &name.into())
                 .now_or_never()

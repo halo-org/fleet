@@ -1,4 +1,4 @@
-use fleet_core::{ModelOutput, ModelProviderToolName, ModelResponseChunk, ToolAlias, ToolCallId};
+use fleet_core::{ModelOutput, ModelProviderToolName, ModelResponseChunk, ToolCallId, ToolKey};
 use std::collections::BTreeMap;
 
 pub struct PreviewState {
@@ -19,7 +19,7 @@ pub enum PreviewContent {
     Reasoning(String),
     ToolCall {
         id: ToolCallId,
-        tool: ToolAlias,
+        tool: ToolKey,
         input: String,
     },
     ProviderToolCall {

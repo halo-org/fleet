@@ -4,9 +4,10 @@
 
 use core::{convert::Infallible, future::ready, time::Duration};
 use fleet_core::{
-    Agent, AgentId, ClientStore as _, Configured, ContentBlock, Error as _, JsonObject, Message,
-    MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Role, RuntimeStore as _,
-    ToolCall, ToolContext, ToolResult, Tools as _, ToolsErrorKind,
+    Agent, AgentId, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _,
+    JsonObject, Message, MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
+    Role, RuntimeStore as _, ToolCall, ToolContext, ToolKey, ToolResult, Tools as _,
+    ToolsErrorKind,
 };
 use fleet_kit::{
     AgentCollection as _, AgentsQuery, Blobs as _, Queries as _, Revision, RoleStore as _,
@@ -203,7 +204,7 @@ fn response(output: Vec<ModelOutput>) -> ModelResponse {
 fn call(id: &str) -> ModelOutput {
     ModelOutput::ToolCall(ToolCall {
         id: id.into(),
-        tool: "delegate".into(),
+        tool: ToolKey::Tool("delegate".into()),
         is_async: true,
         input: JsonObject::new(),
     })
@@ -295,6 +296,7 @@ async fn start(store: &Store) {
             parameters: BTreeMap::new(),
             model: configured("model"),
             tools: BTreeMap::new(),
+            toolkits: BTreeMap::new(),
             system_prompt: String::new(),
             compaction: None,
             extensions: object(json!({ "fleet.workspace": workspace })),
@@ -391,7 +393,7 @@ fn parent_workspace_on_root_returns_tool_errors() {
                 ),
             ] {
                 let context = ToolContext {
-                    tool: configured(name),
+                    tool: ConfiguredTool::Tool(configured(name)),
                     agent_id: 2.into(),
                     call_id: name.into(),
                     role_extensions: JsonObject::new(),
@@ -438,7 +440,7 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
                 &writes,
             );
             let context = ToolContext {
-                tool: configured("tools:read"),
+                tool: ConfiguredTool::Tool(configured("tools:read")),
                 agent_id: 1.into(),
                 call_id: "read".into(),
                 role_extensions: JsonObject::new(),
@@ -479,7 +481,7 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                     &writes,
                 );
                 let context = ToolContext {
-                    tool: configured("renamed:oneshot_agent"),
+                    tool: ConfiguredTool::Tool(configured("renamed:oneshot_agent")),
                     agent_id: 1.into(),
                     call_id: "drive".into(),
                     role_extensions: JsonObject::new(),
@@ -489,7 +491,7 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                     futures_util::future::join(registry.execute(&context, false, &input), async {
                         let child = queued_child(&store).await;
                         let context = ToolContext {
-                            tool: configured("tools:read"),
+                            tool: ConfiguredTool::Tool(configured("tools:read")),
                             agent_id: child,
                             call_id: "read".into(),
                             role_extensions: JsonObject::new(),
@@ -518,7 +520,7 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                 let retry = registry
                     .execute(
                         &ToolContext {
-                            tool: configured("alias:oneshot_agent"),
+                            tool: ConfiguredTool::Tool(configured("alias:oneshot_agent")),
                             ..context
                         },
                         true,
@@ -590,7 +592,7 @@ fn delegation_forwards_and_returns_images() {
                     &writes,
                 );
                 let context = ToolContext {
-                    tool: configured("renamed:oneshot_agent"),
+                    tool: ConfiguredTool::Tool(configured("renamed:oneshot_agent")),
                     agent_id: 1.into(),
                     call_id: "drive".into(),
                     role_extensions: JsonObject::new(),
@@ -606,7 +608,7 @@ fn delegation_forwards_and_returns_images() {
                     futures_util::future::join(registry.execute(&context, false, &input), async {
                         let child = queued_child(&store).await;
                         let context = ToolContext {
-                            tool: configured("tools:write"),
+                            tool: ConfiguredTool::Tool(configured("tools:write")),
                             agent_id: child,
                             call_id: "write".into(),
                             role_extensions: JsonObject::new(),
@@ -686,7 +688,7 @@ fn delegation_rejects_unavailable_images() {
                 &writes,
             );
             let context = ToolContext {
-                tool: configured("renamed:oneshot_agent"),
+                tool: ConfiguredTool::Tool(configured("renamed:oneshot_agent")),
                 agent_id: 1.into(),
                 call_id: "drive".into(),
                 role_extensions: JsonObject::new(),

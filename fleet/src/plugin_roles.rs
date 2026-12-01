@@ -131,6 +131,7 @@ mod tests {
                 config: JsonObject::new(),
             },
             tools: [].into(),
+            toolkits: [].into(),
             system_prompt: "Be helpful.".into(),
             compaction: None,
             extensions: JsonObject::new(),

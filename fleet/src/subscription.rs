@@ -147,10 +147,14 @@ impl PreviewStream {
                     let kind = prior.is_none().then(|| match content {
                         PreviewContent::Text(_) => ApiPreviewKind::Text,
                         PreviewContent::Reasoning(_) => ApiPreviewKind::Reasoning,
-                        PreviewContent::ToolCall { id, tool, .. } => ApiPreviewKind::ToolCall {
-                            id: id.as_ref(),
-                            tool: tool.as_ref(),
-                        },
+                        PreviewContent::ToolCall { id, tool, .. } => {
+                            let (toolkit, tool) = crate::api_types::split_tool_key(tool);
+                            ApiPreviewKind::ToolCall {
+                                id: id.as_ref(),
+                                toolkit,
+                                tool,
+                            }
+                        }
                         PreviewContent::ProviderToolCall { call_id, name, .. } => {
                             ApiPreviewKind::ProviderToolCall {
                                 call_id: call_id.as_ref(),

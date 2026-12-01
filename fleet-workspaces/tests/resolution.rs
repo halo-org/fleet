@@ -156,6 +156,7 @@ async fn agent(
             config: JsonObject::new(),
         },
         tools: BTreeMap::new(),
+        toolkits: BTreeMap::new(),
         system_prompt: String::new(),
         compaction: None,
         extensions: if workspace.is_null() {

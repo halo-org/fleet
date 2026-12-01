@@ -6,7 +6,7 @@ use core::{assert_matches, num::NonZeroUsize};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RuntimeStore as _,
-    ToolCall, ToolOutput, ToolResult,
+    ToolCall, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
     AgentCollection as _, AgentParent, AgentSummary, AgentsQuery, CollectionRevision,
@@ -482,7 +482,7 @@ fn releases_wait_for_tool_calls_and_keep_agents_settled() {
         let mut background = response();
         background.output.push(ModelOutput::ToolCall(ToolCall {
             id: "background".into(),
-            tool: "tool".into(),
+            tool: ToolKey::Tool("tool".into()),
             is_async: true,
             input: JsonObject::new(),
         }));

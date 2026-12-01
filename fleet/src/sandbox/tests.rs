@@ -6,7 +6,8 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ContentBlock, JsonObject, ToolContext, ToolOutput, Tools as _, TurnEnd,
+    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolOutput, Tools as _,
+    TurnEnd,
 };
 use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind};
 use fleet_wasm::{WasmError, WasmRegistry};
@@ -3210,10 +3211,10 @@ fn registry_tools_have_precise_input_schemas() {
             "remove_provider",
         ] {
             let name = format!("registry:{tool}").into();
-            let definition = fleet_core::Tools::get(registry, &name)
+            let (mut definitions, _) = fleet_core::Tools::load(registry, &[name], &[])
                 .await
-                .unwrap()
                 .unwrap();
+            let definition = definitions.pop().unwrap();
             let schema = Value::Object(definition.input_schema);
             assert_eq!(schema["additionalProperties"], false, "{tool}");
             schemas.insert(tool, schema);
@@ -3582,10 +3583,10 @@ async fn connected(fleet: &Fleet, connection: &str) -> Option<bool> {
 
 async fn list_roles(registry: &WasmRegistry, provider: &str) -> Result<ToolOutput, WasmError> {
     let context = ToolContext {
-        tool: Configured {
+        tool: ConfiguredTool::Tool(Configured {
             name: format!("{provider}:list_roles").into(),
             config: JsonObject::new(),
-        },
+        }),
         agent_id: 1.into(),
         call_id: "call".into(),
         role_extensions: JsonObject::new(),
@@ -3601,10 +3602,10 @@ async fn execute(
     input: Value,
 ) -> Result<ToolOutput, WasmError> {
     let context = ToolContext {
-        tool: Configured {
+        tool: ConfiguredTool::Tool(Configured {
             name: tool.into(),
             config: JsonObject::new(),
-        },
+        }),
         agent_id: 1.into(),
         call_id: "call".into(),
         role_extensions: JsonObject::new(),

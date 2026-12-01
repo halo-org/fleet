@@ -140,6 +140,7 @@ fn generate_roles(
                     config: JsonObject::new(),
                 },
                 tools,
+                toolkits: BTreeMap::new(),
                 system_prompt: content::generate_text(rng, &config.prompt),
                 compaction: None,
                 extensions: JsonObject::new(),

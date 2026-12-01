@@ -1,4 +1,7 @@
-use crate::{Configured, JsonObject, ModelName, ParametersError, Role, ToolAlias, ToolName};
+use crate::{
+    Configured, JsonObject, ModelName, ParametersError, Role, ToolAlias, ToolName, ToolkitAlias,
+    ToolkitName,
+};
 
 /// A parameterized view of a role.
 #[derive(Debug)]
@@ -44,6 +47,27 @@ impl<'a> RoleInstance<'a> {
         Ok(Some(tool))
     }
 
+    /// Returns a toolkit with its parameters applied, or `None` if the alias is not defined.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the toolkit's parameters are invalid.
+    pub fn toolkit(
+        &self,
+        alias: &ToolkitAlias,
+    ) -> Result<Option<Configured<ToolkitName>>, ParametersError> {
+        let Some(mut toolkit) = self.definition.toolkits.get(alias).cloned() else {
+            return Ok(None);
+        };
+        toolkit.config = crate::apply_toolkit_parameters(
+            alias,
+            toolkit.config,
+            &self.definition.parameters,
+            self.values,
+        )?;
+        Ok(Some(toolkit))
+    }
+
     /// Returns the role's extensions with their parameters applied.
     ///
     /// # Errors
@@ -78,6 +102,10 @@ mod tests {
             parameters: [
                 ("model", RoleParameterTarget::Model(vec![])),
                 ("search", RoleParameterTarget::Tool("search".into(), vec![])),
+                (
+                    "linear",
+                    RoleParameterTarget::Toolkit("linear".into(), vec![]),
+                ),
                 ("extensions", RoleParameterTarget::Extensions(vec![])),
             ]
             .into_iter()
@@ -111,6 +139,22 @@ mod tests {
                     },
                 ),
             ]),
+            toolkits: BTreeMap::from([
+                (
+                    "linear".into(),
+                    Configured {
+                        name: "provider:linear".into(),
+                        config: JsonObject::new(),
+                    },
+                ),
+                (
+                    "github".into(),
+                    Configured {
+                        name: "provider:github".into(),
+                        config: JsonObject::new(),
+                    },
+                ),
+            ]),
             system_prompt: "Be helpful.".into(),
             compaction: None,
             extensions: JsonObject::new(),
@@ -126,27 +170,36 @@ mod tests {
         let tool_config = object(json!({
             "limit": 40,
         }));
+        let toolkit_config = object(json!({
+            "team": "fleet",
+        }));
         let extensions = object(json!({
             "directory": "/repo",
         }));
         let values = object(json!({
             "model": model_config,
             "search": tool_config,
+            "linear": toolkit_config,
             "extensions": extensions,
         }));
         let role = RoleInstance::new(&definition, &values);
 
         let model = role.model().unwrap();
         let tool = role.tool(&"search".into()).unwrap().unwrap();
+        let toolkit = role.toolkit(&"linear".into()).unwrap().unwrap();
         let resolved_extensions = role.extensions().unwrap();
-        let unknown = role.tool(&"unknown".into()).unwrap();
+        let unknown_tool = role.tool(&"unknown".into()).unwrap();
+        let unknown_toolkit = role.toolkit(&"unknown".into()).unwrap();
 
         assert_eq!(model.name, definition.model.name);
         assert_eq!(model.config, model_config);
         assert_eq!(tool.name, ToolName::from("provider:search"));
         assert_eq!(tool.config, tool_config);
+        assert_eq!(toolkit.name, ToolkitName::from("provider:linear"));
+        assert_eq!(toolkit.config, toolkit_config);
         assert_eq!(resolved_extensions, extensions);
-        assert_eq!(unknown, None);
+        assert_eq!(unknown_tool, None);
+        assert_eq!(unknown_toolkit, None);
     }
 
     #[test]
@@ -155,16 +208,20 @@ mod tests {
         let values = object(json!({
             "model": false,
             "search": false,
+            "linear": false,
         }));
         let role = RoleInstance::new(&definition, &values);
 
         let extensions = role.extensions().unwrap();
         let fetch = role.tool(&"fetch".into()).unwrap().unwrap();
+        let github = role.toolkit(&"github".into()).unwrap().unwrap();
         let model_error = role.model().unwrap_err();
         let search_error = role.tool(&"search".into()).unwrap_err();
+        let linear_error = role.toolkit(&"linear".into()).unwrap_err();
 
         assert_eq!(extensions, definition.extensions);
         assert_eq!(fetch.config, JsonObject::new());
+        assert_eq!(github.config, JsonObject::new());
         assert_eq!(
             model_error.to_string(),
             "parameter model must be an object when targeting the root",
@@ -172,6 +229,10 @@ mod tests {
         assert_eq!(
             search_error.to_string(),
             "parameter search must be an object when targeting the root",
+        );
+        assert_eq!(
+            linear_error.to_string(),
+            "parameter linear must be an object when targeting the root",
         );
     }
 }

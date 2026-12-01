@@ -1788,7 +1788,7 @@ mod tests {
     };
     use fleet_core::{
         Configured, ContentBlock, Error as _, JsonObject, ModelCompaction, ModelInput,
-        ModelProvenance, ModelUsage, ToolCall, ToolOutput,
+        ModelProvenance, ModelUsage, ToolCall, ToolKey, ToolOutput,
     };
     use futures_util::{
         FutureExt as _,
@@ -1841,7 +1841,7 @@ mod tests {
                 .map(|(id, is_async)| {
                     ModelOutput::ToolCall(ToolCall {
                         id: (*id).into(),
-                        tool: "test".into(),
+                        tool: ToolKey::Tool("test".into()),
                         is_async: *is_async,
                         input: JsonObject::new(),
                     })

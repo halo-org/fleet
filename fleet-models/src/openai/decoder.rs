@@ -2,7 +2,7 @@ use super::api;
 use crate::OpenAiError;
 use fleet_core::{
     ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
-    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, ToolCall,
+    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, ToolCall, ToolKey,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -150,7 +150,7 @@ impl<'a> Decoder<'a> {
                 let chunk = ModelResponseChunk::ToolCallStart(
                     index,
                     call_id.clone().into(),
-                    name.clone().into(),
+                    ToolKey::Tool(name.clone().into()),
                 );
                 (Start::ToolCall(call_id, name), chunk)
             }
@@ -222,14 +222,15 @@ impl<'a> Decoder<'a> {
                     return Err(protocol("model response contains an unfinished tool call"));
                 }
                 self.has_tool_call = true;
+                let key = ToolKey::Tool(name.into());
                 ModelOutput::ToolCall(ToolCall {
                     id: call_id.into(),
                     is_async: self
                         .tools
                         .iter()
-                        .find(|tool| tool.name.as_ref() == name)
+                        .find(|tool| tool.key == key)
                         .is_some_and(|tool| tool.is_async),
-                    tool: name.into(),
+                    tool: key,
                     input: serde_json::from_str(&arguments).map_err(|error| {
                         OpenAiError::source("failed to decode tool input", error)
                     })?,

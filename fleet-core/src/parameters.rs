@@ -1,5 +1,6 @@
 use crate::{
     JsonObject, JsonValue, RoleParameter, RoleParameterName, RoleParameterTarget, ToolAlias,
+    ToolkitAlias,
 };
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
@@ -23,6 +24,7 @@ enum Kind {
 enum Target<'a> {
     Model,
     Tool(&'a ToolAlias),
+    Toolkit(&'a ToolkitAlias),
     Extensions,
 }
 
@@ -49,6 +51,15 @@ pub fn apply_tool_parameters(
     apply_parameters(config, parameters, values, Target::Tool(tool))
 }
 
+pub fn apply_toolkit_parameters(
+    toolkit: &ToolkitAlias,
+    config: JsonObject,
+    parameters: &BTreeMap<RoleParameterName, RoleParameter>,
+    values: &JsonObject,
+) -> Result<JsonObject, ParametersError> {
+    apply_parameters(config, parameters, values, Target::Toolkit(toolkit))
+}
+
 pub fn apply_extension_parameters(
     extensions: JsonObject,
     parameters: &BTreeMap<RoleParameterName, RoleParameter>,
@@ -70,6 +81,11 @@ fn apply_parameters(
                 (Target::Model, RoleParameterTarget::Model(path))
                 | (Target::Extensions, RoleParameterTarget::Extensions(path)) => path,
                 (Target::Tool(alias), RoleParameterTarget::Tool(tool, path)) if alias == tool => {
+                    path
+                }
+                (Target::Toolkit(alias), RoleParameterTarget::Toolkit(toolkit, path))
+                    if alias == toolkit =>
+                {
                     path
                 }
                 _ => return None,
@@ -366,6 +382,13 @@ mod tests {
                 },
             ),
             (
+                "toolkit_limit".into(),
+                RoleParameter {
+                    target: RoleParameterTarget::Toolkit("search".into(), vec!["limit".into()]),
+                    extensions: JsonObject::new(),
+                },
+            ),
+            (
                 "extension_limit".into(),
                 RoleParameter {
                     target: RoleParameterTarget::Extensions(vec!["limit".into()]),
@@ -379,6 +402,7 @@ mod tests {
             "model_limit": 10,
             "search_limit": 20,
             "fetch_limit": 30,
+            "toolkit_limit": 50,
             "extension_limit": 40,
         }));
 
@@ -405,6 +429,16 @@ mod tests {
             result,
             object(json!({
                 "limit": 30,
+            })),
+        );
+
+        let result =
+            apply_toolkit_parameters(&"search".into(), config.clone(), &parameters, &values)
+                .unwrap();
+        assert_eq!(
+            result,
+            object(json!({
+                "limit": 50,
             })),
         );
 

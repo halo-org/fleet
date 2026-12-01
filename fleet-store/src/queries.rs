@@ -1,5 +1,5 @@
 use crate::{
-    Store, StoreError, Topic,
+    Store, StoreError, Topic, data,
     records::{self, AgentRecord, Change, Records},
 };
 use fleet_core::{AgentId, MessageId};
@@ -415,7 +415,7 @@ fn tool_call(agent: &AgentRecord, record: records::ToolCallRecord) -> ToolCallRe
         ToolCallRecord::Pending {
             interrupt_pending: agent.tool_call_interrupt_intents.contains(&record.call.id),
             id: record.call.id.into(),
-            tool: record.call.tool.into(),
+            tool: data::tool_key(record.call.toolkit, record.call.tool),
             is_async: record.call.is_async,
         }
     }

@@ -1,7 +1,7 @@
-use core::{error::Error, fmt};
+use core::{error::Error, fmt, slice};
 use fleet_core::{
     AgentId, JsonValue, Role, RoleName, Roles as _, RuntimeStore as _, ToolCall, ToolCallId,
-    ToolName, Tools,
+    ToolKey, ToolName, ToolkitAlias, Tools,
 };
 use fleet_kit::{
     Extension as _, PendingToolCall, Revision, TaskHandleProperty, TaskStatus, ToolCalls,
@@ -61,6 +61,8 @@ pub enum PluginToolCallsError<E> {
         /// The error reading the declaration.
         source: serde_json::Error,
     },
+    /// A tool call uses a toolkit, whose task handles cannot be read.
+    Toolkit(ToolkitAlias),
 }
 
 impl<T> PluginToolCalls<T> {
@@ -208,7 +210,14 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
         role: &Role,
         call: &ToolCall,
     ) -> Result<Option<String>, PluginToolCallsError<T::Error>> {
-        let Some(tool) = role.tools.get(&call.tool) else {
+        let tool = match &call.tool {
+            ToolKey::Tool(alias) => role.tools.get(alias),
+            ToolKey::Toolkit(toolkit, _) if role.toolkits.contains_key(toolkit) => {
+                return Err(PluginToolCallsError::Toolkit(toolkit.clone()));
+            }
+            ToolKey::Toolkit(..) => None,
+        };
+        let Some(tool) = tool else {
             return Ok(None);
         };
         let property = self.property(&tool.name).await?;
@@ -236,14 +245,15 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
             .get()
             .and_then(Weak::upgrade)
             .ok_or(PluginToolCallsError::ToolsUnavailable)?;
-        let tool = tools
-            .get(name)
+        let (mut loaded, _) = tools
+            .load(slice::from_ref(name), &[])
             .await
             .map_err(|source| PluginToolCallsError::LoadTool {
                 tool: name.clone(),
                 source,
             })?;
-        let property = tool
+        let property = loaded
+            .pop()
             .map(|tool| TaskHandleProperty::get(&tool.extensions))
             .transpose()
             .map_err(|source| PluginToolCallsError::InvalidTaskHandleProperty {
@@ -274,6 +284,7 @@ impl<E> fmt::Display for PluginToolCallsError<E> {
             Self::InvalidTaskHandleProperty { tool, source: _ } => {
                 write!(f, "invalid task handle property for tool {tool}")
             }
+            Self::Toolkit(toolkit) => write!(f, "task handles of toolkit {toolkit} cannot be read"),
         }
     }
 }
@@ -284,7 +295,7 @@ impl<E: Error + 'static> Error for PluginToolCallsError<E> {
             Self::Store(source) => Some(source),
             Self::LoadTool { source, .. } => Some(source),
             Self::InvalidTaskHandleProperty { source, .. } => Some(source),
-            Self::RoleNotFound(_) | Self::ToolsUnavailable => None,
+            Self::RoleNotFound(_) | Self::ToolsUnavailable | Self::Toolkit(_) => None,
         }
     }
 }
@@ -296,7 +307,8 @@ impl<E: Error + 'static> fleet_core::Error<ToolCallsErrorKind> for PluginToolCal
             Self::RoleNotFound(_)
             | Self::ToolsUnavailable
             | Self::LoadTool { .. }
-            | Self::InvalidTaskHandleProperty { .. } => ToolCallsErrorKind::Other,
+            | Self::InvalidTaskHandleProperty { .. }
+            | Self::Toolkit(_) => ToolCallsErrorKind::Other,
         }
     }
 }
@@ -304,10 +316,11 @@ impl<E: Error + 'static> fleet_core::Error<ToolCallsErrorKind> for PluginToolCal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::assert_matches;
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
         ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Tool, ToolContext, ToolOutput,
-        ToolResult, ToolsErrorKind,
+        ToolResult, Toolkit, ToolkitName, ToolsErrorKind,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::future;
@@ -322,27 +335,33 @@ mod tests {
     impl Tools for TaskTools {
         type Error = Unavailable;
 
-        fn get(
+        fn load(
             &self,
-            name: &ToolName,
-        ) -> impl Future<Output = Result<Option<Tool>, Unavailable>> + Send {
-            let mut extensions = JsonObject::new();
-            if name.as_ref() == "tasks:run" {
-                TaskHandleProperty((*self.0.lock().unwrap()).into())
-                    .insert(&mut extensions)
-                    .unwrap();
-            }
-            let tool = Tool {
-                name: name.clone(),
-                description: None,
-                is_async: true,
-                input_schema: JsonObject::new(),
-                output_schema: None,
-                extensions,
-            };
+            tools: &[ToolName],
+            _: &[ToolkitName],
+        ) -> impl Future<Output = Result<(Vec<Tool>, Vec<Toolkit>), Unavailable>> + Send {
+            let tools = tools
+                .iter()
+                .map(|name| {
+                    let mut extensions = JsonObject::new();
+                    if name.as_ref() == "tasks:run" {
+                        TaskHandleProperty((*self.0.lock().unwrap()).into())
+                            .insert(&mut extensions)
+                            .unwrap();
+                    }
+                    Tool {
+                        name: name.clone(),
+                        description: None,
+                        is_async: true,
+                        input_schema: JsonObject::new(),
+                        output_schema: None,
+                        extensions,
+                    }
+                })
+                .collect();
             async move {
                 tokio::task::yield_now().await;
-                Ok(Some(tool))
+                Ok((tools, Vec::new()))
             }
         }
 
@@ -393,9 +412,10 @@ mod tests {
         }
     }
 
-    /// Creates an agent whose role runs `tasks:run` as `run` and `tasks:wait` as `wait`.
-    async fn agent(store: &Store) {
-        let role = Role {
+    /// Creates a role that runs `tasks:run` as `run`, `tasks:wait` as `wait` and has the toolkit
+    /// `mcp:linear` as `linear`.
+    fn role() -> Role {
+        Role {
             name: "assistant".into(),
             parameters: BTreeMap::new(),
             model: configured("model"),
@@ -403,10 +423,16 @@ mod tests {
                 ("run".into(), configured("tasks:run")),
                 ("wait".into(), configured("tasks:wait")),
             ]),
+            toolkits: BTreeMap::from([("linear".into(), configured("mcp:linear"))]),
             system_prompt: String::new(),
             compaction: None,
             extensions: JsonObject::new(),
-        };
+        }
+    }
+
+    /// Creates an agent with the role from [`role`].
+    async fn agent(store: &Store) {
+        let role = role();
         let agent = Agent {
             id: 1.into(),
             role: configured("assistant"),
@@ -432,7 +458,7 @@ mod tests {
                 .map(|(id, tool, input)| {
                     ModelOutput::ToolCall(ToolCall {
                         id: (*id).into(),
-                        tool: (*tool).into(),
+                        tool: ToolKey::Tool((*tool).into()),
                         is_async: true,
                         input: input.as_object().unwrap().clone(),
                     })
@@ -530,6 +556,33 @@ mod tests {
                     ("third".into(), TaskStatus::Unknown),
                 ])
             );
+        });
+    }
+
+    #[test]
+    fn task_handles_of_toolkit_tools_cannot_be_read() {
+        let tools = Arc::new(TaskTools(Mutex::new("task_handle")));
+        let task_handles = TaskHandles::new();
+        task_handles.bind(&tools);
+        let call = |toolkit: &str| ToolCall {
+            id: "call".into(),
+            tool: ToolKey::Toolkit(toolkit.into(), "create_issue".into()),
+            is_async: true,
+            input: json!({ "task_handle": "first" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let error = task_handles.get(&role(), &call("linear")).await.unwrap_err();
+            let unknown = task_handles.get(&role(), &call("missing")).await.unwrap();
+
+            assert_matches!(error, PluginToolCallsError::Toolkit(toolkit) if toolkit == "linear".into());
+            assert_eq!(unknown, None);
         });
     }
 

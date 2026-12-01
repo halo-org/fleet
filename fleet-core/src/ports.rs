@@ -3,9 +3,9 @@ use crate::{
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
     ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
     StallReason, StallToken, Tool, ToolCall, ToolCallId, ToolContext, ToolName, ToolOutput,
-    ToolResult, Wake,
+    ToolResult, Toolkit, ToolkitName, Wake,
 };
-use alloc::{boxed::Box, rc::Rc, sync::Arc};
+use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::fmt;
 use futures_util::Stream;
 
@@ -130,7 +130,10 @@ pub trait Tools {
     /// The error type returned by this provider.
     type Error: crate::Error<ToolsErrorKind> + 'static;
 
-    /// Returns the tool with the given name.
+    /// Returns the tools and toolkits that exist among the given names.
+    ///
+    /// Returns at most one entry for each name. A name without an entry does not exist. One call is
+    /// one lookup, so an implementation can answer it from one view of each of its sources.
     ///
     /// # Errors
     ///
@@ -139,10 +142,11 @@ pub trait Tools {
     /// - [`Rejected`](ToolsErrorKind::Rejected) when the provider rejects the call and would
     ///   reject it again if repeated.
     /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
-    fn get(
+    fn load(
         &self,
-        name: &ToolName,
-    ) -> impl Future<Output = Result<Option<Tool>, Self::Error>> + Send;
+        tools: &[ToolName],
+        toolkits: &[ToolkitName],
+    ) -> impl Future<Output = Result<(Vec<Tool>, Vec<Toolkit>), Self::Error>> + Send;
 
     /// Executes a tool.
     ///
@@ -794,11 +798,12 @@ macro_rules! impl_tools_for_pointer {
         {
             type Error = T::Error;
 
-            fn get(
+            fn load(
                 &self,
-                name: &ToolName,
-            ) -> impl Future<Output = Result<Option<Tool>, Self::Error>> + Send {
-                (**self).get(name)
+                tools: &[ToolName],
+                toolkits: &[ToolkitName],
+            ) -> impl Future<Output = Result<(Vec<Tool>, Vec<Toolkit>), Self::Error>> + Send {
+                (**self).load(tools, toolkits)
             }
 
             fn execute(

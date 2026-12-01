@@ -1,8 +1,8 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{fmt, num::NonZeroUsize};
 use fleet_core::{
-    Agent, Event, EventCursor, Message, MessageId, ModelProviderToolName, StallReason, ToolAlias,
-    ToolCallId, TurnEnd,
+    Agent, Event, EventCursor, Message, MessageId, ModelProviderToolName, StallReason, ToolCallId,
+    ToolKey, TurnEnd,
 };
 
 // === Queries ===
@@ -115,8 +115,8 @@ pub enum ToolCallRecord {
     Pending {
         /// The tool call ID.
         id: ToolCallId,
-        /// The tool alias.
-        tool: ToolAlias,
+        /// The tool called.
+        tool: ToolKey,
         /// Whether the agent can continue before the call completes.
         is_async: bool,
         /// Whether an interrupt is pending for this tool call alone.
@@ -160,8 +160,8 @@ pub enum PreviewContent {
     ToolCall {
         /// The tool call ID.
         id: ToolCallId,
-        /// The tool alias.
-        tool: ToolAlias,
+        /// The tool called.
+        tool: ToolKey,
         /// The input received so far.
         input: String,
     },

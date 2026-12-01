@@ -4,12 +4,13 @@
 )]
 
 use crate::{
-    Agent, AgentId, AgentState, Backoff, Compaction, Error as _, ErrorHandler, Event, EventCursor,
-    EventLog, EventPayload, IdleHandler, Model, ModelCompactionResponse, ModelContext,
-    ModelContinuation, ModelInput, ModelOutput, ModelRequest, ModelResponse, ModelResponseChunk,
-    ModelTool, Models, OperationError, ParametersError, Role, RoleInstance, Roles, RuntimeError,
+    Agent, AgentId, AgentState, Backoff, Compaction, ConfiguredTool, Error as _, ErrorHandler,
+    Event, EventCursor, EventLog, EventPayload, IdleHandler, Model, ModelCompactionResponse,
+    ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelRequest, ModelResponse,
+    ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance, Roles, RuntimeError,
     RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, StallReason,
-    StallToken, ToolCall, ToolCallId, ToolContext, ToolResult, Tools, ToolsErrorKind, Wake,
+    StallToken, Tool, ToolCall, ToolCallId, ToolContext, ToolKey, ToolResult, Tools,
+    ToolsErrorKind, Wake,
 };
 use alloc::{
     boxed::Box,
@@ -764,12 +765,7 @@ where
                 return Ok(Outcome::Obsolete);
             };
 
-            let context = agent_role.tool_context(&tool_call).map_err(|source| {
-                OperationError::ApplyToolParameters {
-                    role: agent_role.agent.role.name.clone(),
-                    source,
-                }
-            })?;
+            let context = agent_role.tool_context(&tool_call)?;
 
             let output = if let Some(context) = context {
                 let is_retry = self
@@ -803,13 +799,13 @@ where
                         .interrupted_output(&context, &tool_call.input)
                         .await
                         .map_err(|source| OperationError::ProduceInterruptedToolOutput {
-                            tool: context.tool.name.clone(),
+                            tool: context.tool.clone(),
                             call_id: tool_call.id.clone(),
                             source,
                         })?,
                     Err(source) => {
                         return Err(OperationError::ExecuteTool {
-                            tool: context.tool.name.clone(),
+                            tool: context.tool.clone(),
                             call_id: tool_call.id.clone(),
                             source,
                         });
@@ -820,7 +816,7 @@ where
                     .unknown_tool_output(agent_id, &tool_call)
                     .await
                     .map_err(|source| OperationError::ProduceUnknownToolOutput {
-                        alias: tool_call.tool.clone(),
+                        tool: tool_call.tool.clone(),
                         call_id: tool_call.id.clone(),
                         source,
                     })?
@@ -844,19 +840,14 @@ where
                 return Ok(Outcome::Obsolete);
             };
 
-            let context = agent_role.tool_context(&tool_call).map_err(|source| {
-                OperationError::ApplyToolParameters {
-                    role: agent_role.agent.role.name.clone(),
-                    source,
-                }
-            })?;
+            let context = agent_role.tool_context(&tool_call)?;
 
             let output = if let Some(context) = context {
                 self.tools
                     .interrupted_output(&context, &tool_call.input)
                     .await
                     .map_err(|source| OperationError::ProduceInterruptedToolOutput {
-                        tool: context.tool.name.clone(),
+                        tool: context.tool.clone(),
                         call_id: tool_call.id.clone(),
                         source,
                     })?
@@ -865,7 +856,7 @@ where
                     .unknown_tool_output(agent_id, &tool_call)
                     .await
                     .map_err(|source| OperationError::ProduceUnknownToolOutput {
-                        alias: tool_call.tool.clone(),
+                        tool: tool_call.tool.clone(),
                         call_id: tool_call.id.clone(),
                         source,
                     })?
@@ -1171,36 +1162,68 @@ where
         &self,
         agent_role: &AgentRole,
     ) -> Result<ModelContext, OperationError<S::Error, R::Error, M::Error, T::Error>> {
-        let mut tools = Vec::new();
+        let tools = agent_role
+            .role
+            .tools
+            .values()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        let toolkits = agent_role
+            .role
+            .toolkits
+            .values()
+            .map(|toolkit| toolkit.name.clone())
+            .collect::<Vec<_>>();
+        let (tools, toolkits) = self.tools.load(&tools, &toolkits).await.map_err(|source| {
+            OperationError::LoadTools {
+                role: agent_role.agent.role.name.clone(),
+                source,
+            }
+        })?;
+        let model_tool = |key, tool: &Tool| ModelTool {
+            key,
+            description: tool.description.clone(),
+            is_async: tool.is_async,
+            input_schema: tool.input_schema.clone(),
+        };
+        let mut model_tools = Vec::new();
 
-        for (alias, tool) in &agent_role.role.tools {
-            let tool = self
-                .tools
-                .get(&tool.name)
-                .await
-                .map_err(|source| OperationError::LoadTool {
-                    tool: tool.name.clone(),
-                    source,
-                })?
+        for (alias, configured) in &agent_role.role.tools {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == configured.name)
                 .ok_or_else(|| OperationError::ToolNotFound {
                     role: agent_role.agent.role.name.clone(),
                     alias: alias.clone(),
-                    tool: tool.name.clone(),
+                    tool: configured.name.clone(),
                 })?;
 
-            tools.push(ModelTool {
-                name: alias.clone(),
-                description: tool.description,
-                is_async: tool.is_async,
-                input_schema: tool.input_schema,
-            });
+            model_tools.push(model_tool(ToolKey::Tool(alias.clone()), tool));
+        }
+
+        for (alias, configured) in &agent_role.role.toolkits {
+            let toolkit = toolkits
+                .iter()
+                .find(|toolkit| toolkit.name == configured.name)
+                .ok_or_else(|| OperationError::ToolkitNotFound {
+                    role: agent_role.agent.role.name.clone(),
+                    alias: alias.clone(),
+                    toolkit: configured.name.clone(),
+                })?;
+
+            for (tool_alias, tool) in &toolkit.tools {
+                model_tools.push(model_tool(
+                    ToolKey::Toolkit(alias.clone(), tool_alias.clone()),
+                    tool,
+                ));
+            }
         }
 
         Ok(ModelContext {
             model: agent_role.role.model.clone(),
             agent_id: agent_role.agent.id,
             system_prompt: agent_role.role.system_prompt.clone(),
-            tools,
+            tools: model_tools,
             role_extensions: agent_role.role.extensions.clone(),
         })
     }
@@ -1411,9 +1434,29 @@ impl ToolCallTask {
 }
 
 impl AgentRole {
-    fn tool_context(&self, call: &ToolCall) -> Result<Option<ToolContext>, ParametersError> {
-        let Some(tool) = RoleInstance::new(&self.role, &self.agent.role.config).tool(&call.tool)?
-        else {
+    fn tool_context<S, R, M, T>(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<ToolContext>, OperationError<S, R, M, T>> {
+        let role = RoleInstance::new(&self.role, &self.agent.role.config);
+        let tool = match &call.tool {
+            ToolKey::Tool(alias) => role
+                .tool(alias)
+                .map_err(|source| OperationError::ApplyToolParameters {
+                    role: self.agent.role.name.clone(),
+                    source,
+                })?
+                .map(ConfiguredTool::Tool),
+            ToolKey::Toolkit(toolkit, alias) => role
+                .toolkit(toolkit)
+                .map_err(|source| OperationError::ApplyToolkitParameters {
+                    role: self.agent.role.name.clone(),
+                    source,
+                })?
+                .map(|toolkit| ConfiguredTool::Toolkit(toolkit, alias.clone())),
+        };
+
+        let Some(tool) = tool else {
             return Ok(None);
         };
 

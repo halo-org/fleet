@@ -1,7 +1,19 @@
 use super::api;
 use crate::OpenAiError;
-use fleet_core::{ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind};
+use fleet_core::{
+    ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind, ToolKey,
+};
 use serde_json::{Value, json};
+
+pub fn function_name(tool: &ToolKey) -> Result<&str, OpenAiError> {
+    match tool {
+        ToolKey::Tool(alias) => Ok(alias.as_ref()),
+        ToolKey::Toolkit(..) => Err(OpenAiError::new(
+            ModelsErrorKind::Rejected,
+            "toolkits are not supported",
+        )),
+    }
+}
 
 pub fn encode(
     input: &[ModelInput],
@@ -137,7 +149,7 @@ fn encode_output(output: &[ModelOutput], compatible: bool) -> Result<Vec<Value>,
                 let mut item = serde_json::Map::from_iter([
                     ("type".into(), "function_call".into()),
                     ("call_id".into(), call.id.as_ref().into()),
-                    ("name".into(), call.tool.as_ref().into()),
+                    ("name".into(), function_name(&call.tool)?.into()),
                     (
                         "arguments".into(),
                         Value::Object(call.input.clone()).to_string().into(),
