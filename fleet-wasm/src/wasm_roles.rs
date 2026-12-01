@@ -3,7 +3,9 @@ use crate::{
     bindings::{roles, types},
 };
 use core::fmt;
-use fleet_core::{AgentId, Configured, Role, RoleCompaction, RoleParameter, RoleParameterTarget};
+use fleet_core::{
+    AgentId, Configured, Role, RoleCompaction, RoleName, RoleParameter, RoleParameterTarget,
+};
 use fleet_kit::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole};
 use futures_util::future::BoxFuture;
 use std::{collections::BTreeMap, sync::Arc};
@@ -77,12 +79,12 @@ impl fmt::Debug for WasmRoles {
 impl<R: RoleStore + Send + Sync> RolesObject for R {
     fn list(&self) -> BoxFuture<'_, Result<Vec<roles::StoredRole>, roles::RolesError>> {
         Box::pin(async move {
-            Ok(RoleStore::roles(self)
+            RoleStore::roles(self)
                 .await
                 .map_err(|source| error(&source))?
                 .into_iter()
-                .map(Into::into)
-                .collect())
+                .map(TryInto::try_into)
+                .collect()
         })
     }
 
@@ -91,10 +93,11 @@ impl<R: RoleStore + Send + Sync> RolesObject for R {
         name: String,
     ) -> BoxFuture<'_, Result<Option<roles::StoredRole>, roles::RolesError>> {
         Box::pin(async move {
-            Ok(RoleStore::role(self, &name.into())
+            RoleStore::role(self, &name.into())
                 .await
                 .map_err(|source| error(&source))?
-                .map(Into::into))
+                .map(TryInto::try_into)
+                .transpose()
         })
     }
 
@@ -192,36 +195,49 @@ fn writable(
     Ok(host)
 }
 
-impl From<StoredRole> for roles::StoredRole {
-    fn from(value: StoredRole) -> Self {
-        Self {
-            role: value.role.into(),
+impl TryFrom<StoredRole> for roles::StoredRole {
+    type Error = roles::RolesError;
+
+    fn try_from(value: StoredRole) -> Result<Self, Self::Error> {
+        Ok(Self {
+            role: value.role.try_into()?,
             version: value.version.into(),
-        }
+        })
     }
 }
 
-impl From<Role> for roles::Role {
-    fn from(value: Role) -> Self {
-        Self {
-            name: value.name.into(),
-            parameters: value
-                .parameters
-                .into_iter()
-                .map(|(name, parameter)| roles::RoleParameter {
+impl TryFrom<Role> for roles::Role {
+    type Error = roles::RolesError;
+
+    fn try_from(value: Role) -> Result<Self, Self::Error> {
+        if !value.toolkits.is_empty() {
+            return Err(toolkits(&value.name));
+        }
+
+        let parameters = value
+            .parameters
+            .into_iter()
+            .map(|(name, parameter)| {
+                Ok(roles::RoleParameter {
                     name: name.into(),
                     target: match parameter.target {
                         RoleParameterTarget::Model(path) => roles::RoleParameterTarget::Model(path),
                         RoleParameterTarget::Tool(alias, path) => {
                             roles::RoleParameterTarget::Tool((alias.into(), path))
                         }
+                        RoleParameterTarget::Toolkit(..) => return Err(toolkits(&value.name)),
                         RoleParameterTarget::Extensions(path) => {
                             roles::RoleParameterTarget::Extensions(path)
                         }
                     },
                     extensions: crate::convert::json(&parameter.extensions),
                 })
-                .collect(),
+            })
+            .collect::<Result<_, _>>()?;
+
+        Ok(Self {
+            name: value.name.into(),
+            parameters,
             model: configured(value.model),
             tools: value
                 .tools
@@ -237,7 +253,7 @@ impl From<Role> for roles::Role {
                 instructions: compaction.instructions,
             }),
             extensions: crate::convert::json(&value.extensions),
-        }
+        })
     }
 }
 
@@ -284,6 +300,7 @@ impl TryFrom<roles::Role> for Role {
             parameters,
             model: configured_from(value.model)?,
             tools,
+            toolkits: BTreeMap::new(),
             system_prompt: value.system_prompt,
             compaction: value.compaction.map(|compaction| RoleCompaction {
                 threshold: compaction.threshold,
@@ -328,6 +345,12 @@ fn configured_from<N: From<String>>(
 
 fn object(value: &str) -> Result<fleet_core::JsonObject, roles::RolesError> {
     serde_json::from_str(value).map_err(|source| invalid(source.to_string()))
+}
+
+fn toolkits(role: &RoleName) -> roles::RolesError {
+    invalid(format!(
+        "role {role} has toolkits, which cannot be passed to WebAssembly plugins"
+    ))
 }
 
 const fn invalid(message: String) -> roles::RolesError {
@@ -387,6 +410,7 @@ mod tests {
                     config: JsonObject::new(),
                 },
             )]),
+            toolkits: BTreeMap::new(),
             system_prompt: "Review code.".into(),
             compaction: Some(RoleCompaction {
                 threshold: Some(1000),
@@ -417,7 +441,7 @@ mod tests {
                         <HasSelf<WasmState> as roles::HostWithStore<WasmState>>::put(
                             accessor,
                             "key".into(),
-                            role().into(),
+                            role().try_into().unwrap(),
                             None,
                         )
                         .await
@@ -454,7 +478,7 @@ mod tests {
                         let error = <HasSelf<WasmState> as roles::HostWithStore<WasmState>>::put(
                             accessor,
                             "other".into(),
-                            role().into(),
+                            role().try_into().unwrap(),
                             None,
                         )
                         .await
@@ -576,12 +600,40 @@ mod tests {
 
     #[test]
     fn duplicate_tool_aliases_are_invalid() {
-        let mut role = roles::Role::from(role());
+        let mut role = roles::Role::try_from(role()).unwrap();
         role.tools.push(role.tools[0].clone());
 
         let error = Role::try_from(role).unwrap_err();
 
         assert_matches!(error.kind, roles::RolesErrorKind::InvalidRole);
         assert_eq!(error.message, "duplicate tool alias shell");
+    }
+
+    #[test]
+    fn roles_with_toolkits_cannot_be_passed_to_plugins() {
+        let mut with_toolkit = role();
+        with_toolkit.toolkits.insert(
+            "linear".into(),
+            Configured {
+                name: "mcp:linear".into(),
+                config: JsonObject::new(),
+            },
+        );
+        let mut with_parameter = role();
+        with_parameter
+            .parameters
+            .get_mut(&"effort".into())
+            .unwrap()
+            .target = RoleParameterTarget::Toolkit("linear".into(), vec!["team".into()]);
+
+        for role in [with_toolkit, with_parameter] {
+            let error = roles::Role::try_from(role).unwrap_err();
+
+            assert_matches!(error.kind, roles::RolesErrorKind::InvalidRole);
+            assert_eq!(
+                error.message,
+                "role reviewer has toolkits, which cannot be passed to WebAssembly plugins",
+            );
+        }
     }
 }

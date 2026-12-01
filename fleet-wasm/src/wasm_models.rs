@@ -89,9 +89,13 @@ impl WasmModels {
         let context = types::ModelContext::new(name, context);
         let blobs = self.blobs.as_ref().map(crate::WasmBlobs::for_model);
         let continuation = continuation.map(types::ModelContinuation::from);
-        let input = input.iter().map(types::ModelInput::from).collect();
+        let input = input
+            .iter()
+            .map(types::ModelInput::try_from)
+            .collect::<Result<Vec<_>, _>>();
         let (sender, receiver) = mpsc::channel(0);
         let run = async move {
+            let (context, input) = (context?, input?);
             let mut store = WasmState::new(environment, workers)
                 .with_blobs(blobs)
                 .into_store(instance.engine());
@@ -153,6 +157,11 @@ impl WasmModels {
         input: &[ModelInput],
         instructions: Option<&str>,
     ) -> Result<ModelCompactionResponse, WasmError> {
+        let context = types::ModelContext::new(name, context)?;
+        let input = input
+            .iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
         let blobs = self.blobs.as_ref().map(crate::WasmBlobs::for_model);
         let mut store = WasmState::new(self.environment.clone(), self.workers.clone())
             .with_blobs(blobs)
@@ -168,9 +177,9 @@ impl WasmModels {
                     .fleet_providers_models()
                     .call_compact(
                         accessor,
-                        types::ModelContext::new(name, context),
+                        context,
                         continuation.map(Into::into),
-                        input.iter().map(Into::into).collect(),
+                        input,
                         instructions.map(Into::into),
                     )
                     .await

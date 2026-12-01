@@ -6,7 +6,7 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage,
-    RuntimeStore as _, ToolCall, ToolOutput, ToolResult, TurnEnd,
+    RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
@@ -53,7 +53,7 @@ fn response(output: Vec<ModelOutput>) -> ModelResponse {
 fn tool_call(id: &str, is_async: bool) -> ModelOutput {
     ModelOutput::ToolCall(ToolCall {
         id: id.into(),
-        tool: "shell".into(),
+        tool: ToolKey::Tool("shell".into()),
         is_async,
         input: JsonObject::new(),
     })
@@ -78,7 +78,7 @@ fn wait_for_turn_end_ignores_pending_messages_and_async_tools() {
     let message_b = message(2);
     let response = response(vec![ModelOutput::ToolCall(ToolCall {
         id: "async".into(),
-        tool: "shell".into(),
+        tool: ToolKey::Tool("shell".into()),
         is_async: true,
         input: JsonObject::new(),
     })]);
@@ -329,7 +329,7 @@ fn updates_report_pending_interrupts() {
     let agent = agent();
     let pending = |id: &str, is_async, interrupt_pending| ToolCallRecord::Pending {
         id: id.into(),
-        tool: "shell".into(),
+        tool: ToolKey::Tool("shell".into()),
         is_async,
         interrupt_pending,
     };

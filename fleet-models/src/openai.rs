@@ -144,17 +144,24 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         let tools = context
             .tools
             .iter()
-            .map(|tool| api::FunctionTool {
-                r#type: "function",
-                name: tool.name.to_string(),
-                description: tool.description.clone(),
-                parameters: tool.input_schema.clone().into(),
-                strict: false,
-                r#async: tool.is_async,
+            .map(|tool| {
+                Ok(api::Tool::Function(api::FunctionTool {
+                    r#type: "function",
+                    name: input::function_name(&tool.key)?.into(),
+                    description: tool.description.clone(),
+                    parameters: tool.input_schema.clone().into(),
+                    strict: false,
+                    r#async: tool.is_async,
+                }))
             })
-            .map(api::Tool::Function)
-            .chain(config.tools.into_iter().flatten().map(api::Tool::Provider))
-            .collect();
+            .chain(
+                config
+                    .tools
+                    .into_iter()
+                    .flatten()
+                    .map(|tool| Ok(api::Tool::Provider(tool))),
+            )
+            .collect::<Result<_, OpenAiError>>()?;
 
         Ok(api::Request {
             model: context.model.name.to_string(),
@@ -311,7 +318,7 @@ mod tests {
         Configured, ContentBlock, Error as _, JsonObject, Model, ModelCompaction, ModelContext,
         ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelProviderToolCall,
         ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models as _,
-        ModelsErrorKind, ToolCall, ToolOutput, ToolResult,
+        ModelsErrorKind, ToolCall, ToolKey, ToolOutput, ToolResult,
     };
     use futures_util::{StreamExt as _, TryStreamExt as _, stream};
     use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
@@ -547,7 +554,7 @@ mod tests {
         let models = models(TestHttp::default());
         let mut context = context();
         context.tools.push(ModelTool {
-            name: "read".into(),
+            key: ToolKey::Tool("read".into()),
             description: None,
             is_async: false,
             input_schema: JsonObject::new(),
@@ -575,7 +582,7 @@ mod tests {
         let mut context = context();
         for (name, is_async) in [("read", false), ("build", true)] {
             context.tools.push(ModelTool {
-                name: name.into(),
+                key: ToolKey::Tool(name.into()),
                 description: None,
                 is_async,
                 input_schema: JsonObject::new(),
@@ -605,6 +612,35 @@ mod tests {
     }
 
     #[test]
+    fn request_rejects_toolkit_tools() {
+        let models = models(TestHttp::default());
+        let tool = ToolKey::Toolkit("linear".into(), "create_issue".into());
+        let mut context = context();
+        context.tools.push(ModelTool {
+            key: tool.clone(),
+            description: None,
+            is_async: false,
+            input_schema: JsonObject::new(),
+        });
+        let input = [ModelInput::Assistant(
+            models.provenance(&context),
+            vec![ModelOutput::ToolCall(ToolCall {
+                id: "call".into(),
+                tool,
+                is_async: false,
+                input: JsonObject::new(),
+            })],
+        )];
+
+        let tool_error = models.request(&context, None, &[]).err().unwrap();
+        context.tools.clear();
+        let input_error = models.request(&context, None, &input).err().unwrap();
+
+        assert_eq!(tool_error.kind(), ModelsErrorKind::Rejected);
+        assert_eq!(input_error.kind(), ModelsErrorKind::Rejected);
+    }
+
+    #[test]
     fn request_replays_late_async_results_after_user_messages() {
         let models = models(TestHttp::default());
         let context = context();
@@ -613,7 +649,7 @@ mod tests {
                 models.provenance(&context),
                 vec![ModelOutput::ToolCall(ToolCall {
                     id: "call-build".into(),
-                    tool: "build".into(),
+                    tool: ToolKey::Tool("build".into()),
                     is_async: true,
                     input: JsonObject::new(),
                 })],
@@ -780,7 +816,7 @@ mod tests {
         let models = models(http.clone());
         let mut context = context();
         context.tools.push(ModelTool {
-            name: "search".into(),
+            key: ToolKey::Tool("search".into()),
             description: None,
             is_async: true,
             input_schema: JsonObject::new(),
@@ -797,7 +833,7 @@ mod tests {
             response.output[1],
             ModelOutput::ToolCall(ToolCall {
                 id: "call-test".into(),
-                tool: "search".into(),
+                tool: ToolKey::Tool("search".into()),
                 is_async: true,
                 input: JsonObject::new(),
             })
@@ -1350,7 +1386,7 @@ mod tests {
         .unwrap()
         .clone();
         context.tools.push(ModelTool {
-            name: "test-tool".into(),
+            key: ToolKey::Tool("test-tool".into()),
             description: Some("A test tool.".into()),
             input_schema: JsonObject::new(),
             is_async: false,

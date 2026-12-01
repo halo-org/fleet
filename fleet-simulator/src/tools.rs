@@ -5,8 +5,8 @@ use crate::{
 use core::fmt;
 use fastrand::Rng;
 use fleet_core::{
-    AgentId, ContentBlock, JsonObject, JsonValue, Tool, ToolCall, ToolCallId, ToolContext,
-    ToolName, ToolOutput, Tools, ToolsErrorKind,
+    AgentId, ConfiguredTool, ContentBlock, JsonObject, JsonValue, Tool, ToolCall, ToolCallId,
+    ToolContext, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools, ToolsErrorKind,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,7 +47,7 @@ enum ToolsSimulatorErrorInner {
 }
 
 struct ToolsSimulatorConfig {
-    get: WrapConfig,
+    load: WrapConfig,
     execute: WrapConfig,
     interrupted_output: TrySuspendConfig,
     unknown_tool_output: TrySuspendConfig,
@@ -112,12 +112,16 @@ impl<'sim> ToolsSimulator<'sim> {
         is_retry: bool,
         input: &JsonObject,
     ) -> Result<ToolOutput, ToolsSimulatorError> {
+        let ConfiguredTool::Tool(tool) = &context.tool else {
+            return Err(ToolsSimulatorError::rejected("toolkits are not supported"));
+        };
+
         if let Some(kind) = self
             .state
             .lock()
             .expect("never poisoned")
             .errors
-            .get(&context.tool.name)
+            .get(&tool.name)
         {
             return Err(ToolsSimulatorError {
                 inner: ToolsSimulatorErrorInner::Kind(*kind, "configured error"),
@@ -129,7 +133,7 @@ impl<'sim> ToolsSimulator<'sim> {
             .lock()
             .expect("never poisoned")
             .tools
-            .get(&context.tool.name)
+            .get(&tool.name)
             .map(|state| (state.is_safe_to_retry, state.tool.output_schema.is_some()))
             .ok_or_else(|| ToolsSimulatorError::other("unknown tool"))?;
 
@@ -170,18 +174,24 @@ impl<'sim> ToolsSimulator<'sim> {
 impl Tools for ToolsSimulator<'_> {
     type Error = ToolsSimulatorError;
 
-    async fn get(&self, name: &ToolName) -> Result<Option<Tool>, Self::Error> {
+    async fn load(
+        &self,
+        tools: &[ToolName],
+        _toolkits: &[ToolkitName],
+    ) -> Result<(Vec<Tool>, Vec<Toolkit>), Self::Error> {
         self.scheduler
-            .wrap(&self.config.get, ToolsSimulatorError::random, async {
-                let tool = self
+            .wrap(&self.config.load, ToolsSimulatorError::random, async {
+                let tools = self
                     .state
                     .lock()
                     .expect("never poisoned")
                     .tools
-                    .get(name)
-                    .map(|state| state.tool.clone());
+                    .values()
+                    .filter(|state| tools.contains(&state.tool.name))
+                    .map(|state| state.tool.clone())
+                    .collect();
 
-                Ok(tool)
+                Ok((tools, Vec::new()))
             })
             .await
     }
@@ -214,11 +224,15 @@ impl Tools for ToolsSimulator<'_> {
             .try_suspend(&self.config.interrupted_output, ToolsSimulatorError::random)
             .await?;
 
+        let text = match &context.tool {
+            ConfiguredTool::Tool(tool) => format!("Tool call interrupted: {}", tool.name),
+            ConfiguredTool::Toolkit(toolkit, tool) => {
+                format!("Tool call interrupted: {tool} in toolkit {}", toolkit.name)
+            }
+        };
+
         Ok(ToolOutput {
-            content: Vec::from([ContentBlock::Text(format!(
-                "Tool call interrupted: {}",
-                context.tool.name,
-            ))]),
+            content: Vec::from([ContentBlock::Text(text)]),
             structured_content: None,
             is_error: true,
         })
@@ -236,8 +250,13 @@ impl Tools for ToolsSimulator<'_> {
             )
             .await?;
 
+        let text = match &call.tool {
+            ToolKey::Tool(tool) => format!("Unknown tool: {tool}"),
+            ToolKey::Toolkit(toolkit, tool) => format!("Unknown tool: {tool} in toolkit {toolkit}"),
+        };
+
         Ok(ToolOutput {
-            content: Vec::from([ContentBlock::Text(format!("Unknown tool: {}", call.tool))]),
+            content: Vec::from([ContentBlock::Text(text)]),
             structured_content: None,
             is_error: true,
         })
@@ -257,6 +276,12 @@ impl ToolsSimulatorError {
     const fn unsafe_to_retry(message: &'static str) -> Self {
         Self {
             inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::UnsafeToRetry, message),
+        }
+    }
+
+    const fn rejected(message: &'static str) -> Self {
+        Self {
+            inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::Rejected, message),
         }
     }
 
@@ -305,7 +330,7 @@ impl fleet_core::Error<ToolsErrorKind> for ToolsSimulatorError {
 impl ToolsSimulatorConfig {
     fn generate(rng: &mut Rng) -> Self {
         Self {
-            get: WrapConfig::generate(rng),
+            load: WrapConfig::generate(rng),
             execute: WrapConfig::generate(rng),
             interrupted_output: TrySuspendConfig::generate(rng),
             unknown_tool_output: TrySuspendConfig::generate(rng),
@@ -401,10 +426,10 @@ mod tests {
 
     fn context(id: usize) -> ToolContext {
         ToolContext {
-            tool: Configured {
+            tool: ConfiguredTool::Tool(Configured {
                 name: "tool-0".into(),
                 config: JsonObject::new(),
-            },
+            }),
             agent_id: 0.into(),
             call_id: id.to_string().into(),
             role_extensions: JsonObject::new(),

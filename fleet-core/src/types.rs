@@ -63,6 +63,8 @@ pub struct Role {
     pub model: Configured<ModelName>,
     /// The tools available to agent with this role.
     pub tools: BTreeMap<ToolAlias, Configured<ToolName>>,
+    /// The toolkits available to agents with this role.
+    pub toolkits: BTreeMap<ToolkitAlias, Configured<ToolkitName>>,
     /// The system prompt to pass to the model.
     pub system_prompt: String,
     /// The compaction settings for this role.
@@ -79,7 +81,8 @@ pub struct RoleName(String);
 
 /// The metadata of a role parameter.
 ///
-/// A role parameter enables runtime overrides of model config, tool config and role extensions.
+/// A role parameter enables runtime overrides of model config, tool config, toolkit config and
+/// role extensions.
 /// Agents can be created with values for the parameters of their role.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoleParameter {
@@ -100,6 +103,8 @@ pub enum RoleParameterTarget {
     Model(Vec<String>),
     /// A path in a tool's config.
     Tool(ToolAlias, Vec<String>),
+    /// A path in a toolkit's config.
+    Toolkit(ToolkitAlias, Vec<String>),
     /// A path in the role's extensions.
     Extensions(Vec<String>),
 }
@@ -154,8 +159,8 @@ pub struct ModelContext {
 /// A model's view of a tool.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelTool {
-    /// The name of the tool.
-    pub name: ToolAlias,
+    /// The key of the tool.
+    pub key: ToolKey,
     /// The description of the tool.
     pub description: Option<String>,
     /// Whether the model may continue without waiting for this tool’s result.
@@ -198,7 +203,7 @@ pub enum ModelResponseChunk {
     /// The start of a reasoning block.
     ReasoningStart(u32),
     /// The start of a tool call block.
-    ToolCallStart(u32, ToolCallId, ToolAlias),
+    ToolCallStart(u32, ToolCallId, ToolKey),
     /// The start of a provider tool call block.
     ProviderToolCallStart(u32, ToolCallId, ModelProviderToolName),
     /// An update to a text block.
@@ -359,11 +364,20 @@ pub struct ToolName(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ToolAlias(String);
 
+/// The key of a tool in a role.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ToolKey {
+    /// A tool of the role.
+    Tool(ToolAlias),
+    /// A tool of a toolkit of the role.
+    Toolkit(ToolkitAlias, ToolAlias),
+}
+
 /// The context passed to a tool.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolContext {
-    /// The tool name and config.
-    pub tool: Configured<ToolName>,
+    /// The tool and its config.
+    pub tool: ConfiguredTool,
     /// The ID of the agent using the tool.
     pub agent_id: AgentId,
     /// The tool call ID.
@@ -381,7 +395,7 @@ pub struct ToolCall {
     /// between different agents.
     pub id: ToolCallId,
     /// The tool to call.
-    pub tool: ToolAlias,
+    pub tool: ToolKey,
     /// Whether the model may continue without waiting for this tool call’s result.
     pub is_async: bool,
     /// The input passed to the tool.
@@ -416,6 +430,29 @@ pub struct ToolOutput {
     /// Whether the tool returned an error.
     pub is_error: bool,
 }
+
+// === Toolkits ===
+
+/// The metadata of a toolkit.
+///
+/// A toolkit is a collection of tools that gives each of them an alias.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Toolkit {
+    /// The name that uniquely identifies this toolkit.
+    pub name: ToolkitName,
+    /// The tools of this toolkit.
+    pub tools: BTreeMap<ToolAlias, Tool>,
+}
+
+/// The name of a toolkit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ToolkitName(String);
+
+/// An alias for a toolkit.
+///
+/// This is what models will see as the name of the toolkit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ToolkitAlias(String);
 
 // === Prompts ===
 
@@ -468,6 +505,15 @@ pub struct Configured<N> {
     pub name: N,
     /// The config object.
     pub config: JsonObject,
+}
+
+/// A tool and its config.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ConfiguredTool {
+    /// A tool.
+    Tool(Configured<ToolName>),
+    /// A tool of a toolkit.
+    Toolkit(Configured<ToolkitName>, ToolAlias),
 }
 
 // === Content ===
@@ -576,6 +622,15 @@ pub enum StallReason {
         /// The missing tool.
         tool: ToolName,
     },
+    /// A toolkit of the role does not exist.
+    ToolkitNotFound {
+        /// The role that names the toolkit.
+        role: RoleName,
+        /// The alias of the toolkit in the role.
+        alias: ToolkitAlias,
+        /// The missing toolkit.
+        toolkit: ToolkitName,
+    },
     /// The agent's parameters cannot be applied to the role's model config.
     InvalidModelParameters {
         /// The agent's role.
@@ -583,6 +638,11 @@ pub enum StallReason {
     },
     /// The agent's parameters cannot be applied to a tool config of the role.
     InvalidToolParameters {
+        /// The agent's role.
+        role: RoleName,
+    },
+    /// The agent's parameters cannot be applied to a toolkit config of the role.
+    InvalidToolkitParameters {
         /// The agent's role.
         role: RoleName,
     },
@@ -596,16 +656,26 @@ pub enum StallReason {
         /// The model that failed.
         model: ModelName,
     },
+    /// The tools provider rejected loading the role's tools and would reject it again.
+    ToolsError {
+        /// The agent's role.
+        role: RoleName,
+    },
     /// The tool's provider rejected a call and would reject it again.
     ToolError {
         /// The tool that failed.
         tool: ToolName,
     },
+    /// The toolkit's provider rejected a call and would reject it again.
+    ToolkitError {
+        /// The toolkit that failed.
+        toolkit: ToolkitName,
+    },
     /// The tools provider rejected a call to a tool the role does not have and would reject it
     /// again.
     UnknownToolError {
-        /// The alias the model called.
-        alias: ToolAlias,
+        /// The tool the model called.
+        tool: ToolKey,
     },
 }
 
@@ -734,6 +804,8 @@ impl_newtype!(ModelProviderToolName, String);
 impl_newtype!(ToolName, String);
 impl_newtype!(ToolAlias, String);
 impl_newtype!(ToolCallId, String);
+impl_newtype!(ToolkitName, String);
+impl_newtype!(ToolkitAlias, String);
 impl_newtype!(PromptName, String);
 impl_newtype!(BlobId, u128);
 impl_newtype!(MessageId, u128);

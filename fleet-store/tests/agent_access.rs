@@ -6,7 +6,7 @@
 use core::assert_matches;
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
+    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
     ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
@@ -24,7 +24,7 @@ fn role() -> Configured<fleet_core::RoleName> {
 fn call(id: &str) -> ModelOutput {
     ModelOutput::ToolCall(ToolCall {
         id: id.into(),
-        tool: "drive".into(),
+        tool: ToolKey::Tool("drive".into()),
         is_async: true,
         input: JsonObject::new(),
     })

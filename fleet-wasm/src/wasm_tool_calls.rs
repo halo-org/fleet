@@ -1,4 +1,4 @@
-use crate::{WasmCapability, WasmState, bindings::tool_calls};
+use crate::{WasmCapability, WasmError, WasmState, bindings::tool_calls};
 use core::fmt;
 use fleet_core::{AgentId, ToolCallId};
 use fleet_kit::{Revision, TaskStatus, ToolCalls, ToolCallsErrorKind, ToolCallsState};
@@ -62,8 +62,12 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
         Box::pin(async move {
             ToolCalls::state(self, after, &task_handles)
                 .await
-                .map(Into::into)
-                .map_err(|source| error(&source))
+                .map_err(|source| error(&source))?
+                .try_into()
+                .map_err(|source: WasmError| tool_calls::ToolCallsError {
+                    kind: tool_calls::ToolCallsErrorKind::Other,
+                    message: source.to_string(),
+                })
         })
     }
 
@@ -140,19 +144,23 @@ fn error(error: &impl fleet_core::Error<ToolCallsErrorKind>) -> tool_calls::Tool
     }
 }
 
-impl From<ToolCallsState> for tool_calls::ToolCallsState {
-    fn from(value: ToolCallsState) -> Self {
-        Self {
+impl TryFrom<ToolCallsState> for tool_calls::ToolCallsState {
+    type Error = WasmError;
+
+    fn try_from(value: ToolCallsState) -> Result<Self, Self::Error> {
+        Ok(Self {
             revision: value.revision.into(),
             pending_tool_calls: value
                 .pending_tool_calls
                 .into_iter()
-                .map(|call| tool_calls::PendingToolCall {
-                    id: call.id.into(),
-                    tool: call.tool.into(),
-                    is_async: call.is_async,
+                .map(|call| {
+                    Ok(tool_calls::PendingToolCall {
+                        id: call.id.into(),
+                        tool: crate::convert::tool_alias(&call.tool)?,
+                        is_async: call.is_async,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, WasmError>>()?,
             task_handles: value
                 .task_handles
                 .into_iter()
@@ -170,7 +178,7 @@ impl From<ToolCallsState> for tool_calls::ToolCallsState {
                 steering: value.messages.steering,
                 queued: value.messages.queued,
             },
-        }
+        })
     }
 }
 

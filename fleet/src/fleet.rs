@@ -1016,7 +1016,7 @@ mod tests {
     use fleet_core::{
         Compaction, Configured, ContentBlock, JsonObject, MessageMode, ModelOutput,
         ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RuntimeStore as _,
-        StallReason, ToolCall, ToolOutput, ToolResult,
+        StallReason, ToolCall, ToolKey, ToolOutput, ToolResult,
     };
     use http_body_util::{BodyExt as _, Full};
     use hyper::{
@@ -1721,7 +1721,7 @@ mod tests {
                     let mut response = model_response("Working");
                     response.output.push(ModelOutput::ToolCall(ToolCall {
                         id: "drive".into(),
-                        tool: "delegate".into(),
+                        tool: ToolKey::Tool("delegate".into()),
                         is_async: true,
                         input: JsonObject::new(),
                     }));
@@ -1897,6 +1897,7 @@ mod tests {
                 config: JsonObject::new(),
             },
             tools: BTreeMap::new(),
+            toolkits: BTreeMap::new(),
             system_prompt: String::new(),
             compaction: None,
             extensions,
@@ -2048,7 +2049,7 @@ mod tests {
             let mut response = model_response("Working");
             response.output.push(ModelOutput::ToolCall(ToolCall {
                 id: "drive".into(),
-                tool: "delegate".into(),
+                tool: ToolKey::Tool("delegate".into()),
                 is_async: true,
                 input: JsonObject::new(),
             }));
@@ -2420,7 +2421,7 @@ mod tests {
     fn tool_call(id: &str, is_async: bool) -> ToolCall {
         ToolCall {
             id: id.into(),
-            tool: "shell".into(),
+            tool: ToolKey::Tool("shell".into()),
             is_async,
             input: JsonObject::new(),
         }

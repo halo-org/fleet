@@ -1,4 +1,4 @@
-use fleet_core::{JsonObject, JsonValue};
+use fleet_core::{JsonObject, JsonValue, ToolKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -114,6 +114,9 @@ pub struct ModelCompaction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
+    /// Absent for a tool of the role, as in earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolkit: Option<String>,
     pub tool: String,
     pub is_async: bool,
     pub input: JsonObject,
@@ -154,10 +157,18 @@ pub enum StallReason {
         alias: String,
         tool: String,
     },
+    ToolkitNotFound {
+        role: String,
+        alias: String,
+        toolkit: String,
+    },
     InvalidModelParameters {
         role: String,
     },
     InvalidToolParameters {
+        role: String,
+    },
+    InvalidToolkitParameters {
         role: String,
     },
     InvalidExtensionParameters {
@@ -166,10 +177,19 @@ pub enum StallReason {
     ModelError {
         model: String,
     },
+    ToolsError {
+        role: String,
+    },
     ToolError {
         tool: String,
     },
+    ToolkitError {
+        toolkit: String,
+    },
     UnknownToolError {
+        /// Absent for a tool of the role, as in earlier records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        toolkit: Option<String>,
         alias: String,
     },
 }
@@ -180,6 +200,9 @@ pub struct Role {
     pub parameters: BTreeMap<String, RoleParameter>,
     pub model: Configured,
     pub tools: BTreeMap<String, Configured>,
+    /// Absent when empty, as in earlier records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub toolkits: BTreeMap<String, Configured>,
     pub system_prompt: String,
     pub compaction: Option<RoleCompaction>,
     pub extensions: JsonObject,
@@ -195,6 +218,7 @@ pub struct RoleParameter {
 pub enum RoleParameterTarget {
     Model(Vec<String>),
     Tool(String, Vec<String>),
+    Toolkit(String, Vec<String>),
     Extensions(Vec<String>),
 }
 
@@ -548,9 +572,12 @@ impl From<ModelCompaction> for fleet_core::ModelCompaction {
 
 impl From<fleet_core::ToolCall> for ToolCall {
     fn from(value: fleet_core::ToolCall) -> Self {
+        let (toolkit, tool) = split_tool_key(value.tool);
+
         Self {
             id: value.id.into(),
-            tool: value.tool.into(),
+            toolkit,
+            tool,
             is_async: value.is_async,
             input: value.input,
         }
@@ -561,7 +588,7 @@ impl From<ToolCall> for fleet_core::ToolCall {
     fn from(value: ToolCall) -> Self {
         Self {
             id: value.id.into(),
-            tool: value.tool.into(),
+            tool: tool_key(value.toolkit, value.tool),
             is_async: value.is_async,
             input: value.input,
         }
@@ -639,11 +666,23 @@ impl From<fleet_core::StallReason> for StallReason {
                 alias: alias.into(),
                 tool: tool.into(),
             },
+            Reason::ToolkitNotFound {
+                role,
+                alias,
+                toolkit,
+            } => Self::ToolkitNotFound {
+                role: role.into(),
+                alias: alias.into(),
+                toolkit: toolkit.into(),
+            },
             Reason::InvalidModelParameters { role } => {
                 Self::InvalidModelParameters { role: role.into() }
             }
             Reason::InvalidToolParameters { role } => {
                 Self::InvalidToolParameters { role: role.into() }
+            }
+            Reason::InvalidToolkitParameters { role } => {
+                Self::InvalidToolkitParameters { role: role.into() }
             }
             Reason::InvalidExtensionParameters { role } => {
                 Self::InvalidExtensionParameters { role: role.into() }
@@ -651,10 +690,15 @@ impl From<fleet_core::StallReason> for StallReason {
             Reason::ModelError { model } => Self::ModelError {
                 model: model.into(),
             },
+            Reason::ToolsError { role } => Self::ToolsError { role: role.into() },
             Reason::ToolError { tool } => Self::ToolError { tool: tool.into() },
-            Reason::UnknownToolError { alias } => Self::UnknownToolError {
-                alias: alias.into(),
+            Reason::ToolkitError { toolkit } => Self::ToolkitError {
+                toolkit: toolkit.into(),
             },
+            Reason::UnknownToolError { tool } => {
+                let (toolkit, alias) = split_tool_key(tool);
+                Self::UnknownToolError { toolkit, alias }
+            }
         }
     }
 }
@@ -672,11 +716,23 @@ impl From<StallReason> for fleet_core::StallReason {
                 alias: alias.into(),
                 tool: tool.into(),
             },
+            StallReason::ToolkitNotFound {
+                role,
+                alias,
+                toolkit,
+            } => Self::ToolkitNotFound {
+                role: role.into(),
+                alias: alias.into(),
+                toolkit: toolkit.into(),
+            },
             StallReason::InvalidModelParameters { role } => {
                 Self::InvalidModelParameters { role: role.into() }
             }
             StallReason::InvalidToolParameters { role } => {
                 Self::InvalidToolParameters { role: role.into() }
+            }
+            StallReason::InvalidToolkitParameters { role } => {
+                Self::InvalidToolkitParameters { role: role.into() }
             }
             StallReason::InvalidExtensionParameters { role } => {
                 Self::InvalidExtensionParameters { role: role.into() }
@@ -684,9 +740,13 @@ impl From<StallReason> for fleet_core::StallReason {
             StallReason::ModelError { model } => Self::ModelError {
                 model: model.into(),
             },
+            StallReason::ToolsError { role } => Self::ToolsError { role: role.into() },
             StallReason::ToolError { tool } => Self::ToolError { tool: tool.into() },
-            StallReason::UnknownToolError { alias } => Self::UnknownToolError {
-                alias: alias.into(),
+            StallReason::ToolkitError { toolkit } => Self::ToolkitError {
+                toolkit: toolkit.into(),
+            },
+            StallReason::UnknownToolError { toolkit, alias } => Self::UnknownToolError {
+                tool: tool_key(toolkit, alias),
             },
         }
     }
@@ -706,6 +766,11 @@ impl From<fleet_core::Role> for Role {
                 .tools
                 .into_iter()
                 .map(|(alias, tool)| (alias.into(), tool.into()))
+                .collect(),
+            toolkits: value
+                .toolkits
+                .into_iter()
+                .map(|(alias, toolkit)| (alias.into(), toolkit.into()))
                 .collect(),
             system_prompt: value.system_prompt,
             compaction: value.compaction.map(Into::into),
@@ -728,6 +793,11 @@ impl From<Role> for fleet_core::Role {
                 .tools
                 .into_iter()
                 .map(|(alias, tool)| (alias.into(), tool.into()))
+                .collect(),
+            toolkits: value
+                .toolkits
+                .into_iter()
+                .map(|(alias, toolkit)| (alias.into(), toolkit.into()))
                 .collect(),
             system_prompt: value.system_prompt,
             compaction: value.compaction.map(Into::into),
@@ -759,6 +829,9 @@ impl From<fleet_core::RoleParameterTarget> for RoleParameterTarget {
         match value {
             fleet_core::RoleParameterTarget::Model(path) => Self::Model(path),
             fleet_core::RoleParameterTarget::Tool(alias, path) => Self::Tool(alias.into(), path),
+            fleet_core::RoleParameterTarget::Toolkit(alias, path) => {
+                Self::Toolkit(alias.into(), path)
+            }
             fleet_core::RoleParameterTarget::Extensions(path) => Self::Extensions(path),
         }
     }
@@ -769,6 +842,7 @@ impl From<RoleParameterTarget> for fleet_core::RoleParameterTarget {
         match value {
             RoleParameterTarget::Model(path) => Self::Model(path),
             RoleParameterTarget::Tool(alias, path) => Self::Tool(alias.into(), path),
+            RoleParameterTarget::Toolkit(alias, path) => Self::Toolkit(alias.into(), path),
             RoleParameterTarget::Extensions(path) => Self::Extensions(path),
         }
     }
@@ -807,6 +881,20 @@ impl<N: From<String>> From<Configured> for fleet_core::Configured<N> {
             name: value.name.into(),
             config: value.config,
         }
+    }
+}
+
+pub fn tool_key(toolkit: Option<String>, tool: String) -> ToolKey {
+    match toolkit {
+        None => ToolKey::Tool(tool.into()),
+        Some(toolkit) => ToolKey::Toolkit(toolkit.into(), tool.into()),
+    }
+}
+
+fn split_tool_key(key: ToolKey) -> (Option<String>, String) {
+    match key {
+        ToolKey::Tool(tool) => (None, tool.into()),
+        ToolKey::Toolkit(toolkit, tool) => (Some(toolkit.into()), tool.into()),
     }
 }
 
@@ -877,5 +965,108 @@ mod tests {
                 output
             );
         }
+    }
+
+    #[test]
+    fn tool_calls_store_a_toolkit_only_for_toolkit_tools() {
+        let cases = [
+            (
+                ToolKey::Tool("read".into()),
+                r#"{"id":"call","tool":"read","is_async":false,"input":{}}"#,
+                r#"{"UnknownToolError":{"alias":"read"}}"#,
+            ),
+            (
+                ToolKey::Toolkit("linear".into(), "create_issue".into()),
+                r#"{"id":"call","toolkit":"linear","tool":"create_issue","is_async":false,"input":{}}"#,
+                r#"{"UnknownToolError":{"toolkit":"linear","alias":"create_issue"}}"#,
+            ),
+        ];
+
+        for (tool, stored_call, stored_reason) in cases {
+            let call = fleet_core::ToolCall {
+                id: "call".into(),
+                tool: tool.clone(),
+                is_async: false,
+                input: JsonObject::new(),
+            };
+            let reason = fleet_core::StallReason::UnknownToolError { tool };
+
+            assert_eq!(
+                serde_json::to_string(&ToolCall::from(call.clone())).unwrap(),
+                stored_call,
+            );
+            assert_eq!(
+                fleet_core::ToolCall::from(serde_json::from_str::<ToolCall>(stored_call).unwrap()),
+                call,
+            );
+            assert_eq!(
+                serde_json::to_string(&StallReason::from(reason.clone())).unwrap(),
+                stored_reason,
+            );
+            assert_eq!(
+                fleet_core::StallReason::from(
+                    serde_json::from_str::<StallReason>(stored_reason).unwrap()
+                ),
+                reason,
+            );
+        }
+    }
+
+    #[test]
+    fn roles_store_toolkits_only_when_present() {
+        let stored = json!({
+            "name": "assistant",
+            "parameters": {
+                "team": {
+                    "target": {
+                        "Toolkit": ["linear", ["team"]],
+                    },
+                    "extensions": {},
+                },
+            },
+            "model": {
+                "name": "provider:model",
+                "config": {},
+            },
+            "tools": {
+                "read": {
+                    "name": "files:read",
+                    "config": {},
+                },
+            },
+            "toolkits": {
+                "linear": {
+                    "name": "mcp:linear",
+                    "config": {
+                        "team": "fleet",
+                    },
+                },
+            },
+            "system_prompt": "",
+            "compaction": null,
+            "extensions": {},
+        });
+        let mut earlier = stored.clone();
+        earlier["parameters"] = json!({});
+        earlier.as_object_mut().unwrap().remove("toolkits");
+
+        let role = fleet_core::Role::from(serde_json::from_value::<Role>(stored.clone()).unwrap());
+        let earlier_role =
+            fleet_core::Role::from(serde_json::from_value::<Role>(earlier.clone()).unwrap());
+
+        assert_eq!(
+            role.toolkits[&"linear".into()].config,
+            JsonObject::from_iter([("team".into(), "fleet".into())]),
+        );
+        assert_eq!(
+            role.parameters[&"team".into()].target,
+            fleet_core::RoleParameterTarget::Toolkit("linear".into(), vec!["team".into()]),
+        );
+        assert_eq!(earlier_role.toolkits, BTreeMap::new());
+        assert_eq!(serde_json::to_value(Role::from(role)).unwrap(), stored);
+        assert_eq!(
+            serde_json::to_value(Role::from(earlier_role)).unwrap(),
+            earlier
+        );
     }
 }

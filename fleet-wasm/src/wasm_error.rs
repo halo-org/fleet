@@ -20,6 +20,7 @@ enum Kind {
     ToolNotFound(ToolName),
     PromptNotFound(PromptName),
     WorkspaceNotFound(WorkspaceName),
+    Toolkit(String),
     Provider(String),
     Model {
         kind: ModelsErrorKind,
@@ -67,6 +68,10 @@ impl WasmError {
 
     pub(crate) fn workspace_not_found(name: &WorkspaceName) -> Self {
         Self(Kind::WorkspaceNotFound(name.clone()))
+    }
+
+    pub(crate) fn toolkit(name: &str) -> Self {
+        Self(Kind::Toolkit(name.into()))
     }
 
     pub(crate) const fn provider(message: String) -> Self {
@@ -137,6 +142,10 @@ impl fmt::Display for WasmError {
             Kind::ToolNotFound(name) => write!(f, "tool {name} was not found"),
             Kind::PromptNotFound(name) => write!(f, "prompt {name} was not found"),
             Kind::WorkspaceNotFound(name) => write!(f, "workspace {name} was not found"),
+            Kind::Toolkit(name) => write!(
+                f,
+                "toolkit {name} cannot be passed to WebAssembly providers",
+            ),
             Kind::Provider(message)
             | Kind::Model { message, kind: _ }
             | Kind::Tool { message, kind: _ }
@@ -158,6 +167,7 @@ impl core::error::Error for WasmError {
             | Kind::ToolNotFound(_)
             | Kind::PromptNotFound(_)
             | Kind::WorkspaceNotFound(_)
+            | Kind::Toolkit(_)
             | Kind::Provider(_)
             | Kind::Model {
                 kind: _,
@@ -180,6 +190,7 @@ impl fleet_core::Error<ModelsErrorKind> for WasmError {
     fn kind(&self) -> ModelsErrorKind {
         match &self.0 {
             Kind::Model { kind, message: _ } => *kind,
+            Kind::Toolkit(_) => ModelsErrorKind::Rejected,
             _ => ModelsErrorKind::Other,
         }
     }
@@ -189,6 +200,7 @@ impl fleet_core::Error<ToolsErrorKind> for WasmError {
     fn kind(&self) -> ToolsErrorKind {
         match &self.0 {
             Kind::Tool { kind, message: _ } => *kind,
+            Kind::Toolkit(_) => ToolsErrorKind::Rejected,
             Kind::Workspace {
                 kind: WorkspacesErrorKind::UnsafeToRetry,
                 message: _,

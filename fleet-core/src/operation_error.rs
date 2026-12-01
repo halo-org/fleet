@@ -1,6 +1,7 @@
 use crate::{
-    Error, EventCursor, ModelName, ModelsErrorKind, ParametersError, RoleName, StallReason,
-    ToolAlias, ToolCallId, ToolName, ToolsErrorKind,
+    ConfiguredTool, Error, EventCursor, ModelName, ModelsErrorKind, ParametersError, RoleName,
+    StallReason, ToolAlias, ToolCallId, ToolKey, ToolName, ToolkitAlias, ToolkitName,
+    ToolsErrorKind,
 };
 use core::fmt;
 
@@ -49,8 +50,8 @@ pub enum OperationError<S, R, M, T> {
         model: ModelName,
         source: M,
     },
-    LoadTool {
-        tool: ToolName,
+    LoadTools {
+        role: RoleName,
         source: T,
     },
     ApplyModelParameters {
@@ -58,6 +59,10 @@ pub enum OperationError<S, R, M, T> {
         source: ParametersError,
     },
     ApplyToolParameters {
+        role: RoleName,
+        source: ParametersError,
+    },
+    ApplyToolkitParameters {
         role: RoleName,
         source: ParametersError,
     },
@@ -74,17 +79,17 @@ pub enum OperationError<S, R, M, T> {
         source: M,
     },
     ExecuteTool {
-        tool: ToolName,
+        tool: ConfiguredTool,
         call_id: ToolCallId,
         source: T,
     },
     ProduceInterruptedToolOutput {
-        tool: ToolName,
+        tool: ConfiguredTool,
         call_id: ToolCallId,
         source: T,
     },
     ProduceUnknownToolOutput {
-        alias: ToolAlias,
+        tool: ToolKey,
         call_id: ToolCallId,
         source: T,
     },
@@ -99,6 +104,11 @@ pub enum OperationError<S, R, M, T> {
         role: RoleName,
         alias: ToolAlias,
         tool: ToolName,
+    },
+    ToolkitNotFound {
+        role: RoleName,
+        alias: ToolkitAlias,
+        toolkit: ToolkitName,
     },
     IncompleteModelResponse {
         model: ModelName,
@@ -123,11 +133,23 @@ where
                 alias: alias.clone(),
                 tool: tool.clone(),
             }),
+            Self::ToolkitNotFound {
+                role,
+                alias,
+                toolkit,
+            } => Some(StallReason::ToolkitNotFound {
+                role: role.clone(),
+                alias: alias.clone(),
+                toolkit: toolkit.clone(),
+            }),
             Self::ApplyModelParameters { role, source: _ } => {
                 Some(StallReason::InvalidModelParameters { role: role.clone() })
             }
             Self::ApplyToolParameters { role, source: _ } => {
                 Some(StallReason::InvalidToolParameters { role: role.clone() })
+            }
+            Self::ApplyToolkitParameters { role, source: _ } => {
+                Some(StallReason::InvalidToolkitParameters { role: role.clone() })
             }
             Self::ApplyExtensionParameters { role, source: _ } => {
                 Some(StallReason::InvalidExtensionParameters { role: role.clone() })
@@ -141,19 +163,26 @@ where
                     model: model.clone(),
                 })
             }
-            Self::LoadTool { tool, source }
-            | Self::ExecuteTool { tool, source, .. }
+            Self::LoadTools { role, source } if source.kind() == ToolsErrorKind::Rejected => {
+                Some(StallReason::ToolsError { role: role.clone() })
+            }
+            Self::ExecuteTool { tool, source, .. }
             | Self::ProduceInterruptedToolOutput { tool, source, .. }
                 if source.kind() == ToolsErrorKind::Rejected =>
             {
-                Some(StallReason::ToolError { tool: tool.clone() })
+                Some(match tool {
+                    ConfiguredTool::Tool(tool) => StallReason::ToolError {
+                        tool: tool.name.clone(),
+                    },
+                    ConfiguredTool::Toolkit(toolkit, _) => StallReason::ToolkitError {
+                        toolkit: toolkit.name.clone(),
+                    },
+                })
             }
-            Self::ProduceUnknownToolOutput { alias, source, .. }
+            Self::ProduceUnknownToolOutput { tool, source, .. }
                 if source.kind() == ToolsErrorKind::Rejected =>
             {
-                Some(StallReason::UnknownToolError {
-                    alias: alias.clone(),
-                })
+                Some(StallReason::UnknownToolError { tool: tool.clone() })
             }
             Self::ReadWakes(_)
             | Self::ReadEvents { .. }
@@ -171,7 +200,7 @@ where
             | Self::PublishCompactionStarted { .. }
             | Self::LoadRole { .. }
             | Self::LoadModel { .. }
-            | Self::LoadTool { .. }
+            | Self::LoadTools { .. }
             | Self::GenerateModelResponse { .. }
             | Self::CompactModelInput { .. }
             | Self::ExecuteTool { .. }
@@ -228,12 +257,17 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
             }
             Self::LoadRole { role, source: _ } => write!(f, r#"could not load role "{role}""#),
             Self::LoadModel { model, source: _ } => write!(f, r#"could not load model "{model}""#),
-            Self::LoadTool { tool, source: _ } => write!(f, r#"could not load tool "{tool}""#),
+            Self::LoadTools { role, source: _ } => {
+                write!(f, r#"could not load the tools of role "{role}""#)
+            }
             Self::ApplyModelParameters { role, source: _ } => {
                 write!(f, r#"could not apply model parameters for role "{role}""#)
             }
             Self::ApplyToolParameters { role, source: _ } => {
                 write!(f, r#"could not apply tool parameters for role "{role}""#)
+            }
+            Self::ApplyToolkitParameters { role, source: _ } => {
+                write!(f, r#"could not apply toolkit parameters for role "{role}""#)
             }
             Self::ApplyExtensionParameters { role, source: _ } => {
                 write!(
@@ -248,30 +282,58 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
                 write!(f, r#"could not compact input using model "{model}""#)
             }
             Self::ExecuteTool {
-                tool,
+                tool: ConfiguredTool::Tool(tool),
                 call_id,
                 source: _,
             } => {
                 write!(
                     f,
-                    r#"could not execute tool "{tool}" for tool call "{call_id}""#,
+                    r#"could not execute tool "{}" for tool call "{call_id}""#,
+                    tool.name,
                 )
             }
-            Self::ProduceInterruptedToolOutput {
-                tool,
+            Self::ExecuteTool {
+                tool: ConfiguredTool::Toolkit(toolkit, tool),
                 call_id,
                 source: _,
             } => write!(
                 f,
-                r#"could not produce interrupted output from tool "{tool}" for tool call "{call_id}""#,
+                r#"could not execute tool "{tool}" of toolkit "{}" for tool call "{call_id}""#,
+                toolkit.name,
+            ),
+            Self::ProduceInterruptedToolOutput {
+                tool: ConfiguredTool::Tool(tool),
+                call_id,
+                source: _,
+            } => write!(
+                f,
+                r#"could not produce interrupted output from tool "{}" for tool call "{call_id}""#,
+                tool.name,
+            ),
+            Self::ProduceInterruptedToolOutput {
+                tool: ConfiguredTool::Toolkit(toolkit, tool),
+                call_id,
+                source: _,
+            } => write!(
+                f,
+                r#"could not produce interrupted output from tool "{tool}" of toolkit "{}" for tool call "{call_id}""#,
+                toolkit.name,
             ),
             Self::ProduceUnknownToolOutput {
-                alias,
+                tool: ToolKey::Tool(tool),
                 call_id,
                 source: _,
             } => write!(
                 f,
-                r#"could not produce output for unknown tool "{alias}" for tool call "{call_id}""#,
+                r#"could not produce output for unknown tool "{tool}" for tool call "{call_id}""#,
+            ),
+            Self::ProduceUnknownToolOutput {
+                tool: ToolKey::Toolkit(toolkit, tool),
+                call_id,
+                source: _,
+            } => write!(
+                f,
+                r#"could not produce output for unknown tool "{tool}" of toolkit "{toolkit}" for tool call "{call_id}""#,
             ),
             Self::RoleNotFound { role } => write!(f, r#"could not find role "{role}""#),
             Self::ModelNotFound { role, model } => {
@@ -280,6 +342,14 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
             Self::ToolNotFound { role, alias, tool } => write!(
                 f,
                 r#"could not find tool "{tool}" used as "{alias}" by role "{role}""#,
+            ),
+            Self::ToolkitNotFound {
+                role,
+                alias,
+                toolkit,
+            } => write!(
+                f,
+                r#"could not find toolkit "{toolkit}" used as "{alias}" by role "{role}""#,
             ),
             Self::IncompleteModelResponse {
                 model,
@@ -319,16 +389,18 @@ where
             Self::LoadModel { source, .. }
             | Self::GenerateModelResponse { source, .. }
             | Self::CompactModelInput { source, .. } => Some(source),
-            Self::LoadTool { source, .. }
+            Self::LoadTools { source, .. }
             | Self::ExecuteTool { source, .. }
             | Self::ProduceInterruptedToolOutput { source, .. }
             | Self::ProduceUnknownToolOutput { source, .. } => Some(source),
             Self::ApplyModelParameters { source, .. }
             | Self::ApplyToolParameters { source, .. }
+            | Self::ApplyToolkitParameters { source, .. }
             | Self::ApplyExtensionParameters { source, .. } => Some(source),
             Self::RoleNotFound { .. }
             | Self::ModelNotFound { .. }
             | Self::ToolNotFound { .. }
+            | Self::ToolkitNotFound { .. }
             | Self::IncompleteModelResponse { .. } => None,
         }
     }

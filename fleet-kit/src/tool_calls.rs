@@ -1,7 +1,7 @@
 use crate::{Extension, Revision};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
-use fleet_core::{ToolAlias, ToolCallId};
+use fleet_core::{ToolCallId, ToolKey};
 use serde::{Deserialize, Serialize};
 
 /// Access to the calling agent's own tool calls within a driving tool call.
@@ -64,8 +64,8 @@ pub struct ToolCallsState {
 pub struct PendingToolCall {
     /// The tool call ID.
     pub id: ToolCallId,
-    /// The tool alias.
-    pub tool: ToolAlias,
+    /// The tool called.
+    pub tool: ToolKey,
     /// Whether the agent can continue before the call completes.
     pub is_async: bool,
 }

@@ -165,6 +165,7 @@ mod tests {
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
         ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
+        ToolKey,
     };
     use fleet_kit::{AgentCollection as _, Agents as _, AgentsQuery, Blobs as _};
     use redb::{ReadableDatabase as _, TableHandle as _};
@@ -202,7 +203,7 @@ mod tests {
     async fn drive(store: &Store, id: AgentId) {
         let call = ModelOutput::ToolCall(ToolCall {
             id: "drive".into(),
-            tool: "drive".into(),
+            tool: ToolKey::Tool("drive".into()),
             is_async: true,
             input: JsonObject::new(),
         });

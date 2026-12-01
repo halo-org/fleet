@@ -7,7 +7,7 @@ use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
-    ToolCall, ToolCallId, ToolOutput, ToolResult,
+    ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::MessageCounts;
 use fleet_store::{Store, StoreError};
@@ -24,7 +24,7 @@ fn message(id: u128, mode: MessageMode) -> Message {
 fn call(id: &str) -> ToolCall {
     ToolCall {
         id: id.into(),
-        tool: "task".into(),
+        tool: ToolKey::Tool("task".into()),
         is_async: true,
         input: JsonObject::new(),
     }

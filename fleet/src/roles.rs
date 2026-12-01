@@ -29,6 +29,8 @@ pub struct RoleDefinition {
     model: Selection,
     #[serde(default)]
     tools: BTreeMap<String, Selection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    toolkits: BTreeMap<String, Selection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace: Option<RoleWorkspace>,
     #[serde(default)]
@@ -64,6 +66,7 @@ struct Parameter {
 enum Target {
     Model { path: Vec<String> },
     Tool { tool: String, path: Vec<String> },
+    Toolkit { toolkit: String, path: Vec<String> },
     Workspace { path: Vec<String> },
 }
 
@@ -100,6 +103,11 @@ impl RoleDefinition {
                 .into_iter()
                 .map(|(alias, tool)| (alias.into(), tool.into()))
                 .collect(),
+            toolkits: self
+                .toolkits
+                .into_iter()
+                .map(|(alias, toolkit)| (alias.into(), toolkit.into()))
+                .collect(),
             system_prompt: self.system_prompt,
             compaction: self.compaction.map(|compaction| RoleCompaction {
                 threshold: compaction.threshold,
@@ -124,6 +132,11 @@ impl TryFrom<Role> for RoleDefinition {
                 .tools
                 .into_iter()
                 .map(|(alias, tool)| (alias.into(), tool.into()))
+                .collect(),
+            toolkits: role
+                .toolkits
+                .into_iter()
+                .map(|(alias, toolkit)| (alias.into(), toolkit.into()))
                 .collect(),
             workspace: take(&mut extensions, RoleWorkspace::KEY)?,
             parameters: role
@@ -170,6 +183,9 @@ impl From<Parameter> for RoleParameter {
             target: match parameter.target {
                 Target::Model { path } => RoleParameterTarget::Model(path),
                 Target::Tool { tool, path } => RoleParameterTarget::Tool(tool.into(), path),
+                Target::Toolkit { toolkit, path } => {
+                    RoleParameterTarget::Toolkit(toolkit.into(), path)
+                }
                 Target::Workspace { path } => RoleParameterTarget::Extensions(
                     iter::once(RoleWorkspace::KEY.into()).chain(path).collect(),
                 ),
@@ -188,6 +204,10 @@ impl TryFrom<RoleParameter> for Parameter {
             RoleParameterTarget::Model(path) => Target::Model { path },
             RoleParameterTarget::Tool(tool, path) => Target::Tool {
                 tool: tool.into(),
+                path,
+            },
+            RoleParameterTarget::Toolkit(toolkit, path) => Target::Toolkit {
+                toolkit: toolkit.into(),
                 path,
             },
             RoleParameterTarget::Extensions(path) => match path.split_first() {
@@ -407,6 +427,47 @@ mod tests {
         ] {
             serde_json::from_value::<RoleDefinition>(definition).unwrap_err();
         }
+    }
+
+    #[test]
+    fn toolkits_round_trip_through_roles() {
+        let definition = json!({
+            "hidden": false,
+            "model": {
+                "name": "provider:model",
+                "config": {},
+            },
+            "tools": {},
+            "toolkits": {
+                "linear": {
+                    "name": "mcp:linear",
+                    "config": {
+                        "team": "fleet",
+                    },
+                },
+            },
+            "parameters": {
+                "team": {
+                    "target": {
+                        "type": "toolkit",
+                        "toolkit": "linear",
+                        "path": ["team"],
+                    },
+                },
+            },
+            "system_prompt": "",
+        });
+
+        let role = role("triage", definition.clone());
+        assert_eq!(role.toolkits[&"linear".into()].name.as_ref(), "mcp:linear");
+        assert_eq!(
+            role.parameters[&"team".into()].target,
+            RoleParameterTarget::Toolkit("linear".into(), vec!["team".into()]),
+        );
+        let metadata = serde_json::to_value(ApiRole::try_from(role.clone()).unwrap()).unwrap();
+        assert_eq!(metadata["parameters"]["team"]["default"], "fleet");
+        let role = RoleDefinition::try_from(role).unwrap();
+        assert_eq!(serde_json::to_value(role).unwrap(), definition);
     }
 
     #[test]

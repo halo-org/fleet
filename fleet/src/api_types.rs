@@ -7,7 +7,7 @@ use fleet_core::{
     Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, JsonValue,
     Message, MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
     ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, Role, RoleParameterTarget,
-    StallReason, ToolCall, ToolOutput, ToolResult, TurnEnd,
+    StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
@@ -661,6 +661,15 @@ pub enum ApiStallReason {
         /// The tool name.
         tool: String,
     },
+    /// A toolkit of the role does not exist.
+    ToolkitNotFound {
+        /// The role name.
+        role: String,
+        /// The alias the role gives the toolkit.
+        alias: String,
+        /// The toolkit name.
+        toolkit: String,
+    },
     /// The agent's parameters cannot be applied to the role's model config.
     InvalidModelParameters {
         /// The role name.
@@ -668,6 +677,11 @@ pub enum ApiStallReason {
     },
     /// The agent's parameters cannot be applied to a tool config of the role.
     InvalidToolParameters {
+        /// The role name.
+        role: String,
+    },
+    /// The agent's parameters cannot be applied to a toolkit config of the role.
+    InvalidToolkitParameters {
         /// The role name.
         role: String,
     },
@@ -681,13 +695,26 @@ pub enum ApiStallReason {
         /// The model name.
         model: String,
     },
+    /// The tools provider needs a change to load the role's tools.
+    ToolsError {
+        /// The role name.
+        role: String,
+    },
     /// The tool's provider needs a change, such as signing in.
     ToolError {
         /// The tool name.
         tool: String,
     },
+    /// The toolkit's provider needs a change, such as signing in.
+    ToolkitError {
+        /// The toolkit name.
+        toolkit: String,
+    },
     /// The tools provider needs a change to answer a call to a tool the role does not have.
     UnknownToolError {
+        /// The toolkit alias the model called, absent for a tool of the role.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        toolkit: Option<String>,
         /// The alias the model called.
         alias: String,
     },
@@ -755,6 +782,9 @@ pub enum ApiPreviewContent {
     ToolCall {
         /// The tool call ID.
         id: String,
+        /// The toolkit alias, absent for a tool of the role.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        toolkit: Option<String>,
         /// The tool alias.
         tool: String,
         /// The partial JSON input.
@@ -793,6 +823,9 @@ pub enum ApiPreviewKind<'a> {
     ToolCall {
         /// The tool call ID.
         id: &'a str,
+        /// The toolkit alias, absent for a tool of the role.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        toolkit: Option<&'a str>,
         /// The tool alias.
         tool: &'a str,
     },
@@ -932,6 +965,9 @@ pub enum ApiToolCallRecord {
     Pending {
         /// The tool call ID.
         id: String,
+        /// The toolkit alias, absent for a tool of the role.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        toolkit: Option<String>,
         /// The tool alias.
         tool: String,
         /// Whether the agent can continue before the call completes.
@@ -951,6 +987,9 @@ pub enum ApiToolCallRecord {
 pub struct ApiToolCall {
     /// The tool call ID.
     pub id: String,
+    /// The toolkit alias, absent for a tool of the role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toolkit: Option<String>,
     /// The tool alias.
     pub tool: String,
     /// Whether the model may continue before the tool completes.
@@ -1312,10 +1351,19 @@ fn extension<T: DeserializeOwned>(
     extensions.get(key).map_or(Ok(None), Option::deserialize)
 }
 
+/// Returns the toolkit alias, if any, and the tool alias of a tool key.
+pub fn split_tool_key(key: &ToolKey) -> (Option<&str>, &str) {
+    match key {
+        ToolKey::Tool(tool) => (None, tool.as_ref()),
+        ToolKey::Toolkit(toolkit, tool) => (Some(toolkit.as_ref()), tool.as_ref()),
+    }
+}
+
 fn parameter_default(role: &Role, target: &RoleParameterTarget) -> Option<serde_json::Value> {
     let (config, path) = match target {
         RoleParameterTarget::Model(path) => (&role.model.config, path),
         RoleParameterTarget::Tool(alias, path) => (&role.tools.get(alias)?.config, path),
+        RoleParameterTarget::Toolkit(alias, path) => (&role.toolkits.get(alias)?.config, path),
         RoleParameterTarget::Extensions(path) => (&role.extensions, path),
     };
     let Some((first, rest)) = path.split_first() else {
@@ -1495,12 +1543,16 @@ impl From<ToolCallRecord> for ApiToolCallRecord {
                 tool,
                 is_async,
                 interrupt_pending,
-            } => Self::Pending {
-                id: id.into(),
-                tool: tool.into(),
-                is_async,
-                interrupt_pending,
-            },
+            } => {
+                let (toolkit, tool) = split_tool_key(&tool);
+                Self::Pending {
+                    id: id.into(),
+                    toolkit: toolkit.map(Into::into),
+                    tool: tool.into(),
+                    is_async,
+                    interrupt_pending,
+                }
+            }
             ToolCallRecord::Resolved(id) => Self::Resolved { id: id.into() },
         }
     }
@@ -1514,8 +1566,10 @@ impl From<ToolCall> for ApiToolCall {
             is_async,
             input,
         } = call;
+        let (toolkit, tool) = split_tool_key(&tool);
         Self {
             id: id.into(),
+            toolkit: toolkit.map(Into::into),
             tool: tool.into(),
             is_async,
             input,
@@ -1740,11 +1794,23 @@ impl From<StallReason> for ApiStallReason {
                 alias: alias.into(),
                 tool: tool.into(),
             },
+            StallReason::ToolkitNotFound {
+                role,
+                alias,
+                toolkit,
+            } => Self::ToolkitNotFound {
+                role: role.into(),
+                alias: alias.into(),
+                toolkit: toolkit.into(),
+            },
             StallReason::InvalidModelParameters { role } => {
                 Self::InvalidModelParameters { role: role.into() }
             }
             StallReason::InvalidToolParameters { role } => {
                 Self::InvalidToolParameters { role: role.into() }
+            }
+            StallReason::InvalidToolkitParameters { role } => {
+                Self::InvalidToolkitParameters { role: role.into() }
             }
             StallReason::InvalidExtensionParameters { role } => {
                 Self::InvalidExtensionParameters { role: role.into() }
@@ -1752,10 +1818,18 @@ impl From<StallReason> for ApiStallReason {
             StallReason::ModelError { model } => Self::ModelError {
                 model: model.into(),
             },
+            StallReason::ToolsError { role } => Self::ToolsError { role: role.into() },
             StallReason::ToolError { tool } => Self::ToolError { tool: tool.into() },
-            StallReason::UnknownToolError { alias } => Self::UnknownToolError {
-                alias: alias.into(),
+            StallReason::ToolkitError { toolkit } => Self::ToolkitError {
+                toolkit: toolkit.into(),
             },
+            StallReason::UnknownToolError { tool } => {
+                let (toolkit, alias) = split_tool_key(&tool);
+                Self::UnknownToolError {
+                    toolkit: toolkit.map(Into::into),
+                    alias: alias.into(),
+                }
+            }
         }
     }
 }
@@ -1794,11 +1868,15 @@ impl From<PreviewContent> for ApiPreviewContent {
         match content {
             PreviewContent::Text(text) => Self::Text { text },
             PreviewContent::Reasoning(text) => Self::Reasoning { text },
-            PreviewContent::ToolCall { id, tool, input } => Self::ToolCall {
-                id: id.into(),
-                tool: tool.into(),
-                input,
-            },
+            PreviewContent::ToolCall { id, tool, input } => {
+                let (toolkit, tool) = split_tool_key(&tool);
+                Self::ToolCall {
+                    id: id.into(),
+                    toolkit: toolkit.map(Into::into),
+                    tool: tool.into(),
+                    input,
+                }
+            }
             PreviewContent::ProviderToolCall {
                 call_id,
                 name,
@@ -2007,7 +2085,7 @@ mod tests {
                     }),
                     ModelOutput::ToolCall(ToolCall {
                         id: "call-1".into(),
-                        tool: "shell".into(),
+                        tool: ToolKey::Tool("shell".into()),
                         is_async: true,
                         input: serde_json::from_value(json!({
                             "command": "pwd",
@@ -2089,6 +2167,59 @@ mod tests {
     }
 
     #[test]
+    fn serialize_tool_calls_name_a_toolkit_only_for_toolkit_tools() {
+        let call = |tool| {
+            serde_json::to_value(ApiToolCall::from(ToolCall {
+                id: "call".into(),
+                tool,
+                is_async: false,
+                input: JsonObject::new(),
+            }))
+            .unwrap()
+        };
+        let reason = |tool| {
+            serde_json::to_value(ApiStallReason::from(StallReason::UnknownToolError { tool }))
+                .unwrap()
+        };
+        let toolkit_tool = || ToolKey::Toolkit("linear".into(), "create_issue".into());
+
+        assert_eq!(
+            call(ToolKey::Tool("read".into())),
+            json!({
+                "id": "call",
+                "tool": "read",
+                "is_async": false,
+                "input": {},
+            })
+        );
+        assert_eq!(
+            call(toolkit_tool()),
+            json!({
+                "id": "call",
+                "toolkit": "linear",
+                "tool": "create_issue",
+                "is_async": false,
+                "input": {},
+            })
+        );
+        assert_eq!(
+            reason(ToolKey::Tool("read".into())),
+            json!({
+                "kind": "unknown_tool_error",
+                "alias": "read",
+            })
+        );
+        assert_eq!(
+            reason(toolkit_tool()),
+            json!({
+                "kind": "unknown_tool_error",
+                "toolkit": "linear",
+                "alias": "create_issue",
+            })
+        );
+    }
+
+    #[test]
     fn serialize_tool_output_omits_only_absent_structured_content() {
         let output = |structured_content| {
             serde_json::to_value(ApiToolOutput::from(ToolOutput {
@@ -2165,7 +2296,7 @@ mod tests {
                 ],
                 pending_tool_calls: vec![ToolCall {
                     id: "call-2".into(),
-                    tool: "shell".into(),
+                    tool: ToolKey::Tool("shell".into()),
                     is_async: true,
                     input: JsonObject::new(),
                 }],

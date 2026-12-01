@@ -736,10 +736,14 @@ a JSON object:
 ```
 
 Definitions support `title`, `description`, `hidden`, `model`, `tools`,
-`workspace`, `parameters`, `compaction` and `system_prompt`. Only `model` is
-required. Each model or tool selection has a `name` and an optional `config`
-object. Tools are keyed by their alias. `workspace` selects a workspace for the
-tools, as described by the tools plugin.
+`toolkits`, `workspace`, `parameters`, `compaction` and `system_prompt`. Only
+`model` is required. Each model, tool or toolkit selection has a `name` and an
+optional `config` object. Tools and toolkits are keyed by their alias, and a
+toolkit gives each of its tools an alias. Tool calls in events, previews and
+tool call records name a tool by its alias in `tool`, and a toolkit's tool also
+by the toolkit's alias in `toolkit`, as in
+`{"toolkit": "linear", "tool": "create_issue"}`. `workspace` selects a
+workspace for the tools, as described by the tools plugin.
 
 OpenAI web search is enabled through the model's configuration:
 
@@ -762,8 +766,9 @@ Provider tool calls are retained for replay with the same provider and model.
 They are omitted when either changes.
 
 Parameters have a `target` and optional `title`, `description` and `schema`.
-Targets use `"type": "model"`, `"type": "tool"` or `"type": "workspace"`, with a
-`path` array of object keys. Tool targets also specify the tool alias in `tool`.
+Targets use `"type": "model"`, `"type": "tool"`, `"type": "toolkit"` or
+`"type": "workspace"`, with a `path` array of object keys. Tool targets also
+specify the tool alias in `tool`, and toolkit targets the toolkit alias in `toolkit`.
 Workspace paths start at the role's `workspace`, for example `["config", "cwd"]`.
 Compaction accepts `threshold` and `instructions`.
 
@@ -995,12 +1000,16 @@ and the names involved, never a message:
 | `role_not_found` | `role` |
 | `model_not_found` | `role`, `model` |
 | `tool_not_found` | `role`, `alias`, `tool` |
+| `toolkit_not_found` | `role`, `alias`, `toolkit` |
 | `invalid_model_parameters` | `role` |
 | `invalid_tool_parameters` | `role` |
+| `invalid_toolkit_parameters` | `role` |
 | `invalid_extension_parameters` | `role` |
 | `model_error` | `model` |
+| `tools_error` | `role` |
 | `tool_error` | `tool` |
-| `unknown_tool_error` | `alias` |
+| `toolkit_error` | `toolkit` |
+| `unknown_tool_error` | `alias`, and `toolkit` for a toolkit's tool |
 
 For example, `GET /agents/1/activity` returns
 

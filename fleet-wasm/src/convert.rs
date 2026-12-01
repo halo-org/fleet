@@ -1,10 +1,10 @@
 use crate::{WasmError, bindings::types};
 use fleet_core::{
-    AgentId, ContentBlock, JsonObject, Model, ModelCompaction, ModelCompactionResponse,
-    ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelProvenance,
-    ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool,
-    ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall, ToolContext,
-    ToolOutput, ToolResult,
+    AgentId, Configured, ConfiguredTool, ContentBlock, JsonObject, Model, ModelCompaction,
+    ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
+    ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
+    ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall,
+    ToolContext, ToolKey, ToolName, ToolOutput, ToolResult,
 };
 use fleet_kit::{
     CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
@@ -13,6 +13,20 @@ use fleet_kit::{
 
 pub fn json(object: &JsonObject) -> String {
     serde_json::to_string(object).expect("JSON objects can be serialized")
+}
+
+pub fn tool(context: &ToolContext) -> Result<&Configured<ToolName>, WasmError> {
+    match &context.tool {
+        ConfiguredTool::Tool(tool) => Ok(tool),
+        ConfiguredTool::Toolkit(toolkit, _) => Err(WasmError::toolkit(toolkit.name.as_ref())),
+    }
+}
+
+pub fn tool_alias(tool: &ToolKey) -> Result<String, WasmError> {
+    match tool {
+        ToolKey::Tool(alias) => Ok(alias.as_ref().into()),
+        ToolKey::Toolkit(toolkit, _) => Err(WasmError::toolkit(toolkit.as_ref())),
+    }
 }
 
 impl From<AgentId> for types::AgentId {
@@ -61,43 +75,55 @@ impl TryFrom<types::Model> for Model {
 }
 
 impl types::ModelContext {
-    pub(crate) fn new(name: &str, value: &ModelContext) -> Self {
-        Self {
+    pub(crate) fn new(name: &str, value: &ModelContext) -> Result<Self, WasmError> {
+        Ok(Self {
             model: types::Configured {
                 name: name.into(),
                 config: json(&value.model.config),
             },
             agent_id: value.agent_id.into(),
             system_prompt: value.system_prompt.clone(),
-            tools: value.tools.iter().map(Into::into).collect(),
+            tools: value
+                .tools
+                .iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
             role_extensions: json(&value.role_extensions),
-        }
+        })
     }
 }
 
-impl From<&ModelTool> for types::ModelTool {
-    fn from(value: &ModelTool) -> Self {
-        Self {
-            name: value.name.as_ref().into(),
+impl TryFrom<&ModelTool> for types::ModelTool {
+    type Error = WasmError;
+
+    fn try_from(value: &ModelTool) -> Result<Self, Self::Error> {
+        Ok(Self {
+            name: tool_alias(&value.key)?,
             description: value.description.clone(),
             is_async: value.is_async,
             input_schema: json(&value.input_schema),
-        }
+        })
     }
 }
 
-impl From<&ModelInput> for types::ModelInput {
-    fn from(value: &ModelInput) -> Self {
-        match value {
+impl TryFrom<&ModelInput> for types::ModelInput {
+    type Error = WasmError;
+
+    fn try_from(value: &ModelInput) -> Result<Self, Self::Error> {
+        Ok(match value {
             ModelInput::User(content) => Self::User(content.iter().map(Into::into).collect()),
-            ModelInput::Assistant(provenance, output) => {
-                Self::Assistant((provenance.into(), output.iter().map(Into::into).collect()))
-            }
+            ModelInput::Assistant(provenance, output) => Self::Assistant((
+                provenance.into(),
+                output
+                    .iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
+            )),
             ModelInput::ToolResult(result) => Self::ToolResult(result.into()),
             ModelInput::Compaction(provenance, compaction) => {
                 Self::Compaction((provenance.into(), compaction.into()))
             }
-        }
+        })
     }
 }
 
@@ -124,14 +150,20 @@ impl TryFrom<types::ModelInput> for ModelInput {
     }
 }
 
-impl From<&ModelResponse> for types::ModelResponse {
-    fn from(value: &ModelResponse) -> Self {
-        Self {
-            output: value.output.iter().map(Into::into).collect(),
+impl TryFrom<&ModelResponse> for types::ModelResponse {
+    type Error = WasmError;
+
+    fn try_from(value: &ModelResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            output: value
+                .output
+                .iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
             usage: (&value.usage).into(),
             provenance: (&value.provenance).into(),
             continuation_token: value.continuation_token.clone(),
-        }
+        })
     }
 }
 
@@ -160,7 +192,7 @@ impl TryFrom<types::ModelResponseChunk> for ModelResponseChunk {
             types::ModelResponseChunk::TextStart(index) => Self::TextStart(index),
             types::ModelResponseChunk::ReasoningStart(index) => Self::ReasoningStart(index),
             types::ModelResponseChunk::ToolCallStart((index, id, tool)) => {
-                Self::ToolCallStart(index, id.into(), tool.into())
+                Self::ToolCallStart(index, id.into(), ToolKey::Tool(tool.into()))
             }
             types::ModelResponseChunk::ProviderToolCallStart((index, call_id, name)) => {
                 Self::ProviderToolCallStart(index, call_id.into(), name.into())
@@ -184,14 +216,16 @@ impl TryFrom<types::ModelResponseChunk> for ModelResponseChunk {
     }
 }
 
-impl From<&ModelOutput> for types::ModelOutput {
-    fn from(value: &ModelOutput) -> Self {
-        match value {
+impl TryFrom<&ModelOutput> for types::ModelOutput {
+    type Error = WasmError;
+
+    fn try_from(value: &ModelOutput) -> Result<Self, Self::Error> {
+        Ok(match value {
             ModelOutput::Text(content) => Self::Text(content.clone()),
             ModelOutput::Reasoning(reasoning) => Self::Reasoning(reasoning.into()),
-            ModelOutput::ToolCall(call) => Self::ToolCall(call.into()),
+            ModelOutput::ToolCall(call) => Self::ToolCall(call.try_into()?),
             ModelOutput::ProviderToolCall(call) => Self::ProviderToolCall(call.into()),
-        }
+        })
     }
 }
 
@@ -354,27 +388,29 @@ impl TryFrom<types::Tool> for Tool {
 }
 
 impl types::ToolContext {
-    pub(crate) fn new(name: &str, value: &ToolContext) -> Self {
-        Self {
+    pub(crate) fn new(name: &str, value: &ToolContext) -> Result<Self, WasmError> {
+        Ok(Self {
             tool: types::Configured {
                 name: name.into(),
-                config: json(&value.tool.config),
+                config: json(&tool(value)?.config),
             },
             agent_id: value.agent_id.into(),
             call_id: value.call_id.as_ref().into(),
             role_extensions: json(&value.role_extensions),
-        }
+        })
     }
 }
 
-impl From<&ToolCall> for types::ToolCall {
-    fn from(value: &ToolCall) -> Self {
-        Self {
+impl TryFrom<&ToolCall> for types::ToolCall {
+    type Error = WasmError;
+
+    fn try_from(value: &ToolCall) -> Result<Self, Self::Error> {
+        Ok(Self {
             id: value.id.as_ref().into(),
-            tool: value.tool.as_ref().into(),
+            tool: tool_alias(&value.tool)?,
             is_async: value.is_async,
             input: json(&value.input),
-        }
+        })
     }
 }
 
@@ -384,7 +420,7 @@ impl TryFrom<types::ToolCall> for ToolCall {
     fn try_from(value: types::ToolCall) -> Result<Self, Self::Error> {
         Ok(Self {
             id: value.id.into(),
-            tool: value.tool.into(),
+            tool: ToolKey::Tool(value.tool.into()),
             is_async: value.is_async,
             input: serde_json::from_str(&value.input)?,
         })
@@ -592,7 +628,7 @@ impl From<types::CapturedOutput> for CapturedOutput {
 mod tests {
     use super::*;
     use core::error::Error as _;
-    use fleet_core::Configured;
+    use fleet_core::{Configured, Error as _, ModelsErrorKind, ToolsErrorKind};
     use serde_json::json;
 
     #[test]
@@ -682,5 +718,62 @@ mod tests {
         let error = ToolOutput::try_from(output).unwrap_err();
 
         assert!(error.source().unwrap().is::<serde_json::Error>());
+    }
+
+    #[test]
+    fn toolkits_are_rejected_where_only_tools_fit() {
+        let call = |tool| ToolCall {
+            id: "call".into(),
+            tool,
+            is_async: false,
+            input: JsonObject::new(),
+        };
+        let toolkit_tool = ToolKey::Toolkit("linear".into(), "create_issue".into());
+        let model_context = ModelContext {
+            model: Configured {
+                name: "example:model".into(),
+                config: JsonObject::new(),
+            },
+            agent_id: 1.into(),
+            system_prompt: String::new(),
+            tools: vec![ModelTool {
+                key: toolkit_tool.clone(),
+                description: None,
+                is_async: false,
+                input_schema: JsonObject::new(),
+            }],
+            role_extensions: JsonObject::new(),
+        };
+        let tool_context = ToolContext {
+            tool: ConfiguredTool::Toolkit(
+                Configured {
+                    name: "example:linear".into(),
+                    config: JsonObject::new(),
+                },
+                "create_issue".into(),
+            ),
+            agent_id: 1.into(),
+            call_id: "call".into(),
+            role_extensions: JsonObject::new(),
+        };
+
+        let plain = types::ToolCall::try_from(&call(ToolKey::Tool("read".into()))).unwrap();
+        let call_error = types::ToolCall::try_from(&call(toolkit_tool)).unwrap_err();
+        let model_error = types::ModelContext::new("model", &model_context).unwrap_err();
+        let tool_error = types::ToolContext::new("linear", &tool_context).unwrap_err();
+        let model_kind: ModelsErrorKind = model_error.kind();
+        let tool_kind: ToolsErrorKind = tool_error.kind();
+
+        assert_eq!(plain.tool, "read");
+        assert_eq!(
+            call_error.to_string(),
+            "toolkit linear cannot be passed to WebAssembly providers",
+        );
+        assert_eq!(
+            tool_error.to_string(),
+            "toolkit example:linear cannot be passed to WebAssembly providers",
+        );
+        assert_eq!(model_kind, ModelsErrorKind::Rejected);
+        assert_eq!(tool_kind, ToolsErrorKind::Rejected);
     }
 }
