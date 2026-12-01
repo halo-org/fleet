@@ -29,6 +29,7 @@
       pluginNames = [
         "agents"
         "host"
+        "mcp"
         "openai"
         "registry"
         "roles"
