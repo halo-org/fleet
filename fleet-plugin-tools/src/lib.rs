@@ -7,7 +7,9 @@ mod files;
 
 pub(crate) use self::{
     bindings::{
-        exports::fleet::providers::tools::{Guest, ToolsError, ToolsErrorKind},
+        exports::fleet::providers::tools::{
+            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+        },
         fleet::providers::{
             blobs::{self, BlobsError, BlobsErrorKind},
             types::{
@@ -19,6 +21,7 @@ pub(crate) use self::{
     },
     config::Config,
 };
+use core::iter;
 
 struct Tools;
 
@@ -31,11 +34,14 @@ enum Error {
 
 impl Guest for Tools {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn get(name: String) -> Result<Option<Tool>, ToolsError> {
-        Ok(match name.as_str() {
-            "bash" => Some(bash::metadata()),
-            "read" | "write" | "edit" => files::metadata(&name),
-            _ => None,
+    async fn list_tools() -> Result<ToolList, ToolsError> {
+        let tools = iter::once(bash::metadata())
+            .chain(files::metadata())
+            .collect::<Vec<_>>();
+        Ok(ToolList {
+            toolkits: vec![toolkit("default", &tools)],
+            tools,
+            max_age: MaxAge::UntilReplaced,
         })
     }
 
@@ -155,6 +161,17 @@ fn metadata(name: &str, title: &str, description: &str, schema: &serde_json::Val
             "fleet.title": title,
         })
         .to_string(),
+    }
+}
+
+/// Returns a toolkit of tools, each aliased by its own name.
+fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit {
+    Toolkit {
+        name: name.into(),
+        tools: tools
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool.name.clone()))
+            .collect(),
     }
 }
 

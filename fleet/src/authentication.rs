@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 use tokio::{
     net::TcpListener,
@@ -55,7 +55,10 @@ struct State {
     connections: RwLock<BTreeMap<String, Arc<ConnectionState>>>,
     hosted: std::sync::Mutex<BTreeMap<String, String>>,
     idle_handler: IdleHandler,
+    credential_changed: OnceLock<CredentialChanged>,
 }
+
+type CredentialChanged = Box<dyn Fn(&str) + Send + Sync>;
 
 struct ConnectionState {
     provider: String,
@@ -238,8 +241,22 @@ impl Authentication {
                 connections: RwLock::new(BTreeMap::new()),
                 hosted: std::sync::Mutex::default(),
                 idle_handler,
+                credential_changed: OnceLock::new(),
             }),
         })
+    }
+
+    /// Sets a function to call with a provider's name when one of its connections signs in, signs
+    /// out, saves an API key or loses a credential the service no longer accepts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a function is already set.
+    pub fn on_credential_change(&self, changed: impl Fn(&str) + Send + Sync + 'static) {
+        assert!(
+            self.state.credential_changed.set(Box::new(changed)).is_ok(),
+            "a function is set once"
+        );
     }
 
     /// Returns this installation's client ID metadata document, if it has one.
@@ -867,6 +884,7 @@ impl Authentication {
             secret: Secret::OAuth(tokens),
             server: attempt.authorization.server.clone(),
         });
+        self.credential_changed(id);
         if authorized && let Some(requested) = &attempt.authorization.scope {
             let requested = requested.split_whitespace().collect::<BTreeSet<_>>();
             session
@@ -922,6 +940,7 @@ impl Authentication {
             secret: Secret::ApiKey(key),
             server: None,
         });
+        self.credential_changed(id);
         session.record.requested_scopes.clear();
         session.dirty = true;
         let result = self.flush(id, &mut session).await;
@@ -960,11 +979,20 @@ impl Authentication {
             true
         };
         session.record.credential = None;
+        self.credential_changed(id);
         session.record.requested_scopes.clear();
         session.dirty = true;
         self.flush(id, &mut session).await?;
         drop(session);
         Ok(revoked)
+    }
+
+    fn credential_changed(&self, id: &str) {
+        if let Some(changed) = self.state.credential_changed.get()
+            && let Ok(connection) = self.connection(id)
+        {
+            changed(&connection.provider);
+        }
     }
 
     fn automatic_client(&self) -> Result<&AutomaticClient, AuthenticationError> {
@@ -1179,6 +1207,7 @@ impl Authentication {
     /// Discards a credential that needs a new sign-in, keeping client registrations.
     async fn discard(&self, id: &str, session: &mut Session) -> Result<(), AuthenticationError> {
         session.record.credential = None;
+        self.credential_changed(id);
         session.dirty = true;
         self.flush(id, session).await
     }
@@ -2384,6 +2413,41 @@ mod tests {
             assert_eq!(requests[0].0, "/token");
             assert_eq!(requests[0].1["refresh_token"], "saved-refresh");
             assert!(!requests[0].1.contains_key("resource"));
+        });
+    }
+
+    #[test]
+    fn credential_changes_name_their_provider() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let (origin, _) = serve().await;
+            let authentication = signed_in(declared(&origin, "/token"), None, None).await;
+            let providers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reported = providers.clone();
+            authentication.on_credential_change(move |provider| {
+                reported.lock().unwrap().push(provider.to_owned());
+            });
+            let credentials = authentication.scope("first");
+
+            credentials.get("account").await.unwrap();
+            let renewed = credentials
+                .reject("account", Some("saved"), None)
+                .await
+                .unwrap();
+            let discarded = providers.lock().unwrap().len();
+            authentication
+                .set_key("first:account", "key", "secret".into())
+                .await
+                .unwrap();
+            authentication.sign_out("first:account").await.unwrap();
+
+            assert!(!renewed);
+            assert_eq!(discarded, 1);
+            assert_eq!(*providers.lock().unwrap(), ["first", "first", "first"]);
         });
     }
 

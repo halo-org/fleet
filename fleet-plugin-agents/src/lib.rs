@@ -6,7 +6,9 @@ mod workspaces;
 
 pub(crate) use self::{
     bindings::{
-        exports::fleet::providers::tools::{Guest, ToolsError, ToolsErrorKind},
+        exports::fleet::providers::tools::{
+            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+        },
         fleet::providers::{
             agents::{self, AgentsError, EventDirection, EventPayload, EventQuery, TurnEnd},
             blobs::{self, BlobsErrorKind},
@@ -50,17 +52,17 @@ struct Input {
 
 impl Guest for Agents {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn get(name: String) -> Result<Option<Tool>, ToolsError> {
-        Ok(match name.as_str() {
-            "oneshot_agent" => Some(metadata(
+    async fn list_tools() -> Result<ToolList, ToolsError> {
+        let tools = vec![
+            metadata(
                 "oneshot_agent",
                 "Delegate to agent",
                 "Runs a task in a new agent and returns its final response. The agent finishes \
                  when this call ends. Images it mentions by reference are returned with the \
                  response.",
                 false,
-            )),
-            "oneshot_agent_async" => Some(metadata(
+            ),
+            metadata(
                 "oneshot_agent_async",
                 "Delegate to agent in background",
                 "Runs a task in a new agent and continues without waiting. Its final response \
@@ -68,8 +70,12 @@ impl Guest for Agents {
                  it mentions by reference are returned with the response. Name the task to \
                  wait for or cancel it with other tools.",
                 true,
-            )),
-            _ => None,
+            ),
+        ];
+        Ok(ToolList {
+            toolkits: vec![toolkit("default", &tools)],
+            tools,
+            max_age: MaxAge::UntilReplaced,
         })
     }
 
@@ -410,6 +416,17 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
         .to_string(),
         output_schema: None,
         extensions: Value::Object(extensions).to_string(),
+    }
+}
+
+/// Returns a toolkit of tools, each aliased by its own name.
+fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit {
+    Toolkit {
+        name: name.into(),
+        tools: tools
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool.name.clone()))
+            .collect(),
     }
 }
 

@@ -232,8 +232,15 @@ interface types {
 
     /// The context passed to a tool.
     record tool-context {
-        /// The tool name and config.
+        /// The tool name, relative to the provider, and config.
+        ///
+        /// A tool called through a toolkit has the config the role gives the toolkit.
         tool: configured,
+        /// The tool's definition as the provider last listed it.
+        ///
+        /// It is absent when the host has no list with the tool, and it may be out of date. The
+        /// provider remains the authority on its tools.
+        definition: option<tool>,
         /// The ID of the agent using the tool.
         agent-id: agent-id,
         /// The tool call ID.

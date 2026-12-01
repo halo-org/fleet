@@ -1,8 +1,14 @@
 use crate::{
-    WasmEnvironment, WasmError, WasmState, WasmWorkers,
-    bindings::{tools::ToolProviderPre, types},
+    WasmEnvironment, WasmError, WasmState, WasmToolList, WasmWorkers,
+    bindings::{
+        tools::{ToolProviderPre, exports::fleet::providers::tools},
+        types,
+    },
+    wasm_tool_list::{Reuse, ToolList},
 };
+use core::time::Duration;
 use fleet_core::{ContentBlock, JsonObject, Tool, ToolContext, ToolOutput};
+use std::sync::Arc;
 use wasmtime::{Store, component::InstancePre};
 
 const OUTPUT_LIMIT: usize = 128 * 1024;
@@ -11,8 +17,11 @@ const HEAD_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_ceil(2);
 const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
 
 /// A WebAssembly tool provider.
+///
+/// Clones share the provider's tool list.
 #[derive(Clone)]
 pub struct WasmTools {
+    list: WasmToolList,
     blobs: Option<crate::WasmBlobs>,
     roles: Option<crate::WasmRoles>,
     registry: Option<crate::WasmPluginRegistry>,
@@ -28,6 +37,7 @@ impl WasmTools {
         workers: Option<WasmWorkers>,
     ) -> Result<Self, WasmError> {
         Ok(Self {
+            list: WasmToolList::default(),
             blobs: None,
             roles: None,
             registry: None,
@@ -54,36 +64,64 @@ impl WasmTools {
             .into_store(self.instance.engine())
     }
 
-    pub(crate) async fn get(&self, name: &str) -> Result<Option<Tool>, WasmError> {
+    /// Returns the provider's tool list, listing its tools unless a list may be reused.
+    pub(crate) async fn list(&self, reuse: Reuse) -> Result<Arc<ToolList>, Arc<WasmError>> {
+        let tools = self.clone();
+        self.list
+            .get(reuse, || async move { tools.list_tools().await })
+            .await
+    }
+
+    /// Drops the provider's tool list.
+    pub(crate) fn forget_list(&self) {
+        self.list.forget();
+    }
+
+    async fn list_tools(&self) -> Result<(ToolList, Option<Duration>), WasmError> {
         let mut store = self.store();
         let instance = self
             .instance
             .instantiate_async(&mut store)
             .await
             .map_err(WasmError::runtime)?;
-        let tool = store
+        let list = store
             .run_concurrent(async |accessor| {
                 instance
                     .fleet_providers_tools()
-                    .call_get(accessor, name.into())
+                    .call_list_tools(accessor)
                     .await
             })
             .await
             .flatten()
             .map_err(WasmError::runtime)?
             .map_err(WasmError::from_tool)?;
+        let definitions = list
+            .tools
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let toolkits = list
+            .toolkits
+            .into_iter()
+            .map(|toolkit| (toolkit.name, toolkit.tools))
+            .collect();
+        let max_age = match list.max_age {
+            tools::MaxAge::UntilReplaced => None,
+            tools::MaxAge::Milliseconds(milliseconds) => Some(Duration::from_millis(milliseconds)),
+        };
 
-        tool.map(TryInto::try_into).transpose()
+        Ok((ToolList::new(definitions, toolkits)?, max_age))
     }
 
     pub(crate) async fn execute(
         &self,
         name: &str,
+        definition: Option<&Tool>,
         context: &ToolContext,
         is_retry: bool,
         input: &JsonObject,
     ) -> Result<ToolOutput, WasmError> {
-        let tool_context = types::ToolContext::new(name, context)?;
+        let tool_context = types::ToolContext::new(name, definition, context);
         let mut store = self.store();
         let instance = self
             .instance
@@ -139,10 +177,11 @@ impl WasmTools {
     pub(crate) async fn interrupted_output(
         &self,
         name: &str,
+        definition: Option<&Tool>,
         context: &ToolContext,
         input: &JsonObject,
     ) -> Result<ToolOutput, WasmError> {
-        let tool_context = types::ToolContext::new(name, context)?;
+        let tool_context = types::ToolContext::new(name, definition, context);
         let mut store = self.store();
         let instance = self
             .instance

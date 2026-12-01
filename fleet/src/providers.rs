@@ -129,6 +129,12 @@ impl Providers {
         let registry = Arc::new(WasmRegistry::new());
         let task_handles = Arc::new(TaskHandles::new());
         task_handles.bind(&registry);
+        let weak_registry = Arc::downgrade(&registry);
+        authentication.on_credential_change(move |provider| {
+            if let Some(registry) = weak_registry.upgrade() {
+                registry.forget_tool_list(provider);
+            }
+        });
         let providers = Self(Arc::new(State {
             store,
             plugins,
@@ -424,7 +430,6 @@ impl Providers {
         if let Some(provider) = state.registry.remove(&name) {
             provider.shutdown().await;
         }
-        state.task_handles.forget(&name);
         state.authentication.unregister(&name).await;
         let result = match state.authentication.delete_unregistered(&name).await {
             Ok(()) => state.store.delete(name.clone(), expected).await,
@@ -819,8 +824,7 @@ impl Providers {
 
     /// Puts a loaded provider and its connections in place of any it replaces.
     ///
-    /// The replaced provider loses access to credentials, its workers stop and the task handle
-    /// declarations read from its tools are forgotten.
+    /// The replaced provider loses access to credentials and its workers stop.
     async fn register(&self, name: &str, loaded: Loaded) {
         let state = &*self.0;
         state.authentication.register(loaded.connections).await;
@@ -829,7 +833,6 @@ impl Providers {
             .insert(name, loaded.provider)
             .expect("provider names are valid");
         let credentials = self.credentials().insert(name.into(), loaded.credentials);
-        state.task_handles.forget(name);
         if let Some(credentials) = credentials {
             credentials.retire();
         }

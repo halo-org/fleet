@@ -2,7 +2,8 @@
 
 Provides `list_roles`, `read_role`, `write_role`, `edit_role` and `delete_role`
 through Fleet's roles interface. The plugin needs role access. It does not need process, filesystem
-or HTTP access.
+or HTTP access. Its [toolkit](../fleet/README.md#toolkits) `default` has every tool,
+each aliased by its name.
 
 - `list_roles` returns the name and version of each stored role.
 - `read_role` returns a role and its version.

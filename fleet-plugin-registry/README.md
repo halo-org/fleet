@@ -3,7 +3,9 @@
 Provides `list_plugins`, `list_providers`, `preview_plugin`, `preview_provider`,
 `install_plugin`, `remove_plugin`, `write_provider` and `remove_provider` through
 Fleet's registry interface. The plugin needs registry access. It does not need
-process, filesystem or HTTP access.
+process, filesystem or HTTP access. It declares two
+[toolkits](../fleet/README.md#toolkits), each aliasing its tools by their names:
+`default` has every tool, and `read` has the tools that work with read access.
 
 - `list_plugins` and `list_providers` return the JSON of `GET /plugins` and
   `GET /providers`. Provider configs leave out write-only properties.
@@ -84,8 +86,8 @@ Then create the provider with `PUT /providers/registry`:
 The plugin has no config. Its [setup](../fleet/README.md#setup) schema describes
 an empty object, and its requirements are `"registry": true`. For an agent that
 only reads, grant `"registry": "read"` instead and give its role only
-`list_plugins`, `list_providers` and `preview_provider`. The other tools then
-fail.
+`list_plugins`, `list_providers` and `preview_provider`, or the toolkit
+`registry:read` that has them. The other tools then fail.
 
 Write access lets an agent grant any capability to any provider, including
 running programs on the host, and install any component. It amounts to full

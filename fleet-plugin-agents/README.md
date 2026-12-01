@@ -3,7 +3,9 @@
 `oneshot_agent` and `oneshot_agent_async` run a task in a new child agent and
 return its response. `parent` resolves a workspace from the parent
 agent's current role. The plugin needs agent, blob, tool call and read-only role
-access; it does not need workspace I/O, process, filesystem or HTTP access.
+access; it does not need workspace I/O, process, filesystem or HTTP access. Its
+[toolkit](../fleet/README.md#toolkits) `default` has both tools, each aliased by its
+name.
 
 ## Calls and responses
 

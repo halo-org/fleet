@@ -5,7 +5,9 @@ mod config;
 mod schema;
 
 pub(crate) use self::bindings::{
-    exports::fleet::providers::tools::{Guest, ToolsError, ToolsErrorKind},
+    exports::fleet::providers::tools::{
+        Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+    },
     fleet::providers::{
         registry::{self, RegistryError, RegistryErrorKind},
         types::{ContentBlock, Tool, ToolContext, ToolOutput},
@@ -75,28 +77,28 @@ struct RemoveInput {
 impl Guest for Registry {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     #[expect(clippy::too_many_lines, reason = "describes every tool in one place")]
-    async fn get(name: String) -> Result<Option<Tool>, ToolsError> {
+    async fn list_tools() -> Result<ToolList, ToolsError> {
         let list = json!({
             "type": "object",
             "properties": {},
             "additionalProperties": false,
         });
-        Ok(match name.as_str() {
-            "list_plugins" => Some(metadata(
+        let tools = vec![
+            metadata(
                 "list_plugins",
                 "List plugins",
                 "Lists the bundled and installed plugins with their status, config schema and \
                  imports. Installed plugins have a version.",
                 &list,
-            )),
-            "list_providers" => Some(metadata(
+            ),
+            metadata(
                 "list_providers",
                 "List providers",
                 "Lists the providers with their plugin, config, capabilities, status and version. \
                  Configs leave out the write-only properties of their plugin's schema.",
                 &list,
-            )),
-            "preview_plugin" => Some(metadata(
+            ),
+            metadata(
                 "preview_plugin",
                 "Preview plugin",
                 "Downloads the component at a URL and returns its SHA-256, imports and config \
@@ -118,8 +120,8 @@ impl Guest for Registry {
                     "required": ["url"],
                     "additionalProperties": false,
                 }),
-            )),
-            "preview_provider" => Some(metadata(
+            ),
+            metadata(
                 "preview_provider",
                 "Preview provider",
                 "Returns the capabilities a plugin says a config requires, without changing \
@@ -141,8 +143,8 @@ impl Guest for Registry {
                     "required": ["plugin", "config"],
                     "additionalProperties": false,
                 }),
-            )),
-            "install_plugin" => Some(metadata(
+            ),
+            metadata(
                 "install_plugin",
                 "Install plugin",
                 "Installs or upgrades a plugin from the component with the SHA-256 that \
@@ -204,15 +206,15 @@ impl Guest for Registry {
                     "required": ["name", "url", "sha256"],
                     "additionalProperties": false,
                 }),
-            )),
-            "remove_plugin" => Some(metadata(
+            ),
+            metadata(
                 "remove_plugin",
                 "Remove plugin",
                 "Removes an installed plugin that no provider uses. Pass the version from \
                  list_plugins, so a plugin changed since it was listed is not removed.",
                 &remove("plugin", "list_plugins"),
-            )),
-            "write_provider" => Some(metadata(
+            ),
+            metadata(
                 "write_provider",
                 "Write provider",
                 "Creates or replaces a provider. Omit version to create a provider. To replace \
@@ -244,8 +246,8 @@ impl Guest for Registry {
                     "required": ["name", "plugin", "config", "capabilities"],
                     "additionalProperties": false,
                 }),
-            )),
-            "remove_provider" => Some(metadata(
+            ),
+            metadata(
                 "remove_provider",
                 "Remove provider",
                 "Deletes a provider and its saved credentials. Pass the version from \
@@ -253,8 +255,23 @@ impl Guest for Registry {
                  using its models or tools stop working until a provider with the same name is \
                  created.",
                 &remove("provider", "list_providers"),
-            )),
-            _ => None,
+            ),
+        ];
+        Ok(ToolList {
+            toolkits: vec![
+                toolkit("default", &tools),
+                toolkit(
+                    "read",
+                    tools.iter().filter(|tool| {
+                        matches!(
+                            tool.name.as_str(),
+                            "list_plugins" | "list_providers" | "preview_provider"
+                        )
+                    }),
+                ),
+            ],
+            tools,
+            max_age: MaxAge::UntilReplaced,
         })
     }
 
@@ -549,6 +566,17 @@ fn metadata(name: &str, title: &str, description: &str, schema: &Value) -> Tool 
             "fleet.title": title,
         })
         .to_string(),
+    }
+}
+
+/// Returns a toolkit of tools, each aliased by its own name.
+fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit {
+    Toolkit {
+        name: name.into(),
+        tools: tools
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool.name.clone()))
+            .collect(),
     }
 }
 

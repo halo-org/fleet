@@ -1,10 +1,10 @@
 use crate::{WasmError, bindings::types};
 use fleet_core::{
-    AgentId, Configured, ConfiguredTool, ContentBlock, JsonObject, Model, ModelCompaction,
+    AgentId, ConfiguredTool, ContentBlock, JsonObject, Model, ModelCompaction,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
     ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
     ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall,
-    ToolContext, ToolKey, ToolName, ToolOutput, ToolResult,
+    ToolContext, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
     CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
@@ -13,13 +13,6 @@ use fleet_kit::{
 
 pub fn json(object: &JsonObject) -> String {
     serde_json::to_string(object).expect("JSON objects can be serialized")
-}
-
-pub fn tool(context: &ToolContext) -> Result<&Configured<ToolName>, WasmError> {
-    match &context.tool {
-        ConfiguredTool::Tool(tool) => Ok(tool),
-        ConfiguredTool::Toolkit(toolkit, _) => Err(WasmError::toolkit(toolkit.name.as_ref())),
-    }
 }
 
 impl From<AgentId> for types::AgentId {
@@ -360,17 +353,35 @@ impl TryFrom<types::Tool> for Tool {
     }
 }
 
+impl From<&Tool> for types::Tool {
+    fn from(value: &Tool) -> Self {
+        Self {
+            name: value.name.as_ref().into(),
+            description: value.description.clone(),
+            is_async: value.is_async,
+            input_schema: json(&value.input_schema),
+            output_schema: value.output_schema.as_ref().map(json),
+            extensions: json(&value.extensions),
+        }
+    }
+}
+
 impl types::ToolContext {
-    pub(crate) fn new(name: &str, value: &ToolContext) -> Result<Self, WasmError> {
-        Ok(Self {
+    pub(crate) fn new(name: &str, definition: Option<&Tool>, value: &ToolContext) -> Self {
+        let config = match &value.tool {
+            ConfiguredTool::Tool(tool) => &tool.config,
+            ConfiguredTool::Toolkit(toolkit, _) => &toolkit.config,
+        };
+        Self {
             tool: types::Configured {
                 name: name.into(),
-                config: json(&tool(value)?.config),
+                config: json(config),
             },
+            definition: definition.map(Into::into),
             agent_id: value.agent_id.into(),
             call_id: value.call_id.as_ref().into(),
             role_extensions: json(&value.role_extensions),
-        })
+        }
     }
 }
 
@@ -621,7 +632,7 @@ impl From<types::CapturedOutput> for CapturedOutput {
 mod tests {
     use super::*;
     use core::{assert_matches, error::Error as _};
-    use fleet_core::{Configured, Error as _, ToolsErrorKind};
+    use fleet_core::Configured;
     use serde_json::json;
 
     #[test]
@@ -754,30 +765,5 @@ mod tests {
             ModelResponseChunk::try_from(chunk).unwrap(),
             ModelResponseChunk::ToolCallStart(0, "call".into(), toolkit),
         );
-    }
-
-    #[test]
-    fn tool_contexts_reject_toolkits() {
-        let context = ToolContext {
-            tool: ConfiguredTool::Toolkit(
-                Configured {
-                    name: "example:linear".into(),
-                    config: JsonObject::new(),
-                },
-                "create_issue".into(),
-            ),
-            agent_id: 1.into(),
-            call_id: "call".into(),
-            role_extensions: JsonObject::new(),
-        };
-
-        let error = types::ToolContext::new("linear", &context).unwrap_err();
-        let kind: ToolsErrorKind = error.kind();
-
-        assert_eq!(
-            error.to_string(),
-            "toolkit example:linear cannot be passed to WebAssembly providers",
-        );
-        assert_eq!(kind, ToolsErrorKind::Rejected);
     }
 }

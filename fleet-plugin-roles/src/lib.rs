@@ -7,7 +7,9 @@ mod role;
 
 pub(crate) use self::{
     bindings::{
-        exports::fleet::providers::tools::{Guest, ToolsError, ToolsErrorKind},
+        exports::fleet::providers::tools::{
+            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+        },
         fleet::providers::{
             roles::{self, RolesError, RolesErrorKind},
             types::{Configured, ContentBlock, Tool, ToolContext, ToolOutput},
@@ -82,9 +84,9 @@ struct ReadOutput {
 
 impl Guest for Roles {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn get(name: String) -> Result<Option<Tool>, ToolsError> {
-        Ok(match name.as_str() {
-            "list_roles" => Some(metadata(
+    async fn list_tools() -> Result<ToolList, ToolsError> {
+        let tools = vec![
+            metadata(
                 "list_roles",
                 "List roles",
                 "Lists the stored roles with their versions.",
@@ -93,8 +95,8 @@ impl Guest for Roles {
                     "properties": {},
                     "additionalProperties": false,
                 }),
-            )),
-            "read_role" => Some(metadata(
+            ),
+            metadata(
                 "read_role",
                 "Read role",
                 "Returns a role and its version.",
@@ -109,8 +111,8 @@ impl Guest for Roles {
                     "required": ["name"],
                     "additionalProperties": false,
                 }),
-            )),
-            "write_role" => Some(metadata(
+            ),
+            metadata(
                 "write_role",
                 "Write role",
                 "Creates or replaces a role. Omit version to create a role. To replace a role, \
@@ -128,16 +130,16 @@ impl Guest for Roles {
                     "required": ["role"],
                     "additionalProperties": false,
                 }),
-            )),
-            "edit_role" => Some(metadata(
+            ),
+            metadata(
                 "edit_role",
                 "Edit role",
                 "Edits part of a role. Removals apply first, then the merge, then the system \
                  prompt edits. Pass version to fail if the role changed since read_role. Agents \
                  with the role use the change from their next turn.",
                 &crate::edit::schema(),
-            )),
-            "delete_role" => Some(metadata(
+            ),
+            metadata(
                 "delete_role",
                 "Delete role",
                 "Deletes a role. Pass the version from read_role, so a role changed since it was \
@@ -158,8 +160,12 @@ impl Guest for Roles {
                     "required": ["name", "version"],
                     "additionalProperties": false,
                 }),
-            )),
-            _ => None,
+            ),
+        ];
+        Ok(ToolList {
+            toolkits: vec![toolkit("default", &tools)],
+            tools,
+            max_age: MaxAge::UntilReplaced,
         })
     }
 
@@ -409,6 +415,17 @@ fn metadata(name: &str, title: &str, description: &str, schema: &Value) -> Tool 
             "fleet.title": title,
         })
         .to_string(),
+    }
+}
+
+/// Returns a toolkit of tools, each aliased by its own name.
+fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit {
+    Toolkit {
+        name: name.into(),
+        tools: tools
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool.name.clone()))
+            .collect(),
     }
 }
 

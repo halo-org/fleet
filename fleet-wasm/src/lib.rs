@@ -116,6 +116,7 @@ mod wasm_roles;
 mod wasm_setup;
 mod wasm_state;
 mod wasm_tool_calls;
+mod wasm_tool_list;
 mod wasm_tools;
 mod wasm_worker_connection;
 mod wasm_workers;
@@ -146,6 +147,7 @@ pub(crate) use self::{
     wasm_models::WasmModels,
     wasm_prompts::WasmPrompts,
     wasm_state::{WasmEnvironment, WasmState},
+    wasm_tool_list::WasmToolList,
     wasm_tools::WasmTools,
     wasm_workers::WasmWorkers,
     wasm_workspace_resolvers::WasmWorkspaceResolvers,

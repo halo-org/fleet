@@ -5,7 +5,7 @@ mod bindings;
 pub(crate) use self::bindings::{
     exports::fleet::providers::{
         setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
-        tools::{Guest, ToolsError, ToolsErrorKind},
+        tools::{Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind},
     },
     fleet::providers::{
         tool_calls::{self, TaskStatus, ToolCallsError, ToolCallsErrorKind, ToolCallsState},
@@ -48,9 +48,9 @@ struct CancelInput {
 
 impl Guest for Tasks {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn get(name: String) -> Result<Option<Tool>, ToolsError> {
-        Ok(match name.as_str() {
-            "wait" => Some(metadata(
+    async fn list_tools() -> Result<ToolList, ToolsError> {
+        let tools = vec![
+            metadata(
                 "wait",
                 "Wait for tasks",
                 "Waits until the named tasks finish or a steering message arrives. Each task's \
@@ -64,16 +64,20 @@ impl Guest for Tasks {
                                         Defaults to all.",
                     },
                 }),
-            )),
-            "cancel" => Some(metadata(
+            ),
+            metadata(
                 "cancel",
                 "Cancel tasks",
                 "Interrupts the named tasks and waits until they stop.",
                 &json!({
                     "tasks": tasks_schema(),
                 }),
-            )),
-            _ => None,
+            ),
+        ];
+        Ok(ToolList {
+            toolkits: vec![toolkit("default", &tools)],
+            tools,
+            max_age: MaxAge::UntilReplaced,
         })
     }
 
@@ -292,6 +296,17 @@ fn metadata(name: &str, title: &str, description: &str, properties: &Value) -> T
             "fleet.title": title,
         })
         .to_string(),
+    }
+}
+
+/// Returns a toolkit of tools, each aliased by its own name.
+fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit {
+    Toolkit {
+        name: name.into(),
+        tools: tools
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool.name.clone()))
+            .collect(),
     }
 }
 

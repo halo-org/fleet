@@ -2,7 +2,8 @@
 
 Provides `bash`, `read`, `write` and `edit` through Fleet's workspace interface.
 The plugin needs blob access to return and write images. It does not need process, filesystem
-or HTTP access.
+or HTTP access. Its [toolkit](../fleet/README.md#toolkits) `default` has every tool,
+each aliased by its name.
 
 - `bash` runs a command in a new Bash process and returns its combined stdout and
   stderr. Long output keeps its start and end around a note of the omitted bytes.
