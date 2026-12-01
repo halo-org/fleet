@@ -1,7 +1,7 @@
-use core::iter;
+use core::{fmt, iter};
 use fleet_core::{
     Configured, JsonObject, JsonValue, Role, RoleCompaction, RoleName, RoleParameter,
-    RoleParameterTarget,
+    RoleParameterTarget, ToolAlias, ToolkitAlias,
 };
 use fleet_kit::{Extension as _, RoleWorkspace};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -77,6 +77,18 @@ struct Compaction {
     threshold: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
+}
+
+/// An alias of a role that contains `__`.
+///
+/// Model providers join a toolkit's alias and a tool's alias with `__`, so aliases written to a
+/// role may not contain it. Stored roles are not checked when read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReservedAlias {
+    /// A tool alias.
+    Tool(ToolAlias),
+    /// A toolkit alias.
+    Toolkit(ToolkitAlias),
 }
 
 impl RoleDefinition {
@@ -232,12 +244,36 @@ impl TryFrom<RoleParameter> for Parameter {
     }
 }
 
+impl fmt::Display for ReservedAlias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tool(alias) => write!(f, "tool alias {alias} may not contain __"),
+            Self::Toolkit(alias) => write!(f, "toolkit alias {alias} may not contain __"),
+        }
+    }
+}
+
 /// Returns whether a role name is valid.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Returns the first alias of a role that contains `__`.
+pub fn reserved_alias(role: &Role) -> Option<ReservedAlias> {
+    let reserved = |alias: &str| alias.contains("__");
+    role.tools
+        .keys()
+        .find(|alias| reserved(alias.as_ref()))
+        .map(|alias| ReservedAlias::Tool(alias.clone()))
+        .or_else(|| {
+            role.toolkits
+                .keys()
+                .find(|alias| reserved(alias.as_ref()))
+                .map(|alias| ReservedAlias::Toolkit(alias.clone()))
+        })
 }
 
 fn insert(extensions: &mut JsonObject, key: &str, value: Option<impl Into<JsonValue>>) {

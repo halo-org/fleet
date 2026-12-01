@@ -1,5 +1,5 @@
 use crate::{
-    WasmCapability, WasmError, WasmState,
+    WasmCapability, WasmState,
     bindings::{agents, types},
 };
 use core::{fmt, num::NonZeroUsize};
@@ -102,13 +102,12 @@ impl<A: Agents + Send + Sync> AgentsObject for A {
         query: EventQuery,
     ) -> BoxFuture<'_, Result<Vec<agents::Event>, agents::AgentsError>> {
         Box::pin(async move {
-            Agents::events(self, id, query)
+            Ok(Agents::events(self, id, query)
                 .await
                 .map_err(|source| error(&source))?
                 .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, WasmError>>()
-                .map_err(|source| other(source.to_string()))
+                .map(Into::into)
+                .collect())
         })
     }
 
@@ -280,11 +279,9 @@ impl TryFrom<agents::EventQuery> for EventQuery {
     }
 }
 
-impl TryFrom<Event> for agents::Event {
-    type Error = WasmError;
-
-    fn try_from(value: Event) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<Event> for agents::Event {
+    fn from(value: Event) -> Self {
+        Self {
             cursor: value.cursor.into(),
             payload: match value.payload {
                 EventPayload::Input(id, content) => agents::EventPayload::Input((
@@ -292,38 +289,28 @@ impl TryFrom<Event> for agents::Event {
                     content.iter().map(Into::into).collect(),
                 )),
                 EventPayload::ModelResponse(response) => {
-                    agents::EventPayload::ModelResponse((&response).try_into()?)
+                    agents::EventPayload::ModelResponse((&response).into())
                 }
                 EventPayload::ToolResult(result) => {
                     agents::EventPayload::ToolResult((&result).into())
                 }
                 EventPayload::Compaction(compaction) => {
-                    agents::EventPayload::Compaction(compaction.try_into()?)
+                    agents::EventPayload::Compaction(compaction.into())
                 }
                 EventPayload::TurnEnd(end) => agents::EventPayload::TurnEnd(end.into()),
             },
-        })
+        }
     }
 }
 
-impl TryFrom<Compaction> for agents::Compaction {
-    type Error = WasmError;
-
-    fn try_from(value: Compaction) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<Compaction> for agents::Compaction {
+    fn from(value: Compaction) -> Self {
+        Self {
             last_event: value.last_event.into(),
-            input: value
-                .input
-                .iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
-            pending_tool_calls: value
-                .pending_tool_calls
-                .iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
+            input: value.input.iter().map(Into::into).collect(),
+            pending_tool_calls: value.pending_tool_calls.iter().map(Into::into).collect(),
             usage: (&value.usage).into(),
-        })
+        }
     }
 }
 

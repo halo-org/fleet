@@ -3200,4 +3200,77 @@ mod tests {
             assert_eq!(error["error"]["code"], "role_not_found");
         });
     }
+
+    #[test]
+    fn aliases_with_the_toolkit_separator_are_rejected_when_written() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fleet = Fleet::new(Store::memory().unwrap(), None);
+        let put = async |name: &str, definition: &Value| {
+            let request = Request::builder()
+                .method("PUT")
+                .uri(format!("/roles/{name}"))
+                .header("content-type", "application/json")
+                .header("idempotency-key", name)
+                .header("if-none-match", "*")
+                .body(Full::new(Bytes::from(definition.to_string())))
+                .unwrap();
+            let response = crate::api::handle(fleet.clone(), request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let body = async |path| {
+            let response = crate::api::handle(fleet.clone(), request(path))
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let definition = json!({
+            "model": {
+                "name": "work:model",
+            },
+            "tools": {
+                "linear__create": {
+                    "name": "work:tool",
+                },
+            },
+            "toolkits": {
+                "mcp__linear": {
+                    "name": "work:linear",
+                },
+            },
+        });
+        let mut toolkit = definition.clone();
+        toolkit["tools"] = json!({});
+        let stored = serde_json::from_value::<crate::RoleDefinition>(definition.clone())
+            .unwrap()
+            .into_role("stored".into())
+            .unwrap();
+
+        runtime.block_on(async {
+            let (tool_status, tool_error) = put("tool", &definition).await;
+            let (toolkit_status, toolkit_error) = put("toolkit", &toolkit).await;
+            fleet.put_role("stored".into(), stored, None).await.unwrap();
+            let (stored_status, stored) = body("/roles/stored").await;
+
+            assert_eq!(tool_status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                tool_error["error"]["message"],
+                "Invalid role: tool alias linear__create may not contain __"
+            );
+            assert_eq!(toolkit_status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                toolkit_error["error"]["message"],
+                "Invalid role: toolkit alias mcp__linear may not contain __"
+            );
+            assert_eq!(stored_status, StatusCode::OK);
+            assert_eq!(stored["tools"]["linear__create"]["name"], "work:tool");
+            assert_eq!(stored["toolkits"]["mcp__linear"]["name"], "work:linear");
+        });
+    }
 }

@@ -13,7 +13,7 @@
 /// call, and a completed handle stays completed unless the agent's role or the tool declarations
 /// change. Waits on these conditions do not depend on timing.
 interface tool-calls {
-    use types.{tool-alias, tool-call-id};
+    use types.{tool-call-id, tool-key};
 
     /// A revision of the agent's stored state.
     record revision {
@@ -27,8 +27,8 @@ interface tool-calls {
     record pending-tool-call {
         /// The tool call ID.
         id: tool-call-id,
-        /// The tool alias.
-        tool: tool-alias,
+        /// The tool called.
+        tool: tool-key,
         /// Whether the agent can continue before the call completes.
         is-async: bool,
     }

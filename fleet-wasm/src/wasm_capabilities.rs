@@ -258,6 +258,7 @@ mod tests {
             parameters: Vec::new(),
             model: configured(),
             tools: Vec::new(),
+            toolkits: Vec::new(),
             system_prompt: String::new(),
             compaction: None,
             extensions: "{}".into(),

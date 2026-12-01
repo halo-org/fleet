@@ -27,6 +27,7 @@ mod credentials;
 mod http;
 mod openai;
 mod openai_error;
+mod tool_names;
 
 #[cfg(feature = "reqwest")]
 mod reqwest_http;
@@ -36,6 +37,7 @@ pub use self::{
     http::Http,
     openai::{OpenAiConfig, OpenAiModels},
     openai_error::OpenAiError,
+    tool_names::{ToolNameCollision, ToolNameRules, ToolNames},
 };
 
 #[cfg(feature = "reqwest")]

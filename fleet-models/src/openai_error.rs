@@ -43,6 +43,16 @@ impl OpenAiError {
         }
     }
 
+    pub(crate) fn rejected(
+        message: &'static str,
+        source: impl core::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind: ModelsErrorKind::Rejected,
+            detail: Detail::Source(message, Box::new(source)),
+        }
+    }
+
     pub(crate) fn blob(
         kind: ModelsErrorKind,
         id: BlobId,

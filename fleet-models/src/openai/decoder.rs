@@ -1,8 +1,8 @@
 use super::api;
-use crate::OpenAiError;
+use crate::{OpenAiError, ToolNames};
 use fleet_core::{
     ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
-    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, ToolCall, ToolKey,
+    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, ToolCall,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -23,6 +23,7 @@ enum Start {
 
 pub struct Decoder<'a> {
     tools: &'a [ModelTool],
+    names: ToolNames,
     provenance: ModelProvenance,
     store: bool,
     started: Vec<Start>,
@@ -35,9 +36,15 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub const fn new(tools: &'a [ModelTool], provenance: ModelProvenance, store: bool) -> Self {
+    pub const fn new(
+        tools: &'a [ModelTool],
+        names: ToolNames,
+        provenance: ModelProvenance,
+        store: bool,
+    ) -> Self {
         Self {
             tools,
+            names,
             provenance,
             store,
             started: Vec::new(),
@@ -150,7 +157,7 @@ impl<'a> Decoder<'a> {
                 let chunk = ModelResponseChunk::ToolCallStart(
                     index,
                     call_id.clone().into(),
-                    ToolKey::Tool(name.clone().into()),
+                    self.names.key(&name),
                 );
                 (Start::ToolCall(call_id, name), chunk)
             }
@@ -222,7 +229,7 @@ impl<'a> Decoder<'a> {
                     return Err(protocol("model response contains an unfinished tool call"));
                 }
                 self.has_tool_call = true;
-                let key = ToolKey::Tool(name.into());
+                let key = self.names.key(&name);
                 ModelOutput::ToolCall(ToolCall {
                     id: call_id.into(),
                     is_async: self

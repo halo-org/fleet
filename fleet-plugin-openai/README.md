@@ -78,6 +78,16 @@ Model config supports `effort`, `speed` and provider `tools`. Missing or null
 values leave the corresponding option unset. Availability depends on the selected
 model and account. Ordinary Fleet tools can be used alongside provider tools.
 
+Fleet tools are offered as functions. A role's tool is named by its alias, and a
+toolkit's tool by the toolkit's alias, `__` and the tool's alias, such as
+`linear__create_issue`. Function names may contain only ASCII letters, digits, `_`
+and `-`, and at most 64 characters. Other characters become `_`. A longer name
+keeps its first 55 characters, followed by `_` and a hash of the tool. An empty
+name becomes `_` and the hash. Names that already follow these rules are
+unchanged. A request whose tools would share a function name fails without
+retrying and stalls the agent. Change the role's aliases or remove one of the
+toolkits involved, then resume the agent.
+
 Responses are not stored by the API. Reasoning and compaction state are retained
 in Fleet's history. Compaction, continuation recovery, provider tools and image
 encoding are handled by `fleet-models`. Images are read through the host's blob

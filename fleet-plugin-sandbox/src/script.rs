@@ -33,7 +33,7 @@ pub struct Step {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
-    /// The tool alias.
+    /// The tool's name as models see it.
     pub tool: String,
     /// The tool input.
     #[serde(default)]

@@ -1,4 +1,4 @@
-use crate::{WasmCapability, WasmError, WasmState, bindings::tool_calls};
+use crate::{WasmCapability, WasmState, bindings::tool_calls};
 use core::fmt;
 use fleet_core::{AgentId, ToolCallId};
 use fleet_kit::{Revision, TaskStatus, ToolCalls, ToolCallsErrorKind, ToolCallsState};
@@ -62,12 +62,8 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
         Box::pin(async move {
             ToolCalls::state(self, after, &task_handles)
                 .await
-                .map_err(|source| error(&source))?
-                .try_into()
-                .map_err(|source: WasmError| tool_calls::ToolCallsError {
-                    kind: tool_calls::ToolCallsErrorKind::Other,
-                    message: source.to_string(),
-                })
+                .map(Into::into)
+                .map_err(|source| error(&source))
         })
     }
 
@@ -144,23 +140,19 @@ fn error(error: &impl fleet_core::Error<ToolCallsErrorKind>) -> tool_calls::Tool
     }
 }
 
-impl TryFrom<ToolCallsState> for tool_calls::ToolCallsState {
-    type Error = WasmError;
-
-    fn try_from(value: ToolCallsState) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<ToolCallsState> for tool_calls::ToolCallsState {
+    fn from(value: ToolCallsState) -> Self {
+        Self {
             revision: value.revision.into(),
             pending_tool_calls: value
                 .pending_tool_calls
                 .into_iter()
-                .map(|call| {
-                    Ok(tool_calls::PendingToolCall {
-                        id: call.id.into(),
-                        tool: crate::convert::tool_alias(&call.tool)?,
-                        is_async: call.is_async,
-                    })
+                .map(|call| tool_calls::PendingToolCall {
+                    id: call.id.into(),
+                    tool: (&call.tool).into(),
+                    is_async: call.is_async,
                 })
-                .collect::<Result<_, WasmError>>()?,
+                .collect(),
             task_handles: value
                 .task_handles
                 .into_iter()
@@ -178,7 +170,7 @@ impl TryFrom<ToolCallsState> for tool_calls::ToolCallsState {
                 steering: value.messages.steering,
                 queued: value.messages.queued,
             },
-        })
+        }
     }
 }
 
@@ -195,5 +187,51 @@ impl From<Revision> for tool_calls::Revision {
 impl From<tool_calls::Revision> for Revision {
     fn from(revision: tool_calls::Revision) -> Self {
         ((u128::from(revision.high) << 64) | u128::from(revision.low)).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::assert_matches;
+    use fleet_core::ToolKey;
+    use fleet_kit::{MessageCounts, PendingToolCall};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn pending_tool_calls_carry_toolkits() {
+        let call = |id: &str, tool| PendingToolCall {
+            id: id.into(),
+            tool,
+            is_async: true,
+        };
+        let state = ToolCallsState {
+            revision: 1.into(),
+            pending_tool_calls: vec![
+                call("plain", ToolKey::Tool("read".into())),
+                call(
+                    "toolkit",
+                    ToolKey::Toolkit("linear".into(), "create_issue".into()),
+                ),
+            ],
+            task_handles: BTreeMap::new(),
+            messages: MessageCounts::default(),
+        };
+
+        let state = tool_calls::ToolCallsState::from(state);
+
+        assert_matches!(
+            state.pending_tool_calls.as_slice(),
+            [
+                tool_calls::PendingToolCall {
+                    tool: tool_calls::ToolKey::Tool(alias),
+                    ..
+                },
+                tool_calls::PendingToolCall {
+                    tool: tool_calls::ToolKey::Toolkit((toolkit, tool)),
+                    ..
+                },
+            ] if alias == "read" && toolkit == "linear" && tool == "create_issue"
+        );
     }
 }

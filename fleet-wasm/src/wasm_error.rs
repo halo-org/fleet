@@ -190,7 +190,6 @@ impl fleet_core::Error<ModelsErrorKind> for WasmError {
     fn kind(&self) -> ModelsErrorKind {
         match &self.0 {
             Kind::Model { kind, message: _ } => *kind,
-            Kind::Toolkit(_) => ModelsErrorKind::Rejected,
             _ => ModelsErrorKind::Other,
         }
     }

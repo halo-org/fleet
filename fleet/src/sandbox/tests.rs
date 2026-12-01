@@ -6,8 +6,8 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolOutput, Tools as _,
-    TurnEnd,
+    AgentId, Configured, ConfiguredTool, ContentBlock, JsonObject, Tool, ToolCall, ToolContext,
+    ToolName, ToolOutput, ToolkitName, Tools, TurnEnd,
 };
 use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind};
 use fleet_wasm::{WasmError, WasmRegistry};
@@ -304,6 +304,133 @@ fn scripted_agents_use_tools_in_an_in_memory_workspace() {
         );
         assert!(results.iter().all(|output| output["is_error"] == false));
         assert_eq!(reply(fleet).await, "Done.");
+    });
+}
+
+/// The registry's tools and the toolkit `test:kit` of `first` and `second`, which records the
+/// tools it executes.
+struct Toolkit<'a> {
+    registry: &'a WasmRegistry,
+    executed: Mutex<Vec<ConfiguredTool>>,
+}
+
+impl Tools for Toolkit<'_> {
+    type Error = WasmError;
+
+    async fn load(
+        &self,
+        tools: &[ToolName],
+        toolkits: &[ToolkitName],
+    ) -> Result<(Vec<Tool>, Vec<fleet_core::Toolkit>), WasmError> {
+        let tool = |name: &str| Tool {
+            name: format!("test:kit:{name}").into(),
+            description: None,
+            is_async: false,
+            input_schema: JsonObject::new(),
+            output_schema: None,
+            extensions: JsonObject::new(),
+        };
+        let (tools, mut loaded) = Tools::load(self.registry, tools, toolkits).await?;
+        if toolkits.iter().any(|name| name.as_ref() == "test:kit") {
+            loaded.push(fleet_core::Toolkit {
+                name: "test:kit".into(),
+                tools: BTreeMap::from([
+                    ("first".into(), tool("first")),
+                    ("second".into(), tool("second")),
+                ]),
+            });
+        }
+        Ok((tools, loaded))
+    }
+
+    async fn execute(
+        &self,
+        context: &ToolContext,
+        is_retry: bool,
+        input: &JsonObject,
+    ) -> Result<ToolOutput, WasmError> {
+        let ConfiguredTool::Toolkit(toolkit, alias) = &context.tool else {
+            return Tools::execute(self.registry, context, is_retry, input).await;
+        };
+        self.executed.lock().unwrap().push(context.tool.clone());
+        Ok(ToolOutput {
+            content: vec![ContentBlock::Text(format!(
+                "Called {alias} of {}.",
+                toolkit.name
+            ))],
+            structured_content: None,
+            is_error: false,
+        })
+    }
+
+    async fn interrupted_output(
+        &self,
+        context: &ToolContext,
+        input: &JsonObject,
+    ) -> Result<ToolOutput, WasmError> {
+        Tools::interrupted_output(self.registry, context, input).await
+    }
+
+    async fn unknown_tool_output(
+        &self,
+        agent_id: AgentId,
+        call: &ToolCall,
+    ) -> Result<ToolOutput, WasmError> {
+        Tools::unknown_tool_output(self.registry, agent_id, call).await
+    }
+}
+
+#[test]
+fn scripted_agents_call_toolkit_tools_by_their_presented_names() {
+    runtime().block_on(async {
+        let _permit = fleet_permit().await;
+        let (fleet, providers) = open(config(json!({})), &directory()).await.unwrap();
+        let registry = providers.registry();
+        let tools = Toolkit {
+            registry,
+            executed: Mutex::new(Vec::new()),
+        };
+        let test = async {
+            let role = json!({
+                "model": { "name": "sandbox:scripted" },
+                "toolkits": { "kit": { "name": "test:kit", "config": { "team": "fleet" } } },
+            });
+            let (status, _) = put(&fleet, "/roles/kit", None, &role).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let call = json!({ "tool_calls": [{ "tool": "kit__second" }] });
+            let script = json!({ "steps": [call, { "text": "Done." }] });
+
+            start(&fleet, "kit", &script).await;
+
+            let events = events(&fleet, "1").await;
+            let call = &events[1]["output"][0];
+            assert_eq!(call["toolkit"], "kit");
+            assert_eq!(call["tool"], "second");
+            assert_eq!(
+                events[2]["output"]["content"][0]["text"],
+                "Called second of test:kit."
+            );
+            assert_eq!(reply(&fleet).await, "Done.");
+            fleet.shutdown();
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            future::join(fleet.run(registry, &tools, registry), test),
+        )
+        .await
+        .unwrap();
+        providers.shutdown().await;
+
+        assert_eq!(
+            tools.executed.into_inner().unwrap(),
+            [ConfiguredTool::Toolkit(
+                Configured {
+                    name: "test:kit".into(),
+                    config: JsonObject::from_iter([("team".into(), "fleet".into())]),
+                },
+                "second".into(),
+            )],
+        );
     });
 }
 

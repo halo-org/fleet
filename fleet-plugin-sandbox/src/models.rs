@@ -8,16 +8,23 @@ use crate::{
             credentials::{self, Credential},
             types::{
                 Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelReasoning,
-                ModelResponse, ModelResponseChunk, ModelUsage, ToolCall,
+                ModelResponse, ModelResponseChunk, ModelUsage, ToolCall, ToolKey,
             },
         },
         wasi::{clocks::monotonic_clock, random::random},
     },
     script::Step,
 };
+use fleet_models::{ToolNameRules, ToolNames};
 use wit_bindgen::{StreamReader, StreamWriter};
 
 const MODEL: &str = "scripted";
+
+/// Scripts call tools by names of any length and characters.
+const TOOL_NAMES: ToolNameRules = ToolNameRules {
+    allowed: |_| true,
+    max_chars: usize::MAX,
+};
 
 type Writer = StreamWriter<Result<ModelResponseChunk, ModelsError>>;
 
@@ -48,6 +55,13 @@ impl Guest for Sandbox {
                 drop(writer.write_one(Err(unsupported_continuation())).await);
                 return;
             }
+            let names = match tool_names(&context) {
+                Ok(names) => names,
+                Err(error) => {
+                    drop(writer.write_one(Err(error)).await);
+                    return;
+                }
+            };
             let step = crate::script::next(&input);
             pause(step.delay_ms).await;
             if let Some(failure) = step.error {
@@ -58,7 +72,7 @@ impl Guest for Sandbox {
                 drop(writer.write_one(Err(error)).await);
                 return;
             }
-            respond(&context, &input, step, &mut writer).await;
+            respond(&context, &names, &input, step, &mut writer).await;
         }));
         reader
     }
@@ -90,6 +104,7 @@ impl Guest for Sandbox {
 /// Streams the step's outputs and ends the response, unless the reader is dropped.
 async fn respond(
     context: &ModelContext,
+    names: &ToolNames,
     input: &[ModelInput],
     step: Step,
     writer: &mut Writer,
@@ -115,13 +130,14 @@ async fn respond(
     }
     for call in step.tool_calls {
         pause(delay_ms).await;
+        let key = names.key(&call.tool);
         let call = ToolCall {
             id: format!("call_{:016x}", random::get_random_u64()),
             is_async: context
                 .tools
                 .iter()
-                .any(|tool| tool.name == call.tool && tool.is_async),
-            tool: call.tool,
+                .any(|tool| to_core(&tool.key) == key && tool.is_async),
+            tool: from_core(key),
             input: serde_json::Value::Object(call.input).to_string(),
         };
         output.push(stream_call(writer, index(&output), call).await?);
@@ -228,6 +244,37 @@ async fn pause(delay_ms: u64) {
 
 fn index(output: &[ModelOutput]) -> u32 {
     u32::try_from(output.len()).unwrap_or(u32::MAX)
+}
+
+/// Presents the offered tools to scripts.
+fn tool_names(context: &ModelContext) -> Result<ToolNames, ModelsError> {
+    let keys = context
+        .tools
+        .iter()
+        .map(|tool| to_core(&tool.key))
+        .collect::<Vec<_>>();
+    ToolNames::new(TOOL_NAMES, &keys).map_err(|error| ModelsError {
+        kind: ModelsErrorKind::Rejected,
+        message: error.to_string(),
+    })
+}
+
+fn to_core(key: &ToolKey) -> fleet_core::ToolKey {
+    match key {
+        ToolKey::Tool(alias) => fleet_core::ToolKey::Tool(alias.as_str().into()),
+        ToolKey::Toolkit((toolkit, alias)) => {
+            fleet_core::ToolKey::Toolkit(toolkit.as_str().into(), alias.as_str().into())
+        }
+    }
+}
+
+fn from_core(key: fleet_core::ToolKey) -> ToolKey {
+    match key {
+        fleet_core::ToolKey::Tool(alias) => ToolKey::Tool(alias.into()),
+        fleet_core::ToolKey::Toolkit(toolkit, alias) => {
+            ToolKey::Toolkit((toolkit.into(), alias.into()))
+        }
+    }
 }
 
 fn unsupported_continuation() -> ModelsError {

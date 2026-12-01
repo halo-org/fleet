@@ -26,7 +26,9 @@ to the following step. After the last step the model replies `Done.`. A single
 step can be sent without `steps`. Steps accept:
 
 - `reasoning` and `text`, streamed word by word.
-- `tool_calls`, each with a role's tool alias and its `input`.
+- `tool_calls`, each with a `tool` and its `input`. A tool of the role is named by its alias,
+  and a tool of a toolkit by the toolkit's alias, `__` and the tool's alias, such as
+  `linear__create_issue`.
 - `credential`, which appends a description of the `account` connection's credential.
 - `refresh`, which first rejects the current OAuth token so Fleet refreshes it, then
   describes the credential.
