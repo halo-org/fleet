@@ -11,6 +11,8 @@ pub struct Role {
     model: Selection,
     #[serde(default)]
     tools: BTreeMap<String, Selection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    toolkits: BTreeMap<String, Selection>,
     #[serde(default)]
     system_prompt: String,
     #[serde(default)]
@@ -42,6 +44,7 @@ struct Parameter {
 enum Target {
     Model { path: Vec<String> },
     Tool { tool: String, path: Vec<String> },
+    Toolkit { toolkit: String, path: Vec<String> },
     Extensions { path: Vec<String> },
 }
 
@@ -62,6 +65,10 @@ impl Role {
 }
 
 /// Returns the JSON Schema of a role.
+#[expect(
+    clippy::too_many_lines,
+    reason = "describes the whole role in one place"
+)]
 pub fn schema() -> Value {
     let selection = |description: &str| {
         json!({
@@ -91,8 +98,13 @@ pub fn schema() -> Value {
             "model": selection("The model and its config."),
             "tools": {
                 "type": "object",
-                "description": "Tools by the name the model sees.",
+                "description": "Tools by the name the model sees. Names may not contain __.",
                 "additionalProperties": selection("The tool and its config."),
+            },
+            "toolkits": {
+                "type": "object",
+                "description": "Collections of tools by alias. Aliases may not contain __.",
+                "additionalProperties": selection("The toolkit and its config."),
             },
             "system_prompt": {
                 "type": "string",
@@ -109,11 +121,15 @@ pub fn schema() -> Value {
                             "properties": {
                                 "type": {
                                     "type": "string",
-                                    "enum": ["model", "tool", "extensions"],
+                                    "enum": ["model", "tool", "toolkit", "extensions"],
                                 },
                                 "tool": {
                                     "type": "string",
                                     "description": "The tool name in tools. Required for tool targets.",
+                                },
+                                "toolkit": {
+                                    "type": "string",
+                                    "description": "The toolkit alias in toolkits. Required for toolkit targets.",
                                 },
                                 "path": {
                                     "type": "array",
@@ -184,6 +200,11 @@ impl TryFrom<roles::Role> for Role {
                 .into_iter()
                 .map(|tool| Ok((tool.alias, tool.tool.try_into()?)))
                 .collect::<Result<_, Self::Error>>()?,
+            toolkits: role
+                .toolkits
+                .into_iter()
+                .map(|toolkit| Ok((toolkit.alias, toolkit.toolkit.try_into()?)))
+                .collect::<Result<_, Self::Error>>()?,
             system_prompt: role.system_prompt,
             parameters: role
                 .parameters
@@ -196,6 +217,9 @@ impl TryFrom<roles::Role> for Role {
                                 roles::RoleParameterTarget::Model(path) => Target::Model { path },
                                 roles::RoleParameterTarget::Tool((tool, path)) => {
                                     Target::Tool { tool, path }
+                                }
+                                roles::RoleParameterTarget::Toolkit((toolkit, path)) => {
+                                    Target::Toolkit { toolkit, path }
                                 }
                                 roles::RoleParameterTarget::Extensions(path) => {
                                     Target::Extensions { path }
@@ -229,6 +253,9 @@ impl From<Role> for roles::Role {
                         Target::Tool { tool, path } => {
                             roles::RoleParameterTarget::Tool((tool, path))
                         }
+                        Target::Toolkit { toolkit, path } => {
+                            roles::RoleParameterTarget::Toolkit((toolkit, path))
+                        }
                         Target::Extensions { path } => roles::RoleParameterTarget::Extensions(path),
                     },
                     extensions: Value::Object(parameter.extensions).to_string(),
@@ -241,6 +268,14 @@ impl From<Role> for roles::Role {
                 .map(|(alias, tool)| roles::RoleTool {
                     alias,
                     tool: tool.into(),
+                })
+                .collect(),
+            toolkits: role
+                .toolkits
+                .into_iter()
+                .map(|(alias, toolkit)| roles::RoleToolkit {
+                    alias,
+                    toolkit: toolkit.into(),
                 })
                 .collect(),
             system_prompt: role.system_prompt,
@@ -293,8 +328,24 @@ mod tests {
                     "config": {},
                 },
             },
+            "toolkits": {
+                "linear": {
+                    "name": "mcp:linear",
+                    "config": {
+                        "team": "fleet",
+                    },
+                },
+            },
             "system_prompt": "Review code.",
             "parameters": {
+                "team": {
+                    "target": {
+                        "type": "toolkit",
+                        "toolkit": "linear",
+                        "path": ["team"],
+                    },
+                    "extensions": {},
+                },
                 "timeout": {
                     "target": {
                         "type": "tool",

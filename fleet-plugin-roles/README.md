@@ -47,11 +47,13 @@ Roles use Fleet's stored shape:
 }
 ```
 
-Parameter targets have the type `model`, `tool` or `extensions`. Tool targets
-also name the tool alias in `tool`. Fleet accepts the role extensions
-`fleet.title`, `fleet.description`, `fleet.hidden` and `fleet.workspace`, and the
-parameter extensions `fleet.title`, `fleet.description` and `fleet.schema`.
-Extension parameter targets must start with `fleet.workspace`.
+`toolkits` lists toolkits by alias in the same shape as `tools` and is omitted
+when empty. Tool and toolkit aliases may not contain `__`. Parameter targets have
+the type `model`, `tool`, `toolkit` or `extensions`. Tool targets also name the
+tool alias in `tool`, and toolkit targets the toolkit alias in `toolkit`. Fleet
+accepts the role extensions `fleet.title`, `fleet.description`, `fleet.hidden` and
+`fleet.workspace`, and the parameter extensions `fleet.title`, `fleet.description`
+and `fleet.schema`. Extension parameter targets must start with `fleet.workspace`.
 
 Roles saved through the HTTP API or UI omit defaults such as `"fleet.hidden": false`
 and an empty `compaction`. They read back without them.

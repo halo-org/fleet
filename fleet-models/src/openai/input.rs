@@ -1,23 +1,12 @@
 use super::api;
-use crate::OpenAiError;
-use fleet_core::{
-    ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind, ToolKey,
-};
+use crate::{OpenAiError, ToolNames};
+use fleet_core::{ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind};
 use serde_json::{Value, json};
-
-pub fn function_name(tool: &ToolKey) -> Result<&str, OpenAiError> {
-    match tool {
-        ToolKey::Tool(alias) => Ok(alias.as_ref()),
-        ToolKey::Toolkit(..) => Err(OpenAiError::new(
-            ModelsErrorKind::Rejected,
-            "toolkits are not supported",
-        )),
-    }
-}
 
 pub fn encode(
     input: &[ModelInput],
     provenance: &ModelProvenance,
+    names: &ToolNames,
 ) -> Result<Vec<Value>, OpenAiError> {
     let mut items = Vec::new();
 
@@ -32,7 +21,7 @@ pub fn encode(
                 }));
             }
             ModelInput::Assistant(source, output) => {
-                items.extend(encode_output(output, source == provenance)?);
+                items.extend(encode_output(output, source == provenance, names)?);
             }
             ModelInput::ToolResult(result) => {
                 let content = encode_content(&result.output.content);
@@ -97,7 +86,11 @@ fn encode_content(content: &[ContentBlock]) -> Vec<Value> {
     encoded
 }
 
-fn encode_output(output: &[ModelOutput], compatible: bool) -> Result<Vec<Value>, OpenAiError> {
+fn encode_output(
+    output: &[ModelOutput],
+    compatible: bool,
+    names: &ToolNames,
+) -> Result<Vec<Value>, OpenAiError> {
     let mut items = Vec::new();
     let has_tool_call = output
         .iter()
@@ -149,7 +142,7 @@ fn encode_output(output: &[ModelOutput], compatible: bool) -> Result<Vec<Value>,
                 let mut item = serde_json::Map::from_iter([
                     ("type".into(), "function_call".into()),
                     ("call_id".into(), call.id.as_ref().into()),
-                    ("name".into(), function_name(&call.tool)?.into()),
+                    ("name".into(), names.name(&call.tool).into()),
                     (
                         "arguments".into(),
                         Value::Object(call.input.clone()).to_string().into(),

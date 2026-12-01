@@ -57,8 +57,8 @@ impl Guest for OpenAi {
                 instructions.as_deref(),
             )
             .await
-            .map_err(ModelsError::from)?
-            .try_into()
+            .map(Into::into)
+            .map_err(ModelsError::from)
     }
 }
 
@@ -85,7 +85,7 @@ async fn generate(
         .map_err(crate::error)?;
     let mut stream = pin!(provider.generate(&context, continuation.as_ref(), &input));
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ModelsError::from)?.try_into()?;
+        let chunk = chunk.map(Into::into).map_err(ModelsError::from)?;
         if writer.write_one(Ok(chunk)).await.is_some() {
             break;
         }

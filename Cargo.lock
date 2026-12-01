@@ -677,6 +677,8 @@ dependencies = [
 name = "fleet-plugin-sandbox"
 version = "0.0.0"
 dependencies = [
+ "fleet-core",
+ "fleet-models",
  "futures-util",
  "serde",
  "serde_json",

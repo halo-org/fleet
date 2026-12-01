@@ -9,7 +9,7 @@ use self::{
     client::{Client, ErrorScope, Events},
     decoder::{Decoder, Step},
 };
-use crate::{Credentials, Http, OpenAiError};
+use crate::{Credentials, Http, OpenAiError, ToolNameRules, ToolNames};
 use fleet_core::{
     Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName,
     ModelProvenance, ModelResponseChunk, Models, ModelsErrorKind,
@@ -19,6 +19,12 @@ use futures_util::{Stream, StreamExt as _, future::Either, stream};
 use serde::Deserialize as _;
 
 const MAX_CONTINUATIONS: u8 = 8;
+
+/// The Responses API's rules for function names.
+const FUNCTION_NAMES: ToolNameRules = ToolNameRules {
+    allowed: |char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-'),
+    max_chars: 64,
+};
 
 /// Configuration for an [`OpenAiModels`] provider.
 #[derive(Debug, Clone)]
@@ -53,6 +59,10 @@ impl Default for OpenAiConfig {
 /// Reasoning summaries are always requested.
 /// The optional `tools` array accepts `web_search` tool definitions.
 /// Missing, null or empty `tools` disables provider tools.
+///
+/// Fleet tools are offered as functions named by [`ToolNames`]. Function names may contain only
+/// ASCII letters, digits, `_` and `-`, and at most 64 characters. A request whose tools would share
+/// a function name is rejected.
 ///
 /// Commentary and token limit continuations are handled within each response.
 /// Compaction retains provider state for later requests. If standalone compaction is not
@@ -136,34 +146,29 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         context: &ModelContext,
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
-    ) -> Result<api::Request, OpenAiError> {
+    ) -> Result<(api::Request, ToolNames), OpenAiError> {
         let config = api::Config::deserialize(&context.model.config)
             .map_err(|error| OpenAiError::source("invalid OpenAI model config", error))?;
         let previous_response_id = self.continuation(context, continuation)?;
-        let input = input::encode(input, &self.provenance(context))?;
+        let names = ToolNames::new(FUNCTION_NAMES, context.tools.iter().map(|tool| &tool.key))
+            .map_err(|error| OpenAiError::rejected("conflicting tool names", error))?;
+        let input = input::encode(input, &self.provenance(context), &names)?;
         let tools = context
             .tools
             .iter()
-            .map(|tool| {
-                Ok(api::Tool::Function(api::FunctionTool {
-                    r#type: "function",
-                    name: input::function_name(&tool.key)?.into(),
-                    description: tool.description.clone(),
-                    parameters: tool.input_schema.clone().into(),
-                    strict: false,
-                    r#async: tool.is_async,
-                }))
+            .map(|tool| api::FunctionTool {
+                r#type: "function",
+                name: names.name(&tool.key),
+                description: tool.description.clone(),
+                parameters: tool.input_schema.clone().into(),
+                strict: false,
+                r#async: tool.is_async,
             })
-            .chain(
-                config
-                    .tools
-                    .into_iter()
-                    .flatten()
-                    .map(|tool| Ok(api::Tool::Provider(tool))),
-            )
-            .collect::<Result<_, OpenAiError>>()?;
+            .map(api::Tool::Function)
+            .chain(config.tools.into_iter().flatten().map(api::Tool::Provider))
+            .collect();
 
-        Ok(api::Request {
+        let request = api::Request {
             model: context.model.name.to_string(),
             instructions: (!context.system_prompt.is_empty())
                 .then(|| context.system_prompt.clone()),
@@ -178,7 +183,8 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             store: self.config.store,
             stream: true,
             include: ["reasoning.encrypted_content"],
-        })
+        };
+        Ok((request, names))
     }
 }
 
@@ -209,7 +215,7 @@ where
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
     ) -> impl Stream<Item = Result<ModelResponseChunk, Self::Error>> + Send {
-        let request = match self.request(context, continuation, input) {
+        let (request, names) = match self.request(context, continuation, input) {
             Ok(request) => request,
             Err(error) => return Either::Right(stream::iter([Err(error)])),
         };
@@ -220,7 +226,12 @@ where
                     .iter()
                     .any(|input| matches!(input, ModelInput::Compaction(_, _))),
             },
-            decoder: Decoder::new(&context.tools, self.provenance(context), self.config.store),
+            decoder: Decoder::new(
+                &context.tools,
+                names,
+                self.provenance(context),
+                self.config.store,
+            ),
             events: None,
             input_len: request.input.len(),
             request,
@@ -253,7 +264,7 @@ where
         input: &[ModelInput],
         instructions: Option<&str>,
     ) -> Result<ModelCompactionResponse, Self::Error> {
-        let request = self.request(context, continuation, input)?;
+        let (request, _) = self.request(context, continuation, input)?;
         let scope = ErrorScope {
             continuation: continuation.is_some(),
             compaction: input
@@ -520,7 +531,7 @@ mod tests {
             }),
         ] {
             context.model.config = serde_json::from_value(config).unwrap();
-            let request = models.request(&context, None, &[]).unwrap();
+            let (request, _) = models.request(&context, None, &[]).unwrap();
             let request = serde_json::to_value(request).unwrap();
             assert_eq!(
                 request["reasoning"],
@@ -537,7 +548,7 @@ mod tests {
             "speed": "priority",
         }))
         .unwrap();
-        let request = models.request(&context, None, &[]).unwrap();
+        let (request, _) = models.request(&context, None, &[]).unwrap();
         let request = serde_json::to_value(request).unwrap();
         assert_eq!(
             request["reasoning"],
@@ -568,7 +579,7 @@ mod tests {
         }]);
         context.model.config.insert("tools".into(), tools.clone());
 
-        let request = models.request(&context, None, &[]).unwrap();
+        let (request, _) = models.request(&context, None, &[]).unwrap();
         let request = serde_json::to_value(request).unwrap();
         assert_eq!(request["tools"].as_array().unwrap().len(), 2);
         assert_eq!(request["tools"][0]["type"], "function");
@@ -589,7 +600,7 @@ mod tests {
             });
         }
 
-        let request = models.request(&context, None, &[]).unwrap();
+        let (request, _) = models.request(&context, None, &[]).unwrap();
         let request = serde_json::to_value(request).unwrap();
         assert_eq!(
             request["tools"],
@@ -609,35 +620,6 @@ mod tests {
                 },
             ])
         );
-    }
-
-    #[test]
-    fn request_rejects_toolkit_tools() {
-        let models = models(TestHttp::default());
-        let tool = ToolKey::Toolkit("linear".into(), "create_issue".into());
-        let mut context = context();
-        context.tools.push(ModelTool {
-            key: tool.clone(),
-            description: None,
-            is_async: false,
-            input_schema: JsonObject::new(),
-        });
-        let input = [ModelInput::Assistant(
-            models.provenance(&context),
-            vec![ModelOutput::ToolCall(ToolCall {
-                id: "call".into(),
-                tool,
-                is_async: false,
-                input: JsonObject::new(),
-            })],
-        )];
-
-        let tool_error = models.request(&context, None, &[]).err().unwrap();
-        context.tools.clear();
-        let input_error = models.request(&context, None, &input).err().unwrap();
-
-        assert_eq!(tool_error.kind(), ModelsErrorKind::Rejected);
-        assert_eq!(input_error.kind(), ModelsErrorKind::Rejected);
     }
 
     #[test]
@@ -665,7 +647,7 @@ mod tests {
             }),
         ];
 
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(
             Value::from(request.input),
             json!([
@@ -842,6 +824,92 @@ mod tests {
     }
 
     #[test]
+    fn generate_calls_toolkit_tools_by_function_name() {
+        let tool_call = json!({
+            "type": "function_call",
+            "call_id": "call-create",
+            "name": "linear__create_issue",
+            "arguments": "{}",
+            "status": "completed",
+        });
+        let http = TestHttp::new([response(&[tool_call], false)]);
+        let models = models(http.clone());
+        let mut context = context();
+        let create = ToolKey::Toolkit("linear".into(), "create_issue".into());
+        context.tools.push(ModelTool {
+            key: create.clone(),
+            description: None,
+            is_async: true,
+            input_schema: JsonObject::new(),
+        });
+        let earlier = ModelInput::Assistant(
+            models.provenance(&context),
+            vec![ModelOutput::ToolCall(ToolCall {
+                id: "call-open".into(),
+                tool: ToolKey::Toolkit("github".into(), "open pull request".into()),
+                is_async: false,
+                input: JsonObject::new(),
+            })],
+        );
+
+        let chunks = futures_executor::block_on(
+            models
+                .generate(&context, None, &[earlier])
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let call = ModelOutput::ToolCall(ToolCall {
+            id: "call-create".into(),
+            tool: create.clone(),
+            is_async: true,
+            input: JsonObject::new(),
+        });
+        assert_eq!(
+            chunks[0],
+            ModelResponseChunk::ToolCallStart(0, "call-create".into(), create)
+        );
+        assert_eq!(chunks[1], ModelResponseChunk::OutputEnd(0, call.clone()));
+        assert_matches!(
+            chunks.last().unwrap(),
+            ModelResponseChunk::ResponseEnd(response) if response.output == [call]
+        );
+        let request: Value = serde_json::from_slice(http.requests()[0].body()).unwrap();
+        assert_eq!(request["tools"][0]["name"], "linear__create_issue");
+        assert_eq!(request["input"][0]["name"], "github__open_pull_request");
+    }
+
+    #[test]
+    fn generate_rejects_tools_with_the_same_function_name() {
+        let http = TestHttp::default();
+        let models = models(http.clone());
+        let mut context = context();
+        for key in [
+            ToolKey::Tool("linear__create".into()),
+            ToolKey::Toolkit("linear".into(), "create".into()),
+        ] {
+            context.tools.push(ModelTool {
+                key,
+                description: None,
+                is_async: false,
+                input_schema: JsonObject::new(),
+            });
+        }
+
+        let error = futures_executor::block_on(
+            models.generate(&context, None, &[]).try_collect::<Vec<_>>(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), ModelsErrorKind::Rejected);
+        assert_eq!(
+            core::error::Error::source(&error).unwrap().to_string(),
+            r#"tool "linear__create" and tool "create" of toolkit "linear" are both presented as "linear__create""#,
+        );
+        assert!(http.requests().is_empty());
+    }
+
+    #[test]
     fn generate_preserves_reasoning_on_replay() {
         let reasoning = json!({
             "type": "reasoning",
@@ -876,7 +944,7 @@ mod tests {
         );
 
         let input = [ModelInput::Assistant(response.provenance, response.output)];
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(request.input[0], reasoning);
         assert_eq!(request.input[1]["phase"], "final_answer");
     }
@@ -929,13 +997,13 @@ mod tests {
         assert_eq!(http.requests().len(), 1);
 
         let input = [ModelInput::Assistant(response.provenance, response.output)];
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(request.input[0], tool_call);
         assert_eq!(request.input[1]["phase"], "final_answer");
 
         let mut context = context;
         context.model.name = "another-model".into();
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(request.input.len(), 1);
         assert_eq!(request.input[0]["content"][0]["text"], "Found it.");
 
@@ -949,7 +1017,7 @@ mod tests {
             },
         )
         .unwrap();
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(request.input.len(), 1);
         assert_eq!(request.input[0]["content"][0]["text"], "Found it.");
     }
@@ -1746,7 +1814,7 @@ mod tests {
             },
         })];
 
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(
             Value::from(request.input),
             json!([{
@@ -1783,7 +1851,7 @@ mod tests {
             },
         })];
 
-        let request = models.request(&context, None, &input).unwrap();
+        let (request, _) = models.request(&context, None, &input).unwrap();
         assert_eq!(
             Value::from(request.input),
             json!([{

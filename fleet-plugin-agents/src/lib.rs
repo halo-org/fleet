@@ -114,7 +114,7 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
     }
     let role = roles::get(input.role.clone())
         .await
-        .map_err(|error| roles_error("failed to read role", &error))?;
+        .map_err(|error| service_error("failed to read role", &error.message))?;
     let role = match role {
         Some(stored) if config.allows(&stored.role.name) => stored.role,
         _ => return Err(Error::Input(unknown_role(&config, &input.role).await?)),
@@ -300,7 +300,7 @@ fn blob_id(id: u128) -> BlobId {
 async fn unknown_role(config: &Config, name: &str) -> Result<String, Error> {
     let roles = roles::list()
         .await
-        .map_err(|error| roles_error("failed to list roles", &error))?;
+        .map_err(|error| service_error("failed to list roles", &error.message))?;
     let roles: Vec<_> = roles
         .into_iter()
         .filter(|stored| config.allows(&stored.role.name))
@@ -334,18 +334,6 @@ impl From<serde_json::Error> for Error {
 
 fn agents_error(context: &str, error: &AgentsError) -> Error {
     service_error(context, &error.message)
-}
-
-fn roles_error(context: &str, error: &roles::RolesError) -> Error {
-    Error::Tools(ToolsError {
-        kind: match error.kind {
-            roles::RolesErrorKind::InvalidRole => ToolsErrorKind::Rejected,
-            roles::RolesErrorKind::PreconditionFailed
-            | roles::RolesErrorKind::IdempotencyConflict
-            | roles::RolesErrorKind::Other => ToolsErrorKind::Other,
-        },
-        message: format!("{context}: {}", error.message),
-    })
 }
 
 fn service_error(context: &str, error: &impl core::fmt::Display) -> Error {

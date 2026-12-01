@@ -51,8 +51,8 @@ interface types {
 
     /// A model's view of a tool.
     record model-tool {
-        /// The name of the tool.
-        name: tool-alias,
+        /// The key of the tool.
+        key: tool-key,
         /// The description of the tool.
         description: option<string>,
         /// Whether the model may continue without waiting for this tool's result.
@@ -92,7 +92,7 @@ interface types {
         /// The start of a reasoning block.
         reasoning-start(u32),
         /// The start of a tool call block.
-        tool-call-start(tuple<u32, tool-call-id, tool-alias>),
+        tool-call-start(tuple<u32, tool-call-id, tool-key>),
         /// The start of a provider tool call block.
         provider-tool-call-start(tuple<u32, tool-call-id, model-provider-tool-name>),
         /// An update to a text block.
@@ -214,6 +214,22 @@ interface types {
     /// The name models use to refer to a tool.
     type tool-alias = string;
 
+    /// The name of a toolkit.
+    ///
+    /// A toolkit is a collection of tools that gives each of them an alias.
+    type toolkit-name = string;
+
+    /// The name a role gives a toolkit.
+    type toolkit-alias = string;
+
+    /// The key of a tool in a role.
+    variant tool-key {
+        /// A tool of the role.
+        tool(tool-alias),
+        /// A tool of a toolkit of the role.
+        toolkit(tuple<toolkit-alias, tool-alias>),
+    }
+
     /// The context passed to a tool.
     record tool-context {
         /// The tool name and config.
@@ -231,7 +247,7 @@ interface types {
         /// The ID of this tool call, unique within the agent's history.
         id: tool-call-id,
         /// The tool to call.
-        tool: tool-alias,
+        tool: tool-key,
         /// Whether the model may continue without waiting for this tool call's result.
         is-async: bool,
         /// The input passed to the tool.

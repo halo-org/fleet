@@ -745,6 +745,12 @@ by the toolkit's alias in `toolkit`, as in
 `{"toolkit": "linear", "tool": "create_issue"}`. `workspace` selects a
 workspace for the tools, as described by the tools plugin.
 
+Tool and toolkit aliases may not contain `__`. Model plugins present a toolkit's
+tool as the toolkit's alias, `__` and the tool's alias, such as
+`linear__create_issue`, and a role's tool as its alias. Fleet checks aliases
+when a role is written through the API or the roles plugin, so stored roles that
+contain `__` still load. OpenAI function names are described by the OpenAI plugin.
+
 OpenAI web search is enabled through the model's configuration:
 
 ```json

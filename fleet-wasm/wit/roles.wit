@@ -11,6 +11,8 @@ interface roles {
         model(list<string>),
         /// A tool alias and a path in that tool's config.
         tool(tuple<string, list<string>>),
+        /// A toolkit alias and a path in that toolkit's config.
+        toolkit(tuple<string, list<string>>),
         /// A path in the role's extensions.
         extensions(list<string>),
     }
@@ -33,6 +35,14 @@ interface roles {
         tool: configured,
     }
 
+    /// A toolkit available to a role.
+    record role-toolkit {
+        /// The alias of the toolkit, unique within the role.
+        alias: string,
+        /// The toolkit name and config.
+        toolkit: configured,
+    }
+
     /// The compaction settings of a role.
     record role-compaction {
         /// The input token count that triggers compaction, or none for the model's default.
@@ -51,6 +61,8 @@ interface roles {
         model: configured,
         /// The tools available to agents with this role.
         tools: list<role-tool>,
+        /// The toolkits available to agents with this role.
+        toolkits: list<role-toolkit>,
         /// The system prompt to pass to the model.
         system-prompt: string,
         /// The compaction settings, or none for the model's defaults.

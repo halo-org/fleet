@@ -376,6 +376,9 @@ where
     let role = definition
         .into_role(name.into())
         .map_err(|error| ApiError::BadRequest(format!("Invalid role: {error}")))?;
+    if let Some(alias) = crate::roles::reserved_alias(&role) {
+        return Err(ApiError::BadRequest(format!("Invalid role: {alias}")));
+    }
     fleet
         .put_role(key, role, expected)
         .await

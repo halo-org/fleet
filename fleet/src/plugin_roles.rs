@@ -1,4 +1,4 @@
-use crate::{Fleet, FleetError, RoleDefinition};
+use crate::{Fleet, FleetError, RoleDefinition, roles::ReservedAlias};
 use core::{error::Error, fmt};
 use fleet_core::{AgentId, Role, RoleName};
 use fleet_kit::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole};
@@ -17,6 +17,8 @@ pub struct PluginRoles {
 pub enum PluginRolesError {
     /// The role name is invalid.
     InvalidName,
+    /// An alias contains `__`.
+    ReservedAlias(ReservedAlias),
     /// The role cannot be edited through the role API.
     Unsupported(serde_json::Error),
     /// A fleet operation failed.
@@ -53,6 +55,9 @@ impl RoleStore for PluginRoles {
         if !crate::roles::valid_name(role.name.as_ref()) {
             return Err(PluginRolesError::InvalidName);
         }
+        if let Some(alias) = crate::roles::reserved_alias(role) {
+            return Err(PluginRolesError::ReservedAlias(alias));
+        }
         RoleDefinition::try_from(role.clone()).map_err(PluginRolesError::Unsupported)?;
         self.fleet
             .put_role(
@@ -87,6 +92,7 @@ impl fmt::Display for PluginRolesError {
             Self::InvalidName => {
                 f.write_str("role names may contain only ASCII letters, digits, - and _")
             }
+            Self::ReservedAlias(alias) => write!(f, "{alias}"),
             Self::Unsupported(_) => f.write_str("role cannot be edited through the role API"),
             Self::Fleet(_) => f.write_str("role operation failed"),
         }
@@ -96,7 +102,7 @@ impl fmt::Display for PluginRolesError {
 impl Error for PluginRolesError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidName => None,
+            Self::InvalidName | Self::ReservedAlias(_) => None,
             Self::Unsupported(source) => Some(source),
             Self::Fleet(source) => Some(source),
         }
@@ -106,7 +112,9 @@ impl Error for PluginRolesError {
 impl fleet_core::Error<RoleStoreErrorKind> for PluginRolesError {
     fn kind(&self) -> RoleStoreErrorKind {
         match self {
-            Self::InvalidName | Self::Unsupported(_) => RoleStoreErrorKind::InvalidRole,
+            Self::InvalidName | Self::ReservedAlias(_) | Self::Unsupported(_) => {
+                RoleStoreErrorKind::InvalidRole
+            }
             Self::Fleet(FleetError::Store(source)) => {
                 fleet_core::Error::<RoleStoreErrorKind>::kind(source)
             }
@@ -121,6 +129,13 @@ mod tests {
     use core::assert_matches;
     use fleet_core::{Configured, JsonObject};
     use fleet_store::Store;
+
+    fn configured<N: From<&'static str>>(name: &'static str) -> Configured<N> {
+        Configured {
+            name: name.into(),
+            config: JsonObject::new(),
+        }
+    }
 
     fn role(name: &str) -> Role {
         Role {
@@ -149,6 +164,14 @@ mod tests {
         let second = PluginRoles::new(fleet, "roles", 2.into());
         let mut unsupported = role("custom");
         unsupported.extensions.insert("custom".into(), true.into());
+        let mut reserved_tool = role("reserved");
+        reserved_tool
+            .tools
+            .insert("linear__create".into(), configured("work:tool"));
+        let mut reserved_toolkit = role("reserved");
+        reserved_toolkit
+            .toolkits
+            .insert("mcp__linear".into(), configured("work:linear"));
 
         runtime.block_on(async {
             first
@@ -169,6 +192,26 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_matches!(error, PluginRolesError::Unsupported(_));
+            let tool_error = first
+                .put_role("tool", &reserved_tool, None)
+                .await
+                .unwrap_err();
+            let toolkit_error = first
+                .put_role("toolkit", &reserved_toolkit, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                tool_error.to_string(),
+                "tool alias linear__create may not contain __"
+            );
+            assert_eq!(
+                toolkit_error.to_string(),
+                "toolkit alias mcp__linear may not contain __"
+            );
+            assert_eq!(
+                fleet_core::Error::<RoleStoreErrorKind>::kind(&toolkit_error),
+                RoleStoreErrorKind::InvalidRole
+            );
 
             let roles = first.roles().await.unwrap();
             let names: Vec<_> = roles

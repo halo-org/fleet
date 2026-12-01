@@ -374,12 +374,7 @@ impl From<serde_json::Error> for Error {
 
 fn service_error(context: &str, error: &RolesError) -> Error {
     Error::Tools(ToolsError {
-        kind: match error.kind {
-            RolesErrorKind::InvalidRole => ToolsErrorKind::Rejected,
-            RolesErrorKind::PreconditionFailed
-            | RolesErrorKind::IdempotencyConflict
-            | RolesErrorKind::Other => ToolsErrorKind::Other,
-        },
+        kind: ToolsErrorKind::Other,
         message: format!("{context}: {}", error.message),
     })
 }
