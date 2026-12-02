@@ -10,7 +10,7 @@ use fleet_core::{
     ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::MessageCounts;
-use fleet_store::{Store, StoreError};
+use fleet_store::{ContextToolCall, Store, StoreError};
 use futures_util::future;
 
 fn message(id: u128, mode: MessageMode) -> Message {
@@ -129,19 +129,33 @@ fn state_lists_calls_in_context_since_the_latest_compaction() {
             .append_model_response(1.into(), 7.into(), false, &response(&["g"]))
             .await
             .unwrap();
+        store
+            .append_tool_result(1.into(), &result("d"))
+            .await
+            .unwrap();
 
         let state = store
             .tool_call_access(1.into(), "e".into())
             .state(None)
             .await
             .unwrap();
+        let context = |id, resolved_at: Option<u128>| ContextToolCall {
+            call: call(id),
+            resolved_at: resolved_at.map(Into::into),
+        };
         assert_eq!(
             state.context,
-            [call("b"), call("c"), call("d"), call("e"), call("f")]
+            [
+                context("b", None),
+                context("c", None),
+                context("d", Some(9)),
+                context("e", None),
+                context("f", None),
+            ]
         );
         assert_eq!(
             state.pending_tool_calls,
-            [call("b"), call("c"), call("d"), call("f"), call("g")]
+            [call("b"), call("c"), call("f"), call("g")]
         );
     });
 }

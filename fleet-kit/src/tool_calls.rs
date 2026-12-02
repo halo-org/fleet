@@ -11,13 +11,13 @@ use serde::{Deserialize, Serialize};
 ///
 /// Task handles let a model name its tool calls. A tool declares the input property that holds one
 /// with [`TaskHandleProperty`]. Handles are resolved within the driving call's context: the tool
-/// calls the model could see when it made the driving call. A call never sees later calls that
-/// reuse its handle, while calls in the same response see each other. Tools decide how to report
-/// duplicate and unknown handles.
+/// calls the model could see when it made the driving call. Handles only need to be unique among
+/// unresolved calls. A call never sees later calls that reuse its handle, while calls in the same
+/// response see each other. Tools decide how to report duplicate and unknown handles.
 ///
-/// While access is open, message counts never decrease. A completed handle stays completed unless
-/// the agent's role or the tool declarations change. Waits on these conditions do not depend on
-/// timing.
+/// While access is open, message counts never decrease. A pending handle completes with the same
+/// call, and a completed handle stays completed unless the agent's role or the tool declarations
+/// change. Waits on these conditions do not depend on timing.
 pub trait ToolCalls {
     /// Provider error.
     type Error: fleet_core::Error<ToolCallsErrorKind> + Send + 'static;
@@ -75,11 +75,11 @@ pub struct PendingToolCall {
 pub enum TaskStatus {
     /// No tool call has the handle.
     Unknown,
-    /// The tool call with the handle has no result yet.
+    /// One tool call with the handle has no result yet.
     Pending(ToolCallId),
-    /// The tool call with the handle has a committed result.
+    /// Every tool call with the handle has a committed result. This call's came last.
     Completed(ToolCallId),
-    /// More than one tool call has the handle.
+    /// More than one tool call with the handle has no result yet.
     Duplicate,
 }
 

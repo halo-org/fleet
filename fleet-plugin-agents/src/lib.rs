@@ -198,8 +198,7 @@ async fn check_task(task: &str) -> Result<(), Error> {
         .any(|(_, status)| matches!(status, TaskStatus::Duplicate))
     {
         return Err(Error::Input(format!(
-            "Another call in this conversation already uses the task name {task}. Choose a \
-             different name."
+            "Another running call already uses the task name {task}. Choose a different name."
         )));
     }
     Ok(())
@@ -404,7 +403,7 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
                 "task".into(),
                 json!({
                     "type": "string",
-                    "description": "A name for the task, unique in this conversation.",
+                    "description": "A name for the task, unique among running tasks.",
                 }),
             );
         required.push("task");

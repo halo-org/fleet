@@ -208,7 +208,7 @@ fn check_tasks(state: &ToolCallsState) -> Result<(), Error> {
     }
     if !duplicate.is_empty() {
         lines.push(format!(
-            "More than one call in this conversation uses these task names: {}.",
+            "More than one running call uses these task names: {}.",
             duplicate.join(", ")
         ));
     }
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(
             output(&state, Until::All).unwrap(),
             "Error: No call in this conversation uses these task names: build.\nMore than one \
-             call in this conversation uses these task names: tests."
+             running call uses these task names: tests."
         );
     }
 

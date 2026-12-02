@@ -69,7 +69,7 @@ pub use self::notifications::NotificationClaim;
 #[cfg(feature = "queries")]
 pub use self::releases::{WorkspaceRelease, WorkspaceReleaseState};
 #[cfg(feature = "tool-calls")]
-pub use self::tool_call_access::{ToolCallAccess, ToolCallSnapshot};
+pub use self::tool_call_access::{ContextToolCall, ToolCallAccess, ToolCallSnapshot};
 pub(crate) use self::{
     listeners::{Listeners, Topic},
     worker::WorkerHandle,

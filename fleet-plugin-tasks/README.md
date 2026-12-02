@@ -18,9 +18,11 @@ interrupt the call to stop a wait early. To wait for whichever comes first, a ta
 or a queued message, a model can end its turn instead: both start a new turn.
 
 Tasks are looked up among the calls the model could see when it called the tool.
-Unknown names, and names used by more than one call, are returned as errors
-without waiting or cancelling anything. A condition that ended a wait stays true,
-so a retried wait also returns, unless the agent's role or tools change in between.
+A reused name refers to its running call, or to the call that finished last once
+all have finished. Unknown names, and names used by more than one running call,
+are returned as errors without waiting or cancelling anything. Finished tasks
+stay finished and arrived messages stay counted, so a retried wait also returns,
+unless the agent's role or tools change in between.
 
 ## Build
 
