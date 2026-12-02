@@ -6,6 +6,10 @@ use serde_json::{Map, Value, json};
 /// The MCP revision this client speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
+/// The request is not valid JSON.
+pub const PARSE_ERROR: i64 = -32700;
+/// The request is not a valid request.
+pub const INVALID_REQUEST: i64 = -32600;
 /// The parameters are invalid, including an unknown tool.
 pub const INVALID_PARAMS: i64 = -32602;
 /// The server does not implement the method.

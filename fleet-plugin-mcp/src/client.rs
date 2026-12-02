@@ -494,18 +494,22 @@ impl Error {
 
     /// Returns whether repeating the operation would fail the same way until a person acts.
     pub const fn is_rejection(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::SignIn
-                | Self::Forbidden(_)
-                | Self::Unsupported(_)
-                | Self::Capabilities(_)
-                | Self::Status { .. }
-                | Self::HeaderMismatch(_)
-                | Self::TooManyPages(_)
-                | Self::TooLarge(_)
-                | Self::ListTooLarge(_)
-        )
+            | Self::Forbidden(_)
+            | Self::Unsupported(_)
+            | Self::Capabilities(_)
+            | Self::Status { .. }
+            | Self::HeaderMismatch(_)
+            | Self::TooManyPages(_)
+            | Self::TooLarge(_)
+            | Self::ListTooLarge(_) => true,
+            Self::Rpc(error) => matches!(
+                error.code,
+                rpc::PARSE_ERROR | rpc::INVALID_REQUEST | rpc::INVALID_PARAMS
+            ),
+            _ => false,
+        }
     }
 }
 
