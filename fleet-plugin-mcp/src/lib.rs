@@ -226,6 +226,14 @@ mod tests {
     use super::*;
     use core::time::Duration;
 
+    fn rpc_error(code: i64) -> client::Error {
+        client::Error::Rpc(rpc::RpcError {
+            code,
+            message: "Missing Mcp-Session-Id header".into(),
+            data: None,
+        })
+    }
+
     #[test]
     fn errors_are_rejections_when_a_person_must_act() {
         let cases = [
@@ -242,6 +250,8 @@ mod tests {
                 ToolsErrorKind::Other,
             ),
             (client::Error::Ended, ToolsErrorKind::Other),
+            (rpc_error(-32600), ToolsErrorKind::Rejected),
+            (rpc_error(-32603), ToolsErrorKind::Other),
             (
                 client::Error::Send(Box::new(std::io::Error::other("connection refused"))),
                 ToolsErrorKind::Other,
@@ -257,7 +267,7 @@ mod tests {
             assert_eq!(error.kind, *kind);
         }
         assert_eq!(
-            errors[5].message,
+            errors[7].message,
             "could not call echo: could not send the request: connection refused",
         );
     }

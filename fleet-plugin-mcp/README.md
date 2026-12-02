@@ -155,8 +155,9 @@ Other failures fail the call:
 
 - As rejected, which stalls the agent until a person acts: missing sign-in, refused
   requests, servers that do not support MCP `2026-07-28` at the URL, including the
-  versions they support, a repeated header mismatch, responses over the size limit and
-  other HTTP errors.
+  versions they support, a repeated header mismatch, responses over the size limit,
+  other HTTP errors and JSON-RPC errors that say the request is invalid: parse errors,
+  invalid requests and, outside tool calls, invalid params.
 - Otherwise, so Fleet retries: HTTP 408, 425, 429 and 5xx, including any `Retry-After`,
   network failures, the time limit, streams that end before the response, other JSON-RPC
   errors and invalid responses.
