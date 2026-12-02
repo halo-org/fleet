@@ -166,19 +166,30 @@ where
             Self::LoadTools { role, source } if source.kind() == ToolsErrorKind::Rejected => {
                 Some(StallReason::ToolsError { role: role.clone() })
             }
-            Self::ExecuteTool { tool, source, .. }
-            | Self::ProduceInterruptedToolOutput { tool, source, .. }
-                if source.kind() == ToolsErrorKind::Rejected =>
-            {
-                Some(match tool {
-                    ConfiguredTool::Tool(tool) => StallReason::ToolError {
-                        tool: tool.name.clone(),
-                    },
-                    ConfiguredTool::Toolkit(toolkit, _) => StallReason::ToolkitError {
-                        toolkit: toolkit.name.clone(),
-                    },
-                })
+            Self::ExecuteTool {
+                tool: ConfiguredTool::Tool(tool),
+                source,
+                ..
             }
+            | Self::ProduceInterruptedToolOutput {
+                tool: ConfiguredTool::Tool(tool),
+                source,
+                ..
+            } if source.kind() == ToolsErrorKind::Rejected => Some(StallReason::ToolError {
+                tool: tool.name.clone(),
+            }),
+            Self::ExecuteTool {
+                tool: ConfiguredTool::Toolkit(toolkit, _),
+                source,
+                ..
+            }
+            | Self::ProduceInterruptedToolOutput {
+                tool: ConfiguredTool::Toolkit(toolkit, _),
+                source,
+                ..
+            } if source.kind() == ToolsErrorKind::Rejected => Some(StallReason::ToolkitError {
+                toolkit: toolkit.name.clone(),
+            }),
             Self::ProduceUnknownToolOutput { tool, source, .. }
                 if source.kind() == ToolsErrorKind::Rejected =>
             {
