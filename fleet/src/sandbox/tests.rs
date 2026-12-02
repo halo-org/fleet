@@ -431,6 +431,7 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                         wait.clone(),
                     ],
                 },
+                { "tool_calls": [delegate("slow", json!({ "text": "Never." }))] },
                 { "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["slow", "missing"] } }] },
                 { "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["slow", "fast"] } }] },
                 { "tool_calls": [delegate("fast", json!({ "text": "Again." })), wait] },
@@ -453,7 +454,7 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                     )
                 })
                 .collect();
-            if results.len() == 7 {
+            if results.len() == 8 {
                 break results;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -470,18 +471,16 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
         assert_eq!(
             results,
             [
+                ("Again.".into(), false),
                 (
-                    "Another call in this conversation already uses the task name fast. Choose \
-                     a different name."
+                    "Another running call already uses the task name slow. Choose a different \
+                     name."
                         .into(),
                     true,
                 ),
                 ("Finished: fast.".into(), false),
+                ("Finished: fast.".into(), false),
                 ("Helped.".into(), false),
-                (
-                    "More than one call in this conversation uses these task names: fast.".into(),
-                    true,
-                ),
                 (
                     "No call in this conversation uses these task names: missing.".into(),
                     true,

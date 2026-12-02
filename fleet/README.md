@@ -946,15 +946,17 @@ Approve `"tool_calls": true` in a provider's capabilities and import
 unresolved tool calls, wait for that state to change and interrupt them. The driving call is
 excluded. Access closes once the driving call is absent, resolved or being interrupted.
 
-A tool declares the input property that names its calls with the `fleet.task_handle`
-extension, for example `{"fleet.task_handle": "task_handle"}`. A call whose input holds a
-string in that property has that handle. Fleet resolves handles when the state is read, using
-the agent's current role and the declarations of its tools. Handles only need to be unique
-within the driving call's context: the pending calls of the latest compaction before the
-driving call's response, and the calls of the responses since, up to and including that
-response. A call never sees later calls that reuse its handle, so a tool can check that its
-own handle is unique when it runs. Calls in the same response see each other, and calls made
-after a duplicate see the handle as duplicate.
+A tool declares the input property that names its calls with the `fleet.task_handle` extension,
+for example `{"fleet.task_handle": "task_handle"}`. A call whose input holds a string in that
+property has that handle. Fleet resolves handles when the state is read, using the agent's
+current role and the declarations of its tools. Handles only need to be unique among unresolved
+calls, including those being interrupted, so a handle can be reused once its call has a result.
+A handle resolves among the calls in the driving call's context: the pending calls of the latest
+compaction before the driving call's response, and the calls of the responses since, up to and
+including that response. It is unknown when none of those calls has it, duplicate when more than
+one that has it is unresolved, pending when one is and otherwise completed with the call that
+finished last. A call never sees later calls that reuse its handle, so a tool can check that its
+own handle is unique when it runs. Calls in the same response see each other.
 
 The state reports each requested handle as unknown, pending, completed or duplicate. Fleet
 does not reject duplicates. A tool that declares a handle can read its own handle and return
@@ -965,11 +967,12 @@ configuration, and does not wake waiting calls.
 
 The state also counts the messages the agent had not seen when the driving call was made,
 including those sent since. While access is open, the counts never decrease, even as messages
-are consumed, and completed handles stay completed unless the configuration changes. Waits on
-these conditions do not depend on timing. Waiting for input suits synchronous waits: a
-steering message is consumed once the wait returns, while queued messages still wait for the
-turn to end. For calls made before this version of Fleet, messages consumed before upgrading
-are not counted.
+are consumed. Calls only become resolved, so a duplicate handle can become pending or completed,
+a pending handle completes with the same call, and a completed handle stays completed unless the
+configuration changes, even when a later call reuses it. Waits on these conditions do not depend
+on timing. Waiting for input suits synchronous waits: a steering message is consumed once the
+wait returns, while queued messages still wait for the turn to end. For calls made before this
+version of Fleet, messages consumed before upgrading are not counted.
 
 The [tasks plugin](../fleet-plugin-tasks) provides `wait` and `cancel` tools on this
 interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) names its

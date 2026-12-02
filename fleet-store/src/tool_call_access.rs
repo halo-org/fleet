@@ -3,7 +3,7 @@ use crate::{
     records::{self, AgentRecord, EventRecord, MessageRecord, Records, Request, ToolCallRecord},
     scope_records::REQUESTS,
 };
-use fleet_core::{AgentId, ToolCall, ToolCallId};
+use fleet_core::{AgentId, EventCursor, ToolCall, ToolCallId};
 use fleet_kit::{MessageCounts, Revision, ToolCallsErrorKind};
 use redb::{ReadableDatabase as _, ReadableTable as _};
 
@@ -26,13 +26,22 @@ pub struct ToolCallSnapshot {
     ///
     /// The context starts with the pending tool calls of the latest compaction before the driving
     /// call's response and ends with that response. It includes the driving call.
-    pub context: Vec<ToolCall>,
+    pub context: Vec<ContextToolCall>,
     /// The agent's other unresolved tool calls, ordered by ID.
     pub pending_tool_calls: Vec<ToolCall>,
     /// Messages the agent had not seen when the driving call was made, including those sent since.
     ///
     /// Consuming a message does not change these counts.
     pub messages: MessageCounts,
+}
+
+/// A tool call in the driving call's context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextToolCall {
+    /// The tool call.
+    pub call: ToolCall,
+    /// The cursor of the call's result event, once it has one.
+    pub resolved_at: Option<EventCursor>,
 }
 
 type ReadRecords = Records<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>;
@@ -203,7 +212,7 @@ fn context(
     records: &ReadRecords,
     agent_id: u128,
     created_at: u128,
-) -> Result<Vec<ToolCall>, StoreError> {
+) -> Result<Vec<ContextToolCall>, StoreError> {
     let end = created_at
         .checked_add(1)
         .expect("event cursor does not overflow");
@@ -243,7 +252,18 @@ fn context(
     if let Some(compaction) = compaction {
         calls.extend(compaction.pending_tool_calls.into_iter().rev());
     }
-    Ok(calls.into_iter().rev().map(Into::into).collect())
+    calls
+        .into_iter()
+        .rev()
+        .map(|call| {
+            let record =
+                tool_call(records, agent_id, &call.id)?.ok_or(StoreError::UnsupportedFormat)?;
+            Ok(ContextToolCall {
+                call: call.into(),
+                resolved_at: record.resolved_at.map(Into::into),
+            })
+        })
+        .collect()
 }
 
 fn driving_call<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(

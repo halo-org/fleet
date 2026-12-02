@@ -7,9 +7,9 @@ use fleet_kit::{
     Extension as _, PendingToolCall, Revision, TaskHandleProperty, TaskStatus, ToolCalls,
     ToolCallsErrorKind, ToolCallsState,
 };
-use fleet_store::{Store, StoreError, ToolCallAccess};
+use fleet_store::{ContextToolCall, Store, StoreError, ToolCallAccess};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
@@ -19,7 +19,6 @@ use std::{
 pub struct PluginToolCalls<T> {
     store: Store,
     agent: AgentId,
-    call: ToolCallId,
     access: ToolCallAccess,
     task_handles: Arc<TaskHandles<T>>,
 }
@@ -74,10 +73,9 @@ impl<T> PluginToolCalls<T> {
         task_handles: Arc<TaskHandles<T>>,
     ) -> Self {
         Self {
-            access: store.tool_call_access(agent, call.clone()),
+            access: store.tool_call_access(agent, call),
             store,
             agent,
-            call,
             task_handles,
         }
     }
@@ -112,34 +110,25 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
             .state(after)
             .await
             .map_err(PluginToolCallsError::Store)?;
-        let mut statuses = task_handles
+        let mut calls = task_handles
             .iter()
-            .map(|handle| (handle.clone(), TaskStatus::Unknown))
+            .map(|handle| (handle.clone(), Vec::new()))
             .collect::<BTreeMap<_, _>>();
-        if !statuses.is_empty() {
+        if !calls.is_empty() {
             let role = self.role().await?;
-            let pending = snapshot
-                .pending_tool_calls
-                .iter()
-                .map(|call| &call.id)
-                .chain([&self.call])
-                .collect::<BTreeSet<_>>();
             for call in &snapshot.context {
-                let Some(handle) = self.task_handles.get(&role, call).await? else {
+                let Some(handle) = self.task_handles.get(&role, &call.call).await? else {
                     continue;
                 };
-                let Some(status) = statuses.get_mut(&handle) else {
-                    continue;
-                };
-                *status = match status {
-                    TaskStatus::Unknown if pending.contains(&call.id) => {
-                        TaskStatus::Pending(call.id.clone())
-                    }
-                    TaskStatus::Unknown => TaskStatus::Completed(call.id.clone()),
-                    _ => TaskStatus::Duplicate,
-                };
+                if let Some(calls) = calls.get_mut(&handle) {
+                    calls.push(call);
+                }
             }
         }
+        let statuses = calls
+            .into_iter()
+            .map(|(handle, calls)| (handle, task_status(&calls)))
+            .collect();
 
         Ok(ToolCallsState {
             revision: snapshot.revision,
@@ -271,6 +260,23 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
             .entry(name.clone())
             .or_insert(property)
             .clone())
+    }
+}
+
+/// Resolves a handle from the calls in the driving call's context that have it.
+///
+/// A completed handle names the call whose result came last.
+fn task_status(calls: &[&ContextToolCall]) -> TaskStatus {
+    let mut running = calls.iter().filter(|call| call.resolved_at.is_none());
+    match (running.next(), running.next()) {
+        (Some(_), Some(_)) => TaskStatus::Duplicate,
+        (Some(call), None) => TaskStatus::Pending(call.call.id.clone()),
+        (None, _) => calls
+            .iter()
+            .max_by_key(|call| call.resolved_at)
+            .map_or(TaskStatus::Unknown, |call| {
+                TaskStatus::Completed(call.call.id.clone())
+            }),
     }
 }
 
@@ -479,83 +485,102 @@ mod tests {
     }
 
     #[test]
-    fn task_handles_resolve_within_the_driving_call_context() {
-        let store = Store::memory().unwrap();
+    fn task_handles_are_unique_among_running_calls() {
+        use TaskStatus::{Completed, Duplicate, Pending, Unknown};
+
+        let path =
+            std::env::temp_dir().join(format!("fleet-task-handles-{}.redb", std::process::id()));
         let tools = Arc::new(TaskTools(Mutex::new("task_handle")));
-        let task_handles = Arc::new(TaskHandles::new());
-        task_handles.bind(&tools);
-        let state = async |call: &str| {
-            PluginToolCalls::new(store.clone(), 1.into(), call.into(), task_handles.clone())
+        let state = async |store: &Store, call: &str| {
+            let task_handles = Arc::new(TaskHandles::new());
+            task_handles.bind(&tools);
+            PluginToolCalls::new(store.clone(), 1.into(), call.into(), task_handles)
                 .state(None, &["first".into(), "second".into(), "third".into()])
                 .await
                 .unwrap()
+                .task_handles
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        let complete = async |store: &Store, call: &str| {
+            let output = ToolOutput {
+                content: vec![],
+                structured_content: None,
+                is_error: false,
+            };
+            let result = ToolResult {
+                call_id: call.into(),
+                output,
+            };
+            store.append_tool_result(1.into(), &result).await.unwrap();
         };
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         runtime.block_on(async {
+            let store = Store::open(&path).unwrap();
             agent(&store).await;
-            store
-                .append_model_response(
-                    1.into(),
-                    0.into(),
-                    false,
-                    &response(&[
-                        ("a", "run", json!({ "task_handle": "first" })),
-                        ("b", "run", json!({ "task_handle": "second" })),
-                        ("c", "wait", json!({ "task_handle": "third" })),
-                        ("early", "wait", json!({})),
-                    ]),
-                )
-                .await
-                .unwrap();
-            store
-                .append_tool_result(
-                    1.into(),
-                    &ToolResult {
-                        call_id: "a".into(),
-                        output: ToolOutput {
-                            content: vec![],
-                            structured_content: None,
-                            is_error: false,
-                        },
-                    },
-                )
-                .await
-                .unwrap();
-            store
-                .append_model_response(
-                    1.into(),
-                    2.into(),
-                    false,
-                    &response(&[
-                        ("d", "run", json!({ "task_handle": "second" })),
-                        ("late", "wait", json!({})),
-                    ]),
-                )
-                .await
-                .unwrap();
+            let respond = async |latest: u128, response: ModelResponse| {
+                store
+                    .append_model_response(1.into(), latest.into(), false, &response)
+                    .await
+                    .unwrap();
+            };
+            respond(
+                0,
+                response(&[
+                    ("a", "run", json!({ "task_handle": "first" })),
+                    ("early", "wait", json!({ "task_handle": "third" })),
+                ]),
+            )
+            .await;
+            complete(&store, "a").await;
+            respond(
+                2,
+                response(&[
+                    ("b", "run", json!({ "task_handle": "first" })),
+                    ("c", "run", json!({ "task_handle": "second" })),
+                    ("d", "run", json!({ "task_handle": "second" })),
+                ]),
+            )
+            .await;
+            respond(
+                3,
+                response(&[
+                    ("e", "run", json!({ "task_handle": "first" })),
+                    ("late", "wait", json!({})),
+                ]),
+            )
+            .await;
 
-            let early = state("early").await;
-            let late = state("late").await;
+            let early = state(&store, "early").await;
+            let reused = state(&store, "b").await;
+            let running = state(&store, "late").await;
+            complete(&store, "b").await;
+            complete(&store, "d").await;
+            let partly_completed = state(&store, "late").await;
+            complete(&store, "e").await;
+            complete(&store, "c").await;
+            let completed = state(&store, "late").await;
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            let restarted = state(&store, "late").await;
+            drop(store);
+            std::fs::remove_file(&path).unwrap();
 
+            assert_eq!(early, [Completed("a".into()), Unknown, Unknown]);
+            assert_eq!(reused, [Pending("b".into()), Duplicate, Unknown]);
+            assert_eq!(running, [Duplicate, Duplicate, Unknown]);
             assert_eq!(
-                early.task_handles,
-                BTreeMap::from([
-                    ("first".into(), TaskStatus::Completed("a".into())),
-                    ("second".into(), TaskStatus::Pending("b".into())),
-                    ("third".into(), TaskStatus::Unknown),
-                ])
+                partly_completed,
+                [Pending("e".into()), Pending("c".into()), Unknown]
             );
             assert_eq!(
-                late.task_handles,
-                BTreeMap::from([
-                    ("first".into(), TaskStatus::Completed("a".into())),
-                    ("second".into(), TaskStatus::Duplicate),
-                    ("third".into(), TaskStatus::Unknown),
-                ])
+                completed,
+                [Completed("e".into()), Completed("c".into()), Unknown]
             );
+            assert_eq!(restarted, completed);
         });
     }
 
