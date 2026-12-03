@@ -6,7 +6,7 @@ mod schema;
 
 pub(crate) use self::bindings::{
     exports::fleet::providers::tools::{
-        Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+        Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
     },
     fleet::providers::{
         registry::{self, RegistryError, RegistryErrorKind},
@@ -529,13 +529,14 @@ impl From<serde_json::Error> for Error {
 
 /// Reports a rejected request to the model and fails the call for other errors.
 fn failure(context: &str, error: RegistryError) -> Error {
-    let kind = match error.kind {
+    let recovery = match error.kind {
         RegistryErrorKind::InvalidRequest => return Error::Input(error.message),
-        RegistryErrorKind::AccessDenied => ToolsErrorKind::Rejected,
-        RegistryErrorKind::PreconditionFailed | RegistryErrorKind::Other => ToolsErrorKind::Other,
+        RegistryErrorKind::AccessDenied => Recovery::Never,
+        RegistryErrorKind::PreconditionFailed | RegistryErrorKind::Other => Recovery::Unknown,
     };
     Error::Tools(ToolsError {
-        kind,
+        kind: ToolsErrorKind::Other,
+        recovery,
         message: format!("{context}: {}", error.message),
     })
 }
@@ -586,6 +587,7 @@ bindings::export!(Registry with_types_in bindings);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::assert_matches;
 
     #[test]
     fn versions_are_decimal_strings() {
@@ -626,15 +628,15 @@ mod tests {
             panic!("invalid requests are reported to the model");
         };
         assert_eq!(message, "message");
-        for (kind, expected) in [
-            (RegistryErrorKind::AccessDenied, ToolsErrorKind::Rejected),
-            (RegistryErrorKind::Other, ToolsErrorKind::Other),
-        ] {
-            let Error::Tools(error) = failure("context", error(kind)) else {
-                panic!("other errors fail the call");
-            };
-            assert_eq!(error.kind, expected);
-            assert_eq!(error.message, "context: message");
-        }
+        let Error::Tools(denied) = failure("context", error(RegistryErrorKind::AccessDenied))
+        else {
+            panic!("denied requests fail the call");
+        };
+        assert_matches!(denied.recovery, Recovery::Never);
+        assert_eq!(denied.message, "context: message");
+        let Error::Tools(other) = failure("context", error(RegistryErrorKind::Other)) else {
+            panic!("other errors fail the call");
+        };
+        assert_matches!(other.recovery, Recovery::Unknown);
     }
 }

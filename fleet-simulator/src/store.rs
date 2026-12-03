@@ -7,8 +7,8 @@ use fastrand::Rng;
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, ClientStoreErrorKind, Compaction, Event, EventCursor,
     EventPayload, Message, MessageId, MessageMode, ModelOutput, ModelResponse, ModelResponseChunk,
-    RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, ToolCallId, ToolResult, TurnEnd,
-    Wake,
+    RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp, ToolCallId,
+    ToolResult, TurnEnd, Wake,
 };
 use futures_util::{Stream, StreamExt as _, future, stream};
 use std::{
@@ -59,6 +59,10 @@ pub struct AgentSnapshot {
     pub interrupt_intent: bool,
     /// Why the agent is stalled, if it is.
     pub stalled: Option<StallReason>,
+    /// When the agent's stall is cleared, if it has a deadline.
+    ///
+    /// The simulator has no clock, so deadlines never pass.
+    pub stalled_until: Option<Timestamp>,
 }
 
 /// The state of an unresolved tool call in the store simulator.
@@ -93,6 +97,7 @@ struct AgentRecord {
     unresolved_tool_calls: BTreeMap<ToolCallId, ToolCallSnapshot>,
     response_stream: Option<ResponseStreamState>,
     stalled: Option<StallReason>,
+    stalled_until: Option<Timestamp>,
     stall_token: u128,
 }
 
@@ -297,6 +302,7 @@ impl<'sim> StoreSimulator<'sim> {
                     parked_at: record.parked_at,
                     interrupt_intent: record.interrupt_intent,
                     stalled: record.stalled.clone(),
+                    stalled_until: record.stalled_until,
                 };
 
                 (*id, snapshot)
@@ -510,6 +516,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
         expected_latest_event: Option<EventCursor>,
         expected_stall_token: StallToken,
         reason: &StallReason,
+        until: Option<Timestamp>,
     ) -> Result<(), Self::Error> {
         self.store
             .scheduler
@@ -523,6 +530,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
                             expected_latest_event,
                             expected_stall_token,
                             reason,
+                            until,
                         )
                     })
                 },
@@ -1032,6 +1040,7 @@ impl State {
         expected_latest_event: Option<EventCursor>,
         expected_stall_token: StallToken,
         reason: &StallReason,
+        until: Option<Timestamp>,
     ) -> Result<(), RuntimeError> {
         let agent = self
             .agents
@@ -1045,6 +1054,7 @@ impl State {
         }
 
         agent.stalled = Some(reason.clone());
+        agent.stalled_until = until;
 
         Ok(())
     }
@@ -1496,6 +1506,7 @@ impl AgentRecord {
             unresolved_tool_calls: BTreeMap::new(),
             response_stream: None,
             stalled: None,
+            stalled_until: None,
             stall_token: 0,
         }
     }
@@ -1551,6 +1562,7 @@ impl AgentRecord {
 
     fn clear_stall(&mut self) {
         self.stalled = None;
+        self.stalled_until = None;
         self.stall_token = self
             .stall_token
             .checked_add(1)
@@ -2025,6 +2037,7 @@ mod tests {
                 parked_at: Some(1.into()),
                 interrupt_intent: true,
                 stalled: None,
+                stalled_until: None,
             }
         );
 
@@ -2053,6 +2066,7 @@ mod tests {
                 parked_at: None,
                 interrupt_intent: false,
                 stalled: None,
+                stalled_until: None,
             }
         );
     }
@@ -2427,6 +2441,7 @@ mod tests {
         let reason = StallReason::RoleNotFound {
             role: "test".into(),
         };
+        let until = Some(Timestamp::from(1_000));
         let resume = |key: &str| {
             store.mutate(|state| {
                 state.handle_request(
@@ -2441,14 +2456,23 @@ mod tests {
         resume("resume-idle").unwrap();
         let state = store.state.lock().unwrap().agents[&id].state();
         let error = store
-            .mutate(|state| state.stall(id, None, state.agents[&id].state().stall_token, &reason))
+            .mutate(|state| {
+                state.stall(
+                    id,
+                    None,
+                    state.agents[&id].state().stall_token,
+                    &reason,
+                    None,
+                )
+            })
             .unwrap_err();
         assert_eq!(error.kind(), RuntimeStoreErrorKind::Conflict);
         store
-            .mutate(|store| store.stall(id, state.latest_event, state.stall_token, &reason))
+            .mutate(|store| store.stall(id, state.latest_event, state.stall_token, &reason, until))
             .unwrap();
         assert!(store.state.lock().unwrap().agents[&id].state().is_stalled);
         assert_eq!(store.state.lock().unwrap().agents[&id].initial_wake(), None);
+        assert_eq!(store.snapshot()[&id].stalled_until, until);
 
         resume("resume").unwrap();
         let resumed = store.state.lock().unwrap().agents[&id].state();
@@ -2456,10 +2480,11 @@ mod tests {
         assert_ne!(resumed.stall_token, state.stall_token);
 
         let error = store
-            .mutate(|store| store.stall(id, state.latest_event, state.stall_token, &reason))
+            .mutate(|store| store.stall(id, state.latest_event, state.stall_token, &reason, until))
             .unwrap_err();
         assert_eq!(error.kind(), RuntimeStoreErrorKind::Conflict);
         assert_eq!(store.snapshot()[&id].stalled, None);
+        assert_eq!(store.snapshot()[&id].stalled_until, None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use self::{
 use crate::{Credentials, Http, OpenAiError, ToolNameRules, ToolNames};
 use fleet_core::{
     Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName,
-    ModelProvenance, ModelResponseChunk, Models, ModelsErrorKind,
+    ModelProvenance, ModelResponseChunk, Models, ModelsErrorKind, Timestamp,
 };
 use fleet_kit::{Blobs, NoBlobs};
 use futures_util::{Stream, StreamExt as _, future::Either, stream};
@@ -103,6 +103,17 @@ impl<H, C> OpenAiModels<H, C> {
 }
 
 impl<H, C, B> OpenAiModels<H, C, B> {
+    /// Supplies the current time, so that rate limited requests can report when to retry.
+    ///
+    /// Without a clock, the `Retry-After` header is ignored.
+    #[must_use]
+    pub fn with_clock(self, now: fn() -> Timestamp) -> Self {
+        Self {
+            client: self.client.with_clock(now),
+            ..self
+        }
+    }
+
     /// Supplies access to immutable image blobs.
     #[must_use]
     pub fn with_blobs<N>(self, blobs: N) -> OpenAiModels<H, C, N> {
@@ -329,7 +340,7 @@ mod tests {
         Configured, ContentBlock, Error as _, JsonObject, Model, ModelCompaction, ModelContext,
         ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelProviderToolCall,
         ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models as _,
-        ModelsErrorKind, ToolCall, ToolKey, ToolOutput, ToolResult,
+        ModelsErrorKind, Recovery, Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult,
     };
     use futures_util::{StreamExt as _, TryStreamExt as _, stream};
     use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
@@ -901,12 +912,67 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error.kind(), ModelsErrorKind::Rejected);
+        assert_eq!(error.recovery(), Recovery::Never);
         assert_eq!(
             core::error::Error::source(&error).unwrap().to_string(),
             r#"tool "linear__create" and tool "create" of toolkit "linear" are both presented as "linear__create""#,
         );
         assert!(http.requests().is_empty());
+    }
+
+    #[test]
+    fn rate_limits_report_when_to_retry() {
+        let limited = |status, body: Result<Bytes, io::Error>| {
+            Response::builder()
+                .status(status)
+                .header(header::RETRY_AFTER, "30")
+                .body(stream::iter(vec![body]))
+                .unwrap()
+        };
+        let body = || {
+            Ok(Bytes::from_static(
+                br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+            ))
+        };
+        let at = Recovery::At(1_030_000.into());
+        let cases = [
+            (limited(StatusCode::TOO_MANY_REQUESTS, body()), true, at),
+            (limited(StatusCode::SERVICE_UNAVAILABLE, body()), true, at),
+            (
+                limited(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Err(io::Error::other("reset")),
+                ),
+                true,
+                at,
+            ),
+            (
+                limited(StatusCode::INTERNAL_SERVER_ERROR, body()),
+                true,
+                Recovery::Unknown,
+            ),
+            (
+                limited(StatusCode::TOO_MANY_REQUESTS, body()),
+                false,
+                Recovery::Unknown,
+            ),
+        ];
+
+        for (response, clock, expected) in cases {
+            let mut models = models(TestHttp::new([response]));
+            if clock {
+                models = models.with_clock(|| Timestamp::from(1_000_000));
+            }
+
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.recovery(), expected);
+        }
     }
 
     #[test]

@@ -279,6 +279,7 @@ mod tests {
                     "interrupt_pending": false,
                     "interrupt_includes_async_tool_calls": false,
                     "stalled": null,
+                    "stalled_until": null,
                     "stalled_descendants": 0,
                 },
                 "events": [

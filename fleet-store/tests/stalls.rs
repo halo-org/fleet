@@ -7,7 +7,7 @@ use core::{assert_matches, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore as _, Configured, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
-    ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
+    Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
 use fleet_kit::{AgentCollection as _, Agents as _, AgentsQuery, Queries as _, QueryUpdate};
 use fleet_store::{Store, StoreError};
@@ -100,9 +100,19 @@ async fn chain(store: &Store) -> [AgentId; 3] {
 
 /// Stalls an agent at its current state.
 async fn stall(store: &Store, id: AgentId, reason: &StallReason) -> Result<(), StoreError> {
+    stall_until(store, id, reason, None).await
+}
+
+/// Stalls an agent at its current state until an optional deadline.
+async fn stall_until(
+    store: &Store,
+    id: AgentId,
+    reason: &StallReason,
+    until: Option<Timestamp>,
+) -> Result<(), StoreError> {
     let state = store.agent_state(id).await.unwrap().unwrap();
     store
-        .stall(id, state.latest_event, state.stall_token, reason)
+        .stall(id, state.latest_event, state.stall_token, reason, until)
         .await
 }
 
@@ -147,6 +157,21 @@ fn no_stalls() -> Vec<(Option<StallReason>, u64)> {
     vec![(None, 0), (None, 0), (None, 0)]
 }
 
+/// Returns the grandchild's stall deadline from its activity and summary.
+async fn deadline(store: &Store, [_, child, grandchild]: [AgentId; 3]) -> Option<Timestamp> {
+    let QueryUpdate::Changed(activity) = store.activity(grandchild, None).await.unwrap().value
+    else {
+        panic!("activity is returned without a revision");
+    };
+    let query = AgentsQuery {
+        parent: Some(child),
+        ..AgentsQuery::default()
+    };
+    let summary = store.agents(query).await.unwrap().agents.remove(0);
+    assert_eq!(summary.stalled_until, activity.stalled_until);
+    activity.stalled_until
+}
+
 #[test]
 fn stalling_conflicts_with_newer_state() {
     futures_executor::block_on(async {
@@ -156,7 +181,7 @@ fn stalling_conflicts_with_newer_state() {
         let state = async |id| store.agent_state(id).await.unwrap().unwrap();
         let conflicts = async |id, before: AgentState| {
             let error = store
-                .stall(id, before.latest_event, before.stall_token, &reason())
+                .stall(id, before.latest_event, before.stall_token, &reason(), None)
                 .await
                 .unwrap_err();
             assert_matches!(error, StoreError::Conflict(_));
@@ -177,6 +202,7 @@ fn stalling_conflicts_with_newer_state() {
                 before.latest_event,
                 before.stall_token,
                 &reason(),
+                None,
             )
             .await
             .unwrap();
@@ -226,7 +252,13 @@ fn ending_a_scope_conflicts_with_stalling_its_agent() {
         store.reconcile_agent_scopes().await.unwrap();
 
         let error = store
-            .stall(child, before.latest_event, before.stall_token, &reason())
+            .stall(
+                child,
+                before.latest_event,
+                before.stall_token,
+                &reason(),
+                None,
+            )
             .await
             .unwrap_err();
         assert_matches!(error, StoreError::Conflict(_));
@@ -305,7 +337,7 @@ fn stalled_agents_are_counted_by_their_ancestors() {
             model: "model".into(),
         };
         store
-            .stall(ids[1], state.latest_event, state.stall_token, &reason)
+            .stall(ids[1], state.latest_event, state.stall_token, &reason, None)
             .await
             .unwrap();
         assert_eq!(
@@ -466,10 +498,122 @@ fn stalled_agents_stay_stalled_and_asleep_after_reopening() {
 }
 
 #[test]
+fn passed_deadlines_resume_agents() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let ids = chain(&store).await;
+        let until = Timestamp::from(1_000);
+        stall_until(&store, ids[2], &reason(), Some(until))
+            .await
+            .unwrap();
+        let before = store.agent_state(ids[2]).await.unwrap().unwrap();
+        let mut wakes = pin!(store.wakes());
+        while wakes.next().await.unwrap().unwrap() != Wake::Idle {}
+
+        assert_eq!(deadline(&store, ids).await, Some(until));
+        assert_eq!(store.next_stall_deadline().await.unwrap(), Some(1_000));
+        store.expire_stalls(999).await.unwrap();
+        assert_eq!(deadline(&store, ids).await, Some(until));
+        assert_eq!(
+            stalls(&store, ids).await,
+            [(None, 1), (None, 1), (Some(reason()), 0)]
+        );
+
+        store.expire_stalls(1_000).await.unwrap();
+
+        assert_eq!(
+            wakes.next().await.unwrap().unwrap(),
+            Wake::Reconcile(ids[2])
+        );
+        assert_eq!(deadline(&store, ids).await, None);
+        assert_eq!(stalls(&store, ids).await, no_stalls());
+        assert_eq!(store.next_stall_deadline().await.unwrap(), None);
+        let error = store
+            .stall(
+                ids[2],
+                before.latest_event,
+                before.stall_token,
+                &reason(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+    });
+}
+
+#[test]
+fn deadlines_are_replaced_and_cleared_with_their_stalls() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let ids = chain(&store).await;
+        let changed = store.stall_deadline_changed();
+
+        stall_until(&store, ids[2], &reason(), Some(2_000.into()))
+            .await
+            .unwrap();
+        assert_eq!(changed.now_or_never(), Some(()));
+        stall_until(&store, ids[2], &reason(), Some(3_000.into()))
+            .await
+            .unwrap();
+        assert_eq!(deadline(&store, ids).await, Some(3_000.into()));
+        assert_eq!(store.next_stall_deadline().await.unwrap(), Some(3_000));
+        store.expire_stalls(2_000).await.unwrap();
+        assert_eq!(deadline(&store, ids).await, Some(3_000.into()));
+
+        stall(&store, ids[2], &reason()).await.unwrap();
+        assert_eq!(store.next_stall_deadline().await.unwrap(), None);
+        store.expire_stalls(u64::MAX).await.unwrap();
+        assert_eq!(deadline(&store, ids).await, None);
+        assert_eq!(stalls(&store, ids).await[2], (Some(reason()), 0));
+
+        stall_until(&store, ids[2], &reason(), Some(4_000.into()))
+            .await
+            .unwrap();
+        store.resume_agent("resume", ids[2]).await.unwrap();
+        assert_eq!(deadline(&store, ids).await, None);
+        assert_eq!(stalls(&store, ids).await, no_stalls());
+        assert_eq!(store.next_stall_deadline().await.unwrap(), None);
+    });
+}
+
+#[test]
+fn overdue_deadlines_resume_agents_after_reopening() {
+    let path = std::env::temp_dir().join(format!("fleet-deadlines-{}.redb", std::process::id()));
+
+    futures_executor::block_on(async {
+        let ids = {
+            let store = Store::open(&path).unwrap();
+            let ids = chain(&store).await;
+            stall_until(&store, ids[2], &reason(), Some(1.into()))
+                .await
+                .unwrap();
+            ids
+        };
+        let store = Store::open(&path).unwrap();
+        let wakes = store
+            .wakes()
+            .take_while(|wake| core::future::ready(!matches!(wake, Ok(Wake::Idle))))
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .await;
+
+        assert!(wakes.contains(&Wake::Reconcile(ids[2])));
+        assert_eq!(stalls(&store, ids).await, no_stalls());
+        assert_eq!(store.next_stall_deadline().await.unwrap(), None);
+    });
+
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn deleting_a_stalled_tree_interrupts_it_and_rejects_runtime_writes() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
         let ids = chain(&store).await;
+        stall_until(&store, ids[2], &reason(), Some(1_000.into()))
+            .await
+            .unwrap();
         let mut wakes = pin!(store.wakes());
         while wakes.next().await.unwrap().unwrap() != Wake::Idle {}
 
@@ -484,6 +628,7 @@ fn deleting_a_stalled_tree_interrupts_it_and_rejects_runtime_writes() {
         for id in ids {
             assert_eq!(store.agent_state(id).await.unwrap(), None);
         }
+        assert_eq!(store.next_stall_deadline().await.unwrap(), None);
         let result = ToolResult {
             call_id: "drive".into(),
             output: ToolOutput {

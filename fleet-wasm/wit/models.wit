@@ -5,7 +5,7 @@
 interface models {
     use types.{
         model, model-name, model-context, model-continuation, model-input,
-        model-response-chunk, model-compaction-response,
+        model-response-chunk, model-compaction-response, recovery,
     };
 
     /// The kind of error returned by a model provider.
@@ -16,8 +16,6 @@ interface models {
         invalid-compaction,
         /// The context of the conversation exceeds the model's context window.
         context-too-long,
-        /// The provider rejected the call and would reject it again if repeated.
-        rejected,
         /// An error not covered by any other kind.
         other,
     }
@@ -26,6 +24,11 @@ interface models {
     record models-error {
         /// The kind of error.
         kind: models-error-kind,
+        /// When retrying the call may succeed.
+        ///
+        /// Unless Fleet recovers from the kind, it stalls the agent for never, until the time for
+        /// at, and retries with backoff for unknown.
+        recovery: recovery,
         /// A description of the error.
         message: string,
     }

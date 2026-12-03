@@ -404,6 +404,7 @@ fn activity(agent: &AgentRecord) -> AgentActivity {
         interrupt_pending: activity.interrupt_pending,
         interrupt_includes_async_tool_calls: activity.interrupt_includes_async_tool_calls,
         stalled: activity.stalled.map(Into::into),
+        stalled_until: activity.stalled_until.map(Into::into),
         stalled_descendants: activity.stalled_descendants,
     }
 }

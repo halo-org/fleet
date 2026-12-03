@@ -8,6 +8,10 @@
 //! and retained until the agents holding them are deleted. Image-reference validation and agent
 //! grants are maintained with all feature sets.
 //!
+//! Stall deadlines are maintained with all feature sets. Hosts must run `Store::expire_stalls`
+//! once `Store::next_stall_deadline` passes, rereading it after `Store::stall_deadline_changed`.
+//! Opening the store resumes agents whose deadlines have already passed.
+//!
 //! The `queries` feature enables the `fleet-kit` query and collection interfaces,
 //! including title/inbox mutations and the store's snooze-management methods.
 //! Persisted records, idempotency receipts, and index maintenance are shared by

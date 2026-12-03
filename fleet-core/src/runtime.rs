@@ -8,9 +8,8 @@ use crate::{
     Event, EventCursor, EventLog, EventPayload, IdleHandler, Model, ModelCompactionResponse,
     ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelRequest, ModelResponse,
     ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance, Roles, RuntimeError,
-    RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, StallReason,
-    StallToken, Tool, ToolCall, ToolCallId, ToolContext, ToolKey, ToolResult, Tools,
-    ToolsErrorKind, Wake,
+    RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, Stall, StallToken,
+    Tool, ToolCall, ToolCallId, ToolContext, ToolKey, ToolResult, Tools, ToolsErrorKind, Wake,
 };
 use alloc::{
     boxed::Box,
@@ -74,7 +73,7 @@ struct ToolCallTask {
     abort_handle: AbortHandle,
     registration: Option<AbortRegistration>,
     stall_token: Option<StallToken>,
-    stall_reason: Option<StallReason>,
+    stall: Option<Stall>,
 }
 
 enum ReconcileAction {
@@ -109,7 +108,7 @@ enum Outcome<T> {
 
 struct ToolCallFailure {
     call_id: ToolCallId,
-    reason: StallReason,
+    stall: Stall,
 }
 
 #[derive(Debug)]
@@ -139,7 +138,7 @@ macro_rules! retry {
     };
 }
 
-// Retries like `retry!` until an error that retrying alone cannot fix, returning its stall reason.
+// Retries like `retry!` until an error that retrying cannot fix now, returning its stall.
 macro_rules! retry_or_stall {
     ($runtime:expr, $agent_id:expr, $attempt:expr $(,)?) => {
         async {
@@ -152,7 +151,7 @@ macro_rules! retry_or_stall {
                         Err(error) => error,
                     };
 
-                let Some(reason) = error.stall_reason() else {
+                let Some(stall) = error.stall() else {
                     let result = Err::<(), _>(Self::error(Some($agent_id), error));
                     backoff.handle_result(&result).await;
                     continue;
@@ -163,7 +162,7 @@ macro_rules! retry_or_stall {
                     .handle_error(Self::error(Some($agent_id), error))
                     .await;
 
-                break Err(reason);
+                break Err(stall);
             }
         }
     };
@@ -356,7 +355,7 @@ where
                     for task in state.tool_calls.values_mut() {
                         if let Some(registration) = task.registration.take() {
                             task.stall_token = Some(stall_token);
-                            task.stall_reason = None;
+                            task.stall = None;
                             tool_call_futures.push(self.execute_interruptible_tool_call(
                                 agent_id,
                                 task.call.clone(),
@@ -439,12 +438,12 @@ where
             return self.reconcile_tool_results(agent_id, state).await;
         }
 
-        if let Some(reason) = state
+        if let Some(stall) = state
             .tool_calls
             .values()
-            .find_map(|task| task.stall_reason(&agent))
+            .find_map(|task| task.stall(&agent))
         {
-            return self.stall(agent_id, &agent, reason).await;
+            return self.stall(agent_id, &agent, stall).await;
         }
 
         if state
@@ -553,8 +552,8 @@ where
         let mut is_ready = true;
 
         for task in state.interrupted_tool_calls(agent) {
-            if let Some(reason) = task.stall_reason(agent) {
-                return self.stall(agent_id, agent, reason).await;
+            if let Some(stall) = task.stall(agent) {
+                return self.stall(agent_id, agent, stall).await;
             }
 
             if task.registration.is_some() {
@@ -729,7 +728,7 @@ where
 
         match result {
             Ok(action) => action,
-            Err(reason) => self.stall(agent_id, agent, &reason).await,
+            Err(stall) => self.stall(agent_id, agent, &stall).await,
         }
     }
 
@@ -752,14 +751,14 @@ where
             Err(Aborted) => self.interrupt_tool_call(agent_id, tool_call).await,
         };
 
-        result.map_err(|reason| ToolCallFailure { call_id, reason })
+        result.map_err(|stall| ToolCallFailure { call_id, stall })
     }
 
     async fn execute_tool_call(
         &self,
         agent_id: AgentId,
         tool_call: ToolCall,
-    ) -> Result<Outcome<ToolResult>, StallReason> {
+    ) -> Result<Outcome<ToolResult>, Stall> {
         retry_or_stall!(self, agent_id, async {
             let Outcome::Completed(agent_role) = self.agent_role(agent_id).await? else {
                 return Ok(Outcome::Obsolete);
@@ -834,7 +833,7 @@ where
         &self,
         agent_id: AgentId,
         tool_call: ToolCall,
-    ) -> Result<Outcome<ToolResult>, StallReason> {
+    ) -> Result<Outcome<ToolResult>, Stall> {
         retry_or_stall!(self, agent_id, async {
             let Outcome::Completed(agent_role) = self.agent_role(agent_id).await? else {
                 return Ok(Outcome::Obsolete);
@@ -1251,16 +1250,17 @@ where
         RuntimeError::new(agent_id, source)
     }
 
-    async fn stall(
-        &self,
-        agent_id: AgentId,
-        agent: &AgentState,
-        reason: &StallReason,
-    ) -> ReconcileAction {
+    async fn stall(&self, agent_id: AgentId, agent: &AgentState, stall: &Stall) -> ReconcileAction {
         self.retry(agent_id, async || {
             let result = self
                 .store
-                .stall(agent_id, agent.latest_event, agent.stall_token, reason)
+                .stall(
+                    agent_id,
+                    agent.latest_event,
+                    agent.stall_token,
+                    &stall.reason,
+                    stall.until,
+                )
                 .await;
 
             match result {
@@ -1415,7 +1415,7 @@ impl ReconcileState {
                     let (abort_handle, registration) = AbortHandle::new_pair();
                     task.abort_handle = abort_handle;
                     task.registration = Some(registration);
-                    task.stall_reason = Some(failure.reason);
+                    task.stall = Some(failure.stall);
                 }
             }
             Ok(Outcome::Completed(_) | Outcome::Obsolete) => {}
@@ -1432,12 +1432,12 @@ impl ToolCallTask {
             abort_handle,
             registration: Some(registration),
             stall_token: None,
-            stall_reason: None,
+            stall: None,
         }
     }
 
-    fn stall_reason(&self, agent: &AgentState) -> Option<&StallReason> {
-        self.stall_reason
+    fn stall(&self, agent: &AgentState) -> Option<&Stall> {
+        self.stall
             .as_ref()
             .filter(|_| self.stall_token == Some(agent.stall_token))
     }

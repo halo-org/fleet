@@ -3386,8 +3386,8 @@ fn registry_access_follows_the_grant() {
             let error = execute(registry, &tool, false, input).await.unwrap_err();
             assert_eq!(error.to_string(), message);
             assert_eq!(
-                fleet_core::Error::<fleet_core::ToolsErrorKind>::kind(&error),
-                fleet_core::ToolsErrorKind::Rejected
+                fleet_core::Error::<fleet_core::ToolsErrorKind>::recovery(&error),
+                fleet_core::Recovery::Never
             );
         }
         assert!(provider(fleet, "extra").await.is_none());

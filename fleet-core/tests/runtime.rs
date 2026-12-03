@@ -4,8 +4,8 @@ use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
     EventPayload, JsonObject, Message, MessageMode, ModelOutput, ModelProvenance, ModelResponse,
-    ModelUsage, RoleName, RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit,
-    RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolsErrorKind, TurnEnd,
+    ModelUsage, Recovery, RoleName, RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit,
+    RuntimeStore as _, StallReason, Timestamp, ToolCall, ToolKey, TurnEnd,
 };
 use fleet_simulator::{Scheduler, Simulator};
 use std::collections::{BTreeMap, BTreeSet};
@@ -405,7 +405,7 @@ fn run_retries_stalled_agents_only_after_they_are_resumed() {
 
 #[test]
 fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
-    for seed in 0..10 {
+    for (seed, until) in (0..10).zip([None, Some(Timestamp::from(1_000))].into_iter().cycle()) {
         println!("seed: {seed}");
 
         let scheduler = Scheduler::new(seed);
@@ -449,9 +449,8 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
             },
             continuation_token: None,
         };
-        simulator
-            .tools
-            .set_error(&tool, Some(ToolsErrorKind::Rejected));
+        let recovery = until.map_or(Recovery::Never, Recovery::At);
+        simulator.tools.set_error(&tool, Some(recovery));
 
         scheduler.run(async {
             simulator
@@ -473,6 +472,7 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
             snapshot.stalled,
             Some(StallReason::ToolError { tool: tool.clone() })
         );
+        assert_eq!(snapshot.stalled_until, until);
         assert_eq!(snapshot.events.len(), 2);
 
         simulator.tools.set_error(&tool, None);
@@ -637,5 +637,75 @@ fn run_answers_direct_calls_to_hidden_tools_as_unknown() {
             EventPayload::ToolResult(result) if result.call_id == "call".into()
                 && result.output.content == [ContentBlock::Text("Unknown tool: hidden".into())]
         );
+    }
+}
+
+#[test]
+fn run_stalls_agents_until_models_can_be_retried() {
+    for seed in 0..10 {
+        for clear in 0..3 {
+            println!("seed: {seed}, clear: {clear}");
+
+            let scheduler = Scheduler::new(seed);
+            scheduler.disable_faults();
+            let simulator = Simulator::new(&scheduler, seed);
+            let partition = simulator.store.add_partition();
+            let agent = agent(simulator.roles.role_names()[0].clone());
+            let model = simulator
+                .roles
+                .role(&agent.role.name)
+                .unwrap()
+                .model
+                .name
+                .clone();
+            let until = Timestamp::from(1_000);
+            simulator
+                .models
+                .set_error(&model, Some(Recovery::At(until)));
+
+            scheduler.run(async {
+                simulator
+                    .store
+                    .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
+                    .await
+                    .unwrap();
+
+                simulator.run(partition).await;
+            });
+
+            let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+            assert_eq!(
+                snapshot.stalled,
+                Some(StallReason::ModelError {
+                    model: model.clone()
+                })
+            );
+            assert_eq!(snapshot.stalled_until, Some(until));
+
+            simulator.models.set_error(&model, None);
+            scheduler.run(async {
+                let store = &simulator.store;
+                match clear {
+                    0 => store
+                        .send_message("clear", agent.id, &message(1, MessageMode::Steer))
+                        .await
+                        .unwrap(),
+                    1 => store
+                        .interrupt_agent("clear", agent.id, false, None)
+                        .await
+                        .unwrap(),
+                    _ => store.resume_agent("clear", agent.id).await.unwrap(),
+                }
+
+                simulator.run(partition).await;
+            });
+
+            let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+            assert_eq!((snapshot.stalled, snapshot.stalled_until), (None, None));
+            assert_matches!(
+                snapshot.events.last().unwrap().payload,
+                EventPayload::TurnEnd(_)
+            );
+        }
     }
 }

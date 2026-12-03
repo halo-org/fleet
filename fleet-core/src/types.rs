@@ -620,7 +620,7 @@ pub enum TurnEnd {
 /// Why an agent is stalled.
 ///
 /// A stalled agent cannot make progress until something changes, such as its role, its
-/// parameters, or a provider's configuration.
+/// parameters, or a provider's configuration, or until the stall's deadline passes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StallReason {
     /// The agent's role does not exist.
@@ -673,28 +673,28 @@ pub enum StallReason {
         /// The agent's role.
         role: RoleName,
     },
-    /// The model's provider rejected a call and would reject it again.
+    /// A call to the model's provider failed and would fail again if retried now.
     ModelError {
         /// The model that failed.
         model: ModelName,
     },
-    /// The tools provider rejected loading the role's tools and would reject it again.
+    /// Loading the role's tools failed and would fail again if retried now.
     ToolsError {
         /// The agent's role.
         role: RoleName,
     },
-    /// The tool's provider rejected a call and would reject it again.
+    /// A call to the tool's provider failed and would fail again if retried now.
     ToolError {
         /// The tool that failed.
         tool: ToolName,
     },
-    /// The toolkit's provider rejected a call and would reject it again.
+    /// A call to the toolkit's provider failed and would fail again if retried now.
     ToolkitError {
         /// The toolkit that failed.
         toolkit: ToolkitName,
     },
-    /// The tools provider rejected a call to a tool the role does not have and would reject it
-    /// again.
+    /// A call to the tools provider for a tool the role does not have failed and would fail again
+    /// if retried now.
     UnknownToolError {
         /// The tool the model called.
         tool: ToolKey,
@@ -709,6 +709,12 @@ pub enum StallReason {
 /// token only when it is stalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StallToken(u128);
+
+// === Time ===
+
+/// A point in time in Unix milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(u64);
 
 // === Events ===
 
@@ -832,4 +838,5 @@ impl_newtype!(PromptName, String);
 impl_newtype!(BlobId, u128);
 impl_newtype!(MessageId, u128);
 impl_newtype!(StallToken, u128);
+impl_newtype!(Timestamp, u64);
 impl_newtype!(EventCursor, u128);

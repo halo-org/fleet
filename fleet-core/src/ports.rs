@@ -2,8 +2,8 @@ use crate::{
     Agent, AgentId, AgentState, Compaction, Event, EventCursor, JsonObject, Message, Model,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
     ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
-    StallReason, StallToken, Tool, ToolCall, ToolCallId, ToolContext, ToolName, ToolOutput,
-    ToolResult, Toolkit, ToolkitName, Wake,
+    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolName,
+    ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
 };
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::fmt;
@@ -32,17 +32,17 @@ pub trait Roles {
 /// Provides access to models.
 pub trait Models {
     /// The error type returned by this provider.
+    ///
+    /// Unless the runtime recovers from its kind, its [`recovery`](crate::Error::recovery)
+    /// decides whether the runtime retries a failed call or stalls the agent.
     type Error: crate::Error<ModelsErrorKind> + 'static;
 
     /// Returns the model with the given name.
     ///
     /// # Errors
     ///
-    /// Returns errors with the following error kinds:
-    ///
-    /// - [`Rejected`](ModelsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
-    /// - [`Other`](ModelsErrorKind::Other) when there are any other provider specific errors.
+    /// Returns an [`Other`](ModelsErrorKind::Other) error when the provider fails to perform the
+    /// lookup.
     fn get(
         &self,
         name: &ModelName,
@@ -63,8 +63,6 @@ pub trait Models {
     ///   compaction state that this model cannot use.
     /// - [`ContextTooLong`](ModelsErrorKind::ContextTooLong) when the context of the conversation
     ///   exceeds the model's maximum context window.
-    /// - [`Rejected`](ModelsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
     /// - [`Other`](ModelsErrorKind::Other) when there are any other provider specific errors.
     ///
     /// An error terminates the stream.
@@ -94,8 +92,6 @@ pub trait Models {
     ///   compaction state that this model cannot use.
     /// - [`ContextTooLong`](ModelsErrorKind::ContextTooLong) when the context of the conversation
     ///   exceeds the model's maximum context window.
-    /// - [`Rejected`](ModelsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
     /// - [`Other`](ModelsErrorKind::Other) when there are any other provider specific errors.
     fn compact(
         &self,
@@ -117,8 +113,6 @@ pub enum ModelsErrorKind {
     InvalidCompaction,
     /// The context of the conversation exceeds the model's context window.
     ContextTooLong,
-    /// The provider rejected the call and would reject it again if repeated.
-    Rejected,
     /// An error not covered by any other kind.
     Other,
 }
@@ -128,6 +122,9 @@ pub enum ModelsErrorKind {
 /// Provides access to tools.
 pub trait Tools {
     /// The error type returned by this provider.
+    ///
+    /// Unless the runtime recovers from its kind, its [`recovery`](crate::Error::recovery)
+    /// decides whether the runtime retries a failed call or stalls the agent.
     type Error: crate::Error<ToolsErrorKind> + 'static;
 
     /// Returns the tools and toolkits that exist among the given names.
@@ -137,11 +134,8 @@ pub trait Tools {
     ///
     /// # Errors
     ///
-    /// Returns errors with the following error kinds:
-    ///
-    /// - [`Rejected`](ToolsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
-    /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
+    /// Returns an [`Other`](ToolsErrorKind::Other) error when the provider fails to perform the
+    /// lookup.
     fn load(
         &self,
         tools: &[ToolName],
@@ -158,8 +152,6 @@ pub trait Tools {
     /// Returns errors with the following error kinds:
     ///
     /// - [`UnsafeToRetry`](ToolsErrorKind::UnsafeToRetry) when a retry cannot be executed safely.
-    /// - [`Rejected`](ToolsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
     /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
     ///
     /// Note that tool outputs can signal their own errors via [`ToolOutput::is_error`]. These are
@@ -178,11 +170,8 @@ pub trait Tools {
     ///
     /// # Errors
     ///
-    /// Returns errors with the following error kinds:
-    ///
-    /// - [`Rejected`](ToolsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
-    /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
+    /// Returns an [`Other`](ToolsErrorKind::Other) error when the provider fails to produce the
+    /// output.
     fn interrupted_output(
         &self,
         context: &ToolContext,
@@ -193,11 +182,8 @@ pub trait Tools {
     ///
     /// # Errors
     ///
-    /// Returns errors with the following error kinds:
-    ///
-    /// - [`Rejected`](ToolsErrorKind::Rejected) when the provider rejects the call and would
-    ///   reject it again if repeated.
-    /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
+    /// Returns an [`Other`](ToolsErrorKind::Other) error when the provider fails to produce the
+    /// output.
     fn unknown_tool_output(
         &self,
         agent_id: AgentId,
@@ -210,8 +196,6 @@ pub trait Tools {
 pub enum ToolsErrorKind {
     /// The tool call cannot be retried safely because it risks repeating effects of an earlier attempt.
     UnsafeToRetry,
-    /// The provider rejected the call and would reject it again if repeated.
-    Rejected,
     /// An error not covered by any other kind.
     Other,
 }
@@ -314,7 +298,7 @@ pub trait RuntimeStore {
     ///
     /// New activity is caused by mutations made by the corresponding [`ClientStore`]. Mutations
     /// made by the runtime do not trigger new wakes. A stalled agent has no outstanding work, so it
-    /// is only woken by the client mutations that clear the stall.
+    /// is only woken by the client mutations that clear the stall or by its deadline passing.
     ///
     /// # Partitioning
     ///
@@ -396,11 +380,12 @@ pub trait RuntimeStore {
         expected_latest_event: Option<EventCursor>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Stalls the agent.
+    /// Stalls the agent until an optional deadline.
     ///
     /// A stalled agent has no outstanding work until a client clears the stall by sending it a
-    /// message, interrupting it or its tool calls, or resuming it. Stalling does not change the
-    /// event log. Stalling an agent that is already stalled replaces its reason.
+    /// message, interrupting it or its tool calls, or resuming it. When `until` passes, the store
+    /// clears the stall as resuming does. Stalling does not change the event log. Stalling an agent
+    /// that is already stalled replaces its reason and deadline.
     ///
     /// # Errors
     ///
@@ -418,6 +403,7 @@ pub trait RuntimeStore {
         expected_latest_event: Option<EventCursor>,
         expected_stall_token: StallToken,
         reason: &StallReason,
+        until: Option<Timestamp>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Moves pending messages into the agent's event log.
@@ -962,12 +948,14 @@ macro_rules! impl_runtime_store_for_pointer {
                 expected_latest_event: Option<EventCursor>,
                 expected_stall_token: StallToken,
                 reason: &StallReason,
+                until: Option<Timestamp>,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
                 (**self).stall(
                     agent_id,
                     expected_latest_event,
                     expected_stall_token,
                     reason,
+                    until,
                 )
             }
 
@@ -1154,7 +1142,6 @@ impl fmt::Display for ModelsErrorKind {
             Self::InvalidContinuation => f.write_str("invalid continuation"),
             Self::InvalidCompaction => f.write_str("invalid compaction"),
             Self::ContextTooLong => f.write_str("context too long"),
-            Self::Rejected => f.write_str("rejected"),
             Self::Other => f.write_str("other error"),
         }
     }
@@ -1164,7 +1151,6 @@ impl fmt::Display for ToolsErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsafeToRetry => f.write_str("unsafe to retry"),
-            Self::Rejected => f.write_str("rejected"),
             Self::Other => f.write_str("other error"),
         }
     }

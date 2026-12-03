@@ -4,14 +4,14 @@
 /// execute and interrupted-output, the host keeps the start and end of text content over
 /// 128 KiB across all blocks. It drops structured content over 128 KiB of JSON.
 interface tools {
-    use types.{json-object, tool, tool-alias, tool-name, toolkit-name, tool-context, tool-output};
+    use types.{
+        json-object, tool, tool-alias, tool-name, toolkit-name, tool-context, tool-output, recovery,
+    };
 
     /// The kind of error returned by a tools provider.
     enum tools-error-kind {
         /// Retrying the tool call risks repeating effects of an earlier attempt.
         unsafe-to-retry,
-        /// The provider rejected the call and would reject it again if repeated.
-        rejected,
         /// An error not covered by any other kind.
         other,
     }
@@ -20,6 +20,11 @@ interface tools {
     record tools-error {
         /// The kind of error.
         kind: tools-error-kind,
+        /// When retrying the call may succeed.
+        ///
+        /// Unless the kind is unsafe-to-retry, Fleet stalls the agent for never, until the time
+        /// for at, and retries with backoff for unknown.
+        recovery: recovery,
         /// A description of the error.
         message: string,
     }

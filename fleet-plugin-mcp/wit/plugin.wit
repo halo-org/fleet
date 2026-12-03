@@ -6,6 +6,7 @@ world plugin {
     import fleet:providers/credentials@0.0.0;
     import fleet:providers/blobs@0.0.0;
     import wasi:clocks/monotonic-clock@0.3.0;
+    import wasi:clocks/system-clock@0.3.0;
     import wasi:http/client@0.3.0;
     import wasi:random/random@0.3.0;
     export fleet:providers/tools@0.0.0;
