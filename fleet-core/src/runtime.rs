@@ -365,7 +365,7 @@ where
                     }
                 }
                 ReconcileAction::StartToolCalls { .. } | ReconcileAction::Continue => {}
-                ReconcileAction::Wait if step_is_stale => {}
+                ReconcileAction::Wait | ReconcileAction::Stall if step_is_stale => {}
                 ReconcileAction::Wait if tool_call_futures.is_empty() => {
                     match receiver.take_signal() {
                         Some(Signal::Check | Signal::Recheck) => {}
@@ -373,25 +373,26 @@ where
                         None => return state.cursor,
                     }
                 }
-                ReconcileAction::Wait => {
+                ReconcileAction::Stall
+                    if tool_call_futures.is_empty() && state.tool_results.is_empty() =>
+                {
+                    match receiver.take_signal() {
+                        Some(Signal::Check | Signal::Recheck) => {}
+                        Some(Signal::Stop) | None => return None,
+                    }
+                }
+                ReconcileAction::Wait | ReconcileAction::Stall => {
                     match future::select(tool_call_futures.next(), receiver.signal()).await {
                         Either::Left((Some(tool_outcome), _)) => {
                             state.record_tool_outcome(tool_outcome);
                         }
-                        Either::Left((None, _)) => unreachable!("never empty in this branch"),
+                        Either::Left((None, signal)) => {
+                            if signal.await == Signal::Stop {
+                                return None;
+                            }
+                        }
                         Either::Right((Signal::Check | Signal::Recheck, _)) => {}
                         Either::Right((Signal::Stop, _)) => return None,
-                    }
-                }
-                ReconcileAction::Stall => {
-                    state = ReconcileState::new(None);
-                    tool_call_futures.clear();
-
-                    if !received_check {
-                        match receiver.take_signal() {
-                            Some(Signal::Check | Signal::Recheck) => {}
-                            Some(Signal::Stop) | None => return None,
-                        }
                     }
                 }
                 ReconcileAction::Stop => return None,
@@ -411,10 +412,6 @@ where
         else {
             return ReconcileAction::Stop;
         };
-
-        if agent.is_stalled {
-            return ReconcileAction::Stall;
-        }
 
         if let Some(latest_event) = agent.latest_event
             && state.has_unread_events(latest_event)
@@ -436,6 +433,10 @@ where
 
         if !state.tool_results.is_empty() {
             return self.reconcile_tool_results(agent_id, state).await;
+        }
+
+        if agent.is_stalled {
+            return ReconcileAction::Stall;
         }
 
         if let Some(stall) = state
@@ -548,6 +549,10 @@ where
         state: &ReconcileState,
         agent: &AgentState,
     ) -> ReconcileAction {
+        if agent.is_stalled {
+            return ReconcileAction::Stall;
+        }
+
         let mut tool_results = Vec::new();
         let mut is_ready = true;
 

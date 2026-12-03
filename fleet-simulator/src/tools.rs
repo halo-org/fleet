@@ -93,7 +93,8 @@ impl<'sim> ToolsSimulator<'sim> {
             .collect()
     }
 
-    /// Makes executions of a tool fail with the given recovery, or succeed again.
+    /// Makes executions and interrupted outputs of a tool fail with the given recovery, or succeed
+    /// again.
     pub fn set_error(&self, name: &ToolName, recovery: Option<Recovery>) {
         let errors = &mut self.state.lock().expect("never poisoned").errors;
 
@@ -235,6 +236,19 @@ impl Tools for ToolsSimulator<'_> {
         self.scheduler
             .try_suspend(&self.config.interrupted_output, ToolsSimulatorError::random)
             .await?;
+
+        if let ConfiguredTool::Tool(tool) = &context.tool
+            && let Some(recovery) = self
+                .state
+                .lock()
+                .expect("never poisoned")
+                .errors
+                .get(&tool.name)
+        {
+            return Err(ToolsSimulatorError {
+                inner: ToolsSimulatorErrorInner::Configured(*recovery),
+            });
+        }
 
         let text = match &context.tool {
             ConfiguredTool::Tool(tool) => format!("Tool call interrupted: {}", tool.name),

@@ -498,6 +498,43 @@ fn stalled_agents_stay_stalled_and_asleep_after_reopening() {
 }
 
 #[test]
+fn tool_results_keep_stalls_and_wake_nothing() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let id = AgentId::from(1);
+        let agent = Agent {
+            id,
+            role: role(),
+            extensions: JsonObject::new(),
+        };
+        let result = ToolResult {
+            call_id: "drive".into(),
+            output: ToolOutput {
+                content: vec![],
+                structured_content: None,
+                is_error: false,
+            },
+        };
+        store
+            .create_agent("agent", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        let mut wakes = pin!(store.wakes());
+        assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Reconcile(id));
+
+        drive(&store, id).await;
+        stall_until(&store, id, &reason(), Some(Timestamp::from(1_000)))
+            .await
+            .unwrap();
+        store.append_tool_result(id, &result).await.unwrap();
+
+        assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Idle);
+        assert!(store.agent_state(id).await.unwrap().unwrap().is_stalled);
+        assert_eq!(store.next_stall_deadline().await.unwrap(), Some(1_000));
+    });
+}
+
+#[test]
 fn passed_deadlines_resume_agents() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
