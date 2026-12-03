@@ -15,9 +15,10 @@ JSON text.
 Its setup export describes a write-only `token` property. Its requirements
 name workers, and credentials when the config has a `token`. A `requirements`
 property selects a rejection (`invalid`), a worker connection (`workers`), a
-call that never returns (`slow`), an invalid origin (`origin`) or registry read
-access (`registry`). With an `account` property, it declares an `account`
-connection that signs in with an API key.
+call that never returns (`slow`), a call that computes forever without awaiting
+(`spin`), an invalid origin (`origin`) or registry read access (`registry`).
+With an `account` property, it declares an `account` connection that signs in
+with an API key. With a `spin` property, describing connections computes forever.
 
 Run the host tests from the repository root:
 

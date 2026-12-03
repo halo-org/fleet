@@ -191,10 +191,9 @@ returns a JSON Schema of the provider config, and `requirements` returns the acc
 config needs, or fails with a message if the config is invalid. Fleet calls them on a
 separate instance with nothing granted, never on a running provider: `schema` once
 with an empty config when the plugin loads, and `requirements` with the config being
-written or previewed. Each call has ten seconds, a limit that applies while the
-component waits on the host: a component that computes without yielding is not
-interrupted. `requirements` is omitted from a preview when the plugin does not export
-setup. Fleet checks requirements with the
+written or previewed. Each call has ten seconds of wall-clock time, including time the
+component spends waiting on the host. `requirements` is omitted from a preview when the
+plugin does not export setup. Fleet checks requirements with the
 rules for capabilities and reports invalid ones as an error naming the plugin.
 
 Requirements are a proposal. Fleet never applies or stores them or compares them with
@@ -399,8 +398,7 @@ does not match or does not compile is listed as failed with the reason, and its
 providers fail naming it. If `config.json` bundles a plugin with the name of an
 installed one, the bundled plugin is used and the installed one is listed as failed
 because it is shadowed. It can still be deleted. A provider that does not describe its
-connections within ten seconds is not loaded, a limit that applies while it waits on the
-host.
+connections within ten seconds of wall-clock time is not loaded.
 
 ### Plugin access
 
@@ -463,8 +461,10 @@ ability to start nested workers. They have no automatic idle timeout; plugins ma
 retire idle workers themselves. Fleet stops worker admission during shutdown and
 allows five seconds for cleanup before dropping their instances. Worker state does
 not survive a restart. See `fleet-wasm/wit/workers.wit` for the connection contract
-and resource limits. Ordinary calls run without fuel instrumentation; worker
-execution uses a separately compiled variant that yields for bounded shutdown.
+and resource limits. Ordinary calls yield about every 10 milliseconds while they
+compute, so a call can be dropped and other calls make progress even if a plugin never
+awaits. They run without fuel instrumentation; worker execution uses a separately
+compiled variant that yields on fuel for bounded shutdown.
 
 Approve `"process": true` to let a provider run any program on the host, outside
 the WASI sandbox. A list of commands instead allows only those commands:
