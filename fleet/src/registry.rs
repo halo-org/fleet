@@ -96,9 +96,6 @@ pub async fn provider_tools(
     providers: &Providers,
     name: &str,
 ) -> Result<ApiProviderTools, ApiError> {
-    if !crate::roles::valid_name(name) {
-        return Err(ProvidersError::InvalidName.into());
-    }
     let tool_list = async || {
         providers
             .registry()
