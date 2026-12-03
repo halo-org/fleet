@@ -12,6 +12,7 @@ mod extensions;
 mod ports;
 mod registry;
 mod roles;
+mod tool_access;
 mod tool_calls;
 mod types;
 mod workspace_access;
@@ -33,6 +34,7 @@ pub use self::{
     ports::{Queries, QueriesErrorKind},
     registry::{Registry, RegistryErrorKind},
     roles::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole},
+    tool_access::{AgentTool, ToolAccess, ToolAccessErrorKind},
     tool_calls::{
         MessageCounts, PendingToolCall, TaskHandleProperty, TaskStatus, ToolCalls,
         ToolCallsErrorKind, ToolCallsState,

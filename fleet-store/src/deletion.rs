@@ -10,7 +10,7 @@ use fleet_core::AgentId;
 use redb::{ReadableTable, Table, WriteTransaction};
 use std::collections::BTreeSet;
 
-const AGENT_RECORDS: [u8; 12] = [
+const AGENT_RECORDS: [u8; 13] = [
     records::AGENT,
     records::EVENT,
     records::MESSAGE,
@@ -23,6 +23,7 @@ const AGENT_RECORDS: [u8; 12] = [
     records::ACTIVITY,
     records::RESOURCE_CHANGE,
     crate::notification_records::NOTIFICATION,
+    crate::tool_access_records::TOOL_ACCESS,
 ];
 
 impl Store {
@@ -159,7 +160,7 @@ fn delete(
 }
 
 #[cfg(test)]
-#[cfg(all(feature = "blobs", feature = "subagents"))]
+#[cfg(all(feature = "blobs", feature = "subagents", feature = "tool-access"))]
 mod tests {
     use super::*;
     use crate::{blob_records, role_records};
@@ -294,6 +295,8 @@ mod tests {
                 .await
                 .unwrap();
             drive(&store, child).await;
+            let scope = store.tool_access_scope(child, "drive".into());
+            scope.checkpoint(b"state", &[], 1024).await.unwrap();
             let grandchild = store
                 .agent_access(child)
                 .for_call("drive".into())
@@ -350,6 +353,44 @@ mod tests {
             let mut before = before;
             before.retain(|(table, key), _| !deleted(table, key));
             assert_eq!(after, before);
+        });
+    }
+
+    #[test]
+    fn resolving_a_driving_call_removes_its_tool_access() {
+        futures_executor::block_on(async {
+            let store = Store::memory().unwrap();
+            store
+                .create_agent("root", &agent(1), Some(&message(&[])))
+                .await
+                .unwrap();
+            drive(&store, 1.into()).await;
+            let scope = store.tool_access_scope(1.into(), "drive".into());
+            let input = JsonObject::new();
+            let tool = ToolKey::Tool("read".into());
+            scope.start("a", &tool, &input, 1024).await.unwrap();
+            scope.checkpoint(b"state", &[], 1024).await.unwrap();
+            let count = async || {
+                let rows = rows(&store).await;
+                rows.keys()
+                    .filter(|(_, key)| {
+                        key.first() == Some(&crate::tool_access_records::TOOL_ACCESS)
+                    })
+                    .count()
+            };
+            let before = count().await;
+
+            let result = fleet_core::ToolResult {
+                call_id: "drive".into(),
+                output: fleet_core::ToolOutput {
+                    content: vec![],
+                    structured_content: None,
+                    is_error: false,
+                },
+            };
+            store.append_tool_result(1.into(), &result).await.unwrap();
+
+            assert_eq!((before, count().await), (3, 0));
         });
     }
 

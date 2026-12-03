@@ -18,6 +18,9 @@ pub struct Config {
     /// How long a root agent stays settled before its workspace is released, in milliseconds.
     #[serde(default)]
     pub release_settled_workspaces_after_ms: Option<u64>,
+    /// The bytes of outputs and state that tool access retains within each driving call.
+    #[serde(default = "default_tool_access_budget_bytes")]
+    pub tool_access_budget_bytes: u64,
     /// The URL at which browsers reach the HTTP API.
     #[serde(default)]
     pub public_url: Option<Url>,
@@ -87,6 +90,10 @@ fn plain(url: &Url) -> bool {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 1337))
+}
+
+const fn default_tool_access_budget_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 #[cfg(test)]

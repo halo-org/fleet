@@ -284,6 +284,7 @@ impl WasmProvider {
             agents: capabilities.agents,
             workspace_access: capabilities.workspace_access,
             tool_calls: capabilities.tool_calls,
+            tool_access: capabilities.tool_access,
             granted,
         };
         let blob_host = capabilities.blobs;

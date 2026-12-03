@@ -10,7 +10,9 @@ use fleet_core::{
     Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolOutput, ToolkitName,
     Tools, TurnEnd,
 };
-use fleet_kit::{TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind};
+use fleet_kit::{
+    Blobs as _, TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
+};
 use fleet_wasm::{WasmError, WasmRegistry};
 use futures_util::future;
 use http_body_util::{BodyExt as _, Full};
@@ -693,6 +695,194 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
 }
 
 #[test]
+fn tools_call_the_tools_of_their_agents_role() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": {
+                "tools": ["compose", "echo", "image"],
+                "toolkits": { "kit": { "echo": "echo" } },
+            },
+            "capabilities": { "workers": true, "blobs": true, "tool_access": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": {
+                "compose": { "name": "fixture:compose" },
+                "echo": { "name": "fixture:echo", "config": { "mode": "role" }, "hidden": true },
+                "image": { "name": "fixture:image", "hidden": true },
+            },
+            "toolkits": { "kit": { "name": "fixture:kit", "hidden": true } },
+        });
+        let (status, _) = put(fleet, "/roles/composer", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let nested =
+            json!({ "steps": [{ "call": ["a", "echo", { "text": "inner" }] }, { "state": null }] });
+        let steps = json!([
+            { "list": null },
+            { "call": ["a", "echo", { "text": "hi" }] },
+            { "call": ["b", ["kit", "echo"], {}] },
+            { "call": ["c", "image", {}] },
+            { "call": ["d", "missing", {}] },
+            { "call": ["a", "echo", { "text": "other" }] },
+            { "call": ["e", "compose", nested] },
+            { "checkpoint": ["saved", ["b"]] },
+            { "state": null },
+        ]);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "compose", "input": { "steps": steps } }] },
+                { "text": "Done." },
+            ],
+        });
+
+        let end = start(fleet, "composer", &script).await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let events = events(fleet, "1").await;
+        let output = &events
+            .iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap()["output"];
+        let results: Value =
+            serde_json::from_str(output["content"][0]["text"].as_str().unwrap()).unwrap();
+        let executed = |result: &Value| -> Value {
+            serde_json::from_str(result["text"][0].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            results[0],
+            json!([
+                ["compose", "fixture:compose", false],
+                ["echo", "fixture:echo", true],
+                ["image", "fixture:image", true],
+                ["kit.echo", "fixture:echo", true],
+            ])
+        );
+        assert_eq!(executed(&results[1])["config"], json!({ "mode": "role" }));
+        assert_eq!(executed(&results[2])["config"], json!({}));
+        assert_eq!(results[3], json!({ "text": [], "is_error": false }));
+        assert_eq!(results[4], json!({ "error": "tool-not-found" }));
+        assert_eq!(results[5], json!({ "error": "conflict" }));
+        let inner: Value = executed(&results[6]);
+        assert_eq!(executed(&inner[0])["executed"], "echo");
+        assert_eq!(inner[1], Value::Null);
+        assert_eq!(results[7], Value::Null);
+        assert_eq!(results[8], "saved");
+        assert_eq!(output["content"][1]["type"], "image");
+        let image = output["content"][1]["blob_id"].as_str().unwrap();
+        let blob = fleet
+            .blob_store()
+            .agent_blobs(1.into())
+            .read(image.parse::<u128>().unwrap().into(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            blob,
+            include_bytes!("../../../fleet-store/tests/fixtures/image.png")
+        );
+        assert_eq!(reply(fleet).await, "Done.");
+    });
+}
+
+#[test]
+fn agents_created_in_nested_calls_belong_to_the_driving_call() {
+    run_config(fixture_config(), async |fleet, providers| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["compose"] },
+            "capabilities": { "workers": true, "tool_access": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": {
+                "compose": { "name": "fixture:compose" },
+                "delegate": { "name": "agents:oneshot_agent", "hidden": true },
+            },
+        });
+        let (status, _) = put(fleet, "/roles/composer", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let delegate = |title: &str, step: Value| {
+            let prompt = json!({ "steps": [step] }).to_string();
+            json!({ "role": "assistant", "title": title, "prompt": prompt })
+        };
+        let write = json!({
+            "tool_calls": [{ "tool": "write", "input": { "path": "notes.txt", "content": "kept" } }],
+        });
+        let wait = json!({ "text": "Late.", "delay_ms": 30000 });
+        let steps = json!([
+            { "call": ["a", "delegate", delegate("writer", write)] },
+            { "checkpoint": ["", ["a"]] },
+            { "call": ["a", "delegate", delegate("rewriter", json!({ "text": "Done." }))] },
+            { "call": ["b", "delegate", delegate("waiter", wait)] },
+        ]);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "compose", "input": { "steps": steps } }] },
+                { "text": "Done." },
+            ],
+        });
+        let agent = json!({ "id": "1", "role": "composer", "message": message(1, &script) });
+
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let children = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, children) = call(fleet, "GET", "/agents?parent=1", None).await;
+                let children = children["agents"].as_array().unwrap().clone();
+                if let Some(waiter) = children.iter().find(|child| child["title"] == "waiter")
+                    && !events(fleet, waiter["id"].as_str().unwrap())
+                        .await
+                        .is_empty()
+                {
+                    break children;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let child = |title: &str| {
+            children
+                .iter()
+                .find(|child| child["title"] == title)
+                .unwrap()
+        };
+        let (writer, rewriter, waiter) = (child("writer"), child("rewriter"), child("waiter"));
+        let writer_id = writer["id"].as_str().unwrap();
+        let kept = workspace_file(providers, writer_id, "notes.txt").await;
+        let interrupt = json!({ "include_async_tool_calls": false });
+        let path = format!("/agents/{}/interrupts", waiter["id"].as_str().unwrap());
+        let (status, _) = call(fleet, "POST", &path, Some(&interrupt)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let end = fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+        let released = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_release(providers, writer_id, "notes.txt"),
+        )
+        .await;
+
+        assert_eq!(kept.as_deref(), Some("kept"));
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let result = events(fleet, "1")
+            .await
+            .into_iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(
+            writer["parent"],
+            json!({ "agent": "1", "call": result["call_id"] })
+        );
+        assert_ne!(rewriter["id"], writer["id"]);
+        assert_eq!(rewriter["parent"], writer["parent"]);
+        released.unwrap();
+    });
+}
+
+#[test]
 fn closed_subagents_release_only_their_own_workspaces() {
     run_with(json!({}), async |fleet, providers| {
         let worker = json!({
@@ -1228,6 +1418,7 @@ fn providers_are_listed_with_their_config() {
                     "roles": false,
                     "agents": false,
                     "tool_calls": false,
+                    "tool_access": false,
                     "registry": false,
                 },
                 "version": sandbox["version"],
@@ -3853,7 +4044,9 @@ fn roles_imports() -> Value {
 /// and `wasi:clocks/types@0.3.0` for types alone.
 fn worker_imports() -> Value {
     json!([
+        "fleet:providers/blobs@0.0.0",
         "fleet:providers/configuration@0.0.0",
+        "fleet:providers/tool-access@0.0.0",
         "fleet:providers/workers@0.0.0",
         "wasi:clocks/monotonic-clock@0.3.0",
     ])

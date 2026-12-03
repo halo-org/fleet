@@ -233,6 +233,7 @@ pub fn append_tool_result(
     call.revision = agent.revision;
     records.put(&key, &call)?;
     agent.tool_call_interrupt_intents.remove(&call_id);
+    crate::tool_access_records::remove(records, agent.agent.id, &call_id)?;
     records.remove(&records::key(
         records::PENDING_TOOL,
         agent.agent.id,

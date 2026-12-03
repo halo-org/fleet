@@ -1,6 +1,6 @@
 use crate::{
     WasmAgents, WasmBlobs, WasmCapability, WasmCredentials, WasmOrigins, WasmPluginRegistry,
-    WasmProcessAccess, WasmToolCalls, WasmWorkers, WasmWorkspaceAccess,
+    WasmProcessAccess, WasmToolAccess, WasmToolCalls, WasmWorkers, WasmWorkspaceAccess,
     bindings::{configuration, credentials, process},
     wasm_roles::WasmAgentRoles,
 };
@@ -23,6 +23,7 @@ pub struct WasmEnvironment {
     pub agents: Option<WasmAgents>,
     pub workspace_access: Option<WasmWorkspaceAccess>,
     pub tool_calls: Option<WasmToolCalls>,
+    pub tool_access: Option<WasmToolAccess>,
     pub granted: Arc<[WasmCapability]>,
 }
 
@@ -30,6 +31,7 @@ pub struct WasmState {
     agents: Option<WasmAgents>,
     workspace_access: Option<WasmWorkspaceAccess>,
     tool_calls: Option<WasmToolCalls>,
+    tool_access: Option<WasmToolAccess>,
     blobs: Option<WasmBlobs>,
     config: Arc<str>,
     credentials: Option<WasmCredentials>,
@@ -56,6 +58,7 @@ impl WasmState {
             agents,
             workspace_access,
             tool_calls,
+            tool_access,
             granted,
         } = environment;
         let mut wasi = WasiCtx::default();
@@ -65,6 +68,7 @@ impl WasmState {
             agents,
             workspace_access,
             tool_calls,
+            tool_access,
             blobs: None,
             config,
             credentials,
@@ -111,6 +115,14 @@ impl WasmState {
 
     pub fn set_tool_calls(&mut self, tool_calls: Option<WasmToolCalls>) {
         self.tool_calls = tool_calls;
+    }
+
+    pub fn tool_access(&self) -> Option<WasmToolAccess> {
+        self.tool_access.clone()
+    }
+
+    pub fn set_tool_access(&mut self, tool_access: Option<WasmToolAccess>) {
+        self.tool_access = tool_access;
     }
 
     pub fn blobs(&self) -> Option<WasmBlobs> {

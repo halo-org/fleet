@@ -26,10 +26,11 @@ mod component {
             worker,
         },
         fleet::providers::{
-            configuration,
+            blobs, configuration,
+            tool_access::{self, ToolAccessErrorKind},
             types::{
-                ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
-                ToolContext, ToolOutput,
+                BlobId, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
+                ToolContext, ToolKey, ToolOutput,
             },
             workers::{self, Connection, Listener},
         },
@@ -40,6 +41,8 @@ mod component {
     use wit_bindgen::{StreamReader, StreamResult};
 
     struct Component;
+
+    const IMAGE: &[u8] = include_bytes!("../../../../fleet-store/tests/fixtures/image.png");
 
     /// Computes forever without awaiting.
     fn spin() -> ! {
@@ -177,6 +180,107 @@ mod component {
         }
     }
 
+    /// Runs the steps of a `compose` call through tool access and returns their results.
+    ///
+    /// The output's text is a JSON array with a result for each step, followed by the images that
+    /// calls returned.
+    async fn compose(input: &str) -> ToolOutput {
+        let input: Value = serde_json::from_str(input).unwrap_or_default();
+        let mut results = Vec::new();
+        let mut images = Vec::new();
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let steps = input.get("steps").and_then(Value::as_array);
+        for step in steps.into_iter().flatten() {
+            let arguments = |name| step.get(name).and_then(Value::as_array).map(Vec::as_slice);
+            let result = if step.get("list").is_some() {
+                tool_access::list().await.map(|tools| {
+                    tools
+                        .into_iter()
+                        .map(|tool| json!([key(&tool.key), tool.definition.name, tool.is_hidden]))
+                        .collect()
+                })
+            } else if let Some([key, tool, input]) = arguments("call") {
+                let tool = match tool.as_array().map(Vec::as_slice) {
+                    Some([toolkit, alias]) => ToolKey::Toolkit((text(toolkit), text(alias))),
+                    _ => ToolKey::Tool(text(tool)),
+                };
+                tool_access::call(text(key), tool, input.to_string())
+                    .await
+                    .map(|output| {
+                        let mut texts = Vec::new();
+                        for block in output.content {
+                            match block {
+                                ContentBlock::Text(value) => texts.push(value),
+                                ContentBlock::Image(id) => images.push(ContentBlock::Image(id)),
+                            }
+                        }
+                        json!({ "text": texts, "is_error": output.is_error })
+                    })
+            } else if step.get("state").is_some() {
+                tool_access::state().await.map(|state| {
+                    json!(state.map(|state| String::from_utf8_lossy(&state).into_owned()))
+                })
+            } else if let Some([state, forget]) = arguments("checkpoint") {
+                let forget = forget.as_array().into_iter().flatten().map(text).collect();
+                let state = text(state).into_bytes();
+                tool_access::checkpoint(state, forget)
+                    .await
+                    .map(|()| Value::Null)
+            } else {
+                continue;
+            };
+            results.push(result.unwrap_or_else(|error| {
+                let kind = match error.kind {
+                    ToolAccessErrorKind::ToolNotFound => "tool-not-found",
+                    ToolAccessErrorKind::ScopeClosed => "scope-closed",
+                    ToolAccessErrorKind::BudgetExceeded => "budget-exceeded",
+                    ToolAccessErrorKind::Conflict => "conflict",
+                    ToolAccessErrorKind::Other => "other",
+                };
+                json!({ "error": kind })
+            }));
+        }
+        ToolOutput {
+            content: [
+                vec![ContentBlock::Text(Value::from(results).to_string())],
+                images,
+            ]
+            .concat(),
+            structured_content: None,
+            is_error: false,
+        }
+    }
+
+    fn key(key: &ToolKey) -> String {
+        match key {
+            ToolKey::Tool(alias) => alias.clone(),
+            ToolKey::Toolkit((toolkit, alias)) => format!("{toolkit}.{alias}"),
+        }
+    }
+
+    /// Creates an image whose ID is derived from the call ID and returns it.
+    async fn image(context: &ToolContext) -> Result<ToolOutput, ToolsError> {
+        let low = context
+            .call_id
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        let id = BlobId { high: 1, low };
+        blobs::put(id, "image/png".into(), IMAGE.to_vec())
+            .await
+            .map_err(|error| ToolsError {
+                kind: ToolsErrorKind::Other,
+                recovery: Recovery::Unknown,
+                message: error.message,
+            })?;
+        Ok(ToolOutput {
+            content: vec![ContentBlock::Image(id)],
+            structured_content: None,
+            is_error: false,
+        })
+    }
+
     impl tools::Guest for Component {
         async fn list_tools() -> Result<ToolList, ToolsError> {
             let error = |message| ToolsError {
@@ -226,13 +330,16 @@ mod component {
             })
         }
 
-        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
         async fn execute(
             context: ToolContext,
             _is_retry: bool,
-            _input: String,
+            input: String,
         ) -> Result<ToolOutput, ToolsError> {
-            Ok(output(context, "executed"))
+            match context.tool.name.as_str() {
+                "compose" => Ok(compose(&input).await),
+                "image" => image(&context).await,
+                _ => Ok(output(context, "executed")),
+            }
         }
 
         #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]

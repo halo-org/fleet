@@ -31,6 +31,10 @@
 //!
 //! The `tool-calls` feature provides `ToolCallAccess` to an agent's own tool calls. Consumed message
 //! counts are recorded with all feature sets.
+//!
+//! The `tool-access` feature provides `ToolAccessScope`, the receipts and state of tool calls made
+//! within a driving call through tool access. They are deleted with all feature sets when the
+//! driving call resolves or its agent is deleted.
 
 #[cfg(feature = "subagents")]
 mod agent_access;
@@ -57,6 +61,9 @@ mod scope_records;
 mod stalls;
 mod store;
 mod store_error;
+#[cfg(feature = "tool-access")]
+mod tool_access;
+mod tool_access_records;
 #[cfg(feature = "tool-calls")]
 mod tool_call_access;
 mod worker;
@@ -72,6 +79,8 @@ pub use self::blobs::{AgentBlobs, MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, Upload
 pub use self::notifications::NotificationClaim;
 #[cfg(feature = "queries")]
 pub use self::releases::{WorkspaceRelease, WorkspaceReleaseState};
+#[cfg(feature = "tool-access")]
+pub use self::tool_access::{ToolAccessReceipt, ToolAccessScope};
 #[cfg(feature = "tool-calls")]
 pub use self::tool_call_access::{ContextToolCall, ToolCallAccess, ToolCallSnapshot};
 pub(crate) use self::{

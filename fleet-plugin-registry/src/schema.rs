@@ -90,6 +90,7 @@ pub fn capabilities(description: &str) -> Value {
             ),
             "agents": boolean("Whether tool calls can create and message agents."),
             "tool_calls": boolean("Whether tool calls can see and interrupt their agent's other tool calls."),
+            "tool_access": boolean("Whether tool calls can list and call the tools of their agent's role."),
             "registry": read_or_write(
                 "true lets tool calls manage plugins and providers, and \"read\" only list them \
                  and preview providers.",

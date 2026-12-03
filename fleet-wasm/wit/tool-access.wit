@@ -1,0 +1,80 @@
+/// Tools of the calling agent's role, called within its driving tool call.
+///
+/// Access closes once the driving call is absent, resolved or being interrupted. Calls made through
+/// this interface are not part of the agent's history. A tool called through it may use scoped
+/// interfaces, which belong to the outermost driving call. Its operation keys are namespaced by
+/// the keys of the calls leading to it, and it shares the budget of the outermost driving call.
+///
+/// Keys identify calls within the caller and driving call. A call stores its output, including
+/// interrupted outputs and outputs with is-error set. Retrying the key returns the output without
+/// running the tool again. A call that fails stores no output, and retrying the key runs the tool
+/// again with is-retry set. Calls with the same key run one at a time. Reusing a key with a
+/// different tool or input conflicts. Receipts and state are deleted when the driving call
+/// resolves.
+interface tool-access {
+    use types.{json-object, recovery, tool, tool-key, tool-output};
+
+    /// A tool of the agent's role.
+    record agent-tool {
+        /// The key of the tool in the role.
+        key: tool-key,
+        /// The tool's definition as its provider lists it.
+        definition: tool,
+        /// Whether the role hides the tool from the model.
+        is-hidden: bool,
+    }
+
+    /// The kind of error returned by tool access.
+    enum tool-access-error-kind {
+        /// The tool is not in the agent's role.
+        tool-not-found,
+        /// The driving call is absent, resolved or being interrupted.
+        scope-closed,
+        /// The retained outputs and state exceed the budget.
+        budget-exceeded,
+        /// State or operation arguments conflict.
+        conflict,
+        /// An error not covered by any other kind, including errors of the called tool.
+        other,
+    }
+
+    /// An error returned by tool access.
+    record tool-access-error {
+        /// The kind of error.
+        kind: tool-access-error-kind,
+        /// When retrying may succeed.
+        recovery: recovery,
+        /// A description of the error.
+        message: string,
+    }
+
+    /// Returns every tool of the agent's current role, including hidden tools.
+    %list: async func() -> result<list<agent-tool>, tool-access-error>;
+
+    /// Runs a tool of the agent's current role, or returns the output stored for the key.
+    ///
+    /// The tool runs with the config and parameters of a direct call and a call ID that stays the
+    /// same when the call is retried. An unsafe-to-retry error returns the tool's interrupted
+    /// output. Calls are not async calls, so is-async is ignored. Cancelling a call stops it. A
+    /// call starts only while the retained outputs and state are within the budget, and its output
+    /// is stored even if it exceeds it.
+    call: async func(key: string, tool: tool-key, input: json-object)
+        -> result<tool-output, tool-access-error>;
+
+    /// Returns the caller's state, if it has one.
+    state: async func() -> result<option<list<u8>>, tool-access-error>;
+
+    /// Replaces the caller's state and forgets the calls with the given keys in one step.
+    ///
+    /// Forgetting a call also forgets the receipts and state of the calls it made, but not their
+    /// effects or receipts of other interfaces. Keys without calls are ignored. A key identifies a
+    /// call until it is forgotten. A forgotten key used again is a new call, with a new call ID and
+    /// its own operation keys in other interfaces. Running calls and state larger than the budget
+    /// are rejected with conflict and budget-exceeded.
+    checkpoint: async func(state: list<u8>, forget: list<string>) -> result<_, tool-access-error>;
+}
+
+/// A host that provides tool access.
+world tool-access-host {
+    import tool-access;
+}

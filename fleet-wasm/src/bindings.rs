@@ -57,6 +57,16 @@ pub mod tool_call_host {
 
 pub use tool_call_host::fleet::providers::tool_calls;
 
+pub mod tool_access_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "tool-access-host",
+        with: { "fleet:providers/types": super::types },
+    });
+}
+
+pub use tool_access_host::fleet::providers::tool_access;
+
 pub mod authentication {
     wasmtime::component::bindgen!({
         path: "wit",
