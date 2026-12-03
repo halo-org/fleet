@@ -357,15 +357,35 @@ async fn send_with(request: &Request, key: &str) -> Result<Response, WorkspacesE
 ///
 /// A 403 does so only when it asks for a Bearer token, as when the token lacks scopes.
 fn rejected(status: u16, challenge: Option<&str>) -> bool {
-    let bearer = |challenge: &str| {
-        challenge.split(',').any(|item| {
-            item.trim_start_matches([' ', '\t'])
-                .split([' ', '\t'])
-                .next()
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
-        })
-    };
     status == 401 || status == 403 && challenge.is_some_and(bearer)
+}
+
+/// Returns whether a `WWW-Authenticate` value has a Bearer challenge.
+///
+/// Its items are separated by commas outside quoted strings. A challenge starts with a scheme,
+/// while parameters contain `=`.
+fn bearer(challenge: &str) -> bool {
+    let mut items = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (index, character) in challenge.char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                items.push(challenge.get(start..index).unwrap_or_default());
+                start = index.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    items.push(challenge.get(start..).unwrap_or_default());
+    items.into_iter().any(|item| {
+        item.trim_start_matches([' ', '\t'])
+            .split([' ', '\t'])
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+    })
 }
 
 /// Joins `WWW-Authenticate` values unless one is not UTF-8.
@@ -425,7 +445,13 @@ mod tests {
                 Some("Basic realm=\"files\", bearer scope=\"files\""),
                 true,
             ),
+            (
+                403,
+                Some("Basic realm=\"a, b\", Bearer scope=\"files\""),
+                true,
+            ),
             (403, Some("Basic realm=\"bearer\""), false),
+            (403, Some("Basic realm=\"files, bearer x\""), false),
             (403, None, false),
             (404, Some(insufficient), false),
         ];
