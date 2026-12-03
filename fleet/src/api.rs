@@ -2,11 +2,13 @@ use crate::api_types::{
     AgentsReadQuery, ApiAgentsPage, PluginPreviewRequest, PluginRequest, ProviderPreviewRequest,
     ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
 };
+use crate::conventions::Name;
+use crate::roles::RoleRequest;
 use crate::{
     ApiAgent, ApiAgentActivity, ApiEvent, ApiMessage, ApiMessageRecord, ApiRole, ApiRoleDefinition,
     ApiToolCallRecord, CreateAgentRequest, ErrorChain, ErrorDetails, ErrorResponse, EventsQuery,
     Fleet, FleetError, InterruptAgentRequest, InterruptToolCallsRequest, ProviderConfig,
-    ProvidersError, RoleDefinition, SinceQuery,
+    ProvidersError, SinceQuery,
 };
 use core::{convert::Infallible, error::Error, fmt, str::FromStr};
 use fleet_core::{AgentId, ClientStoreErrorKind, Error as _};
@@ -74,7 +76,7 @@ where
     match (&parts.method, segments.as_slice()) {
         (&Method::GET, ["", "plugins"]) => Ok(plugins(fleet)),
         (&Method::PUT, ["", "plugins", name]) => {
-            put_plugin(fleet, name, &parts.headers, body).await
+            put_plugin(fleet, parse_name(name, "plugin")?, &parts.headers, body).await
         }
         (&Method::DELETE, ["", "plugins", name]) => {
             delete_plugin(fleet, name, &parts.headers).await
@@ -87,7 +89,7 @@ where
         }
         (&Method::GET, ["", "providers"]) => Ok(providers(fleet)),
         (&Method::PUT, ["", "providers", name]) => {
-            put_provider(fleet, name, &parts.headers, body).await
+            put_provider(fleet, parse_name(name, "provider")?, &parts.headers, body).await
         }
         (&Method::DELETE, ["", "providers", name]) => {
             delete_provider(fleet, name, &parts.headers).await
@@ -95,7 +97,9 @@ where
         (_, ["", "plugins" | "providers", _]) => Err(ApiError::MethodNotAllowed("PUT, DELETE")),
         (&Method::GET, ["", "roles"]) => roles(fleet).await,
         (&Method::GET, ["", "roles", name]) => role(fleet, name).await,
-        (&Method::PUT, ["", "roles", name]) => put_role(fleet, name, &parts.headers, body).await,
+        (&Method::PUT, ["", "roles", name]) => {
+            put_role(fleet, parse_name(name, "role")?, &parts.headers, body).await
+        }
         (&Method::DELETE, ["", "roles", name]) => delete_role(fleet, name, &parts.headers).await,
         (_, ["", "roles", _]) => Err(ApiError::MethodNotAllowed("GET, PUT, DELETE")),
         (&Method::POST, ["", "agents"]) => create_agent(fleet, &parts.headers, body).await,
@@ -234,7 +238,7 @@ where
 
 async fn put_plugin<B>(
     fleet: &Fleet,
-    name: &str,
+    name: Name,
     headers: &HeaderMap,
     body: B,
 ) -> Result<Response<ResponseBody>, ApiError>
@@ -245,10 +249,11 @@ where
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version_or_none(headers, "plugin")?;
     let request: PluginRequest = read_json(headers, body).await?;
+    let location = format!("/plugins/{name}");
     crate::registry::put_plugin(providers, name, request, expected).await?;
     Ok(match expected {
         Some(_) => empty_response(StatusCode::NO_CONTENT),
-        None => created_response(&format!("/plugins/{name}")),
+        None => created_response(&location),
     })
 }
 
@@ -292,7 +297,7 @@ fn providers(fleet: &Fleet) -> Response<ResponseBody> {
 
 async fn put_provider<B>(
     fleet: &Fleet,
-    name: &str,
+    name: Name,
     headers: &HeaderMap,
     body: B,
 ) -> Result<Response<ResponseBody>, ApiError>
@@ -303,10 +308,11 @@ where
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version_or_none(headers, "provider")?;
     let provider: ProviderConfig = read_json(headers, body).await?;
+    let location = format!("/providers/{name}");
     crate::registry::put_provider(providers, name, provider, expected).await?;
     Ok(match expected {
         Some(_) => empty_response(StatusCode::NO_CONTENT),
-        None => created_response(&format!("/providers/{name}")),
+        None => created_response(&location),
     })
 }
 
@@ -357,7 +363,7 @@ async fn role(fleet: &Fleet, name: &str) -> Result<Response<ResponseBody>, ApiEr
 
 async fn put_role<B>(
     fleet: &Fleet,
-    name: &str,
+    name: Name,
     headers: &HeaderMap,
     body: B,
 ) -> Result<Response<ResponseBody>, ApiError>
@@ -365,27 +371,20 @@ where
     B: Body<Data = Bytes>,
     B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
-    if !crate::roles::valid_name(name) {
-        return Err(ApiError::BadRequest(
-            "Role names may contain only ASCII letters, digits, - and _".into(),
-        ));
-    }
     let key = idempotency_key(headers)?;
     let expected = expected_version_or_none(headers, "role")?.map(RoleVersion::from);
-    let definition: RoleDefinition = read_json(headers, body).await?;
-    let role = definition
-        .into_role(name.into())
+    let request: RoleRequest = read_json(headers, body).await?;
+    let location = format!("/roles/{name}");
+    let role = request
+        .into_role(name)
         .map_err(|error| ApiError::BadRequest(format!("Invalid role: {error}")))?;
-    if let Some(alias) = crate::roles::reserved_alias(&role) {
-        return Err(ApiError::BadRequest(format!("Invalid role: {alias}")));
-    }
     fleet
         .put_role(key, role, expected)
         .await
         .map_err(ApiError::Fleet)?;
     Ok(match expected {
         Some(_) => empty_response(StatusCode::NO_CONTENT),
-        None => created_response(&format!("/roles/{name}")),
+        None => created_response(&location),
     })
 }
 
@@ -477,7 +476,7 @@ where
     let expected = expected_version(headers, "metadata")?.into();
     let request: SetTitleRequest = read_json(headers, body).await?;
     fleet
-        .set_title(key, agent_id, expected, request.title)
+        .set_title(key, agent_id, expected, request.title.map(Into::into))
         .await
         .map_err(ApiError::Fleet)?;
     Ok(empty_response(StatusCode::NO_CONTENT))
@@ -804,6 +803,13 @@ where
         .map_err(|error| ApiError::BadRequest(error.to_string()))
 }
 
+/// Parses the name of a plugin, provider or role to write.
+pub fn parse_name(value: &str, resource: &str) -> Result<Name, ApiError> {
+    value
+        .parse()
+        .map_err(|error| ApiError::BadRequest(format!("Invalid {resource} name: {error}")))
+}
+
 pub fn parse_id<T: From<u128>>(value: &str) -> Result<T, ApiError> {
     value.parse::<u128>().map(T::from).map_err(|_| {
         ApiError::BadRequest(
@@ -1096,9 +1102,6 @@ impl From<ProvidersError> for ApiError {
     fn from(error: ProvidersError) -> Self {
         match error {
             ProvidersError::ShuttingDown => Self::Fleet(FleetError::ShuttingDown),
-            ProvidersError::InvalidName => Self::BadRequest(
-                "Provider names may contain only ASCII letters, digits, - and _".into(),
-            ),
             ProvidersError::PreconditionFailed => Self::PreconditionFailed,
             ProvidersError::ProviderChanged(name) => {
                 Self::ProviderChanged(format!("Provider {name} changed"))

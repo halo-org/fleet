@@ -8,6 +8,7 @@ use crate::api_types::{
     ApiPlugin, ApiPluginPreview, ApiProviderPreview, PluginPreviewRequest, PluginRequest,
     ProviderPreviewRequest,
 };
+use crate::conventions::Name;
 use crate::{
     ApiProvider, ErrorChain, PinnedPlugin, ProviderConfig, ProviderReplacement, Providers,
     ProvidersError,
@@ -38,7 +39,7 @@ pub async fn preview_plugin(
 /// Installs or upgrades a plugin, as `PUT /plugins/{name}` does.
 pub async fn put_plugin(
     providers: &Providers,
-    name: &str,
+    name: Name,
     request: PluginRequest,
     expected: Option<u128>,
 ) -> Result<(), ApiError> {
@@ -64,7 +65,7 @@ pub async fn put_plugin(
         "install"
     };
     providers
-        .put_plugin(name.into(), plugin, replacements, expected)
+        .put_plugin(name, plugin, replacements, expected)
         .await
         .map_err(|error| plugin_error(action, error))
 }
@@ -111,12 +112,12 @@ pub async fn preview_provider(
 /// Creates or replaces a provider, as `PUT /providers/{name}` does.
 pub async fn put_provider(
     providers: &Providers,
-    name: &str,
+    name: Name,
     provider: ProviderConfig,
     expected: Option<u128>,
 ) -> Result<(), ApiError> {
     providers
-        .put(name.into(), provider, expected)
+        .put(name, provider, expected)
         .await
         .map_err(ApiError::from)
 }
@@ -135,9 +136,6 @@ pub async fn delete_provider(
 
 fn plugin_error(action: &str, error: ProvidersError) -> ApiError {
     match error {
-        ProvidersError::InvalidName => ApiError::BadRequest(
-            "Plugin names may contain only ASCII letters, digits, - and _".into(),
-        ),
         ProvidersError::Load(source) => ApiError::BadRequest(format!(
             "Could not {action} plugin: {}",
             ErrorChain(source.as_ref())

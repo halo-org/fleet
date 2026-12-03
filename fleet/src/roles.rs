@@ -1,9 +1,9 @@
-use core::{fmt, iter};
+use crate::conventions::{Alias, Description, Name, QualifiedName, Title};
+use core::iter;
 use fleet_core::{
-    Configured, JsonObject, JsonValue, Role, RoleCompaction, RoleName, RoleParameter,
-    RoleParameterTarget, ToolAlias, ToolkitAlias,
+    Configured, JsonObject, JsonValue, Role, RoleCompaction, RoleParameter, RoleParameterTarget,
 };
-use fleet_kit::{Extension as _, RoleWorkspace};
+use fleet_kit::{Extension as _, RoleWorkspace, WorkspaceId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
@@ -16,41 +16,74 @@ pub const HIDDEN: &str = "fleet.hidden";
 /// The extension key of a parameter's JSON Schema.
 pub const SCHEMA: &str = "fleet.schema";
 
-/// A role in the shape edited through the API, without its name.
-#[derive(Debug, Serialize, Deserialize)]
+/// A role written through the API, without its name.
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RoleDefinition {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+pub struct RoleRequest {
+    title: Option<Title>,
+    description: Option<Description>,
     #[serde(default)]
     hidden: bool,
-    model: Selection,
+    model: Selection<QualifiedName>,
     #[serde(default)]
-    tools: BTreeMap<String, Selection>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    toolkits: BTreeMap<String, Selection>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    workspace: Option<RoleWorkspace>,
+    tools: BTreeMap<Alias, Selection<QualifiedName>>,
     #[serde(default)]
-    parameters: BTreeMap<String, Parameter>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    toolkits: BTreeMap<Alias, Selection<QualifiedName>>,
+    workspace: Option<WorkspaceRequest>,
+    #[serde(default)]
+    parameters: BTreeMap<Name, ParameterRequest>,
     compaction: Option<Compaction>,
     #[serde(default)]
     system_prompt: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    name: String,
-    #[serde(default)]
-    config: JsonObject,
+/// A stored role in the shape edited through the API, without its name.
+#[derive(Debug, Serialize)]
+pub struct RoleDefinition {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    hidden: bool,
+    model: Selection<String>,
+    tools: BTreeMap<String, Selection<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    toolkits: BTreeMap<String, Selection<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<RoleWorkspace>,
+    parameters: BTreeMap<String, Parameter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<Compaction>,
+    system_prompt: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Selection<N> {
+    name: N,
+    #[serde(default)]
+    config: JsonObject,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceRequest {
+    name: QualifiedName,
+    #[serde(default)]
+    config: JsonObject,
+    id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParameterRequest {
+    title: Option<Title>,
+    description: Option<Description>,
+    schema: Option<JsonValue>,
+    target: Target<Alias>,
+}
+
+#[derive(Debug, Serialize)]
 struct Parameter {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
@@ -58,15 +91,15 @@ struct Parameter {
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema: Option<JsonValue>,
-    target: Target,
+    target: Target<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Target {
+enum Target<A> {
     Model { path: Vec<String> },
-    Tool { tool: String, path: Vec<String> },
-    Toolkit { toolkit: String, path: Vec<String> },
+    Tool { tool: A, path: Vec<String> },
+    Toolkit { toolkit: A, path: Vec<String> },
     Workspace { path: Vec<String> },
 }
 
@@ -79,31 +112,28 @@ struct Compaction {
     instructions: Option<String>,
 }
 
-/// An alias of a role that contains `__`.
-///
-/// Model providers join a toolkit's alias and a tool's alias with `__`, so aliases written to a
-/// role may not contain it. Stored roles are not checked when read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReservedAlias {
-    /// A tool alias.
-    Tool(ToolAlias),
-    /// A toolkit alias.
-    Toolkit(ToolkitAlias),
-}
-
-impl RoleDefinition {
-    /// Converts the definition to a role with the given name.
-    pub fn into_role(self, name: RoleName) -> Result<Role, serde_json::Error> {
+impl RoleRequest {
+    /// Converts the request to a role with the given name.
+    pub fn into_role(self, name: Name) -> Result<Role, serde_json::Error> {
         let mut extensions = JsonObject::new();
-        insert(&mut extensions, TITLE, self.title);
-        insert(&mut extensions, DESCRIPTION, self.description);
+        insert(&mut extensions, TITLE, self.title.map(String::from));
+        insert(
+            &mut extensions,
+            DESCRIPTION,
+            self.description.map(String::from),
+        );
         insert(&mut extensions, HIDDEN, self.hidden.then_some(true));
         if let Some(workspace) = self.workspace {
-            workspace.insert(&mut extensions)?;
+            RoleWorkspace {
+                name: workspace.name.into(),
+                config: workspace.config,
+                id: workspace.id,
+            }
+            .insert(&mut extensions)?;
         }
 
         Ok(Role {
-            name,
+            name: name.into(),
             parameters: self
                 .parameters
                 .into_iter()
@@ -167,8 +197,8 @@ impl TryFrom<Role> for RoleDefinition {
     }
 }
 
-impl<N: From<String>> From<Selection> for Configured<N> {
-    fn from(selection: Selection) -> Self {
+impl<N, Q: Into<N>> From<Selection<Q>> for Configured<N> {
+    fn from(selection: Selection<Q>) -> Self {
         Self {
             name: selection.name.into(),
             config: selection.config,
@@ -176,7 +206,7 @@ impl<N: From<String>> From<Selection> for Configured<N> {
     }
 }
 
-impl<N: Into<String>> From<Configured<N>> for Selection {
+impl<N: Into<String>> From<Configured<N>> for Selection<String> {
     fn from(configured: Configured<N>) -> Self {
         Self {
             name: configured.name.into(),
@@ -185,11 +215,15 @@ impl<N: Into<String>> From<Configured<N>> for Selection {
     }
 }
 
-impl From<Parameter> for RoleParameter {
-    fn from(parameter: Parameter) -> Self {
+impl From<ParameterRequest> for RoleParameter {
+    fn from(parameter: ParameterRequest) -> Self {
         let mut extensions = JsonObject::new();
-        insert(&mut extensions, TITLE, parameter.title);
-        insert(&mut extensions, DESCRIPTION, parameter.description);
+        insert(&mut extensions, TITLE, parameter.title.map(String::from));
+        insert(
+            &mut extensions,
+            DESCRIPTION,
+            parameter.description.map(String::from),
+        );
         insert(&mut extensions, SCHEMA, parameter.schema);
         Self {
             target: match parameter.target {
@@ -244,38 +278,6 @@ impl TryFrom<RoleParameter> for Parameter {
     }
 }
 
-impl fmt::Display for ReservedAlias {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tool(alias) => write!(f, "tool alias {alias} may not contain __"),
-            Self::Toolkit(alias) => write!(f, "toolkit alias {alias} may not contain __"),
-        }
-    }
-}
-
-/// Returns whether a role name is valid.
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-/// Returns the first alias of a role that contains `__`.
-pub fn reserved_alias(role: &Role) -> Option<ReservedAlias> {
-    let reserved = |alias: &str| alias.contains("__");
-    role.tools
-        .keys()
-        .find(|alias| reserved(alias.as_ref()))
-        .map(|alias| ReservedAlias::Tool(alias.clone()))
-        .or_else(|| {
-            role.toolkits
-                .keys()
-                .find(|alias| reserved(alias.as_ref()))
-                .map(|alias| ReservedAlias::Toolkit(alias.clone()))
-        })
-}
-
 fn insert(extensions: &mut JsonObject, key: &str, value: Option<impl Into<JsonValue>>) {
     if let Some(value) = value {
         extensions.insert(key.into(), value.into());
@@ -306,9 +308,9 @@ mod tests {
     use serde_json::{Value, json};
 
     fn role(name: &str, definition: Value) -> Role {
-        serde_json::from_value::<RoleDefinition>(definition)
+        serde_json::from_value::<RoleRequest>(definition)
             .unwrap()
-            .into_role(name.into())
+            .into_role(name.parse().unwrap())
             .unwrap()
     }
 
@@ -461,7 +463,7 @@ mod tests {
             json!({"model": {"name": "provider:model"}, "name": "assistant"}),
             json!({"model": {"name": "provider:model"}, "extensions": {}}),
         ] {
-            serde_json::from_value::<RoleDefinition>(definition).unwrap_err();
+            serde_json::from_value::<RoleRequest>(definition).unwrap_err();
         }
     }
 
@@ -522,20 +524,5 @@ mod tests {
         for role in [extended, targeted] {
             RoleDefinition::try_from(role).unwrap_err();
         }
-    }
-
-    #[test]
-    fn role_names_are_path_segments() {
-        for name in [
-            "",
-            ".",
-            "..",
-            "../assistant",
-            "nested/assistant",
-            "nested\\assistant",
-        ] {
-            assert!(!valid_name(name));
-        }
-        assert!(valid_name("code-review_2"));
     }
 }

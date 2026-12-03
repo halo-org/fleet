@@ -54,7 +54,9 @@ impl Registry for PluginRegistry {
     ) -> Result<JsonObject, PluginRegistryError> {
         let request = PluginPreviewRequest {
             url: url.into(),
-            name: name.map(Into::into),
+            name: name
+                .map(|name| crate::api::parse_name(name, "plugin"))
+                .transpose()?,
         };
         let preview = crate::registry::preview_plugin(&self.providers()?, request).await?;
         Ok(object(&preview))
@@ -66,6 +68,7 @@ impl Registry for PluginRegistry {
         plugin: &JsonObject,
         expected: Option<u128>,
     ) -> Result<(), PluginRegistryError> {
+        let name = crate::api::parse_name(name, "plugin")?;
         let request = request(plugin)?;
         crate::registry::put_plugin(&self.providers()?, name, request, expected).await?;
         Ok(())
@@ -108,6 +111,7 @@ impl Registry for PluginRegistry {
         provider: &JsonObject,
         expected: Option<u128>,
     ) -> Result<(), PluginRegistryError> {
+        let name = crate::api::parse_name(name, "provider")?;
         let provider = request(provider)?;
         crate::registry::put_provider(&self.providers()?, name, provider, expected).await?;
         Ok(())

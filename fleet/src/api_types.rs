@@ -1,3 +1,4 @@
+use crate::conventions::{Name, Title};
 use crate::{
     Plugin, PluginEntry, PluginPreview, PluginSource, ProviderEntry, ProviderRequirements,
     ProviderStatus, RoleDefinition, plugins::ProviderCapabilities, roles,
@@ -196,7 +197,7 @@ pub struct PluginPreviewRequest {
     pub url: String,
     /// A plugin whose stored providers are described.
     #[serde(default)]
-    pub name: Option<String>,
+    pub name: Option<Name>,
 }
 
 /// A request to install or upgrade a plugin.
@@ -254,7 +255,7 @@ pub struct CreateAgentRequest {
     #[serde(default)]
     pub parameters: JsonObject,
     /// The optional display title.
-    pub title: Option<String>,
+    pub title: Option<Title>,
     /// The initial message.
     pub message: Option<ApiMessage>,
 }
@@ -265,7 +266,7 @@ pub struct CreateAgentRequest {
 pub struct SetTitleRequest {
     /// The new title, or null to clear it. The field must be present.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub title: Option<String>,
+    pub title: Option<Title>,
 }
 
 /// A request to pin or unpin an agent.
@@ -1393,7 +1394,9 @@ impl CreateAgentRequest {
             extensions: JsonObject::new(),
         };
         if let Some(title) = title {
-            agent.extensions.insert(roles::TITLE.into(), title.into());
+            agent
+                .extensions
+                .insert(roles::TITLE.into(), String::from(title).into());
         }
 
         (agent, message.map(Into::into))

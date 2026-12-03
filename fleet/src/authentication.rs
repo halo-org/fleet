@@ -1,3 +1,4 @@
+use crate::conventions::Name;
 use crate::{
     AuthenticationError, CredentialStore, IdleHandler, SandboxOAuth,
     oauth::{Authorization, Discovered, OAuth, Registration, Server, Tokens},
@@ -281,20 +282,17 @@ impl Authentication {
     /// Checks a provider's connection definitions.
     ///
     /// Automatic clients require a protected resource server.
-    fn check(namespace: &str, definitions: &[Connection]) -> Result<(), AuthenticationError> {
+    fn check(definitions: &[Connection]) -> Result<(), AuthenticationError> {
         let mut connections = BTreeSet::new();
         for definition in definitions {
-            if !valid_name(namespace)
-                || !valid_name(&definition.name)
-                || definition.methods.is_empty()
-            {
+            if definition.name.parse::<Name>().is_err() || definition.methods.is_empty() {
                 return Err(AuthenticationError::Invalid(
                     "invalid connection definition",
                 ));
             }
             let mut names = BTreeSet::new();
             for method in &definition.methods {
-                if !valid_name(&method.name) || !names.insert(&method.name) {
+                if method.name.parse::<Name>().is_err() || !names.insert(&method.name) {
                     return Err(AuthenticationError::Invalid(
                         "invalid or duplicate sign-in method",
                     ));
@@ -326,7 +324,7 @@ impl Authentication {
         origins: &[WasmOrigin],
         definitions: Vec<Connection>,
     ) -> Result<PreparedConnections, AuthenticationError> {
-        Self::check(namespace, &definitions)?;
+        Self::check(&definitions)?;
         let registered = self.provider_connections(namespace);
         let mut connections = BTreeMap::new();
         for definition in definitions {
@@ -1492,13 +1490,6 @@ fn expiring(tokens: &Tokens) -> bool {
     tokens
         .expires_at
         .is_some_and(|expires_at| expires_at <= crate::oauth::now().saturating_add(margin))
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn registration(
