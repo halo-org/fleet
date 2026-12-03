@@ -1424,8 +1424,10 @@ pub fn split_tool_key(key: &ToolKey) -> (Option<&str>, &str) {
 fn parameter_default(role: &Role, target: &RoleParameterTarget) -> Option<serde_json::Value> {
     let (config, path) = match target {
         RoleParameterTarget::Model(path) => (&role.model.config, path),
-        RoleParameterTarget::Tool(alias, path) => (&role.tools.get(alias)?.config, path),
-        RoleParameterTarget::Toolkit(alias, path) => (&role.toolkits.get(alias)?.config, path),
+        RoleParameterTarget::Tool(alias, path) => (&role.tools.get(alias)?.tool.config, path),
+        RoleParameterTarget::Toolkit(alias, path) => {
+            (&role.toolkits.get(alias)?.toolkit.config, path)
+        }
         RoleParameterTarget::Extensions(path) => (&role.extensions, path),
     };
     let Some((first, rest)) = path.split_first() else {

@@ -3,7 +3,10 @@ use crate::{
     bindings::{roles, types},
 };
 use core::fmt;
-use fleet_core::{AgentId, Configured, Role, RoleCompaction, RoleParameter, RoleParameterTarget};
+use fleet_core::{
+    AgentId, Configured, Role, RoleCompaction, RoleParameter, RoleParameterTarget, RoleTool,
+    RoleToolkit,
+};
 use fleet_kit::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole};
 use futures_util::future::BoxFuture;
 use std::{collections::BTreeMap, sync::Arc};
@@ -231,7 +234,8 @@ impl From<Role> for roles::Role {
                 .into_iter()
                 .map(|(alias, tool)| roles::RoleTool {
                     alias: alias.into(),
-                    tool: configured(tool),
+                    tool: configured(tool.tool),
+                    is_hidden: tool.is_hidden,
                 })
                 .collect(),
             toolkits: value
@@ -239,7 +243,8 @@ impl From<Role> for roles::Role {
                 .into_iter()
                 .map(|(alias, toolkit)| roles::RoleToolkit {
                     alias: alias.into(),
-                    toolkit: configured(toolkit),
+                    toolkit: configured(toolkit.toolkit),
+                    is_hidden: toolkit.is_hidden,
                 })
                 .collect(),
             system_prompt: value.system_prompt,
@@ -286,20 +291,22 @@ impl TryFrom<roles::Role> for Role {
         }
         let mut tools = BTreeMap::new();
         for tool in value.tools {
-            if tools
-                .insert(tool.alias.clone().into(), configured_from(tool.tool)?)
-                .is_some()
-            {
+            let role_tool = RoleTool {
+                tool: configured_from(tool.tool)?,
+                is_hidden: tool.is_hidden,
+            };
+            if tools.insert(tool.alias.clone().into(), role_tool).is_some() {
                 return Err(invalid(format!("duplicate tool alias {}", tool.alias)));
             }
         }
         let mut toolkits = BTreeMap::new();
         for toolkit in value.toolkits {
+            let role_toolkit = RoleToolkit {
+                toolkit: configured_from(toolkit.toolkit)?,
+                is_hidden: toolkit.is_hidden,
+            };
             if toolkits
-                .insert(
-                    toolkit.alias.clone().into(),
-                    configured_from(toolkit.toolkit)?,
-                )
+                .insert(toolkit.alias.clone().into(), role_toolkit)
                 .is_some()
             {
                 return Err(invalid(format!(
@@ -421,16 +428,22 @@ mod tests {
             },
             tools: BTreeMap::from([(
                 "shell".into(),
-                Configured {
-                    name: "tools:shell".into(),
-                    config: JsonObject::new(),
+                RoleTool {
+                    tool: Configured {
+                        name: "tools:shell".into(),
+                        config: JsonObject::new(),
+                    },
+                    is_hidden: false,
                 },
             )]),
             toolkits: BTreeMap::from([(
                 "linear".into(),
-                Configured {
-                    name: "mcp:linear".into(),
-                    config: json(json!({ "team": "fleet" })),
+                RoleToolkit {
+                    toolkit: Configured {
+                        name: "mcp:linear".into(),
+                        config: json(json!({ "team": "fleet" })),
+                    },
+                    is_hidden: true,
                 },
             )]),
             system_prompt: "Review code.".into(),
@@ -627,6 +640,7 @@ mod tests {
         assert_eq!(converted.toolkits.len(), 1);
         assert_eq!(converted.toolkits[0].alias, "linear");
         assert_eq!(converted.toolkits[0].toolkit.name, "mcp:linear");
+        assert!(converted.toolkits[0].is_hidden);
         assert_matches!(
             &converted.parameters[1].target,
             roles::RoleParameterTarget::Toolkit((alias, path))

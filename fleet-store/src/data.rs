@@ -199,10 +199,10 @@ pub struct Role {
     pub name: String,
     pub parameters: BTreeMap<String, RoleParameter>,
     pub model: Configured,
-    pub tools: BTreeMap<String, Configured>,
+    pub tools: BTreeMap<String, RoleTool>,
     /// Absent when empty, as in earlier records.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub toolkits: BTreeMap<String, Configured>,
+    pub toolkits: BTreeMap<String, RoleToolkit>,
     pub system_prompt: String,
     pub compaction: Option<RoleCompaction>,
     pub extensions: JsonObject,
@@ -220,6 +220,24 @@ pub enum RoleParameterTarget {
     Tool(String, Vec<String>),
     Toolkit(String, Vec<String>),
     Extensions(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleTool {
+    pub name: String,
+    pub config: JsonObject,
+    /// Absent when false, as in earlier records.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub is_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleToolkit {
+    pub name: String,
+    pub config: JsonObject,
+    /// Absent when false, as in earlier records.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub is_hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -848,6 +866,50 @@ impl From<RoleParameterTarget> for fleet_core::RoleParameterTarget {
     }
 }
 
+impl From<fleet_core::RoleTool> for RoleTool {
+    fn from(value: fleet_core::RoleTool) -> Self {
+        Self {
+            name: value.tool.name.into(),
+            config: value.tool.config,
+            is_hidden: value.is_hidden,
+        }
+    }
+}
+
+impl From<RoleTool> for fleet_core::RoleTool {
+    fn from(value: RoleTool) -> Self {
+        Self {
+            tool: fleet_core::Configured {
+                name: value.name.into(),
+                config: value.config,
+            },
+            is_hidden: value.is_hidden,
+        }
+    }
+}
+
+impl From<fleet_core::RoleToolkit> for RoleToolkit {
+    fn from(value: fleet_core::RoleToolkit) -> Self {
+        Self {
+            name: value.toolkit.name.into(),
+            config: value.toolkit.config,
+            is_hidden: value.is_hidden,
+        }
+    }
+}
+
+impl From<RoleToolkit> for fleet_core::RoleToolkit {
+    fn from(value: RoleToolkit) -> Self {
+        Self {
+            toolkit: fleet_core::Configured {
+                name: value.name.into(),
+                config: value.config,
+            },
+            is_hidden: value.is_hidden,
+        }
+    }
+}
+
 impl From<fleet_core::RoleCompaction> for RoleCompaction {
     fn from(value: fleet_core::RoleCompaction) -> Self {
         Self {
@@ -1040,6 +1102,7 @@ mod tests {
                     "config": {
                         "team": "fleet",
                     },
+                    "is_hidden": true,
                 },
             },
             "system_prompt": "",
@@ -1055,9 +1118,11 @@ mod tests {
             fleet_core::Role::from(serde_json::from_value::<Role>(earlier.clone()).unwrap());
 
         assert_eq!(
-            role.toolkits[&"linear".into()].config,
+            role.toolkits[&"linear".into()].toolkit.config,
             JsonObject::from_iter([("team".into(), "fleet".into())]),
         );
+        assert!(role.toolkits[&"linear".into()].is_hidden);
+        assert!(!role.tools[&"read".into()].is_hidden);
         assert_eq!(
             role.parameters[&"team".into()].target,
             fleet_core::RoleParameterTarget::Toolkit("linear".into(), vec!["team".into()]),

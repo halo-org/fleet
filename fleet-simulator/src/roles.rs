@@ -1,7 +1,7 @@
 use crate::{Probability, RandomError, Scheduler, WrapConfig, content, content::ContentConfig};
 use core::fmt;
 use fastrand::Rng;
-use fleet_core::{Configured, JsonObject, ModelName, Role, RoleName, Roles, ToolName};
+use fleet_core::{Configured, JsonObject, ModelName, Role, RoleName, RoleTool, Roles, ToolName};
 use std::collections::BTreeMap;
 
 /// A simulated [`Roles`] provider.
@@ -124,9 +124,12 @@ fn generate_roles(
                 if config.include_tool.sample(rng) {
                     tools.insert(
                         format!("alias-{tool_index}").into(),
-                        Configured {
-                            name: name.clone(),
-                            config: JsonObject::new(),
+                        RoleTool {
+                            tool: Configured {
+                                name: name.clone(),
+                                config: JsonObject::new(),
+                            },
+                            is_hidden: false,
                         },
                     );
                 }
@@ -174,7 +177,11 @@ mod tests {
                     role.tools.len(),
                     if include == Probability::ALWAYS { 2 } else { 0 }
                 );
-                assert!(role.tools.values().all(|tool| tools.contains(&tool.name)));
+                assert!(
+                    role.tools
+                        .values()
+                        .all(|tool| tools.contains(&tool.tool.name))
+                );
             }
         }
     }

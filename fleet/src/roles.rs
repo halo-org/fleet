@@ -2,6 +2,7 @@ use crate::conventions::{Alias, Description, Name, QualifiedName, Title};
 use core::iter;
 use fleet_core::{
     Configured, JsonObject, JsonValue, Role, RoleCompaction, RoleParameter, RoleParameterTarget,
+    RoleTool, RoleToolkit, ToolName, ToolkitName,
 };
 use fleet_kit::{Extension as _, RoleWorkspace, WorkspaceId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -26,9 +27,9 @@ pub struct RoleRequest {
     hidden: bool,
     model: Selection<QualifiedName>,
     #[serde(default)]
-    tools: BTreeMap<Alias, Selection<QualifiedName>>,
+    tools: BTreeMap<Alias, ToolSelection<QualifiedName>>,
     #[serde(default)]
-    toolkits: BTreeMap<Alias, Selection<QualifiedName>>,
+    toolkits: BTreeMap<Alias, ToolSelection<QualifiedName>>,
     workspace: Option<WorkspaceRequest>,
     #[serde(default)]
     parameters: BTreeMap<Name, ParameterRequest>,
@@ -46,9 +47,9 @@ pub struct RoleDefinition {
     description: Option<String>,
     hidden: bool,
     model: Selection<String>,
-    tools: BTreeMap<String, Selection<String>>,
+    tools: BTreeMap<String, ToolSelection<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    toolkits: BTreeMap<String, Selection<String>>,
+    toolkits: BTreeMap<String, ToolSelection<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace: Option<RoleWorkspace>,
     parameters: BTreeMap<String, Parameter>,
@@ -63,6 +64,16 @@ struct Selection<N> {
     name: N,
     #[serde(default)]
     config: JsonObject,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolSelection<N> {
+    name: N,
+    #[serde(default)]
+    config: JsonObject,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    hidden: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +222,50 @@ impl<N: Into<String>> From<Configured<N>> for Selection<String> {
         Self {
             name: configured.name.into(),
             config: configured.config,
+        }
+    }
+}
+
+impl<Q: Into<ToolName>> From<ToolSelection<Q>> for RoleTool {
+    fn from(selection: ToolSelection<Q>) -> Self {
+        Self {
+            tool: Configured {
+                name: selection.name.into(),
+                config: selection.config,
+            },
+            is_hidden: selection.hidden,
+        }
+    }
+}
+
+impl<Q: Into<ToolkitName>> From<ToolSelection<Q>> for RoleToolkit {
+    fn from(selection: ToolSelection<Q>) -> Self {
+        Self {
+            toolkit: Configured {
+                name: selection.name.into(),
+                config: selection.config,
+            },
+            is_hidden: selection.hidden,
+        }
+    }
+}
+
+impl From<RoleTool> for ToolSelection<String> {
+    fn from(tool: RoleTool) -> Self {
+        Self {
+            name: tool.tool.name.into(),
+            config: tool.tool.config,
+            hidden: tool.is_hidden,
+        }
+    }
+}
+
+impl From<RoleToolkit> for ToolSelection<String> {
+    fn from(toolkit: RoleToolkit) -> Self {
+        Self {
+            name: toolkit.toolkit.name.into(),
+            config: toolkit.toolkit.config,
+            hidden: toolkit.is_hidden,
         }
     }
 }
@@ -482,6 +537,7 @@ mod tests {
                     "config": {
                         "team": "fleet",
                     },
+                    "hidden": true,
                 },
             },
             "parameters": {
@@ -497,7 +553,11 @@ mod tests {
         });
 
         let role = role("triage", definition.clone());
-        assert_eq!(role.toolkits[&"linear".into()].name.as_ref(), "mcp:linear");
+        assert_eq!(
+            role.toolkits[&"linear".into()].toolkit.name.as_ref(),
+            "mcp:linear"
+        );
+        assert!(role.toolkits[&"linear".into()].is_hidden);
         assert_eq!(
             role.parameters[&"team".into()].target,
             RoleParameterTarget::Toolkit("linear".into(), vec!["team".into()]),
