@@ -13,6 +13,7 @@ mod authentication_api;
 mod authentication_error;
 mod blob_api;
 mod config;
+mod conventions;
 mod credential_store;
 mod directories;
 mod error_chain;

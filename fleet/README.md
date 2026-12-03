@@ -22,8 +22,8 @@ Set `FLEET_DIR` to an absolute path to keep everything in one place instead. Fle
 }
 ```
 
-`plugins` lists the bundled plugins. Plugin names contain ASCII letters, digits,
-hyphens or underscores. Local component paths are relative to the config directory.
+`plugins` lists the bundled plugins by their [names](#names-and-titles). Local component
+paths are relative to the config directory.
 A path can name a component or a core module with an embedded component type, such
 as a `wit-bindgen` plugin built by cargo for `wasm32-unknown-unknown`.
 Fleet compiles each plugin once at startup and shares it between the providers
@@ -48,6 +48,26 @@ browsers and authorization servers.
 `oauth_client_metadata_url` names a shared client metadata document for a
 `public_url` on 127.0.0.1, as described in [Clients](#clients). It uses `https`
 with a path and no query, fragment or credentials.
+
+## Names and titles
+
+Fleet checks names, titles and descriptions when the API, the roles plugin or the
+registry plugin writes them, and when it reads `config.json` or the sandbox's seed
+files. Stored roles, providers, plugins and agents are not checked when read, so those
+written under earlier rules still load and run, but they must follow these rules to be
+written again. A plugin's connections are checked each time a provider of it loads.
+
+- Plugin, provider, role, role parameter, connection and sign-in method names have
+  1 to 64 ASCII letters, digits, `-` or `_`.
+- A role's tool and toolkit aliases follow the same rule and may not contain `__`.
+- A role names its model, tools, toolkits and workspace by a provider name, `:` and
+  the provider's item, such as `work:example`. The item has 1 to 256 characters
+  without whitespace or control characters, and may contain `:`.
+- Titles of roles, role parameters and agents are one line of 1 to 100 characters
+  without control characters, line or paragraph separators, or leading or trailing
+  whitespace. Titles the agents plugin gives subagents are not checked.
+- Descriptions of roles and role parameters have at most 2000 characters without
+  control characters other than newlines.
 
 ## Providers
 
@@ -93,8 +113,7 @@ out. Imports show what a component can ask for, not what it is granted.
 
 A provider references a plugin by name, passes it an arbitrary JSON `config` object
 and approves the [capabilities](#capabilities) it may use. Both default to empty.
-Provider names contain ASCII letters, digits, hyphens or underscores. The provider
-name is its namespace and credential scope. A model named `example` from the `work`
+The provider name is its namespace and credential scope. A model named `example` from the `work`
 provider is addressed as `work:example`.
 
 `GET /providers` lists each provider's `name`, `plugin`, `config`, `capabilities`,
@@ -766,11 +785,9 @@ by the toolkit's alias in `toolkit`, as in
 `{"toolkit": "linear", "tool": "create_issue"}`. `workspace` selects a
 workspace for the tools, as described by the tools plugin.
 
-Tool and toolkit aliases may not contain `__`. Model plugins present a toolkit's
-tool as the toolkit's alias, `__` and the tool's alias, such as
-`linear__create_issue`, and a role's tool as its alias. Fleet checks aliases
-when a role is written through the API or the roles plugin, so stored roles that
-contain `__` still load. OpenAI function names are described by the OpenAI plugin.
+Model plugins present a toolkit's tool as the toolkit's alias, `__` and the tool's
+alias, such as `linear__create_issue`, and a role's tool as its alias, so aliases
+may not contain `__`. OpenAI function names are described by the OpenAI plugin.
 
 OpenAI web search is enabled through the model's configuration:
 
@@ -799,8 +816,8 @@ specify the tool alias in `tool`, and toolkit targets the toolkit alias in `tool
 Workspace paths start at the role's `workspace`, for example `["config", "cwd"]`.
 Compaction accepts `threshold` and `instructions`.
 
-Role names follow the same naming rules as providers. Agents look up their role
-on each turn, so edits apply to running agents without restarting Fleet.
+Agents look up their role on each turn, so edits apply to running agents without
+restarting Fleet.
 
 `GET /providers` lists providers as described in [Providers](#providers). `GET /roles` lists
 roles with their display metadata and parameters. `GET /roles/{name}` returns a

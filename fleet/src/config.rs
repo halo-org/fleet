@@ -1,4 +1,5 @@
 use crate::PluginConfig;
+use crate::conventions::Name;
 use core::net::{Ipv4Addr, SocketAddr};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, io, path::Path};
@@ -13,7 +14,7 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The bundled plugins.
     #[serde(default)]
-    pub plugins: BTreeMap<String, PluginConfig>,
+    pub plugins: BTreeMap<Name, PluginConfig>,
     /// How long a root agent stays settled before its workspace is released, in milliseconds.
     #[serde(default)]
     pub release_settled_workspaces_after_ms: Option<u64>,
@@ -53,15 +54,6 @@ impl Config {
         }
         let config: Self = serde_json::from_slice(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-
-        for name in config.plugins.keys() {
-            if !crate::roles::valid_name(name) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid plugin name: {name}"),
-                ));
-            }
-        }
 
         if let Some(url) = &config.public_url
             && (!matches!(url.scheme(), "http" | "https") || !plain(url))

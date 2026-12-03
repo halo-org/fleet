@@ -1,3 +1,4 @@
+use crate::conventions::Name;
 use crate::{
     Authentication, AuthenticationError, ErrorChain, Fleet, PinnedPlugin, Plugin, PluginEntry,
     PluginSource, Plugins, PreparedConnections, ProviderConfig, ProviderCredentials,
@@ -78,8 +79,6 @@ pub struct ProviderReplacement {
 pub enum ProvidersError {
     /// Shutdown has begun.
     ShuttingDown,
-    /// The provider or plugin name is invalid.
-    InvalidName,
     /// The provider's or plugin's version does not match.
     PreconditionFailed,
     /// The version of a provider to replace does not match.
@@ -244,14 +243,14 @@ impl Providers {
     /// checks its requirements without replacing it or changing its version.
     pub async fn put(
         &self,
-        name: String,
+        name: Name,
         provider: ProviderConfig,
         expected: Option<u128>,
     ) -> Result<(), ProvidersError> {
         let providers = self.clone();
         self.0
             .fleet
-            .spawn_mutation(async move |_| providers.write(name, provider, expected).await)
+            .spawn_mutation(async move |_| providers.write(name.into(), provider, expected).await)
             .await
             .map_err(|_| ProvidersError::ShuttingDown)?
     }
@@ -276,9 +275,10 @@ impl Providers {
     pub async fn preview_plugin(
         &self,
         url: String,
-        name: Option<String>,
+        name: Option<Name>,
     ) -> Result<PluginPreview, ProvidersError> {
         let providers = self.clone();
+        let name = name.map(String::from);
         self.0
             .fleet
             .spawn_mutation(async move |_| providers.fetch(url, name).await)
@@ -297,7 +297,7 @@ impl Providers {
     /// load.
     pub async fn put_plugin(
         &self,
-        name: String,
+        name: Name,
         plugin: PinnedPlugin,
         providers: BTreeMap<String, ProviderReplacement>,
         expected: Option<u128>,
@@ -305,7 +305,9 @@ impl Providers {
         let this = self.clone();
         self.0
             .fleet
-            .spawn_mutation(async move |_| this.install(name, plugin, providers, expected).await)
+            .spawn_mutation(async move |_| {
+                this.install(name.into(), plugin, providers, expected).await
+            })
             .await
             .map_err(|_| ProvidersError::ShuttingDown)?
     }
@@ -360,9 +362,6 @@ impl Providers {
         mut provider: ProviderConfig,
         expected: Option<u128>,
     ) -> Result<(), ProvidersError> {
-        if !crate::roles::valid_name(&name) {
-            return Err(ProvidersError::InvalidName);
-        }
         let state = &*self.0;
         let _write = state.writes.lock().await;
         let current = self.entries().get(&name).cloned();
@@ -462,11 +461,6 @@ impl Providers {
         name: Option<String>,
     ) -> Result<PluginPreview, ProvidersError> {
         let state = &*self.0;
-        if let Some(name) = &name
-            && !crate::roles::valid_name(name)
-        {
-            return Err(ProvidersError::InvalidName);
-        }
         self.check_remote()?;
         let (sha256, plugin) = state
             .plugins
@@ -516,9 +510,6 @@ impl Providers {
         replacements: BTreeMap<String, ProviderReplacement>,
         expected: Option<u128>,
     ) -> Result<(), ProvidersError> {
-        if !crate::roles::valid_name(&name) {
-            return Err(ProvidersError::InvalidName);
-        }
         let state = &*self.0;
         self.check_remote()?;
         if state.plugins.is_bundled(&name) {
@@ -773,6 +764,7 @@ impl Providers {
         plugin: &Plugin,
     ) -> Result<Loaded, ProvidersError> {
         let state = &*self.0;
+        WasmRegistry::check_namespace(name).map_err(|error| ProvidersError::Load(error.into()))?;
         if state.fleet.sandbox().is_some()
             && let Some(access) = provider.outside_access()
         {
@@ -930,7 +922,6 @@ impl fmt::Display for ProvidersError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ShuttingDown => f.write_str("shutdown has begun"),
-            Self::InvalidName => f.write_str("invalid name"),
             Self::PreconditionFailed => f.write_str("version does not match"),
             Self::ProviderChanged(name) => write!(f, "version of provider {name} does not match"),
             Self::Load(_) => f.write_str("could not load provider"),
@@ -945,10 +936,7 @@ impl Error for ProvidersError {
         match self {
             Self::Load(source) | Self::Store(_, source) => Some(source.as_ref()),
             Self::Authentication(source) => Some(source),
-            Self::ShuttingDown
-            | Self::InvalidName
-            | Self::PreconditionFailed
-            | Self::ProviderChanged(_) => None,
+            Self::ShuttingDown | Self::PreconditionFailed | Self::ProviderChanged(_) => None,
         }
     }
 }
