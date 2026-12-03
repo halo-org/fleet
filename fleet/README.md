@@ -102,6 +102,27 @@ provider is addressed as `work:example`.
 the top-level properties the plugin's [schema](#setup) marks write-only, and is omitted
 when the plugin has no schema.
 
+`GET /providers/{name}/tools` returns a provider's tools and toolkits as its plugin
+lists them, each sorted by name and named relative to the provider:
+
+```json
+{
+  "tools": [
+    { "name": "create_issue", "title": "Create issue", "description": "Creates an issue." }
+  ],
+  "toolkits": [{ "name": "default", "tools": { "create_issue": "create_issue" } }]
+}
+```
+
+A tool has a `title` when its `fleet.title` extension is a string, and a `description`
+when it has one. Schemas and other extensions are left out. A toolkit maps each alias
+to one of the listed tools. The provider's list is reused as when a role's tools are
+loaded, as described in [Toolkits](#toolkits). A provider without tools has empty
+lists, and an unknown provider returns `provider_not_found`. A provider that failed to
+load returns `provider_failed` with status 502 and its `error` from `GET /providers`.
+So does a listing that fails without an earlier list, with the error and its causes,
+which can include the plugin's own text.
+
 ### Setup
 
 `POST /provider-previews` returns the access a config requires without changing

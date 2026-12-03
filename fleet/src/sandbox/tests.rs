@@ -1209,6 +1209,79 @@ fn providers_are_listed_with_their_config() {
 }
 
 #[test]
+fn providers_list_their_tools_and_toolkits() {
+    run_config(fixture_config(), async |fleet, registry| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": {
+                "tools": ["write", "read"],
+                "toolkits": { "files": { "load": "read", "read": "read" }, "empty": {} },
+            },
+            "capabilities": { "workers": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        Tools::load(registry, &["fixture:read".into()], &[])
+            .await
+            .unwrap();
+
+        let (status, tools) = call(fleet, "GET", "/providers/fixture/tools", None).await;
+        let (_, agents) = call(fleet, "GET", "/providers/agents/tools", None).await;
+        let (_, sandbox) = call(fleet, "GET", "/providers/sandbox/tools", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            tools,
+            json!({
+                "tools": [
+                    { "name": "read", "description": "Listed 1 times" },
+                    { "name": "write", "description": "Listed 1 times" },
+                ],
+                "toolkits": [
+                    { "name": "empty", "tools": {} },
+                    { "name": "files", "tools": { "load": "read", "read": "read" } },
+                ],
+            })
+        );
+        assert_eq!(agents["tools"][0]["name"], "oneshot_agent");
+        assert_eq!(agents["tools"][0]["title"], "Delegate to agent");
+        assert_eq!(sandbox, json!({ "tools": [], "toolkits": [] }));
+    });
+}
+
+#[test]
+fn provider_tools_report_missing_and_failing_providers() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["read"], "fail_after": 0 },
+            "capabilities": { "workers": true },
+        });
+        let (status, _) = put_provider(fleet, "failing", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, failing) = call(fleet, "GET", "/providers/failing/tools", None).await;
+        let (missing, unknown) = call(fleet, "GET", "/providers/missing/tools", None).await;
+        let (invalid, name) = call(fleet, "GET", "/providers/a.b/tools", None).await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            failing,
+            json!({
+                "error": {
+                    "code": "provider_failed",
+                    "message": "could not list the tools of provider failing\n  caused by: fixture list failure",
+                },
+            })
+        );
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        assert_eq!(unknown["error"]["code"], "provider_not_found");
+        assert_eq!(invalid, StatusCode::BAD_REQUEST);
+        assert_eq!(name["error"]["code"], "invalid_request");
+    });
+}
+
+#[test]
 fn providers_are_created_replaced_and_deleted_while_running() {
     run_with(json!({}), async |fleet, registry| {
         let approved = json!({ "plugin": "roles", "capabilities": { "roles": true } });
@@ -1543,6 +1616,12 @@ fn stored_providers_that_cannot_load_are_reported() {
             assert_eq!(missing.get("config"), None);
 
             assert_eq!(provider(&fleet, "unparsable").await, None);
+            let (status, body) = call(&fleet, "GET", "/providers/missing/tools", None).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                body["error"]["message"],
+                "provider missing is not loaded: unknown plugin missing"
+            );
             let output = list_roles(providers.registry(), "roles").await.unwrap();
             assert!(!output.is_error);
             providers.shutdown().await;

@@ -14,6 +14,7 @@ use fleet_kit::{
     MessageRecord, Preview, PreviewContent, QueryUpdate, ToolCallRecord, TurnStatus,
 };
 use fleet_kit::{Extension as _, StoredRole};
+use fleet_wasm::ToolList;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeOwned, value::MapDeserializer},
@@ -137,6 +138,37 @@ pub struct ApiProviderPreview {
     /// The requirements its plugin describes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requirements: Option<ProviderRequirements>,
+}
+
+/// A provider's tools and toolkits, named relative to the provider.
+#[derive(Serialize)]
+pub struct ApiProviderTools {
+    /// The tools in order of their names.
+    pub tools: Vec<ApiTool>,
+    /// The toolkits in order of their names.
+    pub toolkits: Vec<ApiToolkit>,
+}
+
+/// A provider's tool.
+#[derive(Serialize)]
+pub struct ApiTool {
+    /// The tool name.
+    pub name: String,
+    /// The display title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// A description of the tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A provider's toolkit.
+#[derive(Serialize)]
+pub struct ApiToolkit {
+    /// The toolkit name.
+    pub name: String,
+    /// The names of its tools by their aliases.
+    pub tools: BTreeMap<String, String>,
 }
 
 /// An available role.
@@ -1288,6 +1320,35 @@ impl ApiProvider {
             config,
             capabilities,
             version: entry.stored.version,
+        }
+    }
+}
+
+impl From<&ToolList> for ApiProviderTools {
+    fn from(list: &ToolList) -> Self {
+        Self {
+            tools: list
+                .tools()
+                .map(|tool| ApiTool {
+                    name: tool.name.to_string(),
+                    title: tool
+                        .extensions
+                        .get(roles::TITLE)
+                        .and_then(JsonValue::as_str)
+                        .map(Into::into),
+                    description: tool.description.clone(),
+                })
+                .collect(),
+            toolkits: list
+                .toolkits()
+                .map(|(name, tools)| ApiToolkit {
+                    name: name.into(),
+                    tools: tools
+                        .iter()
+                        .map(|(alias, tool)| (alias.to_string(), tool.name.to_string()))
+                        .collect(),
+                })
+                .collect(),
         }
     }
 }

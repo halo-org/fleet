@@ -208,6 +208,15 @@ impl Providers {
             .collect()
     }
 
+    /// Returns the status of a stored provider, or `None` if it does not exist.
+    ///
+    /// Waits for writes in progress, so a provider being loaded or deleted has its status after
+    /// the write.
+    pub async fn status(&self, name: &str) -> Option<ProviderStatus> {
+        let _write = self.0.writes.lock().await;
+        self.entries().get(name).map(|entry| entry.status.clone())
+    }
+
     /// Returns the access a provider config requires, if its plugin describes it.
     ///
     /// Nothing changes. With the name of a stored provider of the same plugin, write-only

@@ -136,6 +136,29 @@ impl WasmRegistry {
         self.lookup(namespace).map(Arc::unwrap_or_clone)
     }
 
+    /// Returns the tools and toolkits of the provider registered under a namespace.
+    ///
+    /// The provider's list is reused until it expires, as when loading tools. It is empty if the
+    /// provider does not export tools. Returns `None` if no provider is registered under the
+    /// namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the provider fails to list its tools and has no earlier list.
+    pub async fn tool_list(&self, namespace: &str) -> Result<Option<Arc<ToolList>>, WasmError> {
+        let Some(provider) = self.lookup(namespace) else {
+            return Ok(None);
+        };
+        let Some(tools) = &provider.tools else {
+            return Ok(Some(Arc::default()));
+        };
+        tools
+            .list(Reuse::Fresh)
+            .await
+            .map(Some)
+            .map_err(|source| WasmError::list_tools(namespace, source))
+    }
+
     /// Drops the tool list of the provider registered under a namespace.
     ///
     /// The provider's tools are listed again when they are next needed.
