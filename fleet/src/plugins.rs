@@ -23,8 +23,7 @@ use url::Url;
 
 /// How long a plugin may take to describe its connections, configuration or requirements.
 ///
-/// The limit applies while a call waits on the host, so a component that computes without
-/// yielding is not interrupted.
+/// The limit is wall-clock time, including time the call waits on the host.
 pub const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long each request of a download may take.

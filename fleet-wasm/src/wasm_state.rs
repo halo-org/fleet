@@ -81,8 +81,12 @@ impl WasmState {
         }
     }
 
+    /// Creates a store that yields to the async caller whenever the epoch advances.
     pub fn into_store(self, engine: &Engine) -> Store<Self> {
-        Store::new(engine, self)
+        let mut store = Store::new(engine, self);
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_async_yield_and_update(1);
+        store
     }
 
     pub fn workers(&self) -> Option<WasmWorkers> {

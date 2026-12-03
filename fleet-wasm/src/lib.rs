@@ -7,6 +7,9 @@
 //!
 //! Components implement the contracts in `wit/`. Compiled components can be
 //! reused across providers. Ordinary calls use fresh guest state and pooled resources.
+//! They yield to the async caller about every 10 milliseconds while they compute, so
+//! dropping a call stops it even if the guest never awaits. The host never ends a slow
+//! call itself.
 //! Registries route `namespace:item` names to configured providers. Provider config
 //! is available through the `configuration` import and is separate from call config.
 //! WASI 0.3 capabilities are configured per provider. Components may import every
@@ -59,8 +62,8 @@
 //! for graceful cleanup. Shutdown stops admission and gives workers five seconds to return
 //! before dropping their instances. Worker execution uses a separately compiled, fuel-enabled
 //! variant so CPU-bound workers yield periodically. Ordinary calls, including calls to a
-//! worker-capable component, run without fuel instrumentation. The extra worker compilation
-//! is shared by providers using the same compiled component.
+//! worker-capable component, yield on the epoch instead and run without fuel instrumentation.
+//! The extra worker compilation is shared by providers using the same compiled component.
 //! Without explicit shutdown, workers are aborted when their provider and all in-flight
 //! calls are dropped. SDK adapters that launch subprocesses should use `process.spawn-group`
 //! so forced worker shutdown also terminates descendants remaining in the process group.
