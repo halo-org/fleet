@@ -1174,12 +1174,16 @@ where
             .values()
             .map(|toolkit| toolkit.name.clone())
             .collect::<Vec<_>>();
-        let (tools, toolkits) = self.tools.load(&tools, &toolkits).await.map_err(|source| {
-            OperationError::LoadTools {
-                role: agent_role.agent.role.name.clone(),
-                source,
-            }
-        })?;
+        let (tools, toolkits) = if tools.is_empty() && toolkits.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.tools.load(&tools, &toolkits).await.map_err(|source| {
+                OperationError::LoadTools {
+                    role: agent_role.agent.role.name.clone(),
+                    source,
+                }
+            })?
+        };
         let model_tool = |key, tool: &Tool| ModelTool {
             key,
             description: tool.description.clone(),
