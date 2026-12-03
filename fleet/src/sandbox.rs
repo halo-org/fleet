@@ -52,7 +52,15 @@ async fn open_store(
     let plugins = Plugins::load(&config, directory, None, BTreeMap::new()).await?;
     let store = ProviderStore::memory()?;
     seed_providers(&store, &directory.join("providers")).await?;
-    let providers = Providers::open(store, plugins, directory, &authentication, &fleet).await?;
+    let providers = Providers::open(
+        store,
+        plugins,
+        directory,
+        &authentication,
+        &fleet,
+        config.tool_access_budget_bytes,
+    )
+    .await?;
     let fleet = fleet
         .with_authentication(authentication)
         .with_providers(providers.clone())

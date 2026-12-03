@@ -459,7 +459,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
 
 impl AgentRecord {
     /// Returns whether a pending interrupt covers the tool call.
-    #[cfg(any(feature = "subagents", feature = "tool-calls"))]
+    #[cfg(any(feature = "subagents", feature = "tool-calls", feature = "tool-access"))]
     pub fn interrupts_tool_call(&self, call: &ToolCallRecord) -> bool {
         self.tool_call_interrupt_intents.contains(&call.call.id)
             || (self.interrupt_intent

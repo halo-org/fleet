@@ -31,6 +31,7 @@ mod oauth_discovery;
 mod oci;
 mod plugin_registry;
 mod plugin_roles;
+mod plugin_tool_access;
 mod plugin_tool_calls;
 mod plugins;
 mod provider_store;
@@ -65,6 +66,7 @@ pub(crate) use self::{
     oauth_client::AutomaticClient,
     plugin_registry::PluginRegistry,
     plugin_roles::PluginRoles,
+    plugin_tool_access::{NestedCalls, PluginToolAccess},
     plugin_tool_calls::{PluginToolCalls, TaskHandles},
     plugins::{
         PinnedPlugin, Plugin, PluginConfig, PluginEntry, PluginSource, Plugins, ProviderConfig,
@@ -184,8 +186,15 @@ async fn open(
     let provider_store = ProviderStore::open(&data_dir.join("providers"))?;
     let installed = provider_store.plugins()?;
     let plugins = Plugins::load(&config, config_dir, Some(cache_dir), installed).await?;
-    let providers =
-        Providers::open(provider_store, plugins, config_dir, &authentication, &fleet).await?;
+    let providers = Providers::open(
+        provider_store,
+        plugins,
+        config_dir,
+        &authentication,
+        &fleet,
+        config.tool_access_budget_bytes,
+    )
+    .await?;
     let fleet = fleet
         .with_authentication(authentication)
         .with_notifications(notifications)

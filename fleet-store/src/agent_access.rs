@@ -22,6 +22,7 @@ pub struct AgentAccess {
     store: Store,
     agent: AgentId,
     call: Option<ToolCallId>,
+    keys: Vec<(u64, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +40,7 @@ impl Store {
             store: self.clone(),
             agent,
             call: None,
+            keys: Vec::new(),
         }
     }
 
@@ -154,13 +156,24 @@ impl AgentAccess {
         self
     }
 
+    /// Namespaces operation keys by the generations and keys of the tool access calls leading to
+    /// the caller.
+    ///
+    /// The calls belong to the driving call, which owns the agents they create.
+    #[must_use]
+    pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {
+        self.keys = keys;
+        self
+    }
+
     fn key(&self, key: &str) -> Result<String, StoreError> {
-        let call = self.call.as_ref().ok_or(StoreError::ScopeClosed)?;
-        Ok(serde_json::to_string(&(
-            u128::from(self.agent),
-            call.as_ref(),
-            key,
-        ))?)
+        let agent = u128::from(self.agent);
+        let call = self.call.as_ref().ok_or(StoreError::ScopeClosed)?.as_ref();
+        Ok(if self.keys.is_empty() {
+            serde_json::to_string(&(agent, call, key))?
+        } else {
+            serde_json::to_string(&(agent, call, &self.keys, key))?
+        })
     }
 
     async fn history(&self, agent: AgentId) -> Result<(), StoreError> {

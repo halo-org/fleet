@@ -1,7 +1,7 @@
 use crate::conventions::Name;
 use crate::{
-    Authentication, AuthenticationError, ErrorChain, Fleet, PinnedPlugin, Plugin, PluginEntry,
-    PluginSource, Plugins, PreparedConnections, ProviderConfig, ProviderCredentials,
+    Authentication, AuthenticationError, ErrorChain, Fleet, NestedCalls, PinnedPlugin, Plugin,
+    PluginEntry, PluginSource, Plugins, PreparedConnections, ProviderConfig, ProviderCredentials,
     ProviderRequirements, ProviderStore, StoredPlugin, StoredProvider, TaskHandles,
     plugins::ProviderCapabilities,
 };
@@ -96,6 +96,7 @@ struct State {
     plugins: Plugins,
     registry: Arc<WasmRegistry>,
     task_handles: Arc<TaskHandles<WasmRegistry>>,
+    nested_calls: Arc<NestedCalls<WasmRegistry>>,
     fleet: Fleet,
     authentication: Authentication,
     directory: PathBuf,
@@ -117,17 +118,21 @@ impl Providers {
     /// A provider that cannot be loaded, or whose record cannot be read, is reported and recorded
     /// as failed. Plugin
     /// mounts are relative to `directory`. In the sandbox, providers may use only
-    /// capabilities within Fleet.
+    /// capabilities within Fleet. Tool access retains at most `tool_access_budget` bytes of
+    /// outputs and state before calls within a driving call fail.
     pub async fn open(
         store: ProviderStore,
         plugins: Plugins,
         directory: &Path,
         authentication: &Authentication,
         fleet: &Fleet,
+        tool_access_budget: u64,
     ) -> Result<Self, ProvidersError> {
         let registry = Arc::new(WasmRegistry::new());
         let task_handles = Arc::new(TaskHandles::new());
         task_handles.bind(&registry);
+        let nested_calls = Arc::new(NestedCalls::new(tool_access_budget));
+        nested_calls.bind(&registry);
         let weak_registry = Arc::downgrade(&registry);
         authentication.on_credential_change(move |provider| {
             if let Some(registry) = weak_registry.upgrade() {
@@ -139,6 +144,7 @@ impl Providers {
             plugins,
             registry,
             task_handles,
+            nested_calls,
             fleet: fleet.clone(),
             authentication: authentication.clone(),
             directory: directory.into(),
@@ -777,6 +783,7 @@ impl Providers {
             &provider.capabilities,
             &state.registry,
             &state.task_handles,
+            &state.nested_calls,
             &WeakProviders(Arc::downgrade(&self.0)),
             &state.fleet,
             name,

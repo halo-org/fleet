@@ -35,6 +35,9 @@ fail to load. Restart Fleet after changing bundled plugins. Plugins can also be
 agent has been settled this many milliseconds, as described in
 [Workspaces](#workspaces).
 
+`tool_access_budget_bytes` limits the outputs and state that [tool access](#tool-access)
+keeps within each driving call. It defaults to 67108864, which is 64 MiB.
+
 `public_url` is the URL at which browsers reach Fleet's HTTP API, such as
 `https://fleet.example.com`, or `https://fleet.example.com/api` when a front end
 serves the API below a path. It uses `http` or `https` with a host and no query,
@@ -179,7 +182,8 @@ optional `name`:
 ```
 
 `requirements` has the shape of `capabilities`, except that `filesystem` mounts have
-only a `guest_path` and `read_only`, and `workspaces` is `true` or `false`. Host paths
+only a `guest_path` and `read_only`, `workspaces` is `true` or `false`, and
+`tool_access` is absent, since plugins cannot declare it yet. Host paths
 and workspace providers are the administrator's choice. With the `name` of a stored
 provider of the same plugin, write-only properties the config omits are first taken
 from that provider, as when replacing it. The secrets of a provider of another plugin
@@ -786,7 +790,8 @@ by the toolkit's alias in `toolkit`, as in
 workspace for the tools, as described by the tools plugin. Tool and toolkit
 selections also accept `hidden`, which defaults to `false`. A hidden tool or
 toolkit stays in the role, but the model does not see its tools and a direct
-call to one gets an unknown tool result.
+call to one gets an unknown tool result. Tools can still call it through
+[tool access](#tool-access).
 
 Model plugins present a toolkit's tool as the toolkit's alias, `__` and the tool's
 alias, such as `linear__create_issue`, and a role's tool as its alias, so aliases
@@ -1067,6 +1072,45 @@ version of Fleet, messages consumed before upgrading are not counted.
 The [tasks plugin](../fleet-plugin-tasks) provides `wait` and `cancel` tools on this
 interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) names its
 calls with a `task` handle.
+
+## Tool access
+
+Approve `"tool_access": true` in a provider's capabilities and import
+`fleet:providers/tool-access@0.0.0`. A tool call can list every tool of its agent's current role,
+including hidden ones, with their definitions, and call them. A call runs with the config and
+parameters a direct call would get, and with a call ID that stays the same when the call is
+retried. A tool that is not in the role returns `tool-not-found`. Calls are not events and do not
+appear in queries or the API. Access closes once the driving call is absent, resolved or being
+interrupted.
+
+Keys identify calls within the driving call. Fleet records that a call started before running the
+tool and stores its output, including outputs with `is-error` set. Calling a key again returns the
+stored output without running the tool. A call that started without storing an output runs again
+as a retry, and a tool that reports `unsafe-to-retry` gives its interrupted output, which is
+stored. A call that fails stores no output: the caller gets the error with its recovery, and
+calling the key again retries the tool. A caller can fail its own call with that error, and when
+Fleet retries it, replay its calls to continue. Cancelling a call stops the tool. Calls with the
+same key run one at a time, and reusing a key with another tool or input conflicts. Calls ignore a
+tool's `is_async`, and their outputs are limited as for other tool calls.
+
+`state` and `checkpoint` let a caller bound its replay. `checkpoint` replaces the caller's opaque
+state and forgets the calls with the given keys in one transaction. A running call cannot be
+forgotten. Forgetting a call also forgets the receipts and state of the calls it made, but not
+their effects or the receipts of other capabilities. A key identifies a call until it is forgotten.
+A forgotten key used again is a new call, with a new call ID and its own operation keys in other
+capabilities.
+
+A tool called this way may use scoped capabilities as its caller does. They belong to the
+outermost driving call: agents it creates are owned by that call and run until it ends, tool call
+access sees that call's context, and further calls through tool access share its receipts and
+budget. Its operation keys are namespaced by the keys of the calls leading to it, and it has its
+own state. Images a tool creates are held by the agent, so the driving tool can return them.
+
+Receipts and state survive restarts and are deleted when the driving call resolves or the agent is
+deleted. `tool_access_budget_bytes` limits their stored size within a driving call. A call does
+not start while the limit is exceeded and returns `budget-exceeded`, but a call that started
+stores its output even if that exceeds the limit. A checkpoint whose state alone exceeds the
+limit is rejected. Plugins that do not import the interface need no rebuild.
 
 ## Stalled agents
 

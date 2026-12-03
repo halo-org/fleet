@@ -15,6 +15,7 @@ pub struct ToolCallAccess {
     store: Store,
     agent: AgentId,
     call: ToolCallId,
+    keys: Vec<(u64, String)>,
 }
 
 /// An agent's tool calls, seen from a driving tool call.
@@ -54,11 +55,20 @@ impl Store {
             store: self.clone(),
             agent,
             call,
+            keys: Vec::new(),
         }
     }
 }
 
 impl ToolCallAccess {
+    /// Namespaces operation keys by the generations and keys of the tool access calls leading to
+    /// the caller.
+    #[must_use]
+    pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {
+        self.keys = keys;
+        self
+    }
+
     /// Returns a snapshot once the agent's revision is newer than `after`.
     ///
     /// Without `after`, returns the current snapshot.
@@ -107,7 +117,11 @@ impl ToolCallAccess {
     pub async fn interrupt(&self, key: &str, calls: &[ToolCallId]) -> Result<(), StoreError> {
         let agent_id = u128::from(self.agent);
         let call = self.call.to_string();
-        let receipt = serde_json::to_string(&("tool_calls", agent_id, &call, key))?;
+        let receipt = if self.keys.is_empty() {
+            serde_json::to_string(&("tool_calls", agent_id, &call, key))?
+        } else {
+            serde_json::to_string(&("tool_calls", agent_id, &call, &self.keys, key))?
+        };
         let request =
             Request::InterruptToolCalls(agent_id, calls.iter().map(ToString::to_string).collect());
         self.store

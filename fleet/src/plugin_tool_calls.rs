@@ -70,6 +70,14 @@ impl<T> PluginToolCalls<T> {
             task_handles,
         }
     }
+
+    /// Namespaces operation keys by the generations and keys of the tool access calls leading to
+    /// the caller.
+    #[must_use]
+    pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {
+        self.access = self.access.nested(keys);
+        self
+    }
 }
 
 impl<T: Tools<Error: Send> + Send + Sync> PluginToolCalls<T> {

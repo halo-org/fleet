@@ -1,6 +1,6 @@
 use crate::{
     WasmAgents, WasmBlobs, WasmCredentials, WasmError, WasmOrigin, WasmPluginRegistry,
-    WasmProcessAccess, WasmRoles, WasmToolCalls, WasmWorkspaceAccess,
+    WasmProcessAccess, WasmRoles, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
 };
 use core::{fmt, mem};
 use std::{path::PathBuf, sync::Arc};
@@ -33,6 +33,8 @@ pub struct WasmCapabilities {
     pub agents: Option<WasmAgents>,
     /// Access to the calling agent's own tool calls, available within tool calls.
     pub tool_calls: Option<WasmToolCalls>,
+    /// The tools of the calling agent's role, available within tool calls.
+    pub tool_access: Option<WasmToolAccess>,
     /// Plugins and providers that tool calls can manage.
     pub registry: Option<WasmPluginRegistry>,
 }
@@ -48,6 +50,7 @@ pub enum WasmCapability {
     WorkspaceAccess,
     Agents,
     ToolCalls,
+    ToolAccess,
     Registry,
 }
 
@@ -80,6 +83,7 @@ impl WasmCapabilities {
             WasmCapability::WorkspaceAccess => self.workspace_access.is_some(),
             WasmCapability::Agents => self.agents.is_some(),
             WasmCapability::ToolCalls => self.tool_calls.is_some(),
+            WasmCapability::ToolAccess => self.tool_access.is_some(),
             WasmCapability::Registry => self.registry.is_some(),
         }
     }
@@ -108,7 +112,7 @@ impl WasmCapabilities {
 }
 
 impl WasmCapability {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Blobs,
         Self::Workers,
         Self::Process,
@@ -117,6 +121,7 @@ impl WasmCapability {
         Self::WorkspaceAccess,
         Self::Agents,
         Self::ToolCalls,
+        Self::ToolAccess,
         Self::Registry,
     ];
 
@@ -136,6 +141,7 @@ impl fmt::Display for WasmCapability {
             Self::WorkspaceAccess => "workspace access",
             Self::Agents => "agents",
             Self::ToolCalls => "tool calls",
+            Self::ToolAccess => "tool access",
             Self::Registry => "registry",
         })
     }
@@ -146,7 +152,7 @@ mod tests {
     use crate::{
         WasmAgents, WasmCapability, WasmEnvironment, WasmState,
         bindings::{
-            agents, blobs, credentials, registry, roles, tool_calls, types, workers,
+            agents, blobs, credentials, registry, roles, tool_access, tool_calls, types, workers,
             workspace_access,
         },
     };
@@ -448,6 +454,39 @@ mod tests {
                 let error = error.unwrap_err();
                 assert_matches!(error.kind, tool_calls::ToolCallsErrorKind::Other);
                 assert_eq!(error.message, "this provider was not granted tool calls");
+            }
+        });
+    }
+
+    #[test]
+    fn ungranted_tool_access_is_denied() {
+        let tool = || types::ToolKey::Tool("read".into());
+        run(async |accessor| {
+            for error in [
+                <Host as tool_access::HostWithStore<WasmState>>::list(accessor)
+                    .await
+                    .map(drop),
+                <Host as tool_access::HostWithStore<WasmState>>::call(
+                    accessor,
+                    "key".into(),
+                    tool(),
+                    "{}".into(),
+                )
+                .await
+                .map(drop),
+                <Host as tool_access::HostWithStore<WasmState>>::state(accessor)
+                    .await
+                    .map(drop),
+                <Host as tool_access::HostWithStore<WasmState>>::checkpoint(
+                    accessor,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .await,
+            ] {
+                let error = error.unwrap_err();
+                assert_matches!(error.kind, tool_access::ToolAccessErrorKind::Other);
+                assert_eq!(error.message, "this provider was not granted tool access");
             }
         });
     }

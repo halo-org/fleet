@@ -29,6 +29,7 @@
 //! [`fleet_kit::RoleStore`] through [`WasmRoles`] and are available only to tool calls.
 //! [`WasmAgents`] binds agent access to tool calls or metadata-only workspace resolution.
 //! [`WasmToolCalls`] binds access to an agent's own tool calls to its tool calls.
+//! [`WasmToolAccess`] binds access to the tools of an agent's role to its tool calls.
 //! Registry imports delegate to a [`fleet_kit::Registry`] through [`WasmPluginRegistry`] and are
 //! available only to tool calls.
 //! [`WasmWorkspaceAccess`] binds role-driven workspace access to the acting agent. Workspace
@@ -118,6 +119,7 @@ mod wasm_registry;
 mod wasm_roles;
 mod wasm_setup;
 mod wasm_state;
+mod wasm_tool_access;
 mod wasm_tool_calls;
 mod wasm_tool_list;
 mod wasm_tools;
@@ -140,6 +142,7 @@ pub use self::{
     wasm_registry::{WasmProvider, WasmRegistry},
     wasm_roles::WasmRoles,
     wasm_setup::{WasmRegistryAccess, WasmRequiredMount, WasmRequirements, WasmRoleAccess},
+    wasm_tool_access::WasmToolAccess,
     wasm_tool_calls::WasmToolCalls,
     wasm_tool_list::ToolList,
     wasm_workspace_access::WasmWorkspaceAccess,

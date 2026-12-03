@@ -1,0 +1,1095 @@
+use core::{error::Error, fmt};
+use fleet_core::{
+    Agent, AgentId, ConfiguredTool, JsonObject, ParametersError, Recovery, Role, RoleInstance,
+    RoleName, Roles as _, RuntimeStore as _, ToolCallId, ToolContext, ToolKey, ToolOutput, Tools,
+    ToolsErrorKind,
+};
+use fleet_kit::{AgentTool, ToolAccess, ToolAccessErrorKind};
+use fleet_store::{Store, StoreError, ToolAccessReceipt, ToolAccessScope};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+/// An agent, a caller's call ID and the key of a call it makes.
+type CallKey = (AgentId, ToolCallId, String);
+
+/// Access to the tools of an agent's role for a plugin's tool call.
+///
+/// The role is read for each operation. A tool runs as the role would run it for a direct call,
+/// with a call ID derived from the caller's call ID, the generation the call started in and the
+/// key.
+pub struct PluginToolAccess<T> {
+    store: Store,
+    agent: AgentId,
+    call: ToolCallId,
+    scope: CallScope,
+    records: ToolAccessScope,
+    calls: Arc<NestedCalls<T>>,
+}
+
+/// The tool calls running through tool access and the tools that run them.
+///
+/// Scoped access of a call running through tool access belongs to its outermost driving call. Calls
+/// with the same key run one at a time.
+pub struct NestedCalls<T> {
+    tools: OnceLock<Weak<T>>,
+    budget: u64,
+    keys: Mutex<BTreeMap<CallKey, KeyLock>>,
+    running: Mutex<BTreeMap<(AgentId, ToolCallId), CallScope>>,
+}
+
+/// The driving call of a tool call and the calls through tool access leading to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallScope {
+    /// The outermost driving call.
+    pub call: ToolCallId,
+    /// The generation and key of each call through tool access, from the driving call down.
+    pub keys: Vec<(u64, String)>,
+}
+
+/// A use of a caller's key, which keeps the key registered until it is dropped.
+struct KeyUse<'a, T> {
+    calls: &'a NestedCalls<T>,
+    id: CallKey,
+    execution: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A call running through tool access, which keeps its scope registered until it is dropped.
+struct Running<'a, T> {
+    calls: &'a NestedCalls<T>,
+    id: (AgentId, ToolCallId),
+}
+
+/// The execution lock of a caller's key and the number of its uses.
+#[derive(Default)]
+struct KeyLock {
+    uses: usize,
+    execution: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// An error returned by [`PluginToolAccess`].
+#[derive(Debug)]
+pub enum PluginToolAccessError<E> {
+    /// A store operation failed.
+    Store(StoreError),
+    /// The agent's role does not exist.
+    RoleNotFound(RoleName),
+    /// The role's parameters could not be applied.
+    InvalidParameters {
+        /// The agent's role.
+        role: RoleName,
+        /// The error applying the parameters.
+        source: ParametersError,
+    },
+    /// The tool is not in the agent's role.
+    ToolNotFound(ToolKey),
+    /// The role names a tool or toolkit that its provider does not list.
+    Unlisted {
+        /// The agent's role.
+        role: RoleName,
+        /// The name of the tool or toolkit.
+        name: String,
+    },
+    /// The tools are not available.
+    ToolsUnavailable,
+    /// The tools of the agent's role could not be loaded.
+    LoadTools {
+        /// The agent's role.
+        role: RoleName,
+        /// The error from the tools provider.
+        source: E,
+    },
+    /// The tool failed.
+    ExecuteTool {
+        /// The tool called.
+        tool: ToolKey,
+        /// The error from the tools provider.
+        source: E,
+    },
+    /// The tool's interrupted output could not be produced.
+    ProduceInterruptedOutput {
+        /// The tool called.
+        tool: ToolKey,
+        /// The error from the tools provider.
+        source: E,
+    },
+    /// A call to forget is running.
+    CallRunning(String),
+}
+
+impl<T> PluginToolAccess<T> {
+    /// Grants access to the tools of an agent's role within a tool call.
+    pub fn new(store: Store, agent: AgentId, call: ToolCallId, calls: Arc<NestedCalls<T>>) -> Self {
+        let scope = calls.scope(agent, call.clone());
+        let records = store
+            .tool_access_scope(agent, scope.call.clone())
+            .nested(scope.keys.clone());
+        Self {
+            store,
+            agent,
+            call,
+            scope,
+            records,
+            calls,
+        }
+    }
+}
+
+impl<T: Tools<Error: Send> + Send + Sync> PluginToolAccess<T> {
+    async fn role(&self) -> Result<(Agent, Role), PluginToolAccessError<T::Error>> {
+        let agent = self
+            .store
+            .agent(self.agent)
+            .await
+            .map_err(PluginToolAccessError::Store)?
+            .ok_or(PluginToolAccessError::Store(StoreError::AgentNotFound))?;
+        let role = self
+            .store
+            .get(&agent.role.name)
+            .await
+            .map_err(PluginToolAccessError::Store)?
+            .ok_or_else(|| PluginToolAccessError::RoleNotFound(agent.role.name.clone()))?;
+        Ok((agent, role))
+    }
+
+    /// Returns a tool of the role as configured with the role's extensions, looking up toolkit
+    /// tools.
+    async fn configured(
+        &self,
+        tools: &T,
+        tool: &ToolKey,
+    ) -> Result<(ConfiguredTool, JsonObject), PluginToolAccessError<T::Error>> {
+        let (agent, role) = self.role().await?;
+        let instance = RoleInstance::new(&role, &agent.role.config);
+        let invalid = |source| PluginToolAccessError::InvalidParameters {
+            role: agent.role.name.clone(),
+            source,
+        };
+        let configured = match tool {
+            ToolKey::Tool(alias) => instance
+                .tool(alias)
+                .map_err(invalid)?
+                .map(ConfiguredTool::Tool),
+            ToolKey::Toolkit(toolkit, alias) => instance
+                .toolkit(toolkit)
+                .map_err(invalid)?
+                .map(|toolkit| ConfiguredTool::Toolkit(toolkit, alias.clone())),
+        };
+        let Some(configured) = configured else {
+            return Err(PluginToolAccessError::ToolNotFound(tool.clone()));
+        };
+        if let ConfiguredTool::Toolkit(toolkit, alias) = &configured {
+            let (_, toolkits) = tools
+                .load(&[], core::slice::from_ref(&toolkit.name))
+                .await
+                .map_err(|source| PluginToolAccessError::LoadTools {
+                    role: role.name.clone(),
+                    source,
+                })?;
+            if !toolkits
+                .iter()
+                .any(|listed| listed.name == toolkit.name && listed.tools.contains_key(alias))
+            {
+                return Err(PluginToolAccessError::ToolNotFound(tool.clone()));
+            }
+        }
+        Ok((configured, instance.extensions().map_err(invalid)?))
+    }
+
+    /// Registers the scope of the call made by this caller with a key in a generation.
+    fn register(&self, generation: u64, key: &str) -> Running<'_, T> {
+        let mut keys = self.scope.keys.clone();
+        keys.push((generation, key.into()));
+        let scope = CallScope {
+            call: self.scope.call.clone(),
+            keys,
+        };
+        let id = (self.agent, nested_call_id(&self.call, generation, key));
+        self.calls.running().insert(id.clone(), scope);
+        Running {
+            calls: &self.calls,
+            id,
+        }
+    }
+
+    fn tools(&self) -> Result<Arc<T>, PluginToolAccessError<T::Error>> {
+        self.calls
+            .tools
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(PluginToolAccessError::ToolsUnavailable)
+    }
+}
+
+impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
+    type Error = PluginToolAccessError<T::Error>;
+
+    async fn list(&self) -> Result<Vec<AgentTool>, Self::Error> {
+        self.records
+            .check_open()
+            .await
+            .map_err(PluginToolAccessError::Store)?;
+        let (_, role) = self.role().await?;
+        if role.tools.is_empty() && role.toolkits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = role
+            .tools
+            .values()
+            .map(|tool| tool.tool.name.clone())
+            .collect::<Vec<_>>();
+        let toolkit_names = role
+            .toolkits
+            .values()
+            .map(|toolkit| toolkit.toolkit.name.clone())
+            .collect::<Vec<_>>();
+        let (tools, toolkits) =
+            self.tools()?
+                .load(&names, &toolkit_names)
+                .await
+                .map_err(|source| PluginToolAccessError::LoadTools {
+                    role: role.name.clone(),
+                    source,
+                })?;
+        let unlisted = |name: &dyn fmt::Display| PluginToolAccessError::Unlisted {
+            role: role.name.clone(),
+            name: name.to_string(),
+        };
+
+        let mut listed = Vec::new();
+        for (alias, role_tool) in &role.tools {
+            let definition = tools
+                .iter()
+                .find(|tool| tool.name == role_tool.tool.name)
+                .ok_or_else(|| unlisted(&role_tool.tool.name))?;
+            listed.push(AgentTool {
+                key: ToolKey::Tool(alias.clone()),
+                definition: definition.clone(),
+                is_hidden: role_tool.is_hidden,
+            });
+        }
+        for (toolkit_alias, role_toolkit) in &role.toolkits {
+            let toolkit = toolkits
+                .iter()
+                .find(|toolkit| toolkit.name == role_toolkit.toolkit.name)
+                .ok_or_else(|| unlisted(&role_toolkit.toolkit.name))?;
+            for (alias, definition) in &toolkit.tools {
+                listed.push(AgentTool {
+                    key: ToolKey::Toolkit(toolkit_alias.clone(), alias.clone()),
+                    definition: definition.clone(),
+                    is_hidden: role_toolkit.is_hidden,
+                });
+            }
+        }
+        Ok(listed)
+    }
+
+    async fn call(
+        &self,
+        key: &str,
+        tool: &ToolKey,
+        input: &JsonObject,
+    ) -> Result<ToolOutput, Self::Error> {
+        let used = self.calls.enter(self.agent, self.call.clone(), key);
+        let _execution = used.execution.lock().await;
+        let receipt = self
+            .records
+            .receipt(key, tool, input)
+            .await
+            .map_err(PluginToolAccessError::Store)?;
+        if let ToolAccessReceipt::Completed(output) = receipt {
+            return Ok(output);
+        }
+        let tools = self.tools()?;
+        let (configured, role_extensions) = self.configured(&tools, tool).await?;
+        let (receipt, generation) = self
+            .records
+            .start(key, tool, input, self.calls.budget)
+            .await
+            .map_err(PluginToolAccessError::Store)?;
+        let is_retry = match receipt {
+            ToolAccessReceipt::New => false,
+            ToolAccessReceipt::Started => true,
+            ToolAccessReceipt::Completed(output) => return Ok(output),
+        };
+        let running = self.register(generation, key);
+        let context = ToolContext {
+            tool: configured,
+            agent_id: self.agent,
+            call_id: running.id.1.clone(),
+            role_extensions,
+        };
+        let output = match tools.execute(&context, is_retry, input).await {
+            Ok(output) => output,
+            Err(error)
+                if fleet_core::Error::<ToolsErrorKind>::kind(&error)
+                    == ToolsErrorKind::UnsafeToRetry =>
+            {
+                tools
+                    .interrupted_output(&context, input)
+                    .await
+                    .map_err(|source| PluginToolAccessError::ProduceInterruptedOutput {
+                        tool: tool.clone(),
+                        source,
+                    })?
+            }
+            Err(source) => {
+                return Err(PluginToolAccessError::ExecuteTool {
+                    tool: tool.clone(),
+                    source,
+                });
+            }
+        };
+        self.records
+            .complete(key, generation, tool, input, &output)
+            .await
+            .map_err(PluginToolAccessError::Store)
+    }
+
+    async fn state(&self) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.records
+            .state()
+            .await
+            .map_err(PluginToolAccessError::Store)
+    }
+
+    async fn checkpoint(&self, state: &[u8], forget: &[String]) -> Result<(), Self::Error> {
+        let keys = forget.iter().collect::<BTreeSet<_>>();
+        let used = keys
+            .iter()
+            .map(|key| self.calls.enter(self.agent, self.call.clone(), key))
+            .collect::<Vec<_>>();
+        let _executions = used
+            .iter()
+            .zip(keys)
+            .map(|(used, key)| {
+                used.execution
+                    .try_lock()
+                    .map_err(|_| PluginToolAccessError::CallRunning(key.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.records
+            .checkpoint(state, forget, self.calls.budget)
+            .await
+            .map_err(PluginToolAccessError::Store)
+    }
+}
+
+impl<T> NestedCalls<T> {
+    /// Creates nested calls whose tools are bound later, with a budget in bytes for each driving
+    /// call.
+    pub const fn new(budget: u64) -> Self {
+        Self {
+            tools: OnceLock::new(),
+            budget,
+            keys: Mutex::new(BTreeMap::new()),
+            running: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Binds the tools that run nested calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics if tools are already bound.
+    pub fn bind(&self, tools: &Arc<T>) {
+        assert!(
+            self.tools.set(Arc::downgrade(tools)).is_ok(),
+            "tools are bound once"
+        );
+    }
+
+    /// Returns the scope of an agent's tool call, which is its own unless it runs through tool
+    /// access.
+    pub fn scope(&self, agent: AgentId, call: ToolCallId) -> CallScope {
+        self.running().get(&(agent, call.clone())).map_or_else(
+            || CallScope {
+                call,
+                keys: Vec::new(),
+            },
+            Clone::clone,
+        )
+    }
+
+    /// Uses the key of a call made by the caller with the given call ID.
+    fn enter(&self, agent: AgentId, call: ToolCallId, key: &str) -> KeyUse<'_, T> {
+        let id = (agent, call, key.to_owned());
+        let mut keys = self.keys();
+        let lock = keys.entry(id.clone()).or_default();
+        lock.uses = lock.uses.checked_add(1).expect("uses do not overflow");
+        KeyUse {
+            calls: self,
+            id,
+            execution: Arc::clone(&lock.execution),
+        }
+    }
+
+    fn keys(&self) -> std::sync::MutexGuard<'_, BTreeMap<CallKey, KeyLock>> {
+        self.keys.lock().expect("nested key lock is not poisoned")
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, BTreeMap<(AgentId, ToolCallId), CallScope>> {
+        self.running
+            .lock()
+            .expect("nested call lock is not poisoned")
+    }
+}
+
+impl<T> Drop for KeyUse<'_, T> {
+    fn drop(&mut self) {
+        let mut keys = self.calls.keys();
+        let lock = keys.get_mut(&self.id).expect("a used key is registered");
+        lock.uses = lock.uses.checked_sub(1).expect("the key is in use");
+        if lock.uses == 0 {
+            keys.remove(&self.id);
+        }
+    }
+}
+
+impl<T> Drop for Running<'_, T> {
+    fn drop(&mut self) {
+        self.calls.running().remove(&self.id);
+    }
+}
+
+/// Derives the ID of a call through tool access from the caller's call ID, the generation the call
+/// started in and the key.
+fn nested_call_id(call: &ToolCallId, generation: u64, key: &str) -> ToolCallId {
+    let digest = Sha256::digest(
+        serde_json::to_vec(&(call.as_ref(), generation, key))
+            .expect("call identities can be serialized"),
+    );
+    let id = u128::from_be_bytes(*digest.first_chunk().expect("digest contains 16 bytes"));
+    format!("{id:032x}").as_str().into()
+}
+
+fn describe(tool: &ToolKey) -> String {
+    match tool {
+        ToolKey::Tool(alias) => alias.to_string(),
+        ToolKey::Toolkit(toolkit, alias) => format!("{alias} in toolkit {toolkit}"),
+    }
+}
+
+impl<E> fmt::Display for PluginToolAccessError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(_) => f.write_str("tool access store operation failed"),
+            Self::RoleNotFound(role) => write!(f, "role not found: {role}"),
+            Self::InvalidParameters { role, source: _ } => {
+                write!(f, "could not apply the parameters of role {role}")
+            }
+            Self::ToolNotFound(tool) => write!(f, "tool not found: {}", describe(tool)),
+            Self::Unlisted { role, name } => {
+                write!(
+                    f,
+                    "role {role} names {name}, which its provider does not list"
+                )
+            }
+            Self::ToolsUnavailable => f.write_str("tools are not available"),
+            Self::LoadTools { role, source: _ } => {
+                write!(f, "could not load the tools of role {role}")
+            }
+            Self::ExecuteTool { tool, source: _ } => {
+                write!(f, "tool {} failed", describe(tool))
+            }
+            Self::ProduceInterruptedOutput { tool, source: _ } => {
+                write!(
+                    f,
+                    "could not produce the interrupted output of tool {}",
+                    describe(tool)
+                )
+            }
+            Self::CallRunning(key) => write!(f, "call {key} cannot be forgotten while it runs"),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for PluginToolAccessError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Store(source) => Some(source),
+            Self::InvalidParameters { source, .. } => Some(source),
+            Self::LoadTools { source, .. }
+            | Self::ExecuteTool { source, .. }
+            | Self::ProduceInterruptedOutput { source, .. } => Some(source),
+            Self::RoleNotFound(_)
+            | Self::ToolNotFound(_)
+            | Self::Unlisted { .. }
+            | Self::ToolsUnavailable
+            | Self::CallRunning(_) => None,
+        }
+    }
+}
+
+impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAccessErrorKind>
+    for PluginToolAccessError<E>
+{
+    fn kind(&self) -> ToolAccessErrorKind {
+        match self {
+            Self::Store(error) => fleet_core::Error::<ToolAccessErrorKind>::kind(error),
+            Self::ToolNotFound(_) => ToolAccessErrorKind::ToolNotFound,
+            Self::CallRunning(_) => ToolAccessErrorKind::Conflict,
+            Self::RoleNotFound(_)
+            | Self::InvalidParameters { .. }
+            | Self::Unlisted { .. }
+            | Self::ToolsUnavailable
+            | Self::LoadTools { .. }
+            | Self::ExecuteTool { .. }
+            | Self::ProduceInterruptedOutput { .. } => ToolAccessErrorKind::Other,
+        }
+    }
+
+    fn recovery(&self) -> Recovery {
+        match self {
+            Self::RoleNotFound(_)
+            | Self::InvalidParameters { .. }
+            | Self::ToolNotFound(_)
+            | Self::Unlisted { .. } => Recovery::Never,
+            Self::LoadTools { source, .. }
+            | Self::ExecuteTool { source, .. }
+            | Self::ProduceInterruptedOutput { source, .. } => source.recovery(),
+            Self::Store(_) | Self::ToolsUnavailable | Self::CallRunning(_) => Recovery::Unknown,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::pending;
+    use core::pin::pin;
+    use fleet_core::{
+        ClientStore as _, Configured, ContentBlock, Error as _, Message, MessageMode, ModelOutput,
+        ModelProvenance, ModelResponse, ModelUsage, RoleParameter, RoleParameterTarget, RoleTool,
+        RoleToolkit, Tool, ToolCall, ToolName, ToolResult, Toolkit, ToolkitName,
+    };
+    use fleet_kit::RoleStore as _;
+    use futures_util::{
+        FutureExt as _,
+        future::{self, Either},
+    };
+    use serde_json::json;
+
+    /// Tools that behave as their names say and record their executions.
+    ///
+    /// `echo` returns its input's `text` and `flaky` fails its first execution until a time.
+    /// `unsafe` never completes a first attempt and is unsafe to retry. `gate` waits to be notified.
+    /// `nested` calls `echo` through tool access and adds its scope and state as structured content.
+    #[derive(Default)]
+    struct Script {
+        store: OnceLock<Store>,
+        calls: OnceLock<Arc<NestedCalls<Self>>>,
+        executions: Mutex<Vec<(ToolContext, bool)>>,
+        gate: tokio::sync::Notify,
+    }
+
+    #[derive(Debug)]
+    struct Failed(ToolsErrorKind);
+
+    impl Tools for Script {
+        type Error = Failed;
+
+        fn load(
+            &self,
+            tools: &[ToolName],
+            toolkits: &[ToolkitName],
+        ) -> impl Future<Output = Result<(Vec<Tool>, Vec<Toolkit>), Failed>> + Send {
+            let toolkits = toolkits
+                .iter()
+                .filter(|name| name.as_ref() == "script:kit")
+                .map(|name| Toolkit {
+                    name: name.clone(),
+                    tools: BTreeMap::from([("echo".into(), tool("script:echo"))]),
+                })
+                .collect();
+            future::ready(Ok((
+                tools.iter().map(|name| tool(name.as_ref())).collect(),
+                toolkits,
+            )))
+        }
+
+        async fn execute(
+            &self,
+            context: &ToolContext,
+            is_retry: bool,
+            input: &JsonObject,
+        ) -> Result<ToolOutput, Failed> {
+            let executions = {
+                let mut executions = self.executions.lock().unwrap();
+                executions.push((context.clone(), is_retry));
+                executions.len()
+            };
+            let name = match &context.tool {
+                ConfiguredTool::Tool(tool) => tool.name.as_ref(),
+                ConfiguredTool::Toolkit(..) => "script:echo",
+            };
+            match name {
+                "script:flaky" if executions == 1 => Err(Failed(ToolsErrorKind::Other)),
+                "script:unsafe" if !is_retry => pending().await,
+                "script:unsafe" => Err(Failed(ToolsErrorKind::UnsafeToRetry)),
+                "script:gate" => {
+                    self.gate.notified().await;
+                    Ok(text("opened"))
+                }
+                "script:nested" => Ok(self.nested(context, input).boxed().await),
+                _ => Ok(text(input["text"].as_str().unwrap_or(name))),
+            }
+        }
+
+        fn interrupted_output(
+            &self,
+            _: &ToolContext,
+            _: &JsonObject,
+        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
+            future::ready(Ok(text("interrupted")))
+        }
+
+        fn unknown_tool_output(
+            &self,
+            _: AgentId,
+            _: &ToolCall,
+        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
+            future::ready(Err(Failed(ToolsErrorKind::Other)))
+        }
+    }
+
+    impl Script {
+        /// Calls `echo` and returns its output with the caller's scope and state.
+        async fn nested(&self, context: &ToolContext, input: &JsonObject) -> ToolOutput {
+            let calls = self.calls.get().unwrap();
+            let access = PluginToolAccess::new(
+                self.store.get().unwrap().clone(),
+                context.agent_id,
+                context.call_id.clone(),
+                calls.clone(),
+            );
+            let mut output = access
+                .call("echo", &ToolKey::Tool("echo".into()), input)
+                .await
+                .unwrap();
+            let scope = calls.scope(context.agent_id, context.call_id.clone());
+            let state = access.state().await.unwrap();
+            output.structured_content = Some(json!({
+                "call": scope.call.to_string(),
+                "keys": scope.keys,
+                "state": state.map(|state| String::from_utf8(state).unwrap()),
+            }));
+            output
+        }
+
+        /// Returns the tool, call ID and whether it was a retry of each execution.
+        fn executions(&self) -> Vec<(String, ToolCallId, bool)> {
+            self.executions
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(context, is_retry)| {
+                    let name = match &context.tool {
+                        ConfiguredTool::Tool(tool) => tool.name.to_string(),
+                        ConfiguredTool::Toolkit(toolkit, alias) => {
+                            format!("{}.{alias}", toolkit.name)
+                        }
+                    };
+                    (name, context.call_id.clone(), *is_retry)
+                })
+                .collect()
+        }
+    }
+
+    impl fmt::Display for Failed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("failed")
+        }
+    }
+
+    impl Error for Failed {}
+
+    impl fleet_core::Error<ToolsErrorKind> for Failed {
+        fn kind(&self) -> ToolsErrorKind {
+            self.0
+        }
+
+        fn recovery(&self) -> Recovery {
+            Recovery::At(5.into())
+        }
+    }
+
+    fn tool(name: &str) -> Tool {
+        Tool {
+            name: name.into(),
+            description: Some(name.into()),
+            is_async: true,
+            input_schema: JsonObject::new(),
+            output_schema: None,
+            extensions: JsonObject::new(),
+        }
+    }
+
+    fn text(text: &str) -> ToolOutput {
+        ToolOutput {
+            content: vec![ContentBlock::Text(text.into())],
+            structured_content: None,
+            is_error: false,
+        }
+    }
+
+    fn input(text: &str) -> JsonObject {
+        JsonObject::from_iter([("text".into(), text.into())])
+    }
+
+    fn configured<N: for<'a> From<&'a str>>(name: &str) -> Configured<N> {
+        Configured {
+            name: name.into(),
+            config: JsonObject::new(),
+        }
+    }
+
+    /// Creates the role `assistant` and agent 1, whose response calls `drive`, and returns access
+    /// within `drive`.
+    ///
+    /// The role's `mode` parameter sets the config of `echo`, and the agent sets it to `agent`.
+    async fn access(script: &Arc<Script>, budget: u64) -> (Store, PluginToolAccess<Script>) {
+        let store = Store::memory().unwrap();
+        let calls = Arc::new(NestedCalls::new(budget));
+        calls.bind(script);
+        script.store.set(store.clone()).ok().unwrap();
+        script.calls.set(calls.clone()).ok().unwrap();
+        let role_tool = |name: &str, is_hidden| RoleTool {
+            tool: configured(name),
+            is_hidden,
+        };
+        let role = Role {
+            name: "assistant".into(),
+            parameters: BTreeMap::from([(
+                "mode".into(),
+                RoleParameter {
+                    target: RoleParameterTarget::Tool("echo".into(), vec!["mode".into()]),
+                    extensions: JsonObject::new(),
+                },
+            )]),
+            model: configured("model"),
+            tools: BTreeMap::from([
+                ("echo".into(), role_tool("script:echo", false)),
+                ("flaky".into(), role_tool("script:flaky", true)),
+                ("gate".into(), role_tool("script:gate", true)),
+                ("nested".into(), role_tool("script:nested", false)),
+                ("unsafe".into(), role_tool("script:unsafe", true)),
+            ]),
+            toolkits: BTreeMap::from([(
+                "kit".into(),
+                RoleToolkit {
+                    toolkit: configured("script:kit"),
+                    is_hidden: true,
+                },
+            )]),
+            system_prompt: String::new(),
+            compaction: None,
+            extensions: JsonObject::from_iter([("team".into(), "fleet".into())]),
+        };
+        store.put_role("role", &role, None).await.unwrap();
+        let agent = Agent {
+            id: 1.into(),
+            role: Configured {
+                name: "assistant".into(),
+                config: JsonObject::from_iter([("mode".into(), "agent".into())]),
+            },
+            extensions: JsonObject::new(),
+        };
+        let message = Message {
+            id: 1.into(),
+            mode: MessageMode::Queue,
+            content: vec![ContentBlock::Text("Hello".into())],
+        };
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        let call = ToolCall {
+            id: "drive".into(),
+            tool: ToolKey::Tool("nested".into()),
+            is_async: true,
+            input: JsonObject::new(),
+        };
+        let response = ModelResponse {
+            output: vec![ModelOutput::ToolCall(call)],
+            usage: ModelUsage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            provenance: ModelProvenance {
+                provider_id: "provider".into(),
+                model_id: "model".into(),
+            },
+            continuation_token: None,
+        };
+        store
+            .append_model_response(agent.id, 0.into(), false, &response)
+            .await
+            .unwrap();
+        let access = PluginToolAccess::new(store.clone(), agent.id, "drive".into(), calls);
+        (store, access)
+    }
+
+    fn run(test: impl AsyncFnOnce()) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(test());
+    }
+
+    #[test]
+    fn lists_hidden_tools_with_their_definitions() {
+        run(async || {
+            let script = Arc::default();
+            let (_, access) = access(&script, 1024).await;
+
+            let tools = access.list().await.unwrap();
+
+            let listed = tools
+                .iter()
+                .map(|tool| {
+                    let key = match &tool.key {
+                        ToolKey::Tool(alias) => alias.to_string(),
+                        ToolKey::Toolkit(toolkit, alias) => format!("{toolkit}.{alias}"),
+                    };
+                    (key, tool.definition.name.to_string(), tool.is_hidden)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                listed,
+                [
+                    ("echo".into(), "script:echo".into(), false),
+                    ("flaky".into(), "script:flaky".into(), true),
+                    ("gate".into(), "script:gate".into(), true),
+                    ("nested".into(), "script:nested".into(), false),
+                    ("unsafe".into(), "script:unsafe".into(), true),
+                    ("kit.echo".into(), "script:echo".into(), true),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn calls_run_as_direct_calls_once_and_replay_their_outputs() {
+        run(async || {
+            let script = Arc::default();
+            let (_, access) = access(&script, 1024).await;
+            let echo = ToolKey::Tool("echo".into());
+            let kit = ToolKey::Toolkit("kit".into(), "echo".into());
+
+            let first = access.call("a", &echo, &input("one")).await.unwrap();
+            let replayed = access.call("a", &echo, &input("one")).await.unwrap();
+            let hidden = access.call("b", &kit, &input("two")).await.unwrap();
+            let conflict = access.call("a", &echo, &input("two")).await.unwrap_err();
+            let missing = access
+                .call("c", &ToolKey::Tool("missing".into()), &input("three"))
+                .await
+                .unwrap_err();
+            let missing_in_kit = access
+                .call(
+                    "c",
+                    &ToolKey::Toolkit("kit".into(), "missing".into()),
+                    &input(""),
+                )
+                .await
+                .unwrap_err();
+
+            assert_eq!((first, replayed), (text("one"), text("one")));
+            assert_eq!(hidden, text("two"));
+            assert_eq!(conflict.kind(), ToolAccessErrorKind::Conflict);
+            assert_eq!(missing.kind(), ToolAccessErrorKind::ToolNotFound);
+            assert_eq!(missing_in_kit.kind(), ToolAccessErrorKind::ToolNotFound);
+            let executions = script.executions.lock().unwrap();
+            let [(first, false), (hidden, false)] = executions.as_slice() else {
+                panic!("unexpected executions: {executions:?}");
+            };
+            assert_eq!(first.call_id, "69d4dca8dc0418aa9b5d01baeb56e81c".into());
+            assert_eq!(
+                first.tool,
+                ConfiguredTool::Tool(Configured {
+                    name: "script:echo".into(),
+                    config: JsonObject::from_iter([("mode".into(), "agent".into())]),
+                })
+            );
+            assert_eq!(first.role_extensions["team"], "fleet");
+            assert_eq!(
+                hidden.tool,
+                ConfiguredTool::Toolkit(configured("script:kit"), "echo".into())
+            );
+        });
+    }
+
+    #[test]
+    fn failed_and_cancelled_calls_are_retried() {
+        run(async || {
+            let script = Arc::new(Script::default());
+            let (_, access) = access(&script, 1024).await;
+            let flaky = ToolKey::Tool("flaky".into());
+            let unsafe_tool = ToolKey::Tool("unsafe".into());
+
+            let failed = access.call("a", &flaky, &input("")).await.unwrap_err();
+            access.checkpoint(b"", &[]).await.unwrap();
+            let retried = access.call("a", &flaky, &input("")).await.unwrap();
+            let started = async {
+                while script.executions.lock().unwrap().len() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let empty = input("");
+            let call = access.call("b", &unsafe_tool, &empty);
+            let cancelled = matches!(
+                future::select(pin!(call), pin!(started)).await,
+                Either::Right(_)
+            );
+            let interrupted = access.call("b", &unsafe_tool, &input("")).await.unwrap();
+            let replayed = access.call("b", &unsafe_tool, &input("")).await.unwrap();
+
+            assert_eq!(failed.kind(), ToolAccessErrorKind::Other);
+            assert_eq!(failed.recovery(), Recovery::At(5.into()));
+            assert_eq!(retried, text(""));
+            assert!(cancelled);
+            assert_eq!(
+                (interrupted, replayed),
+                (text("interrupted"), text("interrupted"))
+            );
+            let a = nested_call_id(&"drive".into(), 0, "a");
+            let b = nested_call_id(&"drive".into(), 1, "b");
+            assert_eq!(
+                script.executions(),
+                [
+                    ("script:flaky".into(), a.clone(), false),
+                    ("script:flaky".into(), a, true),
+                    ("script:unsafe".into(), b.clone(), false),
+                    ("script:unsafe".into(), b, true),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn calls_with_a_key_run_one_at_a_time() {
+        run(async || {
+            let script = Arc::new(Script::default());
+            let (_, access) = access(&script, 1024).await;
+            let gate = ToolKey::Tool("gate".into());
+            let empty = input("");
+            let forget = async {
+                while script.executions.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let error = access.checkpoint(b"", &["a".into()]).await.unwrap_err();
+                script.gate.notify_one();
+                error
+            };
+
+            let (first, second, forget) = future::join3(
+                access.call("a", &gate, &empty),
+                access.call("a", &gate, &empty),
+                forget,
+            )
+            .await;
+            assert!(access.calls.keys().is_empty());
+            access
+                .checkpoint(b"", &["a".into(), "a".into()])
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (first.unwrap(), second.unwrap()),
+                (text("opened"), text("opened"))
+            );
+            assert_eq!(forget.kind(), ToolAccessErrorKind::Conflict);
+            assert_eq!(script.executions.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn calls_start_within_the_budget_and_close_with_the_driving_call() {
+        run(async || {
+            let script = Arc::default();
+            let (store, access) = access(&script, 128).await;
+            let echo = ToolKey::Tool("echo".into());
+
+            access.call("a", &echo, &input("one")).await.unwrap();
+            let exceeded = access.call("b", &echo, &input("two")).await.unwrap_err();
+            let replayed = access.call("a", &echo, &input("one")).await.unwrap();
+            access.checkpoint(b"state", &["a".into()]).await.unwrap();
+            access.call("b", &echo, &input("two")).await.unwrap();
+            let result = ToolResult {
+                call_id: "drive".into(),
+                output: text("done"),
+            };
+            store.append_tool_result(1.into(), &result).await.unwrap();
+            let closed = [
+                access.list().await.map(drop),
+                access.call("a", &echo, &input("one")).await.map(drop),
+                access.state().await.map(drop),
+                access.checkpoint(b"", &[]).await,
+            ];
+
+            assert_eq!(exceeded.kind(), ToolAccessErrorKind::BudgetExceeded);
+            assert_eq!(replayed, text("one"));
+            for error in closed {
+                assert_eq!(error.unwrap_err().kind(), ToolAccessErrorKind::ScopeClosed);
+            }
+        });
+    }
+
+    #[test]
+    fn nested_calls_belong_to_the_outermost_driving_call() {
+        run(async || {
+            let script = Arc::new(Script::default());
+            let (_, access) = access(&script, 1024 * 1024).await;
+            let nested = ToolKey::Tool("nested".into());
+
+            access.checkpoint(b"outer", &[]).await.unwrap();
+            let first = access.call("a", &nested, &input("one")).await.unwrap();
+            access.call("b", &nested, &input("two")).await.unwrap();
+            let replayed = access.call("a", &nested, &input("one")).await.unwrap();
+            access.checkpoint(b"outer", &["a".into()]).await.unwrap();
+            let reused = access.call("a", &nested, &input("one")).await.unwrap();
+
+            assert_eq!(replayed, first);
+            assert_eq!(first.content, text("one").content);
+            assert_eq!(
+                first.structured_content.unwrap(),
+                json!({
+                    "call": "drive",
+                    "keys": [[1, "a"]],
+                    "state": null,
+                })
+            );
+            assert_eq!(
+                reused.structured_content.unwrap(),
+                json!({
+                    "call": "drive",
+                    "keys": [[2, "a"]],
+                    "state": null,
+                })
+            );
+            let a = nested_call_id(&"drive".into(), 1, "a");
+            let b = nested_call_id(&"drive".into(), 1, "b");
+            let reused = nested_call_id(&"drive".into(), 2, "a");
+            assert_eq!(
+                script.executions(),
+                [
+                    ("script:nested".into(), a.clone(), false),
+                    ("script:echo".into(), nested_call_id(&a, 0, "echo"), false),
+                    ("script:nested".into(), b.clone(), false),
+                    ("script:echo".into(), nested_call_id(&b, 0, "echo"), false),
+                    ("script:nested".into(), reused.clone(), false),
+                    (
+                        "script:echo".into(),
+                        nested_call_id(&reused, 0, "echo"),
+                        false
+                    ),
+                ]
+            );
+        });
+    }
+}
