@@ -129,7 +129,7 @@ impl fleet_core::Error<RoleStoreErrorKind> for PluginRolesError {
 mod tests {
     use super::*;
     use core::assert_matches;
-    use fleet_core::{Configured, JsonObject};
+    use fleet_core::{Configured, JsonObject, RoleTool, RoleToolkit};
     use fleet_store::Store;
 
     fn configured<N: From<&'static str>>(name: &'static str) -> Configured<N> {
@@ -167,13 +167,21 @@ mod tests {
         let mut unsupported = role("custom");
         unsupported.extensions.insert("custom".into(), true.into());
         let mut reserved_tool = role("reserved");
-        reserved_tool
-            .tools
-            .insert("linear__create".into(), configured("work:tool"));
+        reserved_tool.tools.insert(
+            "linear__create".into(),
+            RoleTool {
+                tool: configured("work:tool"),
+                is_hidden: false,
+            },
+        );
         let mut reserved_toolkit = role("reserved");
-        reserved_toolkit
-            .toolkits
-            .insert("mcp__linear".into(), configured("work:linear"));
+        reserved_toolkit.toolkits.insert(
+            "mcp__linear".into(),
+            RoleToolkit {
+                toolkit: configured("work:linear"),
+                is_hidden: false,
+            },
+        );
         let mut titled = role("titled");
         titled
             .extensions

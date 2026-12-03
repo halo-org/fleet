@@ -33,6 +33,10 @@ interface roles {
         alias: string,
         /// The tool name and config.
         tool: configured,
+        /// Whether the tool is hidden from the model.
+        ///
+        /// The role still has a hidden tool, but the model can't see or call it.
+        is-hidden: bool,
     }
 
     /// A toolkit available to a role.
@@ -41,6 +45,10 @@ interface roles {
         alias: string,
         /// The toolkit name and config.
         toolkit: configured,
+        /// Whether the toolkit's tools are hidden from the model.
+        ///
+        /// The role still has a hidden toolkit, but the model can't see or call its tools.
+        is-hidden: bool,
     }
 
     /// The compaction settings of a role.

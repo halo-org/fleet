@@ -35,7 +35,12 @@ impl<'a> RoleInstance<'a> {
     ///
     /// Returns an error if the tool's parameters are invalid.
     pub fn tool(&self, alias: &ToolAlias) -> Result<Option<Configured<ToolName>>, ParametersError> {
-        let Some(mut tool) = self.definition.tools.get(alias).cloned() else {
+        let Some(mut tool) = self
+            .definition
+            .tools
+            .get(alias)
+            .map(|tool| tool.tool.clone())
+        else {
             return Ok(None);
         };
         tool.config = crate::apply_tool_parameters(
@@ -56,7 +61,12 @@ impl<'a> RoleInstance<'a> {
         &self,
         alias: &ToolkitAlias,
     ) -> Result<Option<Configured<ToolkitName>>, ParametersError> {
-        let Some(mut toolkit) = self.definition.toolkits.get(alias).cloned() else {
+        let Some(mut toolkit) = self
+            .definition
+            .toolkits
+            .get(alias)
+            .map(|toolkit| toolkit.toolkit.clone())
+        else {
             return Ok(None);
         };
         toolkit.config = crate::apply_toolkit_parameters(
@@ -85,7 +95,7 @@ impl<'a> RoleInstance<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{JsonValue, RoleParameter, RoleParameterTarget};
+    use crate::{JsonValue, RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit};
     use alloc::{collections::BTreeMap, string::ToString as _, vec};
     use serde_json::json;
 
@@ -126,32 +136,44 @@ mod tests {
             tools: BTreeMap::from([
                 (
                     "search".into(),
-                    Configured {
-                        name: "provider:search".into(),
-                        config: JsonObject::new(),
+                    RoleTool {
+                        tool: Configured {
+                            name: "provider:search".into(),
+                            config: JsonObject::new(),
+                        },
+                        is_hidden: true,
                     },
                 ),
                 (
                     "fetch".into(),
-                    Configured {
-                        name: "provider:fetch".into(),
-                        config: JsonObject::new(),
+                    RoleTool {
+                        tool: Configured {
+                            name: "provider:fetch".into(),
+                            config: JsonObject::new(),
+                        },
+                        is_hidden: false,
                     },
                 ),
             ]),
             toolkits: BTreeMap::from([
                 (
                     "linear".into(),
-                    Configured {
-                        name: "provider:linear".into(),
-                        config: JsonObject::new(),
+                    RoleToolkit {
+                        toolkit: Configured {
+                            name: "provider:linear".into(),
+                            config: JsonObject::new(),
+                        },
+                        is_hidden: true,
                     },
                 ),
                 (
                     "github".into(),
-                    Configured {
-                        name: "provider:github".into(),
-                        config: JsonObject::new(),
+                    RoleToolkit {
+                        toolkit: Configured {
+                            name: "provider:github".into(),
+                            config: JsonObject::new(),
+                        },
+                        is_hidden: false,
                     },
                 ),
             ]),

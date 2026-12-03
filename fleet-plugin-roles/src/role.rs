@@ -10,9 +10,9 @@ pub struct Role {
     name: String,
     model: Selection,
     #[serde(default)]
-    tools: BTreeMap<String, Selection>,
+    tools: BTreeMap<String, ToolSelection>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    toolkits: BTreeMap<String, Selection>,
+    toolkits: BTreeMap<String, ToolSelection>,
     #[serde(default)]
     system_prompt: String,
     #[serde(default)]
@@ -29,6 +29,16 @@ struct Selection {
     name: String,
     #[serde(default)]
     config: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolSelection {
+    name: String,
+    #[serde(default)]
+    config: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +98,21 @@ pub fn schema() -> Value {
             "additionalProperties": false,
         })
     };
+    let tool_selection = |description: &str, hidden: &str| {
+        let mut schema = selection(description);
+        schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .expect("selections have properties")
+            .insert(
+                "hidden".into(),
+                json!({
+                    "type": "boolean",
+                    "description": hidden,
+                }),
+            );
+        schema
+    };
     json!({
         "type": "object",
         "properties": {
@@ -99,12 +124,18 @@ pub fn schema() -> Value {
             "tools": {
                 "type": "object",
                 "description": "Tools by the name the model sees. Names may not contain __.",
-                "additionalProperties": selection("The tool and its config."),
+                "additionalProperties": tool_selection(
+                    "The tool and its config.",
+                    "Whether the role has the tool without offering it to the model. Defaults to false.",
+                ),
             },
             "toolkits": {
                 "type": "object",
                 "description": "Collections of tools by alias. Aliases may not contain __.",
-                "additionalProperties": selection("The toolkit and its config."),
+                "additionalProperties": tool_selection(
+                    "The toolkit and its config.",
+                    "Whether the role has the toolkit without offering its tools to the model. Defaults to false.",
+                ),
             },
             "system_prompt": {
                 "type": "string",
@@ -198,12 +229,17 @@ impl TryFrom<roles::Role> for Role {
             tools: role
                 .tools
                 .into_iter()
-                .map(|tool| Ok((tool.alias, tool.tool.try_into()?)))
+                .map(|tool| Ok((tool.alias, ToolSelection::new(tool.tool, tool.is_hidden)?)))
                 .collect::<Result<_, Self::Error>>()?,
             toolkits: role
                 .toolkits
                 .into_iter()
-                .map(|toolkit| Ok((toolkit.alias, toolkit.toolkit.try_into()?)))
+                .map(|toolkit| {
+                    Ok((
+                        toolkit.alias,
+                        ToolSelection::new(toolkit.toolkit, toolkit.is_hidden)?,
+                    ))
+                })
                 .collect::<Result<_, Self::Error>>()?,
             system_prompt: role.system_prompt,
             parameters: role
@@ -267,7 +303,12 @@ impl From<Role> for roles::Role {
                 .into_iter()
                 .map(|(alias, tool)| roles::RoleTool {
                     alias,
-                    tool: tool.into(),
+                    tool: Selection {
+                        name: tool.name,
+                        config: tool.config,
+                    }
+                    .into(),
+                    is_hidden: tool.hidden,
                 })
                 .collect(),
             toolkits: role
@@ -275,7 +316,12 @@ impl From<Role> for roles::Role {
                 .into_iter()
                 .map(|(alias, toolkit)| roles::RoleToolkit {
                     alias,
-                    toolkit: toolkit.into(),
+                    toolkit: Selection {
+                        name: toolkit.name,
+                        config: toolkit.config,
+                    }
+                    .into(),
+                    is_hidden: toolkit.hidden,
                 })
                 .collect(),
             system_prompt: role.system_prompt,
@@ -285,6 +331,17 @@ impl From<Role> for roles::Role {
             }),
             extensions: Value::Object(role.extensions).to_string(),
         }
+    }
+}
+
+impl ToolSelection {
+    fn new(configured: Configured, hidden: bool) -> Result<Self, serde_json::Error> {
+        let Selection { name, config } = configured.try_into()?;
+        Ok(Self {
+            name,
+            config,
+            hidden,
+        })
     }
 }
 
@@ -334,6 +391,7 @@ mod tests {
                     "config": {
                         "team": "fleet",
                     },
+                    "hidden": true,
                 },
             },
             "system_prompt": "Review code.",
@@ -365,8 +423,11 @@ mod tests {
         });
 
         let role: Role = serde_json::from_value(value.clone()).unwrap();
-        let role = Role::try_from(roles::Role::from(role)).unwrap();
+        let host = roles::Role::from(role);
+        let role = Role::try_from(host.clone()).unwrap();
 
+        assert!(!host.tools[0].is_hidden);
+        assert!(host.toolkits[0].is_hidden);
         assert_eq!(serde_json::to_value(role).unwrap(), value);
     }
 

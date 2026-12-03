@@ -1015,8 +1015,8 @@ mod tests {
     use super::*;
     use fleet_core::{
         Compaction, Configured, ContentBlock, JsonObject, MessageMode, ModelOutput,
-        ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RuntimeStore as _,
-        StallReason, ToolCall, ToolKey, ToolOutput, ToolResult,
+        ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RoleTool,
+        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult,
     };
     use http_body_util::{BodyExt as _, Full};
     use hyper::{
@@ -3219,6 +3219,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks writing and reading the same roles together"
+    )]
     fn roles_are_checked_when_written_and_not_when_read() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3269,9 +3273,12 @@ mod tests {
             },
             tools: BTreeMap::from([(
                 "linear__create".into(),
-                Configured {
-                    name: "work:tool".into(),
-                    config: JsonObject::new(),
+                RoleTool {
+                    tool: Configured {
+                        name: "work:tool".into(),
+                        config: JsonObject::new(),
+                    },
+                    is_hidden: false,
                 },
             )]),
             toolkits: BTreeMap::new(),

@@ -4,8 +4,8 @@ use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
     EventPayload, JsonObject, Message, MessageMode, ModelOutput, ModelProvenance, ModelResponse,
-    ModelUsage, RoleName, RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolsErrorKind,
-    TurnEnd,
+    ModelUsage, RoleName, RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit,
+    RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolsErrorKind, TurnEnd,
 };
 use fleet_simulator::{Scheduler, Simulator};
 use std::collections::{BTreeMap, BTreeSet};
@@ -422,7 +422,13 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
             name: tool.clone(),
             config: JsonObject::new(),
         };
-        role.tools.insert("tool".into(), tool_config);
+        role.tools.insert(
+            "tool".into(),
+            RoleTool {
+                tool: tool_config,
+                is_hidden: false,
+            },
+        );
         simulator.roles.insert(role);
         let response = ModelResponse {
             output: vec![ModelOutput::ToolCall(ToolCall {
@@ -488,6 +494,148 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
         assert_eq!(
             snapshot.events.last().unwrap().payload,
             EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+    }
+}
+
+#[test]
+fn run_does_not_generate_calls_to_hidden_tools() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        let mut role = simulator.roles.role(&agent.role.name).unwrap().clone();
+        let visible_tool = RoleTool {
+            tool: Configured {
+                name: tool.clone(),
+                config: JsonObject::new(),
+            },
+            is_hidden: false,
+        };
+        let hidden_tool = RoleTool {
+            tool: Configured {
+                name: tool,
+                config: JsonObject::new(),
+            },
+            is_hidden: true,
+        };
+        let hidden_toolkit = RoleToolkit {
+            toolkit: Configured {
+                name: "missing".into(),
+                config: JsonObject::new(),
+            },
+            is_hidden: true,
+        };
+        role.tools = BTreeMap::from([
+            ("visible".into(), visible_tool),
+            ("hidden".into(), hidden_tool),
+        ]);
+        role.toolkits = BTreeMap::from([("kit".into(), hidden_toolkit)]);
+        simulator.roles.insert(role);
+
+        scheduler.run(async {
+            simulator
+                .store
+                .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
+                .await
+                .unwrap();
+
+            simulator.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(snapshot.stalled, None);
+
+        for event in &snapshot.events {
+            if let EventPayload::ModelResponse(response) = &event.payload {
+                for output in &response.output {
+                    if let ModelOutput::ToolCall(tool_call) = output {
+                        assert_ne!(tool_call.tool, ToolKey::Tool("hidden".into()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn run_answers_direct_calls_to_hidden_tools_as_unknown() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let store = simulator.store.partition(partition);
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let mut agent = agent(simulator.roles.role_names()[0].clone());
+        agent.role.config = JsonObject::from_iter([("invalid".into(), false.into())]);
+        let mut role = simulator.roles.role(&agent.role.name).unwrap().clone();
+        let parameter = RoleParameter {
+            target: RoleParameterTarget::Tool("hidden".into(), vec![]),
+            extensions: JsonObject::new(),
+        };
+        let hidden_tool = RoleTool {
+            tool: Configured {
+                name: tool,
+                config: JsonObject::new(),
+            },
+            is_hidden: true,
+        };
+        role.parameters = BTreeMap::from([("invalid".into(), parameter)]);
+        role.tools = BTreeMap::from([("hidden".into(), hidden_tool)]);
+        simulator.roles.insert(role);
+        let response = ModelResponse {
+            output: vec![ModelOutput::ToolCall(ToolCall {
+                id: "call".into(),
+                tool: ToolKey::Tool("hidden".into()),
+                is_async: false,
+                input: JsonObject::from_iter([("input".into(), "input".into())]),
+            })],
+            usage: ModelUsage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            provenance: ModelProvenance {
+                provider_id: "provider".into(),
+                model_id: "model".into(),
+            },
+            continuation_token: None,
+        };
+
+        scheduler.run(async {
+            simulator
+                .store
+                .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
+                .await
+                .unwrap();
+            store.consume_messages(agent.id, None, true).await.unwrap();
+            store
+                .append_model_response(agent.id, 0.into(), false, &response)
+                .await
+                .unwrap();
+
+            simulator.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(snapshot.stalled, None);
+        assert_matches!(
+            &snapshot.events[2].payload,
+            EventPayload::ToolResult(result) if result.call_id == "call".into()
+                && result.output.content == [ContentBlock::Text("Unknown tool: hidden".into())]
         );
     }
 }

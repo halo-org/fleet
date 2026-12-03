@@ -783,7 +783,10 @@ toolkit gives each of its tools an alias. Tool calls in events, previews and
 tool call records name a tool by its alias in `tool`, and a toolkit's tool also
 by the toolkit's alias in `toolkit`, as in
 `{"toolkit": "linear", "tool": "create_issue"}`. `workspace` selects a
-workspace for the tools, as described by the tools plugin.
+workspace for the tools, as described by the tools plugin. Tool and toolkit
+selections also accept `hidden`, which defaults to `false`. A hidden tool or
+toolkit stays in the role, but the model does not see its tools and a direct
+call to one gets an unknown tool result.
 
 Model plugins present a toolkit's tool as the toolkit's alias, `__` and the tool's
 alias, such as `linear__create_issue`, and a role's tool as its alias, so aliases

@@ -45,8 +45,9 @@ pub use self::{
         ModelInput, ModelName, ModelOutput, ModelProvenance, ModelProviderToolCall,
         ModelProviderToolName, ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool,
         ModelUsage, Prompt, PromptContext, PromptName, PromptOutput, PromptResponse, Role,
-        RoleCompaction, RoleName, RoleParameter, RoleParameterName, RoleParameterTarget,
-        StallReason, StallToken, Tool, ToolAlias, ToolCall, ToolCallId, ToolContext, ToolKey,
-        ToolName, ToolOutput, ToolResult, Toolkit, ToolkitAlias, ToolkitName, TurnEnd, Wake,
+        RoleCompaction, RoleName, RoleParameter, RoleParameterName, RoleParameterTarget, RoleTool,
+        RoleToolkit, StallReason, StallToken, Tool, ToolAlias, ToolCall, ToolCallId, ToolContext,
+        ToolKey, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitAlias, ToolkitName, TurnEnd,
+        Wake,
     },
 };

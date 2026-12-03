@@ -189,10 +189,14 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
         for key in &keys {
             match key {
                 ToolKey::Tool(alias) => {
-                    tools.extend(role.tools.get(alias).map(|tool| &tool.name));
+                    tools.extend(role.tools.get(alias).map(|tool| &tool.tool.name));
                 }
                 ToolKey::Toolkit(toolkit, _) => {
-                    toolkits.extend(role.toolkits.get(toolkit).map(|toolkit| &toolkit.name));
+                    toolkits.extend(
+                        role.toolkits
+                            .get(toolkit)
+                            .map(|toolkit| &toolkit.toolkit.name),
+                    );
                 }
             }
         }
@@ -227,11 +231,11 @@ impl<T: Tools<Error: Send> + Send + Sync> TaskHandles<T> {
                 ToolKey::Tool(alias) => role
                     .tools
                     .get(alias)
-                    .and_then(|tool| tool_definitions.get(&tool.name)),
+                    .and_then(|tool| tool_definitions.get(&tool.tool.name)),
                 ToolKey::Toolkit(toolkit, alias) => role
                     .toolkits
                     .get(toolkit)
-                    .and_then(|toolkit| toolkit_definitions.get(&toolkit.name))
+                    .and_then(|toolkit| toolkit_definitions.get(&toolkit.toolkit.name))
                     .and_then(|tools| tools.get(alias)),
             };
             let Some(definition) = definition else {
@@ -310,8 +314,8 @@ mod tests {
     use super::*;
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Tool, ToolCall, ToolContext,
-        ToolOutput, ToolResult, Toolkit, ToolkitName, ToolsErrorKind,
+        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleTool, RoleToolkit, Tool,
+        ToolCall, ToolContext, ToolOutput, ToolResult, Toolkit, ToolkitName, ToolsErrorKind,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::future;
@@ -414,6 +418,13 @@ mod tests {
         }
     }
 
+    fn role_tool(name: &str) -> RoleTool {
+        RoleTool {
+            tool: configured(name),
+            is_hidden: false,
+        }
+    }
+
     /// Creates a role that runs `tasks:run` as `run`, `tasks:wait` as `wait` and has the toolkit
     /// `tasks:default` as `kit`.
     fn role() -> Role {
@@ -422,10 +433,16 @@ mod tests {
             parameters: BTreeMap::new(),
             model: configured("model"),
             tools: BTreeMap::from([
-                ("run".into(), configured("tasks:run")),
-                ("wait".into(), configured("tasks:wait")),
+                ("run".into(), role_tool("tasks:run")),
+                ("wait".into(), role_tool("tasks:wait")),
             ]),
-            toolkits: BTreeMap::from([("kit".into(), configured("tasks:default"))]),
+            toolkits: BTreeMap::from([(
+                "kit".into(),
+                RoleToolkit {
+                    toolkit: configured("tasks:default"),
+                    is_hidden: false,
+                },
+            )]),
             system_prompt: String::new(),
             compaction: None,
             extensions: JsonObject::new(),

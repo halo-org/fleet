@@ -49,7 +49,9 @@ Roles use Fleet's stored shape:
 ```
 
 `toolkits` lists toolkits by alias in the same shape as `tools` and is omitted
-when empty. Tool and toolkit aliases may not contain `__`. Parameter targets have
+when empty. A tool or toolkit with `"hidden": true` stays in the role without
+being offered to the model. `hidden` defaults to `false` and is omitted when
+false. Tool and toolkit aliases may not contain `__`. Parameter targets have
 the type `model`, `tool`, `toolkit` or `extensions`. Tool targets also name the
 tool alias in `tool`, and toolkit targets the toolkit alias in `toolkit`. Fleet
 accepts the role extensions `fleet.title`, `fleet.description`, `fleet.hidden` and

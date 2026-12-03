@@ -1162,17 +1162,23 @@ where
         &self,
         agent_role: &AgentRole,
     ) -> Result<ModelContext, OperationError<S::Error, R::Error, M::Error, T::Error>> {
-        let tools = agent_role
+        let role_tools = agent_role
             .role
             .tools
-            .values()
-            .map(|tool| tool.name.clone())
-            .collect::<Vec<_>>();
-        let toolkits = agent_role
+            .iter()
+            .filter(|(_, tool)| !tool.is_hidden);
+        let role_toolkits = agent_role
             .role
             .toolkits
-            .values()
-            .map(|toolkit| toolkit.name.clone())
+            .iter()
+            .filter(|(_, toolkit)| !toolkit.is_hidden);
+        let tools = role_tools
+            .clone()
+            .map(|(_, tool)| tool.tool.name.clone())
+            .collect::<Vec<_>>();
+        let toolkits = role_toolkits
+            .clone()
+            .map(|(_, toolkit)| toolkit.toolkit.name.clone())
             .collect::<Vec<_>>();
         let (tools, toolkits) = if tools.is_empty() && toolkits.is_empty() {
             (Vec::new(), Vec::new())
@@ -1192,27 +1198,27 @@ where
         };
         let mut model_tools = Vec::new();
 
-        for (alias, configured) in &agent_role.role.tools {
+        for (alias, role_tool) in role_tools {
             let tool = tools
                 .iter()
-                .find(|tool| tool.name == configured.name)
+                .find(|tool| tool.name == role_tool.tool.name)
                 .ok_or_else(|| OperationError::ToolNotFound {
                     role: agent_role.agent.role.name.clone(),
                     alias: alias.clone(),
-                    tool: configured.name.clone(),
+                    tool: role_tool.tool.name.clone(),
                 })?;
 
             model_tools.push(model_tool(ToolKey::Tool(alias.clone()), tool));
         }
 
-        for (alias, configured) in &agent_role.role.toolkits {
+        for (alias, role_toolkit) in role_toolkits {
             let toolkit = toolkits
                 .iter()
-                .find(|toolkit| toolkit.name == configured.name)
+                .find(|toolkit| toolkit.name == role_toolkit.toolkit.name)
                 .ok_or_else(|| OperationError::ToolkitNotFound {
                     role: agent_role.agent.role.name.clone(),
                     alias: alias.clone(),
-                    toolkit: configured.name.clone(),
+                    toolkit: role_toolkit.toolkit.name.clone(),
                 })?;
 
             for (tool_alias, tool) in &toolkit.tools {
@@ -1442,6 +1448,22 @@ impl AgentRole {
         &self,
         call: &ToolCall,
     ) -> Result<Option<ToolContext>, OperationError<S, R, M, T>> {
+        let is_hidden = match &call.tool {
+            ToolKey::Tool(alias) => self
+                .role
+                .tools
+                .get(alias)
+                .is_some_and(|tool| tool.is_hidden),
+            ToolKey::Toolkit(toolkit, _) => self
+                .role
+                .toolkits
+                .get(toolkit)
+                .is_some_and(|toolkit| toolkit.is_hidden),
+        };
+        if is_hidden {
+            return Ok(None);
+        }
+
         let role = RoleInstance::new(&self.role, &self.agent.role.config);
         let tool = match &call.tool {
             ToolKey::Tool(alias) => role

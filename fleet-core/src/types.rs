@@ -62,9 +62,9 @@ pub struct Role {
     /// The model that powers agents with this role.
     pub model: Configured<ModelName>,
     /// The tools available to agent with this role.
-    pub tools: BTreeMap<ToolAlias, Configured<ToolName>>,
+    pub tools: BTreeMap<ToolAlias, RoleTool>,
     /// The toolkits available to agents with this role.
-    pub toolkits: BTreeMap<ToolkitAlias, Configured<ToolkitName>>,
+    pub toolkits: BTreeMap<ToolkitAlias, RoleToolkit>,
     /// The system prompt to pass to the model.
     pub system_prompt: String,
     /// The compaction settings for this role.
@@ -107,6 +107,28 @@ pub enum RoleParameterTarget {
     Toolkit(ToolkitAlias, Vec<String>),
     /// A path in the role's extensions.
     Extensions(Vec<String>),
+}
+
+/// A tool of a role.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoleTool {
+    /// The tool name and config.
+    pub tool: Configured<ToolName>,
+    /// Whether the tool is hidden from the model.
+    ///
+    /// The role still has a hidden tool, but the model can't see or call it.
+    pub is_hidden: bool,
+}
+
+/// A toolkit of a role.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoleToolkit {
+    /// The toolkit name and config.
+    pub toolkit: Configured<ToolkitName>,
+    /// Whether the toolkit's tools are hidden from the model.
+    ///
+    /// The role still has a hidden toolkit, but the model can't see or call its tools.
+    pub is_hidden: bool,
 }
 
 /// The compaction settings of a role.
