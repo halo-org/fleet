@@ -10,11 +10,13 @@ mod wasi_http;
 
 pub(crate) use self::{
     authentication::{CredentialsError, HostCredentials},
-    bindings::exports::fleet::providers::models::{ModelsError, ModelsErrorKind},
+    bindings::exports::fleet::providers::models::{ModelsError, ModelsErrorKind, Recovery},
     config::Config,
     host_blobs::HostBlobs,
     wasi_http::WasiHttp,
 };
+
+use core::time::Duration;
 
 struct OpenAi;
 
@@ -23,7 +25,7 @@ bindings::export!(OpenAi with_types_in bindings);
 
 impl From<fleet_models::OpenAiError> for ModelsError {
     fn from(error: fleet_models::OpenAiError) -> Self {
-        use fleet_core::{Error as _, ModelsErrorKind as Kind};
+        use fleet_core::{Error as _, ModelsErrorKind as Kind, Recovery as CoreRecovery};
 
         let signed_out =
             core::iter::successors(core::error::Error::source(&error), |error| error.source())
@@ -31,12 +33,16 @@ impl From<fleet_models::OpenAiError> for ModelsError {
 
         Self {
             kind: match error.kind() {
-                _ if signed_out => ModelsErrorKind::Rejected,
                 Kind::InvalidContinuation => ModelsErrorKind::InvalidContinuation,
                 Kind::InvalidCompaction => ModelsErrorKind::InvalidCompaction,
                 Kind::ContextTooLong => ModelsErrorKind::ContextTooLong,
-                Kind::Rejected => ModelsErrorKind::Rejected,
                 Kind::Other => ModelsErrorKind::Other,
+            },
+            recovery: match error.recovery() {
+                _ if signed_out => Recovery::Never,
+                CoreRecovery::Never => Recovery::Never,
+                CoreRecovery::Unknown => Recovery::Unknown,
+                CoreRecovery::At(until) => Recovery::At(until.into()),
             },
             message: error_chain(&error),
         }
@@ -46,8 +52,20 @@ impl From<fleet_models::OpenAiError> for ModelsError {
 fn error(error: impl core::error::Error) -> ModelsError {
     ModelsError {
         kind: ModelsErrorKind::Other,
+        recovery: Recovery::Unknown,
         message: error_chain(&error),
     }
+}
+
+/// Reads the host's wall clock.
+fn now() -> fleet_core::Timestamp {
+    let instant = bindings::wasi::clocks::system_clock::now();
+    let since_epoch = u64::try_from(instant.seconds).map_or(Duration::ZERO, |seconds| {
+        Duration::new(seconds, instant.nanoseconds)
+    });
+    u64::try_from(since_epoch.as_millis())
+        .unwrap_or(u64::MAX)
+        .into()
 }
 
 fn error_chain(error: &dyn core::error::Error) -> String {
@@ -107,14 +125,11 @@ mod tests {
             role_extensions: JsonObject::new(),
         };
         let cases: [(fn() -> CredentialsError, _); 2] = [
-            (|| CredentialsError::SignedOut, ModelsErrorKind::Rejected),
-            (
-                || CredentialsError::Host("unavailable".into()),
-                ModelsErrorKind::Other,
-            ),
+            (|| CredentialsError::SignedOut, true),
+            (|| CredentialsError::Host("unavailable".into()), false),
         ];
 
-        for (error, kind) in cases {
+        for (error, never) in cases {
             let models =
                 OpenAiModels::new(NoHttp, Failing(error), OpenAiConfig::default()).unwrap();
 
@@ -123,7 +138,9 @@ mod tests {
                 .now_or_never()
                 .unwrap()
                 .unwrap_err();
-            assert_eq!(ModelsError::from(error).kind, kind);
+            let error = ModelsError::from(error);
+            assert_eq!(error.kind, ModelsErrorKind::Other);
+            assert_eq!(matches!(error.recovery, Recovery::Never), never);
         }
     }
 }

@@ -5,8 +5,9 @@ use crate::{
 use core::fmt;
 use fastrand::Rng;
 use fleet_core::{
-    AgentId, ConfiguredTool, ContentBlock, JsonObject, JsonValue, Tool, ToolCall, ToolCallId,
-    ToolContext, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools, ToolsErrorKind,
+    AgentId, ConfiguredTool, ContentBlock, JsonObject, JsonValue, Recovery, Tool, ToolCall,
+    ToolCallId, ToolContext, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
+    ToolsErrorKind,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,7 +26,7 @@ pub struct ToolsSimulator<'sim> {
 struct State {
     rng: Rng,
     tools: BTreeMap<ToolName, ToolState>,
-    errors: BTreeMap<ToolName, ToolsErrorKind>,
+    errors: BTreeMap<ToolName, Recovery>,
     non_retry_calls: BTreeSet<(AgentId, ToolCallId)>,
 }
 
@@ -44,6 +45,7 @@ pub struct ToolsSimulatorError {
 enum ToolsSimulatorErrorInner {
     Random(RandomError),
     Kind(ToolsErrorKind, &'static str),
+    Configured(Recovery),
 }
 
 struct ToolsSimulatorConfig {
@@ -91,12 +93,12 @@ impl<'sim> ToolsSimulator<'sim> {
             .collect()
     }
 
-    /// Makes executions of a tool fail with the given kind, or succeed again.
-    pub fn set_error(&self, name: &ToolName, kind: Option<ToolsErrorKind>) {
+    /// Makes executions of a tool fail with the given recovery, or succeed again.
+    pub fn set_error(&self, name: &ToolName, recovery: Option<Recovery>) {
         let errors = &mut self.state.lock().expect("never poisoned").errors;
 
-        match kind {
-            Some(kind) => errors.insert(name.clone(), kind),
+        match recovery {
+            Some(recovery) => errors.insert(name.clone(), recovery),
             None => errors.remove(name),
         };
     }
@@ -126,7 +128,7 @@ impl<'sim> ToolsSimulator<'sim> {
             }
         };
 
-        if let Some(kind) = self
+        if let Some(recovery) = self
             .state
             .lock()
             .expect("never poisoned")
@@ -134,7 +136,7 @@ impl<'sim> ToolsSimulator<'sim> {
             .get(&tool.name)
         {
             return Err(ToolsSimulatorError {
-                inner: ToolsSimulatorErrorInner::Kind(*kind, "configured error"),
+                inner: ToolsSimulatorErrorInner::Configured(*recovery),
             });
         }
 
@@ -309,6 +311,9 @@ impl fmt::Display for ToolsSimulatorError {
             ToolsSimulatorErrorInner::Kind(_, message) => {
                 write!(f, "tools simulator error: {message}")
             }
+            ToolsSimulatorErrorInner::Configured(_) => {
+                f.write_str("tools simulator error: configured error")
+            }
         }
     }
 }
@@ -317,7 +322,7 @@ impl core::error::Error for ToolsSimulatorError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.inner {
             ToolsSimulatorErrorInner::Random(error) => Some(error),
-            ToolsSimulatorErrorInner::Kind(..) => None,
+            ToolsSimulatorErrorInner::Kind(..) | ToolsSimulatorErrorInner::Configured(_) => None,
         }
     }
 }
@@ -325,8 +330,19 @@ impl core::error::Error for ToolsSimulatorError {
 impl fleet_core::Error<ToolsErrorKind> for ToolsSimulatorError {
     fn kind(&self) -> ToolsErrorKind {
         match self.inner {
-            ToolsSimulatorErrorInner::Random(_) => ToolsErrorKind::Other,
+            ToolsSimulatorErrorInner::Random(_) | ToolsSimulatorErrorInner::Configured(_) => {
+                ToolsErrorKind::Other
+            }
             ToolsSimulatorErrorInner::Kind(kind, _) => kind,
+        }
+    }
+
+    fn recovery(&self) -> Recovery {
+        match self.inner {
+            ToolsSimulatorErrorInner::Configured(recovery) => recovery,
+            ToolsSimulatorErrorInner::Random(_) | ToolsSimulatorErrorInner::Kind(..) => {
+                Recovery::Unknown
+            }
         }
     }
 }

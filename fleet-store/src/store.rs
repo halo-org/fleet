@@ -4,8 +4,8 @@ use crate::{
 };
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message,
-    ModelResponse, ModelResponseChunk, RuntimeStore, StallReason, StallToken, ToolCallId,
-    ToolResult, Wake,
+    ModelResponse, ModelResponseChunk, RuntimeStore, StallReason, StallToken, Timestamp,
+    ToolCallId, ToolResult, Wake,
 };
 use futures_util::{Stream, stream};
 use redb::ReadableDatabase as _;
@@ -74,6 +74,7 @@ impl Store {
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
             crate::agents::expire(&mut records, crate::agents::now_millis())?;
+            crate::stalls::expire(&mut records, crate::agents::now_millis())?;
             crate::agents::index_releases(&mut records)?;
         }
         transaction.open_table(crate::blob_records::BYTES)?;
@@ -309,6 +310,7 @@ pub fn apply_agent_request(
                 pending_tool_calls: 0,
                 synchronous_tool_calls: 0,
                 stalled: None,
+                stalled_until: None,
                 stall_token: 0,
                 stalled_descendants: 0,
             };
@@ -746,8 +748,10 @@ impl RuntimeStore for Store {
         expected_latest_event: Option<EventCursor>,
         expected_stall_token: StallToken,
         reason: &StallReason,
+        until: Option<Timestamp>,
     ) -> Result<(), StoreError> {
         let reason: data::StallReason = reason.clone().into();
+        let until = until.map(u64::from);
         self.worker()
             .call(move |worker| {
                 let ancestors = worker.mutate(agent_id.into(), |records, agent| {
@@ -755,9 +759,12 @@ impl RuntimeStore for Store {
                     if agent.stall_token != u128::from(expected_stall_token) {
                         return Err(StoreError::Conflict("stall token does not match"));
                     }
-                    crate::stalls::stall(records, agent, reason)
+                    crate::stalls::stall(records, agent, reason, until)
                 })?;
                 worker.notify_changed(&ancestors);
+                if until.is_some() {
+                    worker.listeners.notify(Topic::StallDeadlines);
+                }
                 Ok(())
             })
             .await

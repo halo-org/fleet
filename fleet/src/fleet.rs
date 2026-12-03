@@ -220,6 +220,15 @@ impl Fleet {
                 )
                 .await;
 
+                // Stall deadlines keep Fleet up so agents retry on time. Only the runtime sets them.
+                match state.store.next_stall_deadline().await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => continue,
+                    Err(error) => {
+                        eprintln!("Could not read stall deadlines: {}", ErrorChain(&error));
+                        continue;
+                    }
+                }
                 if state.idle_handler.try_shutdown(last_activity) {
                     return;
                 }
@@ -232,7 +241,7 @@ impl Fleet {
 
         let work = future::join(
             future::join4(
-                self.run_snoozes(),
+                self.run_deadlines(),
                 self.run_notifications(),
                 self.run_agent_scopes(),
                 self.run_workspace_releases(workspaces),
@@ -272,14 +281,15 @@ impl Fleet {
         }
     }
 
-    async fn run_snoozes(&self) {
+    async fn run_deadlines(&self) {
         loop {
-            let changed = self.state.store.snooze_changed();
-            // Pending deadlines allow idle shutdown since opening the store expires them.
-            let deadline = match self.state.store.next_snooze().await {
+            let snoozes_changed = self.state.store.snooze_changed();
+            let stalls_changed = self.state.store.stall_deadline_changed();
+            // Pending snoozes allow idle shutdown since opening the store expires them.
+            let deadline = match self.next_deadline().await {
                 Ok(deadline) => deadline,
                 Err(error) => {
-                    eprintln!("Could not read snooze deadlines: {}", ErrorChain(&error));
+                    eprintln!("Could not read deadlines: {}", ErrorChain(&error));
                     let stopped = matches!(
                         future::select(
                             pin!(self.wait_for_shutdown()),
@@ -299,8 +309,8 @@ impl Fleet {
                 let Some(_guard) = self.state.idle_handler.track_mutation() else {
                     return;
                 };
-                if let Err(error) = self.state.store.expire_snoozes(now).await {
-                    eprintln!("Could not expire snoozes: {}", ErrorChain(&error));
+                if let Err(error) = self.expire_deadlines(now).await {
+                    eprintln!("Could not expire deadlines: {}", ErrorChain(&error));
                     future::select(
                         pin!(self.wait_for_shutdown()),
                         pin!(tokio::time::sleep(Duration::from_secs(1))),
@@ -310,14 +320,19 @@ impl Fleet {
                 continue;
             }
             let wait = async {
+                let snoozes_changed = pin!(snoozes_changed);
+                let stalls_changed = pin!(stalls_changed);
+                let changed = future::select(snoozes_changed, stalls_changed);
                 match deadline {
                     Some(deadline) => {
                         // Recheck wall time periodically in case the system clock moves.
                         let delay = Duration::from_millis(deadline.saturating_sub(now))
                             .min(Duration::from_secs(60));
-                        future::select(pin!(changed), pin!(tokio::time::sleep(delay))).await;
+                        future::select(changed, pin!(tokio::time::sleep(delay))).await;
                     }
-                    None => changed.await,
+                    None => {
+                        changed.await;
+                    }
                 }
             };
             let stopped = matches!(
@@ -328,6 +343,19 @@ impl Fleet {
                 return;
             }
         }
+    }
+
+    /// Reads the next snooze or stall deadline in Unix milliseconds.
+    async fn next_deadline(&self) -> Result<Option<u64>, StoreError> {
+        let snooze = self.state.store.next_snooze().await?;
+        let stall = self.state.store.next_stall_deadline().await?;
+        Ok(snooze.into_iter().chain(stall).min())
+    }
+
+    /// Expires the snoozes and stall deadlines at or before `now`.
+    async fn expire_deadlines(&self, now: u64) -> Result<(), StoreError> {
+        self.state.store.expire_snoozes(now).await?;
+        self.state.store.expire_stalls(now).await
     }
 
     async fn run_workspace_releases(
@@ -1016,8 +1044,9 @@ mod tests {
     use fleet_core::{
         Compaction, Configured, ContentBlock, JsonObject, MessageMode, ModelOutput,
         ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RoleTool,
-        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult,
+        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
     };
+    use fleet_wasm::WasmRegistry;
     use http_body_util::{BodyExt as _, Full};
     use hyper::{
         Request, StatusCode,
@@ -1793,7 +1822,7 @@ mod tests {
         runtime.block_on(async {
             let fleet = idle_fleet().await;
             let worker_fleet = fleet.clone();
-            let worker = tokio::spawn(async move { worker_fleet.run_snoozes().await });
+            let worker = tokio::spawn(async move { worker_fleet.run_deadlines().await });
             let now: u64 = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -1856,6 +1885,59 @@ mod tests {
     }
 
     #[test]
+    fn deadline_worker_resumes_stalled_agents_without_clients() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fleet = fleet().await;
+            let worker_fleet = fleet.clone();
+            let worker = tokio::spawn(async move { worker_fleet.run_deadlines().await });
+            let store = &fleet.state.store;
+            let mut wakes = pin!(store.wakes());
+            while wakes.next().await.unwrap().unwrap() != Wake::Idle {}
+            let state = store.agent_state(1.into()).await.unwrap().unwrap();
+            let reason = StallReason::ModelError {
+                model: "model".into(),
+            };
+            let until = crate::fleet::now() + 100;
+            store
+                .stall(
+                    1.into(),
+                    state.latest_event,
+                    state.stall_token,
+                    &reason,
+                    Some(until.into()),
+                )
+                .await
+                .unwrap();
+
+            // No clients are connected while the timer runs.
+            let wake = tokio::time::timeout(Duration::from_secs(3), wakes.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(wake, Wake::Reconcile(1.into()));
+            assert!(crate::fleet::now() >= until);
+            assert!(
+                !store
+                    .agent_state(1.into())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_stalled
+            );
+            fleet.shutdown();
+            tokio::time::timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn pending_snoozes_allow_idle_shutdown() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1875,7 +1957,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let worker = pin!(fleet.run_snoozes());
+            let worker = pin!(fleet.run_deadlines());
             let idle = pin!(fleet_core::IdleHandler::on_idle(fleet.idle_handler()));
             let output =
                 tokio::time::timeout(Duration::from_secs(3600), future::select(worker, idle))
@@ -1883,6 +1965,157 @@ mod tests {
                     .unwrap();
             assert!(matches!(output, future::Either::Right(_)));
         });
+    }
+
+    #[test]
+    fn snoozes_and_stalls_without_deadlines_let_fleet_idle_out() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = idle_fleet().await.state.store.clone();
+            let fleet = Fleet::new(store, Some(Duration::from_millis(10)));
+            let version = fleet.collection_revision().await.unwrap();
+            fleet
+                .set_inbox(
+                    "later".into(),
+                    1.into(),
+                    version,
+                    InboxAction::Snooze(crate::fleet::now() + 86_400_000),
+                )
+                .await
+                .unwrap();
+            stall_until(&fleet, None).await;
+
+            let registry = WasmRegistry::new();
+            let run = fleet.run(&registry, &registry, &registry);
+            tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn stall_deadlines_keep_fleet_running_until_they_expire() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = idle_fleet().await.state.store.clone();
+            let fleet = Fleet::new(store, Some(Duration::from_millis(10)));
+            let until = crate::fleet::now() + 100;
+            stall_until(&fleet, Some(until)).await;
+
+            let registry = WasmRegistry::new();
+            let run = fleet.run(&registry, &registry, &registry);
+            tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .unwrap();
+
+            assert!(crate::fleet::now() >= until);
+            let state = fleet.state.store.agent_state(1.into()).await.unwrap();
+            assert!(!state.unwrap().is_stalled);
+        });
+    }
+
+    #[test]
+    fn clearing_stall_deadlines_lets_fleet_idle_out() {
+        for clear in ["resume", "message", "delete"] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store = idle_fleet().await.state.store.clone();
+                let fleet = Fleet::new(store, Some(Duration::from_millis(10)));
+                stall_until(&fleet, Some(crate::fleet::now() + 86_400_000)).await;
+                let registry = WasmRegistry::new();
+                let mut run = pin!(fleet.run(&registry, &registry, &registry));
+                let output = tokio::time::timeout(Duration::from_millis(100), &mut run).await;
+                assert!(output.is_err(), "{clear}");
+
+                match clear {
+                    "resume" => fleet.resume_subtree(clear.into(), 1.into()).await,
+                    "message" => {
+                        let message = Message {
+                            id: 3.into(),
+                            mode: MessageMode::Steer,
+                            content: vec![ContentBlock::Text("Hello".into())],
+                        };
+                        fleet.send_message(clear.into(), 1.into(), message).await
+                    }
+                    _ => fleet.delete_agent(1.into()).await,
+                }
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(3), run)
+                    .await
+                    .unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn stall_deadlines_keep_fleet_running_after_restarts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("fleet-stall-deadlines-{}.redb", std::process::id()));
+        runtime.block_on(async {
+            {
+                let fleet = Fleet::new(Store::open(&path).unwrap(), None);
+                let agent = Agent {
+                    id: 1.into(),
+                    role: Configured {
+                        name: "role-0".into(),
+                        config: JsonObject::new(),
+                    },
+                    extensions: JsonObject::new(),
+                };
+                fleet
+                    .create_agent("create".into(), agent, None)
+                    .await
+                    .unwrap();
+                stall_until(&fleet, Some(crate::fleet::now() + 86_400_000)).await;
+            }
+            let store = Store::open(&path).unwrap();
+            let fleet = Fleet::new(store, Some(Duration::from_millis(10)));
+
+            let registry = WasmRegistry::new();
+            let mut run = pin!(fleet.run(&registry, &registry, &registry));
+            let output = tokio::time::timeout(Duration::from_millis(100), &mut run).await;
+            assert!(output.is_err());
+            fleet
+                .resume_subtree("resume".into(), 1.into())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .unwrap();
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Stalls agent 1 at its current state until an optional deadline.
+    async fn stall_until(fleet: &Fleet, until: Option<u64>) {
+        let store = &fleet.state.store;
+        let state = store.agent_state(1.into()).await.unwrap().unwrap();
+        let reason = StallReason::ModelError {
+            model: "model".into(),
+        };
+        store
+            .stall(
+                1.into(),
+                state.latest_event,
+                state.stall_token,
+                &reason,
+                until.map(Into::into),
+            )
+            .await
+            .unwrap();
     }
 
     /// Configures a release delay and gives `role-0` its own workspace.
@@ -2678,8 +2911,15 @@ mod tests {
                 alias: "bash".into(),
                 tool: "tools:bash".into(),
             };
+            let until = crate::fleet::now() + 60_000;
             store
-                .stall(1.into(), state.latest_event, state.stall_token, &reason)
+                .stall(
+                    1.into(),
+                    state.latest_event,
+                    state.stall_token,
+                    &reason,
+                    Some(until.into()),
+                )
                 .await
                 .unwrap();
 
@@ -2691,9 +2931,11 @@ mod tests {
             });
             let activity = read(&fleet, "/agents/1/activity").await;
             assert_eq!(activity["stalled"], stalled);
+            assert_eq!(activity["stalled_until"], until);
             assert_eq!(activity["stalled_descendants"], 0);
             let page = read(&fleet, "/agents").await;
             assert_eq!(page["agents"][0]["stalled"], stalled);
+            assert_eq!(page["agents"][0]["stalled_until"], until);
             assert_eq!(page["agents"][0]["stalled_descendants"], 0);
 
             let response = crate::api::handle(fleet.clone(), resume("/agents/1/resumes", "resume"))
@@ -2702,6 +2944,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::ACCEPTED);
             let activity = read(&fleet, "/agents/1/activity").await;
             assert_eq!(activity["stalled"], Value::Null);
+            assert_eq!(activity["stalled_until"], Value::Null);
 
             let response =
                 crate::api::handle(fleet.clone(), resume("/agents/2/resumes", "missing"))
@@ -2874,6 +3117,7 @@ mod tests {
                     "interrupt_pending": false,
                     "interrupt_includes_async_tool_calls": false,
                     "stalled": null,
+                    "stalled_until": null,
                     "stalled_descendants": 0,
                 })
             );

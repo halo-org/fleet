@@ -22,7 +22,7 @@ mod component {
             },
             prompts,
             setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
-            tools::{self, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind},
+            tools::{self, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind},
             worker,
         },
         fleet::providers::{
@@ -180,6 +180,7 @@ mod component {
         async fn list_tools() -> Result<ToolList, ToolsError> {
             let error = |message| ToolsError {
                 kind: ToolsErrorKind::Other,
+                recovery: Recovery::Unknown,
                 message,
             };
             let config: Map<String, Value> = serde_json::from_str(&configuration::get())

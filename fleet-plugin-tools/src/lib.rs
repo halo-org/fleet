@@ -8,7 +8,7 @@ mod files;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             blobs::{self, BlobsError, BlobsErrorKind},
@@ -85,6 +85,7 @@ impl Guest for Tools {
             },
             Err(Error::Blobs(error)) => Err(ToolsError {
                 kind: ToolsErrorKind::Other,
+                recovery: Recovery::Unknown,
                 message: format!("failed to access blob: {}", error.message),
             }),
         }
@@ -131,6 +132,7 @@ fn service_error(error: WorkspacesError) -> ToolsError {
             WorkspacesErrorKind::UnsafeToRetry => ToolsErrorKind::UnsafeToRetry,
             _ => ToolsErrorKind::Other,
         },
+        recovery: Recovery::Unknown,
         message: error.message,
     }
 }

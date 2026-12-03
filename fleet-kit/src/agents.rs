@@ -9,7 +9,7 @@
 
 use alloc::{string::String, vec::Vec};
 use core::{fmt, num::NonZeroUsize};
-use fleet_core::{AgentId, JsonObject, RoleName, StallReason, ToolCallId};
+use fleet_core::{AgentId, JsonObject, RoleName, StallReason, Timestamp, ToolCallId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::{EventDirection, Extension, Revision};
@@ -124,6 +124,8 @@ pub struct AgentSummary {
     pub interrupt_pending: bool,
     /// Why the agent is stalled, if it is.
     pub stalled: Option<StallReason>,
+    /// When the agent's stall is cleared, if it has a deadline.
+    pub stalled_until: Option<Timestamp>,
     /// How many of the agent's descendants are stalled.
     pub stalled_descendants: u64,
     /// The position for subsequent scans.

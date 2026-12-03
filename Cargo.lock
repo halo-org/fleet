@@ -614,6 +614,7 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "http",
+ "httpdate",
  "reqwest",
  "serde",
  "serde_json",
@@ -646,6 +647,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "fleet-core",
  "fleet-models",
  "futures-util",
  "http",

@@ -88,6 +88,11 @@ unchanged. A request whose tools would share a function name fails without
 retrying and stalls the agent. Change the role's aliases or remove one of the
 toolkits involved, then resume the agent.
 
+A request answered with HTTP 429 or 503 and a `Retry-After` header naming a later
+time stalls the agent until then. Fleet resumes it when the time passes, and it can
+be resumed earlier. Other failures, including limits without `Retry-After`, are
+retried with backoff.
+
 Responses are not stored by the API. Reasoning and compaction state are retained
 in Fleet's history. Compaction, continuation recovery, provider tools and image
 encoding are handled by `fleet-models`. Images are read through the host's blob

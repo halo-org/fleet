@@ -7,7 +7,7 @@ mod workspaces;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             agents::{self, AgentsError, EventDirection, EventPayload, EventQuery, TurnEnd},
@@ -344,6 +344,7 @@ fn agents_error(context: &str, error: &AgentsError) -> Error {
 fn service_error(context: &str, error: &impl core::fmt::Display) -> Error {
     Error::Tools(ToolsError {
         kind: ToolsErrorKind::Other,
+        recovery: Recovery::Unknown,
         message: format!("{context}: {error}"),
     })
 }

@@ -36,7 +36,7 @@ Results are compact JSON or a short confirmation. Versions are decimal strings
 from the listings. Requests Fleet rejects, such as a provider that fails to
 load, a plugin still in use or a changed version, change nothing and are
 reported to the model with Fleet's message. Missing access fails the tool call
-as rejected, and other failures fail it so that Fleet retries it. Fleet keeps
+so that Fleet stalls the agent, and other failures fail it so that Fleet retries it. Fleet keeps
 at most 128 KiB of a tool's output, so a listing larger than that loses its
 middle.
 

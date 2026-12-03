@@ -8,7 +8,7 @@ mod role;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             roles::{self, RolesError, RolesErrorKind},
@@ -346,6 +346,7 @@ async fn current(name: &str) -> Result<(Role, roles::RoleVersion), Error> {
     let role = Role::try_from(stored.role).map_err(|error| {
         Error::Tools(ToolsError {
             kind: ToolsErrorKind::Other,
+            recovery: Recovery::Unknown,
             message: format!("host returned an invalid role: {error}"),
         })
     })?;
@@ -381,6 +382,7 @@ impl From<serde_json::Error> for Error {
 fn service_error(context: &str, error: &RolesError) -> Error {
     Error::Tools(ToolsError {
         kind: ToolsErrorKind::Other,
+        recovery: Recovery::Unknown,
         message: format!("{context}: {}", error.message),
     })
 }

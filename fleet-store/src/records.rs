@@ -48,6 +48,8 @@ pub struct AgentRecord {
     #[serde(default)]
     pub stalled: Option<data::StallReason>,
     #[serde(default)]
+    pub stalled_until: Option<u64>,
+    #[serde(default)]
     pub stall_token: u128,
     #[serde(default)]
     pub stalled_descendants: u64,
@@ -67,6 +69,7 @@ pub struct Activity {
     pub interrupt_pending: bool,
     pub interrupt_includes_async_tool_calls: bool,
     pub stalled: Option<data::StallReason>,
+    pub stalled_until: Option<u64>,
     pub stalled_descendants: u64,
 }
 
@@ -479,6 +482,7 @@ impl AgentRecord {
             interrupt_includes_async_tool_calls: self.interrupt_intent
                 && self.interrupt_includes_async_tool_calls,
             stalled: self.stalled.clone(),
+            stalled_until: self.stalled_until,
             stalled_descendants: self.stalled_descendants,
         }
     }

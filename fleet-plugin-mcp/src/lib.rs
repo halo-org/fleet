@@ -15,7 +15,7 @@ pub(crate) use self::{
     authentication::HostCredentials,
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             blobs::{self, BlobsErrorKind},
@@ -25,6 +25,9 @@ pub(crate) use self::{
     config::Config,
 };
 use calling::{Attempt, Block, Output};
+use core::time::Duration;
+use fleet_core::Timestamp;
+use http::StatusCode;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -78,6 +81,7 @@ impl Guest for Mcp {
         let arguments =
             serde_json::from_str::<Map<String, Value>>(&input).map_err(|error| ToolsError {
                 kind: ToolsErrorKind::Other,
+                recovery: Recovery::Unknown,
                 message: format!("invalid tool input: {error}"),
             })?;
         let output = config
@@ -155,9 +159,10 @@ async fn store(agent_id: AgentId, output: Output) -> Result<ToolOutput, ToolsErr
                     }
                     Err(error) => {
                         return Err(ToolsError {
-                            kind: match error.kind {
-                                BlobsErrorKind::Denied => ToolsErrorKind::Rejected,
-                                _ => ToolsErrorKind::Other,
+                            kind: ToolsErrorKind::Other,
+                            recovery: match error.kind {
+                                BlobsErrorKind::Denied => Recovery::Never,
+                                _ => Recovery::Unknown,
                             },
                             message: format!(
                                 "could not store an image of the tool result: {}",
@@ -194,7 +199,8 @@ fn blob_id(agent_id: AgentId, media_type: &str, content: &[u8]) -> BlobId {
 
 const fn rejected(message: String) -> ToolsError {
     ToolsError {
-        kind: ToolsErrorKind::Rejected,
+        kind: ToolsErrorKind::Other,
+        recovery: Recovery::Never,
         message,
     }
 }
@@ -203,11 +209,36 @@ fn tools_error(context: &str, error: &client::Error) -> ToolsError {
     ToolsError {
         kind: match error {
             client::Error::UnsafeToRetry => ToolsErrorKind::UnsafeToRetry,
-            error if error.is_rejection() => ToolsErrorKind::Rejected,
             _ => ToolsErrorKind::Other,
         },
+        recovery: recovery(error, now),
         message: format!("{context}: {}", error_chain(error)),
     }
+}
+
+/// Returns when retrying may succeed, using the time a rate limited or unavailable server names.
+fn recovery(error: &client::Error, now: fn() -> Timestamp) -> Recovery {
+    match error {
+        error if error.is_rejection() => Recovery::Never,
+        client::Error::Unavailable {
+            status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: Some(retry_after),
+            ..
+        } => fleet_models::retry_after(retry_after, now())
+            .map_or(Recovery::Unknown, |until| Recovery::At(until.into())),
+        _ => Recovery::Unknown,
+    }
+}
+
+/// Reads the host's wall clock.
+fn now() -> Timestamp {
+    let instant = bindings::wasi::clocks::system_clock::now();
+    let since_epoch = u64::try_from(instant.seconds).map_or(Duration::ZERO, |seconds| {
+        Duration::new(seconds, instant.nanoseconds)
+    });
+    u64::try_from(since_epoch.as_millis())
+        .unwrap_or(u64::MAX)
+        .into()
 }
 
 fn error_chain(error: &dyn core::error::Error) -> String {
@@ -224,7 +255,6 @@ fn error_chain(error: &dyn core::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::time::Duration;
 
     fn rpc_error(code: i64) -> client::Error {
         client::Error::Rpc(rpc::RpcError {
@@ -234,41 +264,89 @@ mod tests {
         })
     }
 
+    fn core(recovery: Recovery) -> fleet_core::Recovery {
+        match recovery {
+            Recovery::Never => fleet_core::Recovery::Never,
+            Recovery::Unknown => fleet_core::Recovery::Unknown,
+            Recovery::At(until) => fleet_core::Recovery::At(until.into()),
+        }
+    }
+
     #[test]
-    fn errors_are_rejections_when_a_person_must_act() {
+    fn errors_are_final_when_a_person_must_act() {
+        use fleet_core::Recovery::{Never, Unknown};
+
         let cases = [
-            (client::Error::SignIn, ToolsErrorKind::Rejected),
-            (client::Error::UnsafeToRetry, ToolsErrorKind::UnsafeToRetry),
+            (client::Error::SignIn, ToolsErrorKind::Other, Never),
+            (
+                client::Error::UnsafeToRetry,
+                ToolsErrorKind::UnsafeToRetry,
+                Unknown,
+            ),
             (
                 client::Error::Unsupported(
                     "it answered HTTP 404 Not Found without a JSON-RPC error".into(),
                 ),
-                ToolsErrorKind::Rejected,
+                ToolsErrorKind::Other,
+                Never,
             ),
             (
                 client::Error::Timeout(Duration::from_secs(300)),
                 ToolsErrorKind::Other,
+                Unknown,
             ),
-            (client::Error::Ended, ToolsErrorKind::Other),
-            (rpc_error(-32600), ToolsErrorKind::Rejected),
-            (rpc_error(-32603), ToolsErrorKind::Other),
+            (client::Error::Ended, ToolsErrorKind::Other, Unknown),
+            (rpc_error(-32600), ToolsErrorKind::Other, Never),
+            (rpc_error(-32603), ToolsErrorKind::Other, Unknown),
             (
                 client::Error::Send(Box::new(std::io::Error::other("connection refused"))),
                 ToolsErrorKind::Other,
+                Unknown,
             ),
         ];
 
         let errors = cases
             .iter()
-            .map(|(error, _)| tools_error("could not call echo", error))
+            .map(|(error, ..)| tools_error("could not call echo", error))
             .collect::<Vec<_>>();
 
-        for (error, (_, kind)) in errors.iter().zip(&cases) {
+        for (error, (_, kind, recovery)) in errors.iter().zip(&cases) {
             assert_eq!(error.kind, *kind);
+            assert_eq!(core(error.recovery), *recovery);
         }
         assert_eq!(
             errors[7].message,
             "could not call echo: could not send the request: connection refused",
         );
+    }
+
+    #[test]
+    fn rate_limits_report_when_to_retry() {
+        let unavailable = |status, retry_after: Option<&str>| client::Error::Unavailable {
+            status,
+            retry_after: retry_after.map(str::to_owned),
+            message: String::new(),
+        };
+        let at = fleet_core::Recovery::At(1_030_000.into());
+        let cases = [
+            (unavailable(StatusCode::TOO_MANY_REQUESTS, Some("30")), at),
+            (unavailable(StatusCode::SERVICE_UNAVAILABLE, Some("30")), at),
+            (
+                unavailable(StatusCode::BAD_GATEWAY, Some("30")),
+                fleet_core::Recovery::Unknown,
+            ),
+            (
+                unavailable(StatusCode::TOO_MANY_REQUESTS, Some("0")),
+                fleet_core::Recovery::Unknown,
+            ),
+            (
+                unavailable(StatusCode::TOO_MANY_REQUESTS, None),
+                fleet_core::Recovery::Unknown,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(core(recovery(&error, || 1_000_000.into())), expected);
+        }
     }
 }

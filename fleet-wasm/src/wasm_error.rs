@@ -2,7 +2,10 @@ use crate::bindings::{
     models::exports::fleet::providers::models, tools::exports::fleet::providers::tools, types,
 };
 use core::fmt;
-use fleet_core::{ModelName, ModelsErrorKind, PromptName, ToolName, ToolkitName, ToolsErrorKind};
+use fleet_core::{
+    ModelName, ModelsErrorKind, PromptName, Recovery, Timestamp, ToolName, ToolkitName,
+    ToolsErrorKind,
+};
 use fleet_kit::{WorkspaceName, WorkspacesErrorKind};
 use std::sync::Arc;
 
@@ -33,10 +36,12 @@ enum Kind {
     Provider(String),
     Model {
         kind: ModelsErrorKind,
+        recovery: Recovery,
         message: String,
     },
     Tool {
         kind: ToolsErrorKind,
+        recovery: Recovery,
         message: String,
     },
     Workspace {
@@ -113,9 +118,9 @@ impl WasmError {
                 }
                 models::ModelsErrorKind::InvalidCompaction => ModelsErrorKind::InvalidCompaction,
                 models::ModelsErrorKind::ContextTooLong => ModelsErrorKind::ContextTooLong,
-                models::ModelsErrorKind::Rejected => ModelsErrorKind::Rejected,
                 models::ModelsErrorKind::Other => ModelsErrorKind::Other,
             },
+            recovery: recovery(error.recovery),
             message: error.message,
         })
     }
@@ -124,9 +129,9 @@ impl WasmError {
         Self(Kind::Tool {
             kind: match error.kind {
                 tools::ToolsErrorKind::UnsafeToRetry => ToolsErrorKind::UnsafeToRetry,
-                tools::ToolsErrorKind::Rejected => ToolsErrorKind::Rejected,
                 tools::ToolsErrorKind::Other => ToolsErrorKind::Other,
             },
+            recovery: recovery(error.recovery),
             message: error.message,
         })
     }
@@ -174,8 +179,8 @@ impl fmt::Display for WasmError {
                 write!(f, "could not resolve toolkit {toolkit}")
             }
             Kind::Provider(message)
-            | Kind::Model { message, kind: _ }
-            | Kind::Tool { message, kind: _ }
+            | Kind::Model { message, .. }
+            | Kind::Tool { message, .. }
             | Kind::Workspace { message, kind: _ } => f.write_str(message),
             Kind::IncompleteResponse => f.write_str("model response is incomplete"),
         }
@@ -201,14 +206,8 @@ impl core::error::Error for WasmError {
             | Kind::WorkspaceNotFound(_)
             | Kind::InvalidToolList(_)
             | Kind::Provider(_)
-            | Kind::Model {
-                kind: _,
-                message: _,
-            }
-            | Kind::Tool {
-                kind: _,
-                message: _,
-            }
+            | Kind::Model { .. }
+            | Kind::Tool { .. }
             | Kind::Workspace {
                 kind: _,
                 message: _,
@@ -221,8 +220,15 @@ impl core::error::Error for WasmError {
 impl fleet_core::Error<ModelsErrorKind> for WasmError {
     fn kind(&self) -> ModelsErrorKind {
         match &self.0 {
-            Kind::Model { kind, message: _ } => *kind,
+            Kind::Model { kind, .. } => *kind,
             _ => ModelsErrorKind::Other,
+        }
+    }
+
+    fn recovery(&self) -> Recovery {
+        match &self.0 {
+            Kind::Model { recovery, .. } => *recovery,
+            _ => Recovery::Unknown,
         }
     }
 }
@@ -230,22 +236,26 @@ impl fleet_core::Error<ModelsErrorKind> for WasmError {
 impl fleet_core::Error<ToolsErrorKind> for WasmError {
     fn kind(&self) -> ToolsErrorKind {
         match &self.0 {
-            Kind::Tool { kind, message: _ } => *kind,
-            Kind::ListTools {
-                namespace: _,
-                source,
-            }
-            | Kind::ResolveToolkit { toolkit: _, source } => {
-                match fleet_core::Error::<ToolsErrorKind>::kind(&**source) {
-                    ToolsErrorKind::Rejected => ToolsErrorKind::Rejected,
-                    ToolsErrorKind::UnsafeToRetry | ToolsErrorKind::Other => ToolsErrorKind::Other,
-                }
-            }
+            Kind::Tool { kind, .. } => *kind,
             Kind::Workspace {
                 kind: WorkspacesErrorKind::UnsafeToRetry,
                 message: _,
             } => ToolsErrorKind::UnsafeToRetry,
             _ => ToolsErrorKind::Other,
+        }
+    }
+
+    fn recovery(&self) -> Recovery {
+        match &self.0 {
+            Kind::Tool { recovery, .. } => *recovery,
+            Kind::ListTools {
+                namespace: _,
+                source,
+            }
+            | Kind::ResolveToolkit { toolkit: _, source } => {
+                fleet_core::Error::<ToolsErrorKind>::recovery(&**source)
+            }
+            _ => Recovery::Unknown,
         }
     }
 }
@@ -263,6 +273,14 @@ impl fleet_core::Error<WorkspacesErrorKind> for WasmError {
 impl From<serde_json::Error> for WasmError {
     fn from(error: serde_json::Error) -> Self {
         Self(Kind::Json(error))
+    }
+}
+
+fn recovery(recovery: types::Recovery) -> Recovery {
+    match recovery {
+        types::Recovery::Never => Recovery::Never,
+        types::Recovery::Unknown => Recovery::Unknown,
+        types::Recovery::At(until) => Recovery::At(Timestamp::from(until)),
     }
 }
 
@@ -286,28 +304,37 @@ mod tests {
     }
 
     #[test]
-    fn listing_errors_keep_rejections() {
-        let kinds = [
-            tools::ToolsErrorKind::Rejected,
-            tools::ToolsErrorKind::UnsafeToRetry,
+    fn listing_errors_keep_recovery() {
+        let errors = [
+            types::Recovery::Never,
+            types::Recovery::At(1_000),
+            types::Recovery::Unknown,
         ]
-        .map(|kind| {
+        .map(|recovery| {
             let source = Arc::new(WasmError::from_tool(tools::ToolsError {
-                kind,
+                kind: tools::ToolsErrorKind::UnsafeToRetry,
+                recovery,
                 message: "Sign in".into(),
             }));
             let errors = [
                 WasmError::list_tools("linear", source.clone()),
                 WasmError::resolve_toolkit(&"linear:default".into(), source),
             ];
-            errors.map(|error| fleet_core::Error::<ToolsErrorKind>::kind(&error))
+            errors.map(|error| {
+                (
+                    fleet_core::Error::<ToolsErrorKind>::kind(&error),
+                    fleet_core::Error::<ToolsErrorKind>::recovery(&error),
+                )
+            })
         });
 
+        let other = |recovery| [(ToolsErrorKind::Other, recovery); 2];
         assert_eq!(
-            kinds,
+            errors,
             [
-                [ToolsErrorKind::Rejected, ToolsErrorKind::Rejected],
-                [ToolsErrorKind::Other, ToolsErrorKind::Other],
+                other(Recovery::Never),
+                other(Recovery::At(1_000.into())),
+                other(Recovery::Unknown),
             ]
         );
     }

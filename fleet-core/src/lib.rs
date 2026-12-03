@@ -21,7 +21,7 @@ pub(crate) use self::{
     backoff::Backoff,
     event_log::EventLog,
     model_request::ModelRequest,
-    operation_error::OperationError,
+    operation_error::{OperationError, Stall},
     parameters::{
         apply_extension_parameters, apply_model_parameters, apply_tool_parameters,
         apply_toolkit_parameters,
@@ -30,7 +30,7 @@ pub(crate) use self::{
     signal::{Signal, SignalReceiver, SignalSender, signal_channel},
 };
 pub use self::{
-    error::Error,
+    error::{Error, Recovery},
     parameters::ParametersError,
     ports::{
         ClientStore, ClientStoreErrorKind, ErrorHandler, IdleHandler, Models, ModelsErrorKind,
@@ -46,8 +46,8 @@ pub use self::{
         ModelProviderToolName, ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool,
         ModelUsage, Prompt, PromptContext, PromptName, PromptOutput, PromptResponse, Role,
         RoleCompaction, RoleName, RoleParameter, RoleParameterName, RoleParameterTarget, RoleTool,
-        RoleToolkit, StallReason, StallToken, Tool, ToolAlias, ToolCall, ToolCallId, ToolContext,
-        ToolKey, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitAlias, ToolkitName, TurnEnd,
-        Wake,
+        RoleToolkit, StallReason, StallToken, Timestamp, Tool, ToolAlias, ToolCall, ToolCallId,
+        ToolContext, ToolKey, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitAlias, ToolkitName,
+        TurnEnd, Wake,
     },
 };

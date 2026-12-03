@@ -74,8 +74,8 @@ sign-in work without one. When the server answers 401, or 403 with a Bearer chal
 the plugin reports the rejection to Fleet with the token it sent and the
 `WWW-Authenticate` value, and sends the request once more if Fleet renewed the
 credential. A second rejection is also reported, so Fleet learns of any scopes it asks
-for, but the request is not sent again. A 401 then fails as rejected with a message to
-sign in to the `server` connection, and a 403 fails as rejected with the server's own
+for, but the request is not sent again. A 401 then fails as final with a message to
+sign in to the `server` connection, and a 403 fails as final with the server's own
 error.
 
 ## Tools
@@ -107,7 +107,7 @@ none. The title is in the `fleet.title` extension and the server's annotations, 
 given, in `mcp.annotations`. Tools are not async and take no config.
 
 The plugin fetches every page of `tools/list`, at most 100 pages and 8 MiB together.
-Exceeding either fails the listing as rejected rather than returning part of the list.
+Exceeding either fails the listing as final rather than returning part of the list.
 The pages are fetched with one credential. When it changes between pages, as after a
 renewal, listing starts over within the same limits. A tool is left out when its name
 is missing or empty, its input schema is not of type `object`, a field has the wrong
@@ -153,14 +153,16 @@ the server's message and any details as a tool error.
 
 Other failures fail the call:
 
-- As rejected, which stalls the agent until a person acts: missing sign-in, refused
+- As final, which stalls the agent until a person acts: missing sign-in, refused
   requests, servers that do not support MCP `2026-07-28` at the URL, including the
   versions they support, a repeated header mismatch, responses over the size limit,
   other HTTP errors and JSON-RPC errors that say the request is invalid: parse errors,
   invalid requests and, outside tool calls, invalid params.
-- Otherwise, so Fleet retries: HTTP 408, 425, 429 and 5xx, including any `Retry-After`,
-  network failures, the time limit, streams that end before the response, other JSON-RPC
-  errors and invalid responses.
+- Until a later time, which stalls the agent until then: HTTP 429 and 503 whose
+  `Retry-After` names a later time.
+- Otherwise, so Fleet retries: other HTTP 408, 425, 429 and 5xx, network failures, the
+  time limit, streams that end before the response, other JSON-RPC errors and invalid
+  responses.
 
 Cancelling a call drops its request, which MCP treats as cancellation. The server may
 still have acted.

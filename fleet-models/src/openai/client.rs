@@ -2,7 +2,7 @@ use super::api;
 use crate::{Credentials, Http, OpenAiError};
 use bytes::Bytes;
 use core::pin::Pin;
-use fleet_core::ModelsErrorKind;
+use fleet_core::{ModelsErrorKind, Recovery, Timestamp};
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ pub type Events = Pin<Box<dyn Stream<Item = Result<api::Event, OpenAiError>> + S
 pub struct Client<H, C> {
     http: H,
     credentials: C,
+    clock: Option<fn() -> Timestamp>,
     responses: Uri,
     compactions: Uri,
 }
@@ -57,9 +58,15 @@ impl<H, C> Client<H, C> {
         Ok(Self {
             http,
             credentials,
+            clock: None,
             responses,
             compactions,
         })
+    }
+
+    pub const fn with_clock(mut self, clock: fn() -> Timestamp) -> Self {
+        self.clock = Some(clock);
+        self
     }
 }
 
@@ -96,12 +103,14 @@ where
                     None,
                     request_id.clone(),
                     scope,
+                    Recovery::Unknown,
                 )),
                 api::Event::Failed { response } => Err(api_error(
                     response.error.unwrap_or_default(),
                     None,
                     request_id.clone(),
                     scope,
+                    Recovery::Unknown,
                 )),
                 event => Ok(event),
             })
@@ -166,6 +175,7 @@ where
             let status = response.status();
             let request_id = request_id(&response);
             let challenge = challenge(response.headers());
+            let recovery = self.recovery(status, response.headers());
             let error = match read_body(response.into_body(), 65_536).await {
                 Ok(body) => {
                     let mut detail = serde_json::from_slice::<ErrorResponse>(&body)
@@ -177,9 +187,9 @@ where
                     if detail.message.is_none() && !body.is_empty() {
                         detail.message = Some(String::from_utf8_lossy(&body).into_owned());
                     }
-                    api_error(detail, Some(status), request_id, scope)
+                    api_error(detail, Some(status), request_id, scope, recovery)
                 }
-                Err(error) => error,
+                Err(error) => error.with_recovery(recovery),
             };
             if rejected(status, challenge.as_deref())
                 && !refreshed
@@ -198,6 +208,21 @@ where
             return Err(error);
         }
     }
+
+    /// Returns when a rate limited or unavailable request may be retried.
+    fn recovery(&self, status: StatusCode, headers: &HeaderMap) -> Recovery {
+        let retry_after = headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok());
+        match (status, retry_after, self.clock) {
+            (
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                Some(retry_after),
+                Some(now),
+            ) => crate::retry_after(retry_after, now()).map_or(Recovery::Unknown, Recovery::At),
+            _ => Recovery::Unknown,
+        }
+    }
 }
 
 fn api_error(
@@ -205,9 +230,17 @@ fn api_error(
     status: Option<StatusCode>,
     request_id: Option<String>,
     scope: ErrorScope,
+    recovery: Recovery,
 ) -> OpenAiError {
     let kind = detail.kind(scope.continuation, scope.compaction);
-    OpenAiError::api(status, detail.code, detail.message, request_id, kind)
+    OpenAiError::api(
+        status,
+        detail.code,
+        detail.message,
+        request_id,
+        kind,
+        recovery,
+    )
 }
 
 /// Returns whether a response rejected the request's credentials.

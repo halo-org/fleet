@@ -345,6 +345,21 @@ interface types {
         image(blob-id),
     }
 
+    // === Errors ===
+
+    /// When retrying a failed call may succeed.
+    variant recovery {
+        /// Retrying fails again until something else changes, such as configuration.
+        never,
+        /// Retrying may succeed at an unknown time.
+        unknown,
+        /// Retrying fails again until the given time in Unix milliseconds.
+        ///
+        /// Report it only with a time the provider explicitly gave that is in the future. Never
+        /// infer a time.
+        at(u64),
+    }
+
     // === Workspaces ===
 
     /// The metadata of a workspace.

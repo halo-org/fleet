@@ -1,7 +1,7 @@
 use crate::{
-    ConfiguredTool, Error, EventCursor, ModelName, ModelsErrorKind, ParametersError, RoleName,
-    StallReason, ToolAlias, ToolCallId, ToolKey, ToolName, ToolkitAlias, ToolkitName,
-    ToolsErrorKind,
+    ConfiguredTool, Error, EventCursor, ModelName, ModelsErrorKind, ParametersError, Recovery,
+    RoleName, StallReason, Timestamp, ToolAlias, ToolCallId, ToolKey, ToolName, ToolkitAlias,
+    ToolkitName, ToolsErrorKind,
 };
 use core::fmt;
 
@@ -116,56 +116,81 @@ pub enum OperationError<S, R, M, T> {
     },
 }
 
+/// A stall decided from an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stall {
+    pub reason: StallReason,
+    pub until: Option<Timestamp>,
+}
+
 impl<S, R, M, T> OperationError<S, R, M, T>
 where
     M: Error<ModelsErrorKind>,
     T: Error<ToolsErrorKind>,
 {
-    pub fn stall_reason(&self) -> Option<StallReason> {
-        match self {
-            Self::RoleNotFound { role } => Some(StallReason::RoleNotFound { role: role.clone() }),
-            Self::ModelNotFound { role, model } => Some(StallReason::ModelNotFound {
-                role: role.clone(),
-                model: model.clone(),
-            }),
-            Self::ToolNotFound { role, alias, tool } => Some(StallReason::ToolNotFound {
-                role: role.clone(),
-                alias: alias.clone(),
-                tool: tool.clone(),
-            }),
+    /// Returns the stall for an error that retrying cannot fix now.
+    #[expect(clippy::too_many_lines, reason = "maps every operation in one place")]
+    pub fn stall(&self) -> Option<Stall> {
+        let (reason, recovery) = match self {
+            Self::RoleNotFound { role } => (
+                StallReason::RoleNotFound { role: role.clone() },
+                Recovery::Never,
+            ),
+            Self::ModelNotFound { role, model } => (
+                StallReason::ModelNotFound {
+                    role: role.clone(),
+                    model: model.clone(),
+                },
+                Recovery::Never,
+            ),
+            Self::ToolNotFound { role, alias, tool } => (
+                StallReason::ToolNotFound {
+                    role: role.clone(),
+                    alias: alias.clone(),
+                    tool: tool.clone(),
+                },
+                Recovery::Never,
+            ),
             Self::ToolkitNotFound {
                 role,
                 alias,
                 toolkit,
-            } => Some(StallReason::ToolkitNotFound {
-                role: role.clone(),
-                alias: alias.clone(),
-                toolkit: toolkit.clone(),
-            }),
-            Self::ApplyModelParameters { role, source: _ } => {
-                Some(StallReason::InvalidModelParameters { role: role.clone() })
-            }
-            Self::ApplyToolParameters { role, source: _ } => {
-                Some(StallReason::InvalidToolParameters { role: role.clone() })
-            }
-            Self::ApplyToolkitParameters { role, source: _ } => {
-                Some(StallReason::InvalidToolkitParameters { role: role.clone() })
-            }
-            Self::ApplyExtensionParameters { role, source: _ } => {
-                Some(StallReason::InvalidExtensionParameters { role: role.clone() })
-            }
+            } => (
+                StallReason::ToolkitNotFound {
+                    role: role.clone(),
+                    alias: alias.clone(),
+                    toolkit: toolkit.clone(),
+                },
+                Recovery::Never,
+            ),
+            Self::ApplyModelParameters { role, source: _ } => (
+                StallReason::InvalidModelParameters { role: role.clone() },
+                Recovery::Never,
+            ),
+            Self::ApplyToolParameters { role, source: _ } => (
+                StallReason::InvalidToolParameters { role: role.clone() },
+                Recovery::Never,
+            ),
+            Self::ApplyToolkitParameters { role, source: _ } => (
+                StallReason::InvalidToolkitParameters { role: role.clone() },
+                Recovery::Never,
+            ),
+            Self::ApplyExtensionParameters { role, source: _ } => (
+                StallReason::InvalidExtensionParameters { role: role.clone() },
+                Recovery::Never,
+            ),
             Self::LoadModel { model, source }
             | Self::GenerateModelResponse { model, source }
-            | Self::CompactModelInput { model, source }
-                if source.kind() == ModelsErrorKind::Rejected =>
-            {
-                Some(StallReason::ModelError {
+            | Self::CompactModelInput { model, source } => (
+                StallReason::ModelError {
                     model: model.clone(),
-                })
-            }
-            Self::LoadTools { role, source } if source.kind() == ToolsErrorKind::Rejected => {
-                Some(StallReason::ToolsError { role: role.clone() })
-            }
+                },
+                source.recovery(),
+            ),
+            Self::LoadTools { role, source } => (
+                StallReason::ToolsError { role: role.clone() },
+                source.recovery(),
+            ),
             Self::ExecuteTool {
                 tool: ConfiguredTool::Tool(tool),
                 source,
@@ -175,9 +200,12 @@ where
                 tool: ConfiguredTool::Tool(tool),
                 source,
                 ..
-            } if source.kind() == ToolsErrorKind::Rejected => Some(StallReason::ToolError {
-                tool: tool.name.clone(),
-            }),
+            } => (
+                StallReason::ToolError {
+                    tool: tool.name.clone(),
+                },
+                source.recovery(),
+            ),
             Self::ExecuteTool {
                 tool: ConfiguredTool::Toolkit(toolkit, _),
                 source,
@@ -187,14 +215,16 @@ where
                 tool: ConfiguredTool::Toolkit(toolkit, _),
                 source,
                 ..
-            } if source.kind() == ToolsErrorKind::Rejected => Some(StallReason::ToolkitError {
-                toolkit: toolkit.name.clone(),
-            }),
-            Self::ProduceUnknownToolOutput { tool, source, .. }
-                if source.kind() == ToolsErrorKind::Rejected =>
-            {
-                Some(StallReason::UnknownToolError { tool: tool.clone() })
-            }
+            } => (
+                StallReason::ToolkitError {
+                    toolkit: toolkit.name.clone(),
+                },
+                source.recovery(),
+            ),
+            Self::ProduceUnknownToolOutput { tool, source, .. } => (
+                StallReason::UnknownToolError { tool: tool.clone() },
+                source.recovery(),
+            ),
             Self::ReadWakes(_)
             | Self::ReadEvents { .. }
             | Self::LoadAgent(_)
@@ -210,15 +240,16 @@ where
             | Self::PublishModelResponseChunk { .. }
             | Self::PublishCompactionStarted { .. }
             | Self::LoadRole { .. }
-            | Self::LoadModel { .. }
-            | Self::LoadTools { .. }
-            | Self::GenerateModelResponse { .. }
-            | Self::CompactModelInput { .. }
-            | Self::ExecuteTool { .. }
-            | Self::ProduceInterruptedToolOutput { .. }
-            | Self::ProduceUnknownToolOutput { .. }
-            | Self::IncompleteModelResponse { .. } => None,
-        }
+            | Self::IncompleteModelResponse { .. } => return None,
+        };
+
+        let until = match recovery {
+            Recovery::Never => None,
+            Recovery::At(until) => Some(until),
+            Recovery::Unknown => return None,
+        };
+
+        Some(Stall { reason, until })
     }
 }
 
@@ -414,5 +445,67 @@ where
             | Self::ToolkitNotFound { .. }
             | Self::IncompleteModelResponse { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::convert::Infallible;
+
+    #[derive(Debug)]
+    struct ModelError(Recovery);
+
+    impl fmt::Display for ModelError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("model error")
+        }
+    }
+
+    impl core::error::Error for ModelError {}
+
+    impl Error<ModelsErrorKind> for ModelError {
+        fn kind(&self) -> ModelsErrorKind {
+            ModelsErrorKind::Other
+        }
+
+        fn recovery(&self) -> Recovery {
+            self.0
+        }
+    }
+
+    type TestError = OperationError<Infallible, Infallible, ModelError, Infallible>;
+
+    #[test]
+    fn errors_stall_unless_their_recovery_is_unknown() {
+        let generate = |recovery| TestError::GenerateModelResponse {
+            model: "model".into(),
+            source: ModelError(recovery),
+        };
+        let stall = |until| Stall {
+            reason: StallReason::ModelError {
+                model: "model".into(),
+            },
+            until,
+        };
+
+        assert_eq!(generate(Recovery::Never).stall(), Some(stall(None)));
+        assert_eq!(
+            generate(Recovery::At(5.into())).stall(),
+            Some(stall(Some(5.into())))
+        );
+        assert_eq!(generate(Recovery::Unknown).stall(), None);
+        assert_eq!(
+            TestError::RoleNotFound {
+                role: "role".into()
+            }
+            .stall(),
+            Some(Stall {
+                reason: StallReason::RoleNotFound {
+                    role: "role".into()
+                },
+                until: None,
+            })
+        );
     }
 }

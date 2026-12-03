@@ -116,6 +116,7 @@ fn delete(
     }
     for &id in agents {
         let agent = records.agent(id)?;
+        crate::stalls::remove_deadline(records, &agent)?;
         release_records::schedule_deleted(records, now, id, agent.revision, agent.agent.role)?;
     }
     crate::agents::delete(records, agents)?;

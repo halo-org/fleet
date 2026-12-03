@@ -6,8 +6,8 @@ use fastrand::Rng;
 use fleet_core::{
     JsonObject, JsonValue, Model, ModelCompaction, ModelCompactionResponse, ModelContext,
     ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance, ModelReasoning,
-    ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models, ModelsErrorKind, ToolCall,
-    ToolCallId, ToolKey,
+    ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models, ModelsErrorKind, Recovery,
+    ToolCall, ToolCallId, ToolKey,
 };
 use futures_util::{Stream, StreamExt as _, stream};
 use std::{
@@ -28,6 +28,7 @@ pub struct ModelsSimulator<'sim> {
 struct State {
     rng: Rng,
     models: BTreeMap<ModelName, Model>,
+    errors: BTreeMap<ModelName, Recovery>,
     continuations: BTreeMap<String, ContinuationState>,
     next_continuation_id: u64,
 }
@@ -47,6 +48,7 @@ pub struct ModelsSimulatorError {
 enum ModelsSimulatorErrorInner {
     Random(RandomError),
     Kind(ModelsErrorKind, &'static str),
+    Configured(Recovery),
 }
 
 struct ModelsSimulatorConfig {
@@ -96,6 +98,7 @@ impl<'sim> ModelsSimulator<'sim> {
             state: Mutex::new(State {
                 rng,
                 models,
+                errors: BTreeMap::new(),
                 continuations: BTreeMap::new(),
                 next_continuation_id: 0,
             }),
@@ -111,6 +114,17 @@ impl<'sim> ModelsSimulator<'sim> {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// Makes generations and compactions of a model fail with the given recovery, or succeed
+    /// again.
+    pub fn set_error(&self, name: &ModelName, recovery: Option<Recovery>) {
+        let errors = &mut self.state.lock().expect("never poisoned").errors;
+
+        match recovery {
+            Some(recovery) => errors.insert(name.clone(), recovery),
+            None => errors.remove(name),
+        };
     }
 }
 
@@ -201,6 +215,14 @@ impl Models for ModelsSimulator<'_> {
 }
 
 impl State {
+    fn check_error(&self, model: &ModelName) -> Result<(), ModelsSimulatorError> {
+        self.errors.get(model).map_or(Ok(()), |recovery| {
+            Err(ModelsSimulatorError {
+                inner: ModelsSimulatorErrorInner::Configured(*recovery),
+            })
+        })
+    }
+
     fn generate_response(
         &mut self,
         scheduler: &Scheduler,
@@ -209,6 +231,8 @@ impl State {
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
     ) -> Result<ModelResponse, ModelsSimulatorError> {
+        self.check_error(&context.model.name)?;
+
         let provenance = ModelProvenance {
             provider_id: "fleet-simulator".into(),
             model_id: context.model.name.to_string(),
@@ -269,6 +293,8 @@ impl State {
         input: &[ModelInput],
         instructions: Option<&str>,
     ) -> Result<ModelCompactionResponse, ModelsSimulatorError> {
+        self.check_error(&context.model.name)?;
+
         let provenance = ModelProvenance {
             provider_id: "fleet-simulator".into(),
             model_id: context.model.name.to_string(),
@@ -460,6 +486,9 @@ impl fmt::Display for ModelsSimulatorError {
             ModelsSimulatorErrorInner::Kind(_, message) => {
                 write!(f, "models simulator error: {message}")
             }
+            ModelsSimulatorErrorInner::Configured(_) => {
+                f.write_str("models simulator error: configured error")
+            }
         }
     }
 }
@@ -468,7 +497,7 @@ impl core::error::Error for ModelsSimulatorError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.inner {
             ModelsSimulatorErrorInner::Random(error) => Some(error),
-            ModelsSimulatorErrorInner::Kind(..) => None,
+            ModelsSimulatorErrorInner::Kind(..) | ModelsSimulatorErrorInner::Configured(_) => None,
         }
     }
 }
@@ -476,8 +505,19 @@ impl core::error::Error for ModelsSimulatorError {
 impl fleet_core::Error<ModelsErrorKind> for ModelsSimulatorError {
     fn kind(&self) -> ModelsErrorKind {
         match self.inner {
-            ModelsSimulatorErrorInner::Random(_) => ModelsErrorKind::Other,
+            ModelsSimulatorErrorInner::Random(_) | ModelsSimulatorErrorInner::Configured(_) => {
+                ModelsErrorKind::Other
+            }
             ModelsSimulatorErrorInner::Kind(kind, _) => kind,
+        }
+    }
+
+    fn recovery(&self) -> Recovery {
+        match self.inner {
+            ModelsSimulatorErrorInner::Configured(recovery) => recovery,
+            ModelsSimulatorErrorInner::Random(_) | ModelsSimulatorErrorInner::Kind(..) => {
+                Recovery::Unknown
+            }
         }
     }
 }

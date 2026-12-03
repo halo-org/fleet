@@ -1,11 +1,12 @@
 use core::fmt;
-use fleet_core::{BlobId, ModelsErrorKind};
+use fleet_core::{BlobId, ModelsErrorKind, Recovery};
 use http::StatusCode;
 
 /// An error from an [`OpenAiModels`](crate::OpenAiModels) provider.
 #[derive(Debug)]
 pub struct OpenAiError {
     kind: ModelsErrorKind,
+    recovery: Recovery,
     detail: Detail,
 }
 
@@ -29,6 +30,7 @@ impl OpenAiError {
     pub(crate) const fn new(kind: ModelsErrorKind, message: &'static str) -> Self {
         Self {
             kind,
+            recovery: Recovery::Unknown,
             detail: Detail::Message(message),
         }
     }
@@ -39,6 +41,7 @@ impl OpenAiError {
     ) -> Self {
         Self {
             kind: ModelsErrorKind::Other,
+            recovery: Recovery::Unknown,
             detail: Detail::Source(message, Box::new(source)),
         }
     }
@@ -48,7 +51,8 @@ impl OpenAiError {
         source: impl core::error::Error + Send + Sync + 'static,
     ) -> Self {
         Self {
-            kind: ModelsErrorKind::Rejected,
+            kind: ModelsErrorKind::Other,
+            recovery: Recovery::Never,
             detail: Detail::Source(message, Box::new(source)),
         }
     }
@@ -60,6 +64,7 @@ impl OpenAiError {
     ) -> Self {
         Self {
             kind,
+            recovery: Recovery::Unknown,
             detail: Detail::Image {
                 id,
                 source: Box::new(source),
@@ -73,9 +78,11 @@ impl OpenAiError {
         message: Option<String>,
         request_id: Option<String>,
         kind: ModelsErrorKind,
+        recovery: Recovery,
     ) -> Self {
         Self {
             kind,
+            recovery,
             detail: Detail::Api {
                 status,
                 code,
@@ -83,6 +90,10 @@ impl OpenAiError {
                 request_id,
             },
         }
+    }
+
+    pub(crate) fn with_recovery(self, recovery: Recovery) -> Self {
+        Self { recovery, ..self }
     }
 
     pub(crate) fn is_unsupported_route(&self) -> bool {
@@ -141,5 +152,9 @@ impl core::error::Error for OpenAiError {
 impl fleet_core::Error<ModelsErrorKind> for OpenAiError {
     fn kind(&self) -> ModelsErrorKind {
         self.kind
+    }
+
+    fn recovery(&self) -> Recovery {
+        self.recovery
     }
 }

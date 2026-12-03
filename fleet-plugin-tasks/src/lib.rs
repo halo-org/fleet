@@ -5,7 +5,7 @@ mod bindings;
 pub(crate) use self::bindings::{
     exports::fleet::providers::{
         setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
-        tools::{Guest, MaxAge, ToolList, Toolkit, ToolsError, ToolsErrorKind},
+        tools::{Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind},
     },
     fleet::providers::{
         tool_calls::{self, TaskStatus, ToolCallsError, ToolCallsErrorKind, ToolCallsState},
@@ -248,6 +248,7 @@ fn tool_calls_error(context: &str, error: &ToolCallsError) -> Error {
         ToolCallsErrorKind::ScopeClosed => Error::Interrupted,
         ToolCallsErrorKind::Conflict | ToolCallsErrorKind::Other => Error::Tools(ToolsError {
             kind: ToolsErrorKind::Other,
+            recovery: Recovery::Unknown,
             message: format!("{context}: {}", error.message),
         }),
     }

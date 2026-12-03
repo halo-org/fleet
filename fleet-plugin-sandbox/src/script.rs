@@ -1,4 +1,4 @@
-use crate::{ContentBlock, ModelInput, ModelsErrorKind};
+use crate::{ContentBlock, ModelInput, ModelsError, ModelsErrorKind, Recovery};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -86,14 +86,23 @@ impl Step {
     }
 }
 
-impl From<FailureKind> for ModelsErrorKind {
-    fn from(kind: FailureKind) -> Self {
-        match kind {
-            FailureKind::InvalidContinuation => Self::InvalidContinuation,
-            FailureKind::InvalidCompaction => Self::InvalidCompaction,
-            FailureKind::ContextTooLong => Self::ContextTooLong,
-            FailureKind::Rejected => Self::Rejected,
-            FailureKind::Other => Self::Other,
+impl From<Failure> for ModelsError {
+    fn from(failure: Failure) -> Self {
+        let (kind, recovery) = match failure.kind {
+            FailureKind::InvalidContinuation => {
+                (ModelsErrorKind::InvalidContinuation, Recovery::Unknown)
+            }
+            FailureKind::InvalidCompaction => {
+                (ModelsErrorKind::InvalidCompaction, Recovery::Unknown)
+            }
+            FailureKind::ContextTooLong => (ModelsErrorKind::ContextTooLong, Recovery::Unknown),
+            FailureKind::Rejected => (ModelsErrorKind::Other, Recovery::Never),
+            FailureKind::Other => (ModelsErrorKind::Other, Recovery::Unknown),
+        };
+        Self {
+            kind,
+            recovery,
+            message: failure.message,
         }
     }
 }

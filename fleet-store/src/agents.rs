@@ -53,6 +53,8 @@ struct Summary {
     #[serde(default)]
     stalled: Option<data::StallReason>,
     #[serde(default)]
+    stalled_until: Option<u64>,
+    #[serde(default)]
     stalled_descendants: u64,
     order: u128,
 }
@@ -92,6 +94,7 @@ impl SummaryRecord {
             until: value.until,
             interrupt_pending: value.interrupt_pending,
             stalled: value.stalled.map(Into::into),
+            stalled_until: value.stalled_until.map(Into::into),
             stalled_descendants: value.stalled_descendants,
             position: AgentPosition {
                 inbox,
@@ -366,6 +369,7 @@ pub fn sync_agent(
             until: None,
             interrupt_pending: agent.interrupt_intent,
             stalled: None,
+            stalled_until: None,
             stalled_descendants: 0,
             order: 0,
         });
@@ -392,6 +396,7 @@ pub fn sync_agent(
     value.metadata_version = agent.metadata_revision;
     value.interrupt_pending = agent.interrupt_intent;
     value.stalled.clone_from(&agent.stalled);
+    value.stalled_until = agent.stalled_until;
     value.stalled_descendants = agent.stalled_descendants;
     write_summary(records, id, old.as_ref(), value)
 }

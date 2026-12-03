@@ -534,6 +534,7 @@ pub struct ApiAgentSummary {
     until: Option<u64>,
     interrupt_pending: bool,
     stalled: Option<ApiStallReason>,
+    stalled_until: Option<u64>,
     stalled_descendants: u64,
     position: String,
 }
@@ -553,6 +554,7 @@ impl From<fleet_kit::AgentSummary> for ApiAgentSummary {
             until: value.until,
             interrupt_pending: value.interrupt_pending,
             stalled: value.stalled.map(Into::into),
+            stalled_until: value.stalled_until.map(Into::into),
             stalled_descendants: value.stalled_descendants,
             position: agent_position(value.position),
         }
@@ -665,6 +667,8 @@ pub struct ApiAgentActivity {
     pub interrupt_includes_async_tool_calls: bool,
     /// Why the agent is stalled, or null.
     pub stalled: Option<ApiStallReason>,
+    /// When the agent's stall is cleared in Unix milliseconds, or null.
+    pub stalled_until: Option<u64>,
     /// How many of the agent's descendants are stalled.
     pub stalled_descendants: u64,
 }
@@ -1842,6 +1846,7 @@ impl From<AgentActivity> for ApiAgentActivity {
             interrupt_pending: activity.interrupt_pending,
             interrupt_includes_async_tool_calls: activity.interrupt_includes_async_tool_calls,
             stalled: activity.stalled.map(Into::into),
+            stalled_until: activity.stalled_until.map(Into::into),
             stalled_descendants: activity.stalled_descendants,
         }
     }

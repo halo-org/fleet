@@ -1,8 +1,8 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{fmt, num::NonZeroUsize};
 use fleet_core::{
-    Agent, Event, EventCursor, Message, MessageId, ModelProviderToolName, StallReason, ToolCallId,
-    ToolKey, TurnEnd,
+    Agent, Event, EventCursor, Message, MessageId, ModelProviderToolName, StallReason, Timestamp,
+    ToolCallId, ToolKey, TurnEnd,
 };
 
 // === Queries ===
@@ -74,6 +74,8 @@ pub struct AgentActivity {
     pub interrupt_includes_async_tool_calls: bool,
     /// Why the agent is stalled, if it is.
     pub stalled: Option<StallReason>,
+    /// When the agent's stall is cleared, if it has a deadline.
+    pub stalled_until: Option<Timestamp>,
     /// How many of the agent's descendants are stalled.
     pub stalled_descendants: u64,
 }

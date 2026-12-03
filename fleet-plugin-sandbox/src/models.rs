@@ -1,6 +1,6 @@
 use crate::{
     ContentBlock, ModelCompaction, ModelInput, ModelOutput, ModelProvenance, ModelsError,
-    ModelsErrorKind, Sandbox,
+    ModelsErrorKind, Recovery, Sandbox,
     bindings::{
         self,
         exports::fleet::providers::models::Guest,
@@ -65,11 +65,7 @@ impl Guest for Sandbox {
             let step = crate::script::next(&input);
             pause(step.delay_ms).await;
             if let Some(failure) = step.error {
-                let error = ModelsError {
-                    kind: failure.kind.into(),
-                    message: failure.message,
-                };
-                drop(writer.write_one(Err(error)).await);
+                drop(writer.write_one(Err(failure.into())).await);
                 return;
             }
             respond(&context, &names, &input, step, &mut writer).await;
@@ -254,7 +250,8 @@ fn tool_names(context: &ModelContext) -> Result<ToolNames, ModelsError> {
         .map(|tool| to_core(&tool.key))
         .collect::<Vec<_>>();
     ToolNames::new(TOOL_NAMES, &keys).map_err(|error| ModelsError {
-        kind: ModelsErrorKind::Rejected,
+        kind: ModelsErrorKind::Other,
+        recovery: Recovery::Never,
         message: error.to_string(),
     })
 }
@@ -280,6 +277,7 @@ fn from_core(key: fleet_core::ToolKey) -> ToolKey {
 fn unsupported_continuation() -> ModelsError {
     ModelsError {
         kind: ModelsErrorKind::InvalidContinuation,
+        recovery: Recovery::Unknown,
         message: "the scripted model does not issue continuations".into(),
     }
 }

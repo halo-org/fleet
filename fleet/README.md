@@ -883,8 +883,8 @@ milliseconds. A tool or toolkit missing from the list makes Fleet list the
 provider again, at most once every 10 seconds. When listing fails, Fleet keeps
 using an earlier list and does not list the provider again for 10 seconds.
 Without an earlier list, loading the role's tools fails, and the next attempt
-lists again. Fleet retries the load with backoff, unless the provider rejected
-the listing, which stalls the agent with `tools_error`. Replacing a provider drops its list, as does signing in, signing out or saving an
+lists again. Fleet retries the load with backoff, unless the listing failed in a
+way that retrying cannot fix now, which stalls the agent with `tools_error`. Replacing a provider drops its list, as does signing in, signing out or saving an
 API key for one of its connections, or losing a credential the service no longer
 accepts, since another account may see other tools. A tool runs with its
 definition from the latest list, however old, and Fleet lists before a call only
@@ -1072,21 +1072,25 @@ calls with a `task` handle.
 
 Fleet retries failed work with backoff and logs each failure, since time often fixes it. Some
 errors need a change first, such as a role naming a missing model or tool, agent parameters
-the role cannot apply, or a provider that needs the user to sign in. These stall the agent
-instead. Fleet logs the error once, records why the agent is stalled, and stops working on it.
-Stalling adds no event and does not end the turn, so an agent waiting on a stalled subagent
-keeps waiting. Stalling does not change the inbox or itself send a notification. Stalled agents
-stay stalled when Fleet restarts.
+the role cannot apply, or a provider that needs the user to sign in. Others name a time before
+which retrying fails, such as a rate limit with `Retry-After`. These stall the agent instead,
+until that time if there is one. Fleet logs the error once, records why the agent is stalled,
+and stops working on it. Stalling adds no event and does not end the turn, so an agent waiting
+on a stalled subagent keeps waiting. Stalling does not change the inbox or itself send a
+notification. Stalled agents stay stalled when Fleet restarts.
 
 Sending a message to an agent, interrupting it or its tool calls, or resuming it clears its
-stall. Fleet then works on the agent again, and it stalls again if that work hits the same
-error. Changing roles, plugins, credentials, or configuration does not clear stalls. A subagent
-whose driving call ends has its stall cleared as its scope closes.
+stall. So does its deadline passing, including while no client is connected. Fleet then works
+on the agent again, and it stalls again if that work hits the same error. Deadlines that passed
+while Fleet was stopped clear when it starts. While a deadline is pending, Fleet does not shut
+down when idle, so the agent retries on time. Stalls without a deadline wait for a person and do
+not keep Fleet running. Changing roles, plugins, credentials, or configuration does not clear
+stalls. A subagent whose driving call ends has its stall cleared as its scope closes.
 
-Agent activity and summaries report `stalled`, the reason or `null`, and
-`stalled_descendants`, how many agents created by the agent's tool calls, and theirs, are
-stalled. Both update through the agent and collection subscriptions. A reason has a `kind`
-and the names involved, never a message:
+Agent activity and summaries report `stalled`, the reason or `null`, `stalled_until`, the
+deadline in Unix milliseconds or `null`, and `stalled_descendants`, how many agents created by
+the agent's tool calls, and theirs, are stalled. All update through the agent and collection
+subscriptions. A reason has a `kind` and the names involved, never a message:
 
 | `kind` | Fields |
 | --- | --- |
@@ -1117,6 +1121,7 @@ For example, `GET /agents/1/activity` returns
     "alias": "search",
     "tool": "web:search"
   },
+  "stalled_until": null,
   "stalled_descendants": 0
 }
 ```
@@ -1125,9 +1130,11 @@ For example, `GET /agents/1/activity` returns
 stalled agent below it, returning 202. Fleet retries their outstanding work. Agents that
 aren't stalled are not woken, though their `stalled_descendants` counts update.
 
-Model and tool providers report these errors with the `rejected` error kind. The OpenAI
-plugin does so while no one has signed in with ChatGPT. Rebuild provider components against
-the updated WIT files before using this version.
+Model and tool providers report these errors with the `recovery` of their errors: `never` for
+errors that need a change, and `at` with a time the service gave for errors that clear by
+then. The OpenAI plugin reports `never` while no one has signed in with ChatGPT, and `at` for
+a rate limit with `Retry-After`. Other errors are `unknown` and retried with backoff. Rebuild
+provider components against the updated WIT files before using this version.
 
 ## Deleting agents
 
