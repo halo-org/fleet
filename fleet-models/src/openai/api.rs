@@ -1,4 +1,5 @@
-use fleet_core::{JsonObject, ModelUsage, ModelsErrorKind};
+use fleet_core::{JsonObject, ModelUsage, ModelsErrorKind, Recovery, Timestamp};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -180,9 +181,11 @@ pub struct IncompleteDetails {
 
 #[derive(Default, Deserialize)]
 pub struct ApiError {
+    pub r#type: Option<Value>,
     pub code: Option<String>,
     pub message: Option<String>,
     pub param: Option<String>,
+    pub resets_at: Option<Value>,
 }
 
 impl ApiError {
@@ -202,6 +205,55 @@ impl ApiError {
             }
             _ => ModelsErrorKind::Other,
         }
+    }
+
+    /// Returns how retrying relates to a billing or usage limit error.
+    ///
+    /// `status` is `None` for errors in a response stream, and `limit_reached` is the
+    /// `x-codex-rate-limit-reached-type` header. Errors without a specific recovery
+    /// return `None`.
+    pub fn recovery(
+        &self,
+        status: Option<StatusCode>,
+        limit_reached: Option<&str>,
+        now: Option<Timestamp>,
+    ) -> Option<Recovery> {
+        let r#type = self.r#type.as_ref().and_then(Value::as_str);
+        let named = |name| self.code.as_deref() == Some(name) || r#type == Some(name);
+        if [
+            "insufficient_quota",
+            "credit_balance_exhausted",
+            "billing_hard_limit_reached",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
+            "usage_not_included",
+        ]
+        .into_iter()
+        .any(named)
+        {
+            return Some(Recovery::Never);
+        }
+        if r#type != Some("usage_limit_reached")
+            || status.is_some_and(|status| status != StatusCode::TOO_MANY_REQUESTS)
+        {
+            return None;
+        }
+        if matches!(
+            limit_reached.map(str::trim),
+            Some(
+                "workspace_owner_credits_depleted"
+                    | "workspace_member_credits_depleted"
+                    | "workspace_owner_usage_limit_reached"
+                    | "workspace_member_usage_limit_reached"
+            )
+        ) {
+            return Some(Recovery::Never);
+        }
+        let now = u64::from(now?);
+        let resets_at = self.resets_at.as_ref()?.as_u64()?.checked_mul(1_000)?;
+        (resets_at > now).then_some(Recovery::At(resets_at.into()))
     }
 }
 

@@ -82,6 +82,7 @@ where
     ) -> Result<Events, OpenAiError> {
         let response = self.post(&self.responses, request, true, scope).await?;
         let request_id = request_id(&response);
+        let clock = self.clock;
         let events = sse_stream::SseStream::from_bytes_stream(response.into_body());
         let events = events
             .map_err(|error| OpenAiError::source("failed to read model response", error))
@@ -97,22 +98,16 @@ where
                     .map_err(|error| OpenAiError::source("failed to decode model response", error))
             });
         let events = events.map(move |result| {
-            result.and_then(|event| match event {
-                api::Event::Error { detail, error } => Err(api_error(
-                    error.unwrap_or(detail),
-                    None,
-                    request_id.clone(),
-                    scope,
-                    Recovery::Unknown,
-                )),
-                api::Event::Failed { response } => Err(api_error(
-                    response.error.unwrap_or_default(),
-                    None,
-                    request_id.clone(),
-                    scope,
-                    Recovery::Unknown,
-                )),
-                event => Ok(event),
+            result.and_then(|event| {
+                let detail = match event {
+                    api::Event::Error { detail, error } => error.unwrap_or(detail),
+                    api::Event::Failed { response } => response.error.unwrap_or_default(),
+                    event => return Ok(event),
+                };
+                let recovery = detail
+                    .recovery(None, None, clock.map(|now| now()))
+                    .unwrap_or(Recovery::Unknown);
+                Err(api_error(detail, None, request_id.clone(), scope, recovery))
             })
         });
         Ok(Box::pin(events))
@@ -175,6 +170,11 @@ where
             let status = response.status();
             let request_id = request_id(&response);
             let challenge = challenge(response.headers());
+            let limit_reached = response
+                .headers()
+                .get("x-codex-rate-limit-reached-type")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let recovery = self.recovery(status, response.headers());
             let error = match read_body(response.into_body(), 65_536).await {
                 Ok(body) => {
@@ -187,6 +187,13 @@ where
                     if detail.message.is_none() && !body.is_empty() {
                         detail.message = Some(String::from_utf8_lossy(&body).into_owned());
                     }
+                    let recovery = detail
+                        .recovery(
+                            Some(status),
+                            limit_reached.as_deref(),
+                            self.clock.map(|now| now()),
+                        )
+                        .unwrap_or(recovery);
                     api_error(detail, Some(status), request_id, scope, recovery)
                 }
                 Err(error) => error.with_recovery(recovery),
