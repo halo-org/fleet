@@ -1388,6 +1388,12 @@ mod tests {
                 "title": "Title",
                 "extensions": {},
             }),
+            json!({
+                "title": "",
+            }),
+            json!({
+                "title": "Two\nlines",
+            }),
         ];
 
         runtime.block_on(async {
@@ -1557,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn create_agent_accepts_title() {
+    fn create_agent_accepts_one_line_titles() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1567,16 +1573,27 @@ mod tests {
             "role": "assistant",
             "title": "Initial title",
         });
-        let create = Request::builder()
-            .method("POST")
-            .uri("/agents")
-            .header("content-type", "application/json")
-            .header("idempotency-key", "create-titled")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
-            .unwrap();
+        let create = |body: &Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/agents")
+                .header("content-type", "application/json")
+                .header("idempotency-key", "create-titled")
+                .body(Full::new(Bytes::from(serde_json::to_vec(body).unwrap())))
+                .unwrap()
+        };
+        let untrimmed = create(&json!({
+            "id": "2",
+            "role": "assistant",
+            "title": "Initial title ",
+        }));
+        let create = create(&body);
 
         runtime.block_on(async {
             let fleet = fleet().await;
+
+            let response = crate::api::handle(fleet.clone(), untrimmed).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
             let response = crate::api::handle(fleet.clone(), create).await.unwrap();
             assert_eq!(response.status(), StatusCode::CREATED);
@@ -3202,27 +3219,28 @@ mod tests {
     }
 
     #[test]
-    fn aliases_with_the_toolkit_separator_are_rejected_when_written() {
+    fn roles_are_checked_when_written_and_not_when_read() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let fleet = Fleet::new(Store::memory().unwrap(), None);
-        let put = async |name: &str, definition: &Value| {
+        let send = async |method, path: &str, body: &Value| {
             let request = Request::builder()
-                .method("PUT")
-                .uri(format!("/roles/{name}"))
+                .method(method)
+                .uri(path)
                 .header("content-type", "application/json")
-                .header("idempotency-key", name)
+                .header("idempotency-key", path)
                 .header("if-none-match", "*")
-                .body(Full::new(Bytes::from(definition.to_string())))
+                .body(Full::new(Bytes::from(body.to_string())))
                 .unwrap();
             let response = crate::api::handle(fleet.clone(), request).await.unwrap();
             let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+            (status, body["error"]["message"].clone())
         };
-        let body = async |path| {
+        let body = async |path: &str| {
             let response = crate::api::handle(fleet.clone(), request(path))
                 .await
                 .unwrap();
@@ -3230,47 +3248,79 @@ mod tests {
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             (status, serde_json::from_slice::<Value>(&bytes).unwrap())
         };
-        let definition = json!({
-            "model": {
-                "name": "work:model",
+        let model = json!({ "name": "work:model" });
+        let target = json!({ "type": "model", "path": [] });
+        let invalid = [
+            json!({ "model": model, "title": "Two\nlines" }),
+            json!({ "model": model, "description": "A\tB" }),
+            json!({ "model": { "name": "model" } }),
+            json!({ "model": model, "tools": { "linear__create": { "name": "work:tool" } } }),
+            json!({ "model": model, "toolkits": { "linear": { "name": "work:a b" } } }),
+            json!({ "model": model, "workspace": { "name": "default" } }),
+            json!({ "model": model, "parameters": { "reasoning effort": { "target": target } } }),
+            json!({ "model": model, "parameters": { "effort": { "title": " ", "target": target } } }),
+        ];
+        let stored = Role {
+            name: "a".repeat(65).as_str().into(),
+            parameters: BTreeMap::new(),
+            model: Configured {
+                name: "model".into(),
+                config: JsonObject::new(),
             },
-            "tools": {
-                "linear__create": {
-                    "name": "work:tool",
+            tools: BTreeMap::from([(
+                "linear__create".into(),
+                Configured {
+                    name: "work:tool".into(),
+                    config: JsonObject::new(),
                 },
-            },
-            "toolkits": {
-                "mcp__linear": {
-                    "name": "work:linear",
-                },
-            },
-        });
-        let mut toolkit = definition.clone();
-        toolkit["tools"] = json!({});
-        let stored = serde_json::from_value::<crate::RoleDefinition>(definition.clone())
-            .unwrap()
-            .into_role("stored".into())
-            .unwrap();
+            )]),
+            toolkits: BTreeMap::new(),
+            system_prompt: String::new(),
+            compaction: None,
+            extensions: JsonObject::from_iter([(crate::roles::TITLE.into(), "Two\nlines".into())]),
+        };
+        let name = stored.name.to_string();
 
         runtime.block_on(async {
-            let (tool_status, tool_error) = put("tool", &definition).await;
-            let (toolkit_status, toolkit_error) = put("toolkit", &toolkit).await;
-            fleet.put_role("stored".into(), stored, None).await.unwrap();
-            let (stored_status, stored) = body("/roles/stored").await;
+            let (status, error) = send("PUT", &format!("/roles/{name}"), &invalid[0]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                error,
+                format!(
+                    "Invalid role name: name \"{name}\" must have 1 to 64 ASCII letters, \
+                     digits, - or _"
+                ),
+            );
+            for (index, definition) in invalid.iter().enumerate() {
+                let (status, _) = send("PUT", &format!("/roles/role-{index}"), definition).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{definition}");
+            }
+            let (_, error) = send("PUT", "/roles/role", &invalid[3]).await;
+            assert_eq!(
+                error,
+                "alias \"linear__create\" must have 1 to 64 ASCII letters, digits, - or _ and \
+                 no __ at line 1 column 56",
+            );
 
-            assert_eq!(tool_status, StatusCode::BAD_REQUEST);
+            fleet.put_role("stored".into(), stored, None).await.unwrap();
+            let (_, roles) = body("/roles").await;
+            assert_eq!(roles[0]["title"], "Two\nlines");
+            let (status, mut role) = body(&format!("/roles/{name}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(role["tools"]["linear__create"]["name"], "work:tool");
+            let definition = role.as_object_mut().unwrap();
+            definition.remove("name");
+            definition.remove("version");
+            let (status, error) = send("PUT", "/roles/copy", &role).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(
-                tool_error["error"]["message"],
-                "Invalid role: tool alias linear__create may not contain __"
+                error,
+                "qualified name \"model\" must be a namespace of 1 to 64 ASCII letters, digits, \
+                 - or _, then : and 1 to 256 characters without whitespace or control characters \
+                 at line 1 column 52",
             );
-            assert_eq!(toolkit_status, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                toolkit_error["error"]["message"],
-                "Invalid role: toolkit alias mcp__linear may not contain __"
-            );
-            assert_eq!(stored_status, StatusCode::OK);
-            assert_eq!(stored["tools"]["linear__create"]["name"], "work:tool");
-            assert_eq!(stored["toolkits"]["mcp__linear"]["name"], "work:linear");
+            let (status, _) = send("POST", "/agents", &json!({ "id": "2", "role": name })).await;
+            assert_eq!(status, StatusCode::CREATED);
         });
     }
 }

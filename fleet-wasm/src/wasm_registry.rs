@@ -86,11 +86,28 @@ impl WasmRegistry {
         Self::default()
     }
 
+    /// Checks that a provider can be registered under a namespace.
+    ///
+    /// Namespaces contain ASCII letters, digits, hyphens or underscores.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the namespace is invalid.
+    pub fn check_namespace(namespace: &str) -> Result<(), WasmError> {
+        if namespace.is_empty()
+            || !namespace
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(WasmError::invalid_namespace(namespace));
+        }
+        Ok(())
+    }
+
     /// Registers a provider under a namespace, returning the provider it replaces.
     ///
-    /// Namespaces contain ASCII letters, digits, hyphens or underscores. The replaced
-    /// provider keeps its workers until it is shut down or dropped. The registered provider's
-    /// tools are listed again when they are next needed.
+    /// The replaced provider keeps its workers until it is shut down or dropped. The registered
+    /// provider's tools are listed again when they are next needed.
     ///
     /// # Errors
     ///
@@ -100,13 +117,7 @@ impl WasmRegistry {
         namespace: &str,
         provider: WasmProvider,
     ) -> Result<Option<WasmProvider>, WasmError> {
-        if namespace.is_empty()
-            || !namespace
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(WasmError::invalid_namespace(namespace));
-        }
+        Self::check_namespace(namespace)?;
 
         if let Some(tools) = &provider.tools {
             tools.forget_list();

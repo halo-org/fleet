@@ -322,6 +322,7 @@ impl Plugins {
         };
         let lockfile = Lockfile::load(directory);
         for (name, plugin) in &config.plugins {
+            let name = name.as_ref();
             let source = match plugin {
                 PluginConfig::Local { .. } => PluginSource::Bundled {
                     url: None,
@@ -343,7 +344,7 @@ impl Plugins {
             };
             plugins
                 .bundled
-                .insert(name.clone(), PluginEntry::new(name, source, plugin));
+                .insert(name.into(), PluginEntry::new(name, source, plugin));
         }
         for (name, stored) in installed {
             let plugin = if plugins.bundled.contains_key(&name) {
@@ -821,7 +822,7 @@ pub async fn lock(
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         write_file(&cache.join(format!("{sha256}.wasm")), &bytes)?;
         lockfile.plugins.insert(
-            name.clone(),
+            name.to_string(),
             PinnedPlugin {
                 url: url.clone(),
                 sha256,

@@ -1,12 +1,14 @@
-use crate::{Fleet, FleetError, RoleDefinition, roles::ReservedAlias};
+use crate::conventions::{ConventionError, Name};
+use crate::roles::RoleRequest;
+use crate::{Fleet, FleetError, RoleDefinition};
 use core::{error::Error, fmt};
 use fleet_core::{AgentId, Role, RoleName};
 use fleet_kit::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole};
 
 /// Roles available to a plugin provider's tool calls for an agent.
 ///
-/// Writes must be editable through the role API. Idempotency keys are scoped to the provider
-/// and agent.
+/// Writes must be editable through the role API and follow its rules. Idempotency keys are scoped
+/// to the provider and agent.
 pub struct PluginRoles {
     fleet: Fleet,
     scope: String,
@@ -16,9 +18,9 @@ pub struct PluginRoles {
 #[derive(Debug)]
 pub enum PluginRolesError {
     /// The role name is invalid.
-    InvalidName,
-    /// An alias contains `__`.
-    ReservedAlias(ReservedAlias),
+    InvalidName(ConventionError),
+    /// The role breaks a rule of the role API.
+    Invalid(serde_json::Error),
     /// The role cannot be edited through the role API.
     Unsupported(serde_json::Error),
     /// A fleet operation failed.
@@ -52,13 +54,15 @@ impl RoleStore for PluginRoles {
         role: &Role,
         expected: Option<RoleVersion>,
     ) -> Result<(), PluginRolesError> {
-        if !crate::roles::valid_name(role.name.as_ref()) {
-            return Err(PluginRolesError::InvalidName);
-        }
-        if let Some(alias) = crate::roles::reserved_alias(role) {
-            return Err(PluginRolesError::ReservedAlias(alias));
-        }
-        RoleDefinition::try_from(role.clone()).map_err(PluginRolesError::Unsupported)?;
+        role.name
+            .as_ref()
+            .parse::<Name>()
+            .map_err(PluginRolesError::InvalidName)?;
+        let definition =
+            RoleDefinition::try_from(role.clone()).map_err(PluginRolesError::Unsupported)?;
+        serde_json::to_value(definition)
+            .and_then(serde_json::from_value::<RoleRequest>)
+            .map_err(PluginRolesError::Invalid)?;
         self.fleet
             .put_role(
                 format!("{}:{idempotency_key}", self.scope),
@@ -89,10 +93,8 @@ impl RoleStore for PluginRoles {
 impl fmt::Display for PluginRolesError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidName => {
-                f.write_str("role names may contain only ASCII letters, digits, - and _")
-            }
-            Self::ReservedAlias(alias) => write!(f, "{alias}"),
+            Self::InvalidName(error) => write!(f, "{error}"),
+            Self::Invalid(error) => write!(f, "{error}"),
             Self::Unsupported(_) => f.write_str("role cannot be edited through the role API"),
             Self::Fleet(_) => f.write_str("role operation failed"),
         }
@@ -102,7 +104,7 @@ impl fmt::Display for PluginRolesError {
 impl Error for PluginRolesError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidName | Self::ReservedAlias(_) => None,
+            Self::InvalidName(_) | Self::Invalid(_) => None,
             Self::Unsupported(source) => Some(source),
             Self::Fleet(source) => Some(source),
         }
@@ -112,7 +114,7 @@ impl Error for PluginRolesError {
 impl fleet_core::Error<RoleStoreErrorKind> for PluginRolesError {
     fn kind(&self) -> RoleStoreErrorKind {
         match self {
-            Self::InvalidName | Self::ReservedAlias(_) | Self::Unsupported(_) => {
+            Self::InvalidName(_) | Self::Invalid(_) | Self::Unsupported(_) => {
                 RoleStoreErrorKind::InvalidRole
             }
             Self::Fleet(FleetError::Store(source)) => {
@@ -172,6 +174,10 @@ mod tests {
         reserved_toolkit
             .toolkits
             .insert("mcp__linear".into(), configured("work:linear"));
+        let mut titled = role("titled");
+        titled
+            .extensions
+            .insert(crate::roles::TITLE.into(), "Two\nlines".into());
 
         runtime.block_on(async {
             first
@@ -186,7 +192,7 @@ mod tests {
                 .put_role("name", &role("bad name"), None)
                 .await
                 .unwrap_err();
-            assert_matches!(error, PluginRolesError::InvalidName);
+            assert_matches!(error, PluginRolesError::InvalidName(_));
             let error = first
                 .put_role("custom", &unsupported, None)
                 .await
@@ -200,14 +206,16 @@ mod tests {
                 .put_role("toolkit", &reserved_toolkit, None)
                 .await
                 .unwrap_err();
+            let title_error = first.put_role("title", &titled, None).await.unwrap_err();
             assert_eq!(
                 tool_error.to_string(),
-                "tool alias linear__create may not contain __"
+                "alias \"linear__create\" must have 1 to 64 ASCII letters, digits, - or _ and no __"
             );
             assert_eq!(
                 toolkit_error.to_string(),
-                "toolkit alias mcp__linear may not contain __"
+                "alias \"mcp__linear\" must have 1 to 64 ASCII letters, digits, - or _ and no __"
             );
+            assert_matches!(title_error, PluginRolesError::Invalid(_));
             assert_eq!(
                 fleet_core::Error::<RoleStoreErrorKind>::kind(&toolkit_error),
                 RoleStoreErrorKind::InvalidRole
@@ -219,6 +227,47 @@ mod tests {
                 .map(|stored| stored.role.name.as_ref())
                 .collect();
             assert_eq!(names, ["assistant", "reviewer"]);
+        });
+    }
+
+    #[test]
+    fn writes_store_the_role_as_given() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let roles = PluginRoles::new(
+            Fleet::new(Store::memory().unwrap(), None),
+            "roles",
+            1.into(),
+        );
+        let shown = |name| {
+            let mut role = role(name);
+            role.extensions
+                .insert(crate::roles::HIDDEN.into(), false.into());
+            role
+        };
+
+        runtime.block_on(async {
+            roles
+                .put_role("key", &role("assistant"), None)
+                .await
+                .unwrap();
+            let error = roles
+                .put_role("key", &shown("assistant"), None)
+                .await
+                .unwrap_err();
+            roles
+                .put_role("shown", &shown("reviewer"), None)
+                .await
+                .unwrap();
+            let stored = roles.role(&"reviewer".into()).await.unwrap().unwrap();
+
+            assert_eq!(
+                fleet_core::Error::<RoleStoreErrorKind>::kind(&error),
+                RoleStoreErrorKind::IdempotencyConflict
+            );
+            assert_eq!(stored.role, shown("reviewer"));
         });
     }
 }

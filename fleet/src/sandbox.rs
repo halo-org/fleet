@@ -1,6 +1,8 @@
+use crate::conventions::Name;
+use crate::roles::RoleRequest;
 use crate::{
     Authentication, AutomaticClient, Config, ErrorChain, Fleet, Plugins, ProviderConfig,
-    ProviderStore, Providers, RoleDefinition, SandboxOAuth,
+    ProviderStore, Providers, SandboxOAuth,
 };
 use core::{
     error::Error,
@@ -79,7 +81,7 @@ async fn seed_providers(
     for path in json_files(directory)? {
         match read_provider(&path) {
             Ok((name, provider)) => {
-                store.put(name, provider, None).await?;
+                store.put(name.into(), provider, None).await?;
             }
             Err(error) => eprintln!("Could not load {}: {}", path.display(), ErrorChain(&*error)),
         }
@@ -87,30 +89,29 @@ async fn seed_providers(
     Ok(())
 }
 
-fn read_provider(path: &Path) -> Result<(String, ProviderConfig), Box<dyn Error + Send + Sync>> {
+fn read_provider(path: &Path) -> Result<(Name, ProviderConfig), Box<dyn Error + Send + Sync>> {
     let name = path
         .file_stem()
         .and_then(OsStr::to_str)
-        .filter(|name| crate::roles::valid_name(name))
-        .ok_or("invalid provider name")?;
-    Ok((name.into(), serde_json::from_slice(&fs::read(path)?)?))
+        .ok_or("invalid provider name")?
+        .parse()?;
+    Ok((name, serde_json::from_slice(&fs::read(path)?)?))
 }
 
 async fn seed_roles(fleet: &Fleet, directory: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     for path in json_files(directory)? {
-        let name = path
+        let name: Name = path
             .file_stem()
             .and_then(OsStr::to_str)
-            .filter(|name| crate::roles::valid_name(name))
+            .and_then(|name| name.parse().ok())
             .ok_or_else(|| format!("invalid role name: {}", path.display()))?;
-        let definition: RoleDefinition = serde_json::from_slice(&fs::read(&path)?)
+        let key = format!("sandbox:{name}");
+        let request: RoleRequest = serde_json::from_slice(&fs::read(&path)?)
             .map_err(|error| format!("could not load {}: {error}", path.display()))?;
-        let role = definition
-            .into_role(name.into())
+        let role = request
+            .into_role(name)
             .map_err(|error| format!("could not load {}: {error}", path.display()))?;
-        fleet
-            .put_role(format!("sandbox:{name}"), role, None)
-            .await?;
+        fleet.put_role(key, role, None).await?;
     }
     Ok(())
 }

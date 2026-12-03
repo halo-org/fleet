@@ -111,9 +111,10 @@ fn run(test: impl AsyncFnOnce(&Fleet)) {
 fn fixture_config() -> Config {
     let mut config = config(json!({}));
     let path = plugins().join("fleet_wasm_test_worker.wasm");
-    config
-        .plugins
-        .insert("fixture".into(), crate::PluginConfig::Local { path });
+    config.plugins.insert(
+        "fixture".parse().unwrap(),
+        crate::PluginConfig::Local { path },
+    );
     config
 }
 
@@ -535,6 +536,32 @@ fn scripted_agents_delete_roles() {
         );
         let (status, _) = call(fleet, "GET", "/roles/temporary", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    });
+}
+
+#[test]
+fn stored_roles_that_break_the_rules_still_run() {
+    run(async |fleet| {
+        let name = "a".repeat(65);
+        let role = fleet_core::Role {
+            name: name.as_str().into(),
+            parameters: BTreeMap::new(),
+            model: Configured {
+                name: "sandbox:scripted".into(),
+                config: JsonObject::new(),
+            },
+            tools: BTreeMap::new(),
+            toolkits: BTreeMap::new(),
+            system_prompt: String::new(),
+            compaction: None,
+            extensions: JsonObject::from_iter([(crate::roles::TITLE.into(), "Two\nlines".into())]),
+        };
+        fleet.put_role("stored".into(), role, None).await.unwrap();
+
+        let end = start(fleet, &name, &json!({ "steps": [{ "text": "Done." }] })).await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(reply(fleet).await, "Done.");
     });
 }
 
@@ -1141,7 +1168,7 @@ fn plugins_load_without_outside_access_they_import() {
         let path = plugins().join(format!("fleet_plugin_{plugin}.wasm"));
         config
             .plugins
-            .insert(plugin.into(), crate::PluginConfig::Local { path });
+            .insert(plugin.parse().unwrap(), crate::PluginConfig::Local { path });
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1377,7 +1404,7 @@ fn providers_that_cannot_load_change_nothing() {
             (
                 "extra.json",
                 approved.clone(),
-                "Provider names may contain only ASCII letters, digits, - and _",
+                "Invalid provider name: name \"extra.json\" must have 1 to 64 ASCII letters, digits, - or _",
             ),
         ] {
             let version = created["version"].as_str();
@@ -1643,7 +1670,7 @@ fn plugins_are_listed_with_their_schemas() {
         let path = directory.join(path);
         config
             .plugins
-            .insert(name.into(), crate::PluginConfig::Local { path });
+            .insert(name.parse().unwrap(), crate::PluginConfig::Local { path });
     }
 
     run_config(config, async |fleet, _| {
@@ -1833,9 +1860,10 @@ fn previews_of_plugins_without_setup_have_no_requirements() {
     fs::write(directory.join("empty.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
     let mut config = config(json!({}));
     let path = directory.join("empty.wasm");
-    config
-        .plugins
-        .insert("empty".into(), crate::PluginConfig::Local { path });
+    config.plugins.insert(
+        "empty".parse().unwrap(),
+        crate::PluginConfig::Local { path },
+    );
 
     run_config(config, async |fleet, _| {
         let request = json!({ "plugin": "empty", "config": { "any": true } });
@@ -1918,7 +1946,7 @@ fn secrets_stay_with_their_plugin() {
     let path = plugins().join("fleet_wasm_test_worker.wasm");
     config
         .plugins
-        .insert("copy".into(), crate::PluginConfig::Local { path });
+        .insert("copy".parse().unwrap(), crate::PluginConfig::Local { path });
 
     run_config(config, async |fleet, _| {
         let created = json!({ "plugin": "fixture", "config": { "token": "secret" } });
@@ -2368,7 +2396,7 @@ fn plugins_are_listed_with_their_source() {
         fs::write(directory.join("config/plugins.lock"), lock.to_string()).unwrap();
         let mut config = config(json!({}));
         config.plugins.insert(
-            "remote".into(),
+            "remote".parse().unwrap(),
             crate::PluginConfig::Remote {
                 url: remote.clone(),
             },
@@ -2532,6 +2560,32 @@ fn plugin_previews_describe_providers_without_changing_anything() {
 }
 
 #[test]
+fn stored_providers_that_break_the_rules_still_load() {
+    let directory = temporary_directory();
+    let name = "a".repeat(65);
+    runtime().block_on(async {
+        let store = ProviderStore::open(&directory.join("data/providers")).unwrap();
+        let stored = json!({ "plugin": "sandbox", "capabilities": { "credentials": true } });
+        for name in [name.as_str(), "bad.name"] {
+            let stored = serde_json::from_value(stored.clone()).unwrap();
+            store.put(name.into(), stored, None).await.unwrap();
+        }
+        drop(store);
+
+        run_installed(config(json!({})), &directory, async |fleet, _| {
+            assert_eq!(provider(fleet, &name).await.unwrap()["status"], "loaded");
+            let connection = format!("{name}:account");
+            assert_eq!(connected(fleet, &connection).await, Some(false));
+            let failed = provider(fleet, "bad.name").await.unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert_eq!(failed["error"], "invalid provider namespace \"bad.name\"");
+        })
+        .await;
+    });
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn plugins_are_installed_with_a_matching_hash() {
     let directory = temporary_directory();
     let [roles, worker] = ["fleet_plugin_roles", "fleet_wasm_test_worker"].map(component);
@@ -2584,7 +2638,7 @@ fn plugins_are_installed_with_a_matching_hash() {
                 (
                     "custom.wasm",
                     plugin_body.clone(),
-                    "Plugin names may contain only ASCII letters, digits, - and _".into(),
+                    "Invalid plugin name: name \"custom.wasm\" must have 1 to 64 ASCII letters, digits, - or _".into(),
                 ),
             ] {
                 let (status, body) = put_plugin(fleet, name, None, &plugin).await;
@@ -3129,7 +3183,7 @@ fn registry_tools_report_rejected_requests_with_the_api_message() {
             (
                 "write_provider",
                 provider("extra.json", json!({})),
-                "Provider names may contain only ASCII letters, digits, - and _",
+                "Invalid provider name: name \"extra.json\" must have 1 to 64 ASCII letters, digits, - or _",
             ),
         ] {
             let tool = format!("registry:{tool}");
