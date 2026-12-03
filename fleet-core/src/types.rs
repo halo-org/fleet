@@ -620,7 +620,8 @@ pub enum TurnEnd {
 /// Why an agent is stalled.
 ///
 /// A stalled agent cannot make progress until something changes, such as its role, its
-/// parameters, or a provider's configuration, or until the stall's deadline passes.
+/// parameters, or a provider's configuration, or until the stall's deadline passes. Stalling does
+/// not cancel tool calls that are already running.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StallReason {
     /// The agent's role does not exist.

@@ -1075,17 +1075,20 @@ errors need a change first, such as a role naming a missing model or tool, agent
 the role cannot apply, or a provider that needs the user to sign in. Others name a time before
 which retrying fails, such as a rate limit with `Retry-After`. These stall the agent instead,
 until that time if there is one. Fleet logs the error once, records why the agent is stalled,
-and stops working on it. Stalling adds no event and does not end the turn, so an agent waiting
-on a stalled subagent keeps waiting. Stalling does not change the inbox or itself send a
-notification. Stalled agents stay stalled when Fleet restarts.
+and starts no new work on it. Stalling does not cancel tool calls that are already running,
+such as subagents, and recording their results does not clear the stall. Stalling adds no event
+and does not end the turn, so an agent waiting on a stalled subagent keeps waiting. Stalling does
+not change the inbox or itself send a notification. Stalled agents stay stalled when Fleet
+restarts.
 
 Sending a message to an agent, interrupting it or its tool calls, or resuming it clears its
 stall. So does its deadline passing, including while no client is connected. Fleet then works
 on the agent again, and it stalls again if that work hits the same error. Deadlines that passed
 while Fleet was stopped clear when it starts. While a deadline is pending, Fleet does not shut
 down when idle, so the agent retries on time. Stalls without a deadline wait for a person and do
-not keep Fleet running. Changing roles, plugins, credentials, or configuration does not clear
-stalls. A subagent whose driving call ends has its stall cleared as its scope closes.
+not by themselves keep Fleet running, though tool calls still running do. Changing roles,
+plugins, credentials, or configuration does not clear stalls. A subagent whose driving call ends
+has its stall cleared as its scope closes.
 
 Agent activity and summaries report `stalled`, the reason or `null`, `stalled_until`, the
 deadline in Unix milliseconds or `null`, and `stalled_descendants`, how many agents created by

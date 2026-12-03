@@ -387,6 +387,9 @@ pub trait RuntimeStore {
     /// clears the stall as resuming does. Stalling does not change the event log. Stalling an agent
     /// that is already stalled replaces its reason and deadline.
     ///
+    /// The runtime starts no new work for a stalled agent but does not cancel tool calls it has
+    /// already started. Appending their results does not clear the stall.
+    ///
     /// # Errors
     ///
     /// Returns errors with the following error kinds:
