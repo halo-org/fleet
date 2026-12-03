@@ -105,7 +105,7 @@ impl<H, C> OpenAiModels<H, C> {
 impl<H, C, B> OpenAiModels<H, C, B> {
     /// Supplies the current time, so that rate limited requests can report when to retry.
     ///
-    /// Without a clock, the `Retry-After` header is ignored.
+    /// Without a clock, `Retry-After` headers and usage limit reset times are ignored.
     #[must_use]
     pub fn with_clock(self, now: fn() -> Timestamp) -> Self {
         Self {
@@ -940,6 +940,14 @@ mod tests {
             (limited(StatusCode::SERVICE_UNAVAILABLE, body()), true, at),
             (
                 limited(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Ok(Bytes::from_static(br#"{"error":{"code":"slow_down"}}"#)),
+                ),
+                true,
+                at,
+            ),
+            (
+                limited(
                     StatusCode::TOO_MANY_REQUESTS,
                     Err(io::Error::other("reset")),
                 ),
@@ -972,6 +980,214 @@ mod tests {
             .unwrap_err();
 
             assert_eq!(error.recovery(), expected);
+        }
+    }
+
+    #[test]
+    fn usage_limits_report_when_they_reset() {
+        let limited = |status, reached: Option<&str>, error: Value| {
+            let mut response = Response::builder()
+                .status(status)
+                .header(header::RETRY_AFTER, "30");
+            if let Some(reached) = reached {
+                response = response.header("x-codex-rate-limit-reached-type", reached);
+            }
+            let body = json!({
+                "error": error,
+            });
+            response
+                .body(stream::iter(vec![Ok(Bytes::from(body.to_string()))]))
+                .unwrap()
+        };
+        let usage = |resets_at: Value| {
+            json!({
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "plan_type": "plus",
+                "resets_at": resets_at,
+                "resets_in_seconds": 60,
+            })
+        };
+        let limit = StatusCode::TOO_MANY_REQUESTS;
+        let at = Recovery::At(2_000_000.into());
+        let retry_after = Recovery::At(1_030_000.into());
+        let mut cases = vec![
+            (limited(limit, None, usage(json!(2_000))), at),
+            (
+                limited(limit, Some("rate_limit_reached"), usage(json!(2_000))),
+                at,
+            ),
+            (limited(limit, None, usage(json!(500))), retry_after),
+            (limited(limit, None, usage(json!(0))), retry_after),
+            (limited(limit, None, usage(Value::Null)), retry_after),
+            (limited(limit, None, usage(json!("2000"))), retry_after),
+            (limited(limit, None, usage(json!(2_000.5))), retry_after),
+            (
+                limited(StatusCode::SERVICE_UNAVAILABLE, None, usage(json!(2_000))),
+                retry_after,
+            ),
+            (
+                limited(
+                    limit,
+                    None,
+                    json!({
+                        "code": "usage_limit_reached",
+                    }),
+                ),
+                retry_after,
+            ),
+        ];
+        for reached in [
+            "workspace_owner_credits_depleted",
+            "workspace_member_credits_depleted",
+            "workspace_owner_usage_limit_reached",
+            "workspace_member_usage_limit_reached",
+        ] {
+            cases.push((
+                limited(limit, Some(reached), usage(json!(2_000))),
+                Recovery::Never,
+            ));
+        }
+        let mut response = limited(limit, None, usage(json!(500)));
+        response.headers_mut().remove(header::RETRY_AFTER);
+        cases.push((response, Recovery::Unknown));
+
+        for (response, expected) in cases {
+            let models =
+                models(TestHttp::new([response])).with_clock(|| Timestamp::from(1_000_000));
+
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.recovery(), expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn stream_limits_report_only_given_reset_times() {
+        let usage = json!({
+            "type": "usage_limit_reached",
+            "message": "The usage limit has been reached",
+        });
+        let cases = [
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "error": {
+                            "type": "usage_limit_reached",
+                            "resets_at": 2_000,
+                        },
+                    },
+                }),
+                Recovery::At(2_000_000.into()),
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "error": usage,
+                }),
+                Recovery::Unknown,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "error": {
+                            "code": "rate_limit_exceeded",
+                            "message": "Rate limit reached. Please try again in 20s.",
+                        },
+                    },
+                }),
+                Recovery::Unknown,
+            ),
+        ];
+
+        for (event, expected) in cases {
+            let models =
+                models(TestHttp::new([sse(&[event])])).with_clock(|| Timestamp::from(1_000_000));
+
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.recovery(), expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn billing_limits_need_a_change() {
+        let mut details = vec![
+            json!({
+                "type": "insufficient_quota",
+                "code": null,
+            }),
+            json!({
+                "type": "usage_not_included",
+            }),
+            json!({
+                "type": 42,
+                "code": "insufficient_quota",
+            }),
+        ];
+        for code in [
+            "insufficient_quota",
+            "credit_balance_exhausted",
+            "billing_hard_limit_reached",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
+        ] {
+            details.push(json!({
+                "type": "requests",
+                "code": code,
+            }));
+        }
+        let mut responses = vec![sse(&[json!({
+            "type": "error",
+            "code": "insufficient_quota",
+            "message": "You exceeded your current quota.",
+        })])];
+        for detail in details {
+            let body = json!({
+                "error": detail,
+            });
+            responses.extend([
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, "30")
+                    .body(stream::iter(vec![Ok(Bytes::from(body.to_string()))]))
+                    .unwrap(),
+                sse(&[json!({
+                    "type": "response.failed",
+                    "response": body,
+                })]),
+                sse(&[json!({
+                    "type": "error",
+                    "error": detail,
+                })]),
+            ]);
+        }
+        let count = responses.len();
+        let models = models(TestHttp::new(responses)).with_clock(|| Timestamp::from(1_000_000));
+
+        for _ in 0..count {
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.recovery(), Recovery::Never, "{error}");
         }
     }
 

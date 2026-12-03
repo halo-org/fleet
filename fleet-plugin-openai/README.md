@@ -88,10 +88,13 @@ unchanged. A request whose tools would share a function name fails without
 retrying and stalls the agent. Change the role's aliases or remove one of the
 toolkits involved, then resume the agent.
 
-A request answered with HTTP 429 or 503 and a `Retry-After` header naming a later
-time stalls the agent until then. Fleet resumes it when the time passes, and it can
-be resumed earlier. Other failures, including limits without `Retry-After`, are
-retried with backoff.
+If a ChatGPT plan's usage limit gives a later reset time, it stalls the agent until
+then. Otherwise, a request answered with HTTP 429 or 503 and a `Retry-After` header
+naming a later time stalls it until then. Fleet resumes the agent when the time
+passes, and it can be resumed earlier. Billing errors, spend limits, a ChatGPT
+workspace without credits and a plan that does not include the model stall the agent
+until it is resumed. Fix the account first. Other failures, including limits without
+a time, are retried with backoff.
 
 Responses are not stored by the API. Reasoning and compaction state are retained
 in Fleet's history. Compaction, continuation recovery, provider tools and image
