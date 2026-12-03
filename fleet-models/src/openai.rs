@@ -1963,7 +1963,7 @@ mod tests {
     #[test]
     fn rejections_report_their_challenges() {
         let insufficient = "Bearer error=\"insufficient_scope\", scope=\"files\"";
-        let cases: [(_, &[&[u8]], &[_]); 8] = [
+        let cases: [(_, &[&[u8]], &[_]); 10] = [
             (StatusCode::UNAUTHORIZED, &[], &[None]),
             (
                 StatusCode::UNAUTHORIZED,
@@ -1990,7 +1990,17 @@ mod tests {
                 &[b"Basic realm=\"files\", bearer scope=\"files\""],
                 &[Some("Basic realm=\"files\", bearer scope=\"files\"")],
             ),
+            (
+                StatusCode::FORBIDDEN,
+                &[b"Basic realm=\"a, b\", Bearer scope=\"files\""],
+                &[Some("Basic realm=\"a, b\", Bearer scope=\"files\"")],
+            ),
             (StatusCode::FORBIDDEN, &[b"Basic realm=\"bearer\""], &[]),
+            (
+                StatusCode::FORBIDDEN,
+                &[b"Basic realm=\"files, bearer x\""],
+                &[],
+            ),
             (StatusCode::FORBIDDEN, &[], &[]),
         ];
 
