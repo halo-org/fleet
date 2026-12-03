@@ -92,6 +92,7 @@ where
         (&Method::DELETE, ["", "providers", name]) => {
             delete_provider(fleet, name, &parts.headers).await
         }
+        (&Method::GET, ["", "providers", name, "tools"]) => provider_tools(fleet, name).await,
         (_, ["", "plugins" | "providers", _]) => Err(ApiError::MethodNotAllowed("PUT, DELETE")),
         (&Method::GET, ["", "roles"]) => roles(fleet).await,
         (&Method::GET, ["", "roles", name]) => role(fleet, name).await,
@@ -191,6 +192,7 @@ where
         (
             _,
             ["", "plugins" | "providers" | "roles"]
+            | ["", "providers", _, "tools"]
             | [
                 "",
                 "agents",
@@ -319,6 +321,16 @@ async fn delete_provider(
     let expected = expected_version(headers, "provider")?;
     crate::registry::delete_provider(providers, name, expected).await?;
     Ok(empty_response(StatusCode::NO_CONTENT))
+}
+
+async fn provider_tools(fleet: &Fleet, name: &str) -> Result<Response<ResponseBody>, ApiError> {
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let tools = crate::registry::provider_tools(providers, name).await?;
+    let mut response = json_response(StatusCode::OK, &tools);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn roles(fleet: &Fleet) -> Result<Response<ResponseBody>, ApiError> {
@@ -927,6 +939,8 @@ pub enum ApiError {
     Authentication(crate::AuthenticationError),
     PreconditionFailed,
     ProviderChanged(String),
+    ProviderNotFound,
+    ProviderFailed(String),
     Providers(ProvidersError),
 }
 
@@ -995,6 +1009,14 @@ impl ApiError {
                 "precondition_failed",
                 message.as_str(),
             ),
+            Self::ProviderNotFound => (
+                StatusCode::NOT_FOUND,
+                "provider_not_found",
+                "Provider not found",
+            ),
+            Self::ProviderFailed(message) => {
+                (StatusCode::BAD_GATEWAY, "provider_failed", message.as_str())
+            }
             Self::Blob(error)
             | Self::Fleet(FleetError::Store(
                 error @ (fleet_store::StoreError::BlobNotFound

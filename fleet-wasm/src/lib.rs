@@ -138,6 +138,7 @@ pub use self::{
     wasm_roles::WasmRoles,
     wasm_setup::{WasmRegistryAccess, WasmRequiredMount, WasmRequirements, WasmRoleAccess},
     wasm_tool_calls::WasmToolCalls,
+    wasm_tool_list::ToolList,
     wasm_workspace_access::WasmWorkspaceAccess,
 };
 

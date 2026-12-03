@@ -157,6 +157,18 @@ impl ToolList {
         Ok(list)
     }
 
+    /// Returns the listed tools in order of their names.
+    pub fn tools(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.values().map(AsRef::as_ref)
+    }
+
+    /// Returns the listed toolkits in order of their names, each with its tools by their aliases.
+    pub fn toolkits(&self) -> impl Iterator<Item = (&str, &BTreeMap<ToolAlias, Arc<Tool>>)> {
+        self.toolkits
+            .iter()
+            .map(|(name, toolkit)| (name.as_str(), toolkit))
+    }
+
     /// Returns a listed tool.
     pub(crate) fn tool(&self, name: &str) -> Option<&Tool> {
         self.tools.get(name).map(AsRef::as_ref)

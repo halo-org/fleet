@@ -5,12 +5,12 @@
 
 use crate::api::ApiError;
 use crate::api_types::{
-    ApiPlugin, ApiPluginPreview, ApiProviderPreview, PluginPreviewRequest, PluginRequest,
-    ProviderPreviewRequest,
+    ApiPlugin, ApiPluginPreview, ApiProviderPreview, ApiProviderTools, PluginPreviewRequest,
+    PluginRequest, ProviderPreviewRequest,
 };
 use crate::{
-    ApiProvider, ErrorChain, PinnedPlugin, ProviderConfig, ProviderReplacement, Providers,
-    ProvidersError,
+    ApiProvider, ErrorChain, PinnedPlugin, ProviderConfig, ProviderReplacement, ProviderStatus,
+    Providers, ProvidersError,
 };
 
 /// Lists the plugins, as `GET /plugins` does.
@@ -88,6 +88,36 @@ pub fn providers(providers: &Providers) -> Vec<ApiProvider> {
         .into_iter()
         .map(|(name, (entry, plugin))| ApiProvider::new(name, entry, plugin.as_deref()))
         .collect()
+}
+
+/// Lists a provider's tools and toolkits, as `GET /providers/{name}/tools` does.
+pub async fn provider_tools(
+    providers: &Providers,
+    name: &str,
+) -> Result<ApiProviderTools, ApiError> {
+    if !crate::roles::valid_name(name) {
+        return Err(ProvidersError::InvalidName.into());
+    }
+    let tool_list = async || {
+        providers
+            .registry()
+            .tool_list(name)
+            .await
+            .map_err(|error| ApiError::ProviderFailed(ErrorChain(&error).to_string()))
+    };
+    let list = match tool_list().await? {
+        Some(list) => list,
+        None => match providers.status(name).await {
+            Some(ProviderStatus::Loaded) => tool_list().await?.ok_or(ApiError::ProviderNotFound)?,
+            Some(ProviderStatus::Failed(reason)) => {
+                return Err(ApiError::ProviderFailed(format!(
+                    "provider {name} is not loaded: {reason}"
+                )));
+            }
+            None => return Err(ApiError::ProviderNotFound),
+        },
+    };
+    Ok(ApiProviderTools::from(&*list))
 }
 
 /// Returns the access a provider config requires, as `POST /provider-previews` does.
