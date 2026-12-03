@@ -6,8 +6,12 @@
     reason = "the host remains available through the calls"
 )]
 
+use core::pin::pin;
 use fleet_core::JsonObject;
-use fleet_wasm::{Wasm, WasmComponent, WasmError, WasmRegistryAccess, WasmRequirements};
+use fleet_wasm::{
+    Wasm, WasmCapabilities, WasmComponent, WasmError, WasmRegistryAccess, WasmRequirements,
+};
+use futures_util::future::{self, Either};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -113,4 +117,32 @@ fn setup_reads_the_config_with_nothing_granted() {
         let error = self::requirements(&wasm, &component, config).unwrap_err();
         assert_eq!(error.to_string(), message);
     }
+}
+
+#[test]
+fn computing_calls_yield_and_can_be_dropped() {
+    let wasm = Wasm::new().unwrap();
+    let component = component(&wasm);
+    let spin = json!({ "requirements": "spin", "spin": true })
+        .as_object()
+        .unwrap()
+        .clone();
+    let provider = wasm
+        .provider(&component, &spin, WasmCapabilities::default())
+        .unwrap();
+
+    let requirements = run(async {
+        let spinning = future::join(
+            wasm.requirements(&component, &spin),
+            provider.connections("host"),
+        );
+        let empty = JsonObject::new();
+        let requirements = wasm.requirements(&component, &empty);
+        match future::select(pin!(spinning), pin!(requirements)).await {
+            Either::Left(_) => panic!("a computing call returned"),
+            Either::Right((requirements, _)) => requirements,
+        }
+    });
+
+    assert!(requirements.unwrap().unwrap().workers);
 }

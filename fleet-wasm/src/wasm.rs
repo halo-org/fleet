@@ -6,12 +6,16 @@ use crate::{
         tool_calls, workers, workspace_access,
     },
 };
+use core::time::Duration;
 use fleet_core::JsonObject;
-use std::sync::Mutex;
+use std::{sync::Mutex, thread};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy,
     component::{Component, HasSelf, Linker, types::ComponentItem},
 };
+
+/// How often the epoch advances, and so how often ordinary calls yield.
+const EPOCH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A host for WebAssembly providers.
 pub struct Wasm {
@@ -30,14 +34,31 @@ pub struct WasmComponent {
 impl Wasm {
     /// Creates a host with pooled resources.
     ///
+    /// A thread advances the epoch every 10 milliseconds until the host and everything
+    /// compiled or configured from it are dropped.
+    ///
     /// # Errors
     ///
     /// Returns an error if the host cannot be initialized.
     pub fn new() -> Result<Self, WasmError> {
         let mut config = Config::new();
         config.wasm_component_model_async(true);
+        config.epoch_interruption(true);
         config.allocation_strategy(InstanceAllocationStrategy::pooling());
         let engine = Engine::new(&config).map_err(WasmError::runtime)?;
+        let epochs = engine.weak();
+        thread::Builder::new()
+            .name("fleet-wasm-epochs".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(EPOCH_INTERVAL);
+                    let Some(engine) = epochs.upgrade() else {
+                        break;
+                    };
+                    engine.increment_epoch();
+                }
+            })
+            .map_err(|error| WasmError::runtime(error.into()))?;
         let linker = Self::linker(&engine)?;
 
         Ok(Self {
@@ -52,8 +73,8 @@ impl Wasm {
     /// A core module is first encoded as a component from its embedded component type,
     /// such as the output of a `wit-bindgen` guest build.
     ///
-    /// Only the worker variant uses fuel instrumentation. Both variants are shared
-    /// by providers configured from this component.
+    /// The ordinary variant checks the epoch and the worker variant uses fuel. Both variants
+    /// are shared by providers configured from this component.
     ///
     /// # Errors
     ///
@@ -82,6 +103,7 @@ impl Wasm {
                 if engine.is_none() {
                     let mut config = self.engine.config().clone();
                     config.consume_fuel(true);
+                    config.epoch_interruption(false);
                     *engine = Some(Engine::new(&config).map_err(WasmError::runtime)?);
                 }
                 engine

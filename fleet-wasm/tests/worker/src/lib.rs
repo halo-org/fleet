@@ -41,6 +41,13 @@ mod component {
 
     struct Component;
 
+    /// Computes forever without awaiting.
+    fn spin() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
     async fn read(mut data: StreamReader<u8>) -> Vec<u8> {
         let mut bytes = Vec::new();
         loop {
@@ -240,6 +247,9 @@ mod component {
         async fn connections(_host_id: String) -> Result<Vec<Account>, String> {
             let config: Map<String, Value> =
                 serde_json::from_str(&configuration::get()).map_err(|error| error.to_string())?;
+            if config.contains_key("spin") {
+                spin();
+            }
             Ok(config
                 .contains_key("account")
                 .then(|| Account {
@@ -264,10 +274,7 @@ mod component {
                 return Err("fixture startup failure".into());
             }
             if initialization == b"{\"spin\":true}" {
-                #[expect(clippy::infinite_loop, reason = "exercises forced worker shutdown")]
-                loop {
-                    core::hint::spin_loop();
-                }
+                spin();
             }
             if workers::connect("nested".into(), Vec::new()).await.is_ok() {
                 return Err("worker unexpectedly started another worker".into());
@@ -299,6 +306,7 @@ mod component {
                     workers::connect("setup".into(), Vec::new()).await?;
                 }
                 Some("slow") => monotonic_clock::wait_for(u64::MAX).await,
+                Some("spin") => spin(),
                 _ => {}
             }
             Ok(RequiredAccess {

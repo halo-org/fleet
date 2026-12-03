@@ -2,6 +2,7 @@ use super::*;
 use crate::{AdminToken, PinnedPlugin};
 use core::{
     convert::Infallible,
+    pin::pin,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -2041,8 +2042,33 @@ fn plugins_describe_requirements_within_ten_seconds() {
                 "Could not load provider: plugin fixture did not describe its requirements within 10 seconds"
             );
             assert!(provider(&fleet, "slow").await.is_none());
+
+            let spin = json!({ "plugin": "fixture", "config": { "requirements": "spin" } });
+            let (status, body) = advancing(put_provider(&fleet, "spin", None, &spin)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"]["message"],
+                "Could not load provider: plugin fixture did not describe its requirements within 10 seconds"
+            );
+            assert!(provider(&fleet, "spin").await.is_none());
+            let fixture = json!({ "plugin": "fixture" });
+            let (status, _) = put_provider(&fleet, "fixture", None, &fixture).await;
+            assert_eq!(status, StatusCode::CREATED);
             providers.shutdown().await;
         });
+}
+
+/// Advances paused time until a call finishes, also while a plugin computes without awaiting.
+async fn advancing<T>(call: impl Future<Output = T>) -> T {
+    let advance = async {
+        loop {
+            tokio::time::advance(crate::plugins::DESCRIBE_TIMEOUT).await;
+        }
+    };
+    match future::select(Box::pin(call), pin!(advance)).await {
+        future::Either::Left((output, _)) => output,
+        future::Either::Right(((), _)) => unreachable!(),
+    }
 }
 
 #[test]
