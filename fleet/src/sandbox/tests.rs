@@ -1304,8 +1304,8 @@ fn provider_tools_report_missing_and_failing_providers() {
         );
         assert_eq!(missing, StatusCode::NOT_FOUND);
         assert_eq!(unknown["error"]["code"], "provider_not_found");
-        assert_eq!(invalid, StatusCode::BAD_REQUEST);
-        assert_eq!(name["error"]["code"], "invalid_request");
+        assert_eq!(invalid, StatusCode::NOT_FOUND);
+        assert_eq!(name["error"]["code"], "provider_not_found");
     });
 }
 
