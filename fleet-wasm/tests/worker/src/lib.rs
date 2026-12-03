@@ -70,7 +70,7 @@ mod component {
             let output = connection.read()?;
             let (mut writer, reader) = bindings::wit_stream::new();
             let written = connection.write(reader)?;
-            let ((), bytes) = future::try_join(
+            let (written, bytes) = future::join(
                 async move {
                     let remaining = writer.write_all(input.into_bytes()).await;
                     drop(writer);
@@ -81,11 +81,12 @@ mod component {
                 },
                 async move {
                     let bytes = read(output.data).await;
-                    output.result.await?;
-                    Ok(bytes)
+                    output.result.await.map(|()| bytes)
                 },
             )
-            .await?;
+            .await;
+            let bytes = bytes?;
+            written?;
             Ok(PromptResponse {
                 output: vec![PromptOutput::Assistant(vec![ContentBlock::Text(
                     String::from_utf8(bytes).map_err(|error| error.to_string())?,
