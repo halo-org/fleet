@@ -28,6 +28,7 @@
 
       pluginNames = [
         "agents"
+        "codemode-spike"
         "host"
         "mcp"
         "openai"
@@ -60,6 +61,10 @@
         ];
         dontUseCmakeConfigure = true;
         doInstallCargoArtifacts = false;
+        # rquickjs-sys compiles QuickJS for wasm32-unknown-unknown. The wrapped compilers target
+        # the host.
+        CC_wasm32_unknown_unknown = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+        AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-ar";
       };
 
       # Dependencies are symlinked into each build. Unpacking an archive of
@@ -163,6 +168,7 @@
       wasmComponents.${system} = wasmComponents;
 
       devShells.${system}.default = craneLib.devShell {
+        inherit (common) CC_wasm32_unknown_unknown AR_wasm32_unknown_unknown;
         packages = common.nativeBuildInputs ++ [
           pkgs.nixfmt
           pkgs.rust-analyzer

@@ -1,0 +1,7 @@
+package fleet:plugin-codemode-spike@0.0.0;
+
+/// Spike: runs JavaScript that calls the agent's tools.
+world plugin {
+    import fleet:providers/tool-access@0.0.0;
+    export fleet:providers/tools@0.0.0;
+}
