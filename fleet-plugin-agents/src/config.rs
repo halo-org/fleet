@@ -82,6 +82,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         roles: RoleAccess::Read,
         agents: true,
         tool_calls: true,
+        tool_access: false,
         registry: RegistryAccess::None,
     })
 }

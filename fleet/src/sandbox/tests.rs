@@ -2002,6 +2002,7 @@ fn previews_return_requirements_without_changing_anything() {
                     "roles": "read",
                     "agents": false,
                     "tool_calls": false,
+                    "tool_access": false,
                     "registry": false,
                 },
             })
@@ -2701,6 +2702,7 @@ fn plugin_previews_describe_providers_without_changing_anything() {
                     "roles": roles,
                     "agents": false,
                     "tool_calls": false,
+                    "tool_access": false,
                     "registry": false,
                 })
             };

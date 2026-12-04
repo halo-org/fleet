@@ -78,6 +78,8 @@ interface setup {
         agents: bool,
         /// Whether tool calls need access to their agent's tool calls.
         tool-calls: bool,
+        /// Whether tool calls need access to the tools of their agent's role.
+        tool-access: bool,
         /// Registry access tool calls need.
         registry: registry-access,
     }

@@ -30,6 +30,8 @@ pub struct WasmRequirements {
     pub agents: bool,
     /// Whether tool calls need access to their agent's tool calls.
     pub tool_calls: bool,
+    /// Whether tool calls need access to the tools of their agent's role.
+    pub tool_access: bool,
     /// Registry access tool calls need.
     pub registry: WasmRegistryAccess,
 }
@@ -106,6 +108,7 @@ impl From<setup::RequiredAccess> for WasmRequirements {
             },
             agents: requirements.agents,
             tool_calls: requirements.tool_calls,
+            tool_access: requirements.tool_access,
             registry: match requirements.registry {
                 setup::RegistryAccess::None => WasmRegistryAccess::None,
                 setup::RegistryAccess::Read => WasmRegistryAccess::Read,
