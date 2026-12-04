@@ -48,6 +48,20 @@ fn plugins() -> &'static Path {
 }
 
 fn build() -> PathBuf {
+    build_packages(&[
+        "fleet-plugin-agents",
+        "fleet-plugin-host",
+        "fleet-plugin-registry",
+        "fleet-plugin-roles",
+        "fleet-plugin-sandbox",
+        "fleet-plugin-sprites",
+        "fleet-plugin-tasks",
+        "fleet-plugin-tools",
+        "fleet-wasm-test-worker",
+    ])
+}
+
+fn build_packages(packages: &[&str]) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let target = root.join("target/sandbox-fixture");
     let output = Command::new(env!("CARGO"))
@@ -58,11 +72,7 @@ fn build() -> PathBuf {
             "--config",
             "profile.dev.opt-level=1",
         ])
-        .args(["-p", "fleet-plugin-agents", "-p", "fleet-plugin-host"])
-        .args(["-p", "fleet-plugin-registry", "-p", "fleet-plugin-roles"])
-        .args(["-p", "fleet-plugin-sandbox"])
-        .args(["-p", "fleet-plugin-sprites", "-p", "fleet-plugin-tasks"])
-        .args(["-p", "fleet-plugin-tools", "-p", "fleet-wasm-test-worker"])
+        .args(packages.iter().flat_map(|package| ["-p", package]))
         .arg("--target-dir")
         .arg(&target)
         .output()
@@ -73,6 +83,19 @@ fn build() -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     target.join("wasm32-unknown-unknown/debug")
+}
+
+/// Returns the code mode plugin, built on its own so that other tests do not build `QuickJS`.
+fn codemode_plugin() -> &'static Path {
+    static PLUGIN: OnceLock<PathBuf> = OnceLock::new();
+    PLUGIN.get_or_init(|| {
+        let directory = if std::env::var_os("FLEET_TEST_WASM").is_some() {
+            plugins().to_owned()
+        } else {
+            build_packages(&["fleet-plugin-codemode"])
+        };
+        directory.join("fleet_plugin_codemode.wasm")
+    })
 }
 
 /// Loads the example config with the fixture plugins and additional top-level settings.
@@ -115,6 +138,17 @@ fn fixture_config() -> Config {
     let path = plugins().join("fleet_wasm_test_worker.wasm");
     config.plugins.insert(
         "fixture".parse().unwrap(),
+        crate::PluginConfig::Local { path },
+    );
+    config
+}
+
+/// Returns the fixture config with the code mode plugin as `codemode`.
+fn codemode_config() -> Config {
+    let mut config = fixture_config();
+    let path = codemode_plugin().to_owned();
+    config.plugins.insert(
+        "codemode".parse().unwrap(),
         crate::PluginConfig::Local { path },
     );
     config
@@ -879,6 +913,316 @@ fn agents_created_in_nested_calls_belong_to_the_driving_call() {
         assert_ne!(rewriter["id"], writer["id"]);
         assert_eq!(rewriter["parent"], writer["parent"]);
         released.unwrap();
+    });
+}
+
+#[test]
+fn code_calls_hidden_tools_and_toolkits() {
+    run_config(codemode_config(), async |fleet, _| {
+        let request = json!({ "plugin": "codemode" });
+        let (status, preview) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(preview["requirements"]["blobs"], true);
+        assert_eq!(preview["requirements"]["tool_access"], true);
+        put_coder(
+            fleet,
+            &[("echo", "fixture:echo"), ("image", "fixture:image")],
+        )
+        .await;
+        let code = r#"
+            const [found] = search("kit echo", 1);
+            console.log(found.path, found.input_schema);
+            const echo = JSON.parse(await tools.echo({ text: "hi" }));
+            const kit = JSON.parse(await eval(found.path)({}));
+            await tools.image({});
+            return [echo.executed, kit.executed];
+        "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+
+        let [output] = outputs.as_slice() else {
+            panic!("expected one output: {outputs:?}");
+        };
+        assert_eq!(output["is_error"], false, "{output}");
+        assert_eq!(
+            output["content"][0]["text"],
+            "tools.kit.echo {\"type\":\"object\"}\n[\"echo\",\"echo\"]"
+        );
+        assert_eq!(output["content"][1]["type"], "image");
+    });
+}
+
+#[test]
+fn code_receives_results_in_the_order_of_its_calls() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(
+            fleet,
+            &[
+                ("echo", "fixture:echo"),
+                ("delegate", "agents:oneshot_agent"),
+            ],
+        )
+        .await;
+        let code = r#"
+            const call = (delay) => delay
+                ? tools.delegate({
+                    role: "assistant",
+                    prompt: JSON.stringify({ steps: [{ text: "slow", delay_ms: delay }] }),
+                })
+                : tools.echo({});
+            const first = await Promise.race([
+                call(500).then(() => "slow"),
+                call(0).then(() => "fast"),
+            ]);
+
+            const made = [];
+            const chain = async (name, delay) => {
+                made.push(`${name}1`);
+                await call(delay);
+                made.push(`${name}2`);
+                await call(0);
+            };
+            await Promise.all([chain("a", 500), chain("b", 0)]);
+            await Promise.all([chain("c", 0), chain("d", 500)]);
+            return { first, made };
+        "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+
+        assert_eq!(
+            serde_json::from_str::<Value>(outputs[0]["content"][0]["text"].as_str().unwrap())
+                .unwrap(),
+            json!({
+                "first": "slow",
+                "made": ["a1", "b1", "a2", "b2", "c1", "d1", "c2", "d2"],
+            })
+        );
+    });
+}
+
+#[test]
+fn code_is_retried_after_provider_errors_and_replays_its_calls() {
+    run_config(codemode_config(), async |fleet, providers| {
+        let unapproved = json!({ "plugin": "registry" });
+        let (status, _) = put_provider(fleet, "guarded", None, &unapproved).await;
+        assert_eq!(status, StatusCode::CREATED);
+        put_coder(
+            fleet,
+            &[
+                ("write", "tools:write"),
+                ("edit", "tools:edit"),
+                ("read", "tools:read"),
+                ("providers", "guarded:list_providers"),
+            ],
+        )
+        .await;
+        let code = r#"
+            await tools.write({ path: "notes.txt", content: "a" });
+            await tools.edit({ path: "notes.txt", edits: [{ old: "a", new: "ab" }] });
+            try {
+                await tools.providers({});
+            } catch (error) {
+                return "caught";
+            }
+            return await tools.read({ path: "notes.txt" });
+        "#;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": { "code": code } }] },
+                { "text": "Done." },
+            ],
+        });
+        let agent = json!({ "id": "1", "role": "coder", "message": message(1, &script) });
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let stalled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, activity) = call(fleet, "GET", "/agents/1/activity", None).await;
+                if !activity["stalled"].is_null() {
+                    return activity["stalled"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let approved = json!({ "plugin": "registry", "capabilities": { "registry": "read" } });
+
+        replace_provider(fleet, "guarded", &approved).await;
+        let (status, _) = call(fleet, "POST", "/agents/1/resumes", Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let end = fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+
+        assert_eq!(
+            stalled,
+            json!({ "kind": "tool_error", "tool": "codemode:execute" })
+        );
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let result = events(fleet, "1")
+            .await
+            .into_iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(
+            result["output"],
+            json!({ "content": [{ "type": "text", "text": "ab" }], "is_error": false })
+        );
+        assert_eq!(
+            workspace_file(providers, "1", "notes.txt").await.as_deref(),
+            Some("ab")
+        );
+    });
+}
+
+#[test]
+fn code_catches_failed_and_unknown_tools() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(
+            fleet,
+            &[
+                ("echo", "fixture:echo"),
+                ("wait", "tasks:wait"),
+                ("read_role", "roles:read_role"),
+                ("write_role", "roles:write_role"),
+            ],
+        )
+        .await;
+        let code = r#"
+            const caught = [];
+            try { await tools.wait({ tasks: [] }) } catch (error) { caught.push(error.message) }
+            try { await tools.missing({}) } catch (error) { caught.push(error.name) }
+            try { await tools.echo({ text: "😄".slice(0, 1) }) } catch (error) { caught.push(error.name) }
+            const { role, version } = JSON.parse(await tools.read_role({ name: "coder" }));
+            delete role.tools.echo;
+            await tools.write_role({ role, version });
+            try { await tools.echo({}) } catch (error) { caught.push(error.message) }
+            return caught;
+        "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+
+        assert_eq!(
+            outputs,
+            [json!({
+                "content": [{
+                    "type": "text",
+                    "text": "[\"Name at least one task.\",\"TypeError\",\"TypeError\",\"tool not found: echo\"]",
+                }],
+                "is_error": false,
+            })]
+        );
+    });
+}
+
+#[test]
+fn code_that_exceeds_a_limit_fails_without_trapping() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let nested = |open: &str, close: &str| {
+            format!("return {}1{}", open.repeat(10_000), close.repeat(10_000))
+        };
+        let deep = "let a = []; for (let i = 0; i < 1e5; i++) a = [a];";
+        let codes = [
+            "function f() { return f() + 1 } return f()".into(),
+            "function f() { return [0].map(f) } return f()".into(),
+            "let o = {}; for (let i = 0; i < 1e5; i++) o = { o }; return JSON.stringify(o)".into(),
+            r#"return JSON.parse("[".repeat(1e5) + "]".repeat(1e5))"#.into(),
+            nested("[", "]"),
+            nested("(", ")"),
+            format!("const {}a{} = 1", "[".repeat(10_000), "]".repeat(10_000)),
+            r#"return new RegExp("(".repeat(1e5) + ")".repeat(1e5))"#.into(),
+            r#"return /(a+)+$/.test("a".repeat(40) + "!")"#.into(),
+            format!("{deep} return a.flat(Infinity)"),
+            format!("{deep} return String(a)"),
+            "let p = {}; for (let i = 0; i < 1e5; i++) p = new Proxy(p, {}); return Object.setPrototypeOf(p, null)".into(),
+            "const a = []; for (;;) a.push(new Array(1e5).fill(1))".into(),
+            r#"for (;;) console.log("x".repeat(1 << 10))"#.into(),
+            "while (true) {}".into(),
+            "return { toJSON() { for (;;) {} } }".into(),
+        ];
+
+        let outputs = run_code(fleet, &codes.iter().map(String::as_str).collect::<Vec<_>>()).await;
+
+        let overflow = "Uncaught RangeError: Maximum call stack size exceeded";
+        let too_long = "The script computed for too long.";
+        let errors = outputs
+            .iter()
+            .map(|output| {
+                assert_eq!(output["is_error"], true, "{output}");
+                let content = output["content"].as_array().unwrap();
+                let text = content.last().unwrap()["text"].as_str().unwrap();
+                text.lines()
+                    .find(|line| line.starts_with("Uncaught") || line.starts_with("The "))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            [
+                overflow,
+                overflow,
+                overflow,
+                overflow,
+                overflow,
+                overflow,
+                "Uncaught SyntaxError: variable name expected",
+                "Uncaught SyntaxError: stack overflow",
+                too_long,
+                overflow,
+                overflow,
+                overflow,
+                "Uncaught InternalError: out of memory",
+                "Uncaught RangeError: The log is too long.",
+                too_long,
+                too_long,
+            ]
+        );
+    });
+}
+
+#[test]
+fn code_that_exceeds_the_tool_access_budget_fails() {
+    let mut config = codemode_config();
+    config.tool_access_budget_bytes = 1;
+    run_config(config, async |fleet, _| {
+        put_coder(fleet, &[("echo", "fixture:echo")]).await;
+
+        let outputs = run_code(fleet, &["for (;;) await tools.echo({})"]).await;
+
+        assert_eq!(
+            outputs,
+            [json!({
+                "content": [{
+                    "type": "text",
+                    "text": "The script's tool calls returned more data than a single run may keep. Split the work into smaller runs.",
+                }],
+                "is_error": true,
+            })]
+        );
+    });
+}
+
+#[test]
+fn code_cannot_read_the_clock_or_random_numbers() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let code = "
+            const errors = [];
+            for (const read of [() => Date.now(), () => new Date(), () => Date(), Math.random]) {
+                try { read() } catch (error) { errors.push(error.message) }
+            }
+            return [...errors, new Date(0).toISOString()];
+        ";
+
+        let outputs = run_code(fleet, &[code]).await;
+
+        let time = "The current time is not available because a run must be reproducible.";
+        let random = "Random numbers are not available because a run must be reproducible.";
+        assert_eq!(
+            serde_json::from_str::<Value>(outputs[0]["content"][0]["text"].as_str().unwrap())
+                .unwrap(),
+            json!([time, time, time, random, "1970-01-01T00:00:00.000Z"])
+        );
     });
 }
 
@@ -4205,6 +4549,56 @@ fn workspace(name: &str, agent: u128) -> WorkspaceContext {
         agent_id: agent.into(),
         id: agent.into(),
     }
+}
+
+/// Creates the fixture and code mode providers and the role `coder`, whose `execute` calls the
+/// given tools and the fixture's toolkit `kit`, hidden from the model.
+async fn put_coder(fleet: &Fleet, tools: &[(&str, &str)]) {
+    let fixture = json!({
+        "plugin": "fixture",
+        "config": { "tools": ["echo", "image"], "toolkits": { "kit": { "echo": "echo" } } },
+        "capabilities": { "workers": true, "blobs": true },
+    });
+    let (status, _) = put_provider(fleet, "fixture", None, &fixture).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let codemode = json!({
+        "plugin": "codemode",
+        "capabilities": { "blobs": true, "tool_access": true },
+    });
+    let (status, _) = put_provider(fleet, "codemode", None, &codemode).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let hidden = |name: &str| json!({ "name": name, "hidden": true });
+    let mut role_tools = json!({ "execute": { "name": "codemode:execute" } });
+    for (alias, name) in tools {
+        role_tools[*alias] = hidden(name);
+    }
+    let role = json!({
+        "model": { "name": "sandbox:scripted" },
+        "tools": role_tools,
+        "toolkits": { "kit": hidden("fixture:kit") },
+        "workspace": { "name": "sandbox:default" },
+    });
+    let (status, _) = put(fleet, "/roles/coder", None, &role).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+/// Runs each code in an `execute` call of agent 1 with the role `coder` and returns the outputs.
+async fn run_code(fleet: &Fleet, codes: &[&str]) -> Vec<Value> {
+    let mut steps = codes
+        .iter()
+        .map(|code| json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] }))
+        .collect::<Vec<_>>();
+    steps.push(json!({ "text": "Done." }));
+
+    let end = start(fleet, "coder", &json!({ "steps": steps })).await;
+
+    assert_eq!(end.payload, TurnEnd::Completed);
+    events(fleet, "1")
+        .await
+        .into_iter()
+        .filter(|event| event["type"] == "tool_result")
+        .map(|event| event["output"].clone())
+        .collect()
 }
 
 /// Puts a `broken` role whose `missing` tool does not exist, or the same role without it.
