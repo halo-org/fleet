@@ -75,6 +75,47 @@ fn build() -> PathBuf {
     target.join("wasm32-unknown-unknown/debug")
 }
 
+/// Returns the code mode spike plugin, built on its own so other tests do not need `QuickJS`.
+fn codemode_plugin() -> &'static Path {
+    static PLUGIN: OnceLock<PathBuf> = OnceLock::new();
+    PLUGIN.get_or_init(|| {
+        if std::env::var_os("FLEET_TEST_WASM").is_some() {
+            return plugins().join("fleet_plugin_codemode_spike.wasm");
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = root.join("target/sandbox-fixture");
+        let output = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["build", "--offline", "--locked", "--target"])
+            .args([
+                "wasm32-unknown-unknown",
+                "--config",
+                "profile.dev.opt-level=1",
+            ])
+            .args(["-p", "fleet-plugin-codemode-spike", "--target-dir"])
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        target.join("wasm32-unknown-unknown/debug/fleet_plugin_codemode_spike.wasm")
+    })
+}
+
+/// Returns the fixture config with the code mode spike as the `codemode` plugin.
+fn codemode_config() -> Config {
+    let mut config = fixture_config();
+    let path = codemode_plugin().to_owned();
+    config.plugins.insert(
+        "codemode".parse().unwrap(),
+        crate::PluginConfig::Local { path },
+    );
+    config
+}
+
 /// Loads the example config with the fixture plugins and additional top-level settings.
 fn config(settings: Value) -> Config {
     let mut config: Value =
@@ -783,6 +824,204 @@ fn tools_call_the_tools_of_their_agents_role() {
             include_bytes!("../../../fleet-store/tests/fixtures/image.png")
         );
         assert_eq!(reply(fleet).await, "Done.");
+    });
+}
+
+#[test]
+fn code_mode_scripts_call_the_tools_of_their_agents_role() {
+    run_config(codemode_config(), async |fleet, _| {
+        let fixture = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["echo"] },
+            "capabilities": { "workers": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &fixture).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let codemode = json!({ "plugin": "codemode", "capabilities": { "tool_access": true } });
+        let (status, _) = put_provider(fleet, "codemode", None, &codemode).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": {
+                "execute": { "name": "codemode:execute" },
+                "echo": { "name": "fixture:echo", "hidden": true },
+                "delegate": { "name": "agents:oneshot_agent", "hidden": true },
+            },
+        });
+        let (status, _) = put(fleet, "/roles/coder", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let code = r#"
+            const first = await call("echo", { text: "one" });
+            const delegate = (title) => call("delegate", {
+                role: "assistant",
+                title,
+                prompt: JSON.stringify({ steps: [{ text: title, delay_ms: 2000 }] }),
+            });
+            const both = await Promise.all([delegate("a"), delegate("b")]);
+            [JSON.parse(first.text).executed, ...both.map((output) => output.text)];
+        "#;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": { "code": code } }] },
+                { "tool_calls": [{ "tool": "execute", "input": { "code": "null.x" } }] },
+                { "text": "Done." },
+            ],
+        });
+
+        let end = start(fleet, "coder", &script).await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let (_, children) = call(fleet, "GET", "/agents?parent=1", None).await;
+        let since: Vec<u64> = children["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|child| child["since"].as_u64().unwrap())
+            .collect();
+        assert!(
+            since[0].abs_diff(since[1]) < 2000,
+            "delegates did not overlap"
+        );
+        let events = events(fleet, "1").await;
+        let outputs: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| &event["output"])
+            .collect();
+        assert_eq!(outputs[0]["content"][0]["text"], r#"["echo","a","b"]"#);
+        assert_eq!(outputs[1]["is_error"], true);
+        assert_eq!(reply(fleet).await, "Done.");
+    });
+}
+
+/// Spike probe: prints timings and limits of the code mode plugin. Run with `--ignored`.
+#[test]
+#[ignore = "spike probe"]
+#[expect(clippy::too_many_lines, clippy::use_debug, reason = "spike probe")]
+fn code_mode_probe() {
+    run_config(codemode_config(), async |fleet, registry| {
+        let codemode = json!({ "plugin": "codemode", "capabilities": { "tool_access": true } });
+        let (status, _) = put_provider(fleet, "codemode", None, &codemode).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let run = async |name: &str, input: Value| {
+            let started = std::time::Instant::now();
+            let output = execute(registry, "codemode:execute", false, input).await;
+            let elapsed = started.elapsed();
+            let text = match &output {
+                Ok(output) => format!("{:?} is_error={}", output.content, output.is_error),
+                Err(error) => format!("Err({error:?})"),
+            };
+            let text: String = if text.len() > 400 {
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(300)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("{}...{}", text.chars().take(100).collect::<String>(), tail)
+            } else {
+                text
+            };
+            println!("{name}: {elapsed:?}: {text}");
+        };
+        for _ in 0..5 {
+            run("trivial", json!({ "code": "1 + 1" })).await;
+        }
+        for _ in 0..5 {
+            run("noop", json!({ "code": "", "noop": true })).await;
+        }
+        for depth in [200, 400, 600, 800] {
+            run(&format!("recursion {depth}"), json!({ "code": format!("function f(n) {{ return n == 0 ? 0 : f(n - 1) + 1 }} f({depth})") })).await;
+        }
+        for stack in [8 << 10, 16 << 10, 32 << 10, 64 << 10] {
+            run(&format!("recursion stack {stack}"), json!({ "stack": stack, "code": "let d = 0; function f(n) { d = n; return f(n + 1) + 1 } let r; try { f(0) } catch (e) { r = String(e) } [r, d]" })).await;
+            run(&format!("deep json stack {stack}"), json!({ "stack": stack, "code": "let o = {}; for (let i = 0; i < 1e5; i++) o = { o }; let r; try { JSON.stringify(o) } catch (e) { r = String(e) } r" })).await;
+        }
+        run("deterministic", json!({ "code": "[Date.now(), Math.random(), Math.random(), new Date().toISOString()]" })).await;
+        run("deterministic", json!({ "code": "[Date.now(), Math.random(), Math.random(), new Date().toISOString()]" })).await;
+        run("alloc 40 arrays", json!({ "code": "let a = []; for (let i = 0; i < 40; i++) a.push(new Array(1e5).fill(1)); a.length" })).await;
+        for depth in [100, 1000, 2000, 5000, 10000] {
+            run(&format!("recursion {depth}"), json!({ "code": format!("function f(n) {{ return n == 0 ? 0 : f(n - 1) + 1 }} f({depth})") })).await;
+        }
+        run(
+            "loop 1e6",
+            json!({ "code": "let s = 0; for (let i = 0; i < 1e6; i++) s += i; s" }),
+        )
+        .await;
+        run(
+            "loop 1e7",
+            json!({ "code": "let s = 0; for (let i = 0; i < 1e7; i++) s += i; s" }),
+        )
+        .await;
+        run(
+            "recursion",
+            json!({ "code": "function f(n) { return f(n + 1) + 1 } f(0)" }),
+        )
+        .await;
+        run("recursion caught", json!({ "code": "function f(n) { return f(n + 1) + 1 } let r; try { f(0) } catch (e) { r = String(e) } r" })).await;
+        run("deep json", json!({ "code": "let o = {}; for (let i = 0; i < 1e5; i++) o = { o }; JSON.stringify(o).length" })).await;
+        run(
+            "large string",
+            json!({ "code": "'x'.repeat(1 << 28).length" }),
+        )
+        .await;
+        run(
+            "large array",
+            json!({ "code": "let a = []; for (;;) a.push(new Array(1e5).fill(1))" }),
+        )
+        .await;
+        run("after oom", json!({ "code": "1 + 1" })).await;
+        run("while true", json!({ "code": "while (true) {}" })).await;
+        let spin = execute(
+            registry,
+            "codemode:execute",
+            false,
+            json!({ "code": "while (true) {}", "interrupt": false }),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), spin).await;
+        println!(
+            "while true without interrupt: timed out after 5s: {}",
+            result.is_err()
+        );
+        run("after spin", json!({ "code": "1 + 1" })).await;
+        run(
+            "unawaited call",
+            json!({ "code": "call(\"echo\", {}); 42" }),
+        )
+        .await;
+        run("bigint result", json!({ "code": "1n" })).await;
+        run(
+            "circular result",
+            json!({ "code": "const o = {}; o.o = o; o" }),
+        )
+        .await;
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "execute": { "name": "codemode:execute" } },
+        });
+        let (status, _) = put(fleet, "/roles/coder", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let code = "function f(n) { return f(n + 1) + 1 } f(0)";
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": { "code": code } }] },
+                { "text": "Done." },
+            ],
+        });
+        let agent = json!({ "id": "1", "role": "coder", "message": message(1, &script) });
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (_, activity) = call(fleet, "GET", "/agents/1/activity", None).await;
+        println!("agent activity after trap: {activity}");
+        for event in events(fleet, "1").await {
+            println!(
+                "agent event: {}",
+                event.to_string().chars().take(400).collect::<String>()
+            );
+        }
     });
 }
 
