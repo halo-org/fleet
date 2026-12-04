@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["fleet", "fleet-core", "fleet-kit", "fleet-models", "fleet-plugin-agents", "fleet-plugin-host", "fleet-plugin-mcp", "fleet-plugin-openai", "fleet-plugin-registry", "fleet-plugin-roles", "fleet-plugin-sandbox", "fleet-plugin-sprites", "fleet-plugin-tasks", "fleet-plugin-tools", "fleet-simulator", "fleet-store", "fleet-workspaces", "fleet-wasm", "fleet-wasm/tests/worker"]
+members = ["fleet", "fleet-core", "fleet-kit", "fleet-models", "fleet-plugin-agents", "fleet-plugin-codemode", "fleet-plugin-host", "fleet-plugin-mcp", "fleet-plugin-openai", "fleet-plugin-registry", "fleet-plugin-roles", "fleet-plugin-sandbox", "fleet-plugin-sprites", "fleet-plugin-tasks", "fleet-plugin-tools", "fleet-simulator", "fleet-store", "fleet-workspaces", "fleet-wasm", "fleet-wasm/tests/worker"]
 
 [workspace.package]
 edition = "2024"
@@ -115,4 +115,8 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+# The stack limit of the code mode plugin holds for QuickJS as it compiles when optimized.
+[profile.dev.package.rquickjs-sys]
 opt-level = 3

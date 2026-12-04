@@ -1115,6 +1115,9 @@ stores its output even if that exceeds the limit. A checkpoint whose state alone
 limit is rejected. Plugins that export setup must be rebuilt, since its required access gained
 `tool-access`. Other plugins that do not import the interface need no rebuild.
 
+The [code mode plugin](../fleet-plugin-codemode) provides `execute`, which runs JavaScript that
+calls the tools of the role through this interface.
+
 ## Stalled agents
 
 Fleet retries failed work with backoff and logs each failure, since time often fixes it. Some

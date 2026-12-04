@@ -1,0 +1,8 @@
+package fleet:plugin-codemode@0.0.0;
+
+/// A tool that runs JavaScript calling the tools of the agent's role.
+world plugin {
+    import fleet:providers/tool-access@0.0.0;
+    export fleet:providers/setup@0.0.0;
+    export fleet:providers/tools@0.0.0;
+}
