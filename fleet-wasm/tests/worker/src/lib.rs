@@ -433,6 +433,7 @@ mod component {
                 roles: RoleAccess::None,
                 agents: false,
                 tool_calls: false,
+                tool_access: false,
                 registry: if requirements == Some("registry") {
                     RegistryAccess::Read
                 } else {

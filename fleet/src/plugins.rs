@@ -167,6 +167,7 @@ pub struct ProviderRequirements {
     roles: RoleCapability,
     agents: bool,
     tool_calls: bool,
+    tool_access: bool,
     registry: RegistryCapability,
 }
 
@@ -726,6 +727,7 @@ impl ProviderRequirements {
             },
             agents: requirements.agents,
             tool_calls: requirements.tool_calls,
+            tool_access: requirements.tool_access,
             registry: match requirements.registry {
                 WasmRegistryAccess::None => RegistryCapability::Enabled(false),
                 WasmRegistryAccess::Read => {

@@ -176,14 +176,14 @@ optional `name`:
     "roles": false,
     "agents": false,
     "tool_calls": false,
+    "tool_access": false,
     "registry": false
   }
 }
 ```
 
 `requirements` has the shape of `capabilities`, except that `filesystem` mounts have
-only a `guest_path` and `read_only`, `workspaces` is `true` or `false`, and
-`tool_access` is absent, since plugins cannot declare it yet. Host paths
+only a `guest_path` and `read_only`, and `workspaces` is `true` or `false`. Host paths
 and workspace providers are the administrator's choice. With the `name` of a stored
 provider of the same plugin, write-only properties the config omits are first taken
 from that provider, as when replacing it. The secrets of a provider of another plugin
@@ -287,6 +287,7 @@ plugin whose providers to describe:
         "roles": "read",
         "agents": false,
         "tool_calls": false,
+        "tool_access": false,
         "registry": false
       },
       "proposed": {
@@ -300,6 +301,7 @@ plugin whose providers to describe:
         "roles": "read",
         "agents": false,
         "tool_calls": false,
+        "tool_access": false,
         "registry": false
       }
     }
@@ -1110,7 +1112,8 @@ Receipts and state survive restarts and are deleted when the driving call resolv
 deleted. `tool_access_budget_bytes` limits their stored size within a driving call. A call does
 not start while the limit is exceeded and returns `budget-exceeded`, but a call that started
 stores its output even if that exceeds the limit. A checkpoint whose state alone exceeds the
-limit is rejected. Plugins that do not import the interface need no rebuild.
+limit is rejected. Plugins that export setup must be rebuilt, since its required access gained
+`tool-access`. Other plugins that do not import the interface need no rebuild.
 
 ## Stalled agents
 
