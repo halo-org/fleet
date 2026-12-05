@@ -5,7 +5,7 @@ use crate::{
 use core::{convert::Infallible, error::Error};
 use fleet_kit::Blobs as _;
 use fleet_store::{MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, StoreError, Upload};
-use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt as _, Full};
 use hyper::{
     Method, Response, StatusCode,
     body::{Body, Bytes},
@@ -145,21 +145,12 @@ where
     if offsets.next().is_some() {
         return Err(ApiError::BadRequest("Upload-Offset must occur once".into()));
     }
-    let content = Limited::new(body, MAX_UPLOAD_CHUNK_BYTES)
-        .collect()
-        .await
-        .map_err(|error| {
-            if error.is::<LengthLimitError>() {
-                ApiError::BodyTooLarge
-            } else {
-                ApiError::BadRequest("Could not read request body".into())
-            }
-        })?
-        .to_bytes();
+    let content = api::read_body(body, MAX_UPLOAD_CHUNK_BYTES).await?;
     Ok((offset, content))
 }
 
-fn secure_response(mut response: Response<ResponseBody>) -> Response<ResponseBody> {
+/// Adds headers that keep browsers from caching, sniffing or embedding a response elsewhere.
+pub fn secure_response(mut response: Response<ResponseBody>) -> Response<ResponseBody> {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),

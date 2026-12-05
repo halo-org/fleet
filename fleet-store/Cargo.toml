@@ -18,6 +18,7 @@ futures-util = { workspace = true, features = ["std"] }
 image = { workspace = true, optional = true }
 sha2.workspace = true
 redb = { workspace = true, features = ["std"] }
+saphyr-parser = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 
@@ -28,6 +29,7 @@ futures-executor = { workspace = true, features = ["std"] }
 queries = ["dep:fleet-kit"]
 blobs = ["dep:fleet-kit", "dep:image"]
 roles = ["dep:fleet-kit"]
+skills = ["dep:saphyr-parser"]
 notifications = []
 subagents = ["queries"]
 tool-calls = ["queries"]

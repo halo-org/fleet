@@ -42,6 +42,7 @@ mod sandbox;
 mod sandbox_oauth;
 mod server;
 mod signals;
+mod skill_api;
 mod subscription;
 mod web_push;
 mod workspace_locks;

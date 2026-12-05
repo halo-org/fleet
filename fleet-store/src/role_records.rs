@@ -52,7 +52,10 @@ pub fn apply(
         | Request::ResumeSubtree(..)
         | Request::SetTitle { .. }
         | Request::SetPinned { .. }
-        | Request::SetInbox { .. } => return Ok(false),
+        | Request::SetInbox { .. }
+        | Request::PutSkillFile { .. }
+        | Request::DeleteSkillFile { .. }
+        | Request::DeleteSkill { .. } => return Ok(false),
     }
     Ok(true)
 }
