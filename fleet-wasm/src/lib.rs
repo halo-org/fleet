@@ -27,6 +27,8 @@
 //! agent-scoped factory. A plugin must declare the `fleet:providers/blobs` import to use it.
 //! Metadata lookups receive no blob capability. Role imports delegate to an agent-scoped
 //! [`fleet_kit::RoleStore`] through [`WasmRoles`] and are available only to tool calls.
+//! Skill imports delegate to an agent-scoped [`WasmSkillStore`] through [`WasmSkills`] and are
+//! available only to tool calls.
 //! [`WasmAgents`] binds agent access to tool calls or metadata-only workspace resolution.
 //! [`WasmToolCalls`] binds access to an agent's own tool calls to its tool calls.
 //! [`WasmToolAccess`] binds access to the tools of an agent's role to its tool calls.
@@ -118,6 +120,7 @@ mod wasm_prompts;
 mod wasm_registry;
 mod wasm_roles;
 mod wasm_setup;
+mod wasm_skills;
 mod wasm_state;
 mod wasm_tool_access;
 mod wasm_tool_calls;
@@ -141,7 +144,12 @@ pub use self::{
     wasm_process::{WasmCommand, WasmProcessAccess},
     wasm_registry::{WasmProvider, WasmRegistry},
     wasm_roles::WasmRoles,
-    wasm_setup::{WasmRegistryAccess, WasmRequiredMount, WasmRequirements, WasmRoleAccess},
+    wasm_setup::{
+        WasmRegistryAccess, WasmRequiredMount, WasmRequirements, WasmRoleAccess, WasmSkillAccess,
+    },
+    wasm_skills::{
+        WasmSkill, WasmSkillPrecondition, WasmSkillStore, WasmSkills, WasmSkillsErrorKind,
+    },
     wasm_tool_access::WasmToolAccess,
     wasm_tool_calls::WasmToolCalls,
     wasm_tool_list::ToolList,

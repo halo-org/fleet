@@ -24,6 +24,7 @@ pub struct WasmTools {
     list: WasmToolList,
     blobs: Option<crate::WasmBlobs>,
     roles: Option<crate::WasmRoles>,
+    skills: Option<crate::WasmSkills>,
     registry: Option<crate::WasmPluginRegistry>,
     instance: ToolProviderPre<WasmState>,
     environment: WasmEnvironment,
@@ -40,6 +41,7 @@ impl WasmTools {
             list: WasmToolList::default(),
             blobs: None,
             roles: None,
+            skills: None,
             registry: None,
             instance: ToolProviderPre::new(instance).map_err(WasmError::runtime)?,
             environment,
@@ -53,6 +55,10 @@ impl WasmTools {
 
     pub(crate) fn set_roles(&mut self, roles: Option<crate::WasmRoles>) {
         self.roles = roles;
+    }
+
+    pub(crate) fn set_skills(&mut self, skills: Option<crate::WasmSkills>) {
+        self.skills = skills;
     }
 
     pub(crate) fn set_registry(&mut self, registry: Option<crate::WasmPluginRegistry>) {
@@ -138,6 +144,11 @@ impl WasmTools {
             self.roles
                 .as_ref()
                 .map(|roles| roles.for_agent(context.agent_id)),
+        );
+        store.data_mut().set_skills(
+            self.skills
+                .as_ref()
+                .map(|skills| skills.for_agent(context.agent_id)),
         );
         store.data_mut().set_registry(self.registry.clone());
         store.data_mut().set_agents(

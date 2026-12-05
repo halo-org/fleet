@@ -3,7 +3,7 @@ use crate::{
     bindings::{
         agents, blobs, configuration, credentials, process, registry, roles,
         setup::{SetupProvider, SetupProviderPre},
-        tool_access, tool_calls, workers, workspace_access,
+        skills, tool_access, tool_calls, workers, workspace_access,
     },
 };
 use core::time::Duration;
@@ -264,6 +264,8 @@ impl Wasm {
         workspace_access::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;
         roles::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(WasmError::runtime)?;
+        skills::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;
         agents::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;

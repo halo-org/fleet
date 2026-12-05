@@ -1,14 +1,15 @@
 use crate::{
-    Config, ErrorChain, Fleet, NestedCalls, PluginRegistry, PluginRoles, PluginToolAccess,
-    PluginToolCalls, ProviderCredentials, StoredPlugin, TaskHandles, WeakProviders,
+    Config, ErrorChain, Fleet, NestedCalls, PluginRegistry, PluginRoles, PluginSkills,
+    PluginToolAccess, PluginToolCalls, ProviderCredentials, StoredPlugin, TaskHandles,
+    WeakProviders,
 };
 use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
 use fleet_wasm::{
     Wasm, WasmAgents, WasmBlobs, WasmCapabilities, WasmCommand, WasmComponent, WasmCredentials,
     WasmError, WasmMount, WasmOrigin, WasmPluginRegistry, WasmProcessAccess, WasmProvider,
-    WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles, WasmToolAccess,
-    WasmToolCalls, WasmWorkspaceAccess,
+    WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles, WasmSkillAccess,
+    WasmSkills, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -93,6 +94,8 @@ pub struct ProviderCapabilities {
     #[serde(default)]
     roles: RoleCapability,
     #[serde(default)]
+    skills: SkillCapability,
+    #[serde(default)]
     agents: bool,
     #[serde(default)]
     tool_calls: bool,
@@ -137,6 +140,19 @@ enum RolePermission {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
+enum SkillCapability {
+    Enabled(bool),
+    Permission(SkillPermission),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SkillPermission {
+    Read,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
 enum RegistryCapability {
     Enabled(bool),
     Permission(RegistryPermission),
@@ -165,6 +181,7 @@ pub struct ProviderRequirements {
     credentials: bool,
     workspaces: bool,
     roles: RoleCapability,
+    skills: SkillCapability,
     agents: bool,
     tool_calls: bool,
     tool_access: bool,
@@ -222,6 +239,12 @@ impl ProcessCommand {
 }
 
 impl Default for RoleCapability {
+    fn default() -> Self {
+        Self::Enabled(false)
+    }
+}
+
+impl Default for SkillCapability {
     fn default() -> Self {
         Self::Enabled(false)
     }
@@ -654,6 +677,13 @@ pub fn capabilities_for(
                 Some(roles(fleet, name).read_only())
             }
         },
+        skills: match capabilities.skills {
+            SkillCapability::Enabled(false) => None,
+            SkillCapability::Enabled(true) => Some(skills(fleet, name)),
+            SkillCapability::Permission(SkillPermission::Read) => {
+                Some(skills(fleet, name).read_only())
+            }
+        },
         agents: capabilities.agents.then(|| agents(fleet, nested_calls)),
         tool_calls: capabilities
             .tool_calls
@@ -725,6 +755,11 @@ impl ProviderRequirements {
                 WasmRoleAccess::Read => RoleCapability::Permission(RolePermission::Read),
                 WasmRoleAccess::Write => RoleCapability::Enabled(true),
             },
+            skills: match requirements.skills {
+                WasmSkillAccess::None => SkillCapability::Enabled(false),
+                WasmSkillAccess::Read => SkillCapability::Permission(SkillPermission::Read),
+                WasmSkillAccess::Write => SkillCapability::Enabled(true),
+            },
             agents: requirements.agents,
             tool_calls: requirements.tool_calls,
             tool_access: requirements.tool_access,
@@ -788,6 +823,12 @@ fn roles(fleet: &Fleet, provider: &str) -> WasmRoles {
     let fleet = fleet.clone();
     let provider = provider.to_owned();
     WasmRoles::new(move |id| PluginRoles::new(fleet.clone(), &provider, id))
+}
+
+fn skills(fleet: &Fleet, provider: &str) -> WasmSkills {
+    let fleet = fleet.clone();
+    let provider = provider.to_owned();
+    WasmSkills::new(move |id| PluginSkills::new(fleet.clone(), &provider, id))
 }
 
 fn registry_access(providers: &WeakProviders) -> WasmPluginRegistry {
@@ -1042,6 +1083,19 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.is_data());
+    }
+
+    #[test]
+    fn skills_can_be_read_only() {
+        let provider: ProviderConfig = serde_json::from_value(json!({
+            "plugin": "skills",
+            "capabilities": { "skills": "read" },
+        }))
+        .unwrap();
+        assert_eq!(
+            provider.capabilities.skills,
+            SkillCapability::Permission(SkillPermission::Read)
+        );
     }
 
     #[test]

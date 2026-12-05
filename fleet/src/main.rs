@@ -31,6 +31,7 @@ mod oauth_discovery;
 mod oci;
 mod plugin_registry;
 mod plugin_roles;
+mod plugin_skills;
 mod plugin_tool_access;
 mod plugin_tool_calls;
 mod plugins;
@@ -67,6 +68,7 @@ pub(crate) use self::{
     oauth_client::AutomaticClient,
     plugin_registry::PluginRegistry,
     plugin_roles::PluginRoles,
+    plugin_skills::PluginSkills,
     plugin_tool_access::{NestedCalls, PluginToolAccess},
     plugin_tool_calls::{PluginToolCalls, TaskHandles},
     plugins::{

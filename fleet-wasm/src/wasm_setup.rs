@@ -26,6 +26,8 @@ pub struct WasmRequirements {
     pub workspaces: bool,
     /// Role access tool calls need.
     pub roles: WasmRoleAccess,
+    /// Skill access tool calls need.
+    pub skills: WasmSkillAccess,
     /// Whether the provider needs agent access.
     pub agents: bool,
     /// Whether tool calls need access to their agent's tool calls.
@@ -54,6 +56,18 @@ pub enum WasmRoleAccess {
     /// Reading roles.
     Read,
     /// Reading, writing and deleting roles.
+    Write,
+}
+
+/// Skill access a provider needs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WasmSkillAccess {
+    /// No skill access.
+    #[default]
+    None,
+    /// Reading skills.
+    Read,
+    /// Reading, writing and deleting skills.
     Write,
 }
 
@@ -105,6 +119,11 @@ impl From<setup::RequiredAccess> for WasmRequirements {
                 setup::RoleAccess::None => WasmRoleAccess::None,
                 setup::RoleAccess::Read => WasmRoleAccess::Read,
                 setup::RoleAccess::Write => WasmRoleAccess::Write,
+            },
+            skills: match requirements.skills {
+                setup::SkillAccess::None => WasmSkillAccess::None,
+                setup::SkillAccess::Read => WasmSkillAccess::Read,
+                setup::SkillAccess::Write => WasmSkillAccess::Write,
             },
             agents: requirements.agents,
             tool_calls: requirements.tool_calls,

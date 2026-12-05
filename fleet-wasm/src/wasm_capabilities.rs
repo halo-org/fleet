@@ -1,6 +1,6 @@
 use crate::{
     WasmAgents, WasmBlobs, WasmCredentials, WasmError, WasmOrigin, WasmPluginRegistry,
-    WasmProcessAccess, WasmRoles, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
+    WasmProcessAccess, WasmRoles, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
 };
 use core::{fmt, mem};
 use std::{path::PathBuf, sync::Arc};
@@ -27,6 +27,8 @@ pub struct WasmCapabilities {
     pub credentials: Option<WasmCredentials>,
     /// Roles available to tool calls.
     pub roles: Option<WasmRoles>,
+    /// Skills available to tool calls.
+    pub skills: Option<WasmSkills>,
     /// Role-driven workspaces available to tool calls.
     pub workspace_access: Option<WasmWorkspaceAccess>,
     /// Agents available within tool calls and workspace resolution.
@@ -47,6 +49,7 @@ pub enum WasmCapability {
     Process,
     Credentials,
     Roles,
+    Skills,
     WorkspaceAccess,
     Agents,
     ToolCalls,
@@ -80,6 +83,7 @@ impl WasmCapabilities {
             WasmCapability::Process => self.process.grants(),
             WasmCapability::Credentials => self.credentials.is_some(),
             WasmCapability::Roles => self.roles.is_some(),
+            WasmCapability::Skills => self.skills.is_some(),
             WasmCapability::WorkspaceAccess => self.workspace_access.is_some(),
             WasmCapability::Agents => self.agents.is_some(),
             WasmCapability::ToolCalls => self.tool_calls.is_some(),
@@ -112,12 +116,13 @@ impl WasmCapabilities {
 }
 
 impl WasmCapability {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Blobs,
         Self::Workers,
         Self::Process,
         Self::Credentials,
         Self::Roles,
+        Self::Skills,
         Self::WorkspaceAccess,
         Self::Agents,
         Self::ToolCalls,
@@ -138,6 +143,7 @@ impl fmt::Display for WasmCapability {
             Self::Process => "process",
             Self::Credentials => "credentials",
             Self::Roles => "roles",
+            Self::Skills => "skills",
             Self::WorkspaceAccess => "workspace access",
             Self::Agents => "agents",
             Self::ToolCalls => "tool calls",
@@ -152,8 +158,8 @@ mod tests {
     use crate::{
         WasmAgents, WasmCapability, WasmEnvironment, WasmState,
         bindings::{
-            agents, blobs, credentials, registry, roles, tool_access, tool_calls, types, workers,
-            workspace_access,
+            agents, blobs, credentials, registry, roles, skills, tool_access, tool_calls, types,
+            workers, workspace_access,
         },
     };
     use core::assert_matches;
@@ -291,6 +297,56 @@ mod tests {
                 let error = error.unwrap_err();
                 assert_matches!(error.kind, roles::RolesErrorKind::Other);
                 assert_eq!(error.message, "this provider was not granted roles");
+            }
+        });
+    }
+
+    #[test]
+    fn ungranted_skills_are_denied() {
+        let version = || skills::SkillVersion { high: 0, low: 1 };
+        run(async |accessor| {
+            for error in [
+                <Host as skills::HostWithStore<WasmState>>::list(accessor)
+                    .await
+                    .map(drop),
+                <Host as skills::HostWithStore<WasmState>>::get(accessor, "pdf".into())
+                    .await
+                    .map(drop),
+                <Host as skills::HostWithStore<WasmState>>::read(
+                    accessor,
+                    "pdf".into(),
+                    "SKILL.md".into(),
+                )
+                .await
+                .map(drop),
+                <Host as skills::HostWithStore<WasmState>>::write(
+                    accessor,
+                    "key".into(),
+                    "pdf".into(),
+                    "SKILL.md".into(),
+                    Vec::new(),
+                    skills::SkillPrecondition::Any,
+                )
+                .await,
+                <Host as skills::HostWithStore<WasmState>>::delete_file(
+                    accessor,
+                    "key".into(),
+                    "pdf".into(),
+                    "notes.md".into(),
+                    None,
+                )
+                .await,
+                <Host as skills::HostWithStore<WasmState>>::delete(
+                    accessor,
+                    "key".into(),
+                    "pdf".into(),
+                    version(),
+                )
+                .await,
+            ] {
+                let error = error.unwrap_err();
+                assert_matches!(error.kind, skills::SkillsErrorKind::Other);
+                assert_eq!(error.message, "this provider was not granted skills");
             }
         });
     }
