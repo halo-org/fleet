@@ -13,6 +13,9 @@
     "sandbox": {
       "path": "../../target/wasm32-unknown-unknown/release/fleet_plugin_sandbox.wasm"
     },
+    "skills": {
+      "path": "../../target/wasm32-unknown-unknown/release/fleet_plugin_skills.wasm"
+    },
     "tasks": {
       "path": "../../target/wasm32-unknown-unknown/release/fleet_plugin_tasks.wasm"
     },
