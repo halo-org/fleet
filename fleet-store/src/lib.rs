@@ -21,6 +21,10 @@
 //! `fleet_kit::RoleStore`. Role records live in their own table, which is created and preserved
 //! with all feature sets.
 //!
+//! The `skills` feature stores versioned skills, each a `SKILL.md` and other files at relative
+//! paths. File contents live in their own table. Skill records and files are preserved with all
+//! feature sets.
+//!
 //! The `notifications` feature claims notifications for completed turns and stores the devices
 //! that receive them. A notification is recorded in the transaction that completes a turn with no
 //! queued messages, with all feature sets.
@@ -58,6 +62,9 @@ mod role_records;
 #[cfg(feature = "roles")]
 mod roles;
 mod scope_records;
+mod skill_records;
+#[cfg(feature = "skills")]
+mod skills;
 mod stalls;
 mod store;
 mod store_error;
@@ -86,5 +93,10 @@ pub use self::tool_call_access::{ContextToolCall, ToolCallAccess, ToolCallSnapsh
 pub(crate) use self::{
     listeners::{Listeners, Topic},
     worker::WorkerHandle,
+};
+#[cfg(feature = "skills")]
+pub use self::{
+    skill_records::SkillPrecondition,
+    skills::{MAX_SKILL_FILE_BYTES, Skill},
 };
 pub use self::{store::Store, store_error::StoreError};

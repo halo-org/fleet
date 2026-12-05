@@ -56,12 +56,12 @@ with a path and no query, fragment or credentials.
 
 Fleet checks names, titles and descriptions when the API, the roles plugin or the
 registry plugin writes them, and when it reads `config.json` or the sandbox's seed
-files. Stored roles, providers, plugins and agents are not checked when read, so those
-written under earlier rules still load and run, but they must follow these rules to be
-written again. A plugin's connections are checked each time a provider of it loads.
+files. Stored roles, skills, providers, plugins and agents are not checked when read,
+so those written under earlier rules still load and run, but they must follow these rules to
+be written again. A plugin's connections are checked each time a provider of it loads.
 
-- Plugin, provider, role, role parameter, connection and sign-in method names have
-  1 to 64 ASCII letters, digits, `-` or `_`.
+- Plugin, provider, role, role parameter, skill, connection and sign-in method names
+  have 1 to 64 ASCII letters, digits, `-` or `_`.
 - A role's tool and toolkit aliases follow the same rule and may not contain `__`.
 - A role names its model, tools, toolkits and workspace by a provider name, `:` and
   the provider's item, such as `work:example`. The item has 1 to 256 characters
@@ -960,6 +960,92 @@ only administrators control.
 Agents look up their role on every turn. Write access lets an agent change its own model,
 tools and system prompt from its next turn, and those of every agent sharing a writable role.
 Give it only to agents trusted with the access of any role they can write.
+
+## Skills
+
+Skills are instructions and files that agents load when they need them. They are stored in
+`fleet.db` in the [Agent Skills](https://agentskills.io/specification) layout: a `SKILL.md`
+and any other files, such as `scripts/extract.py`, `references/REFERENCE.md` or
+`assets/template.docx`. `SKILL.md` starts with YAML frontmatter:
+
+```markdown
+---
+name: pdf
+description: Extracts text and tables from PDF files. Use when working with PDFs.
+---
+
+Run `scripts/extract.py` with the file and read `references/REFERENCE.md` for forms.
+```
+
+Fleet adds nothing about skills to an agent's context and treats nothing an agent loads
+specially, including in compaction. Agents load skills through tools as ordinary tool
+results, and a role's system prompt says which skills to use when.
+
+Fleet checks files when they are written:
+
+- A skill is created by writing its `SKILL.md`. Other files cannot be written to a missing
+  skill, and `SKILL.md` is deleted only with its skill.
+- `SKILL.md` is UTF-8 and starts with a line `---`. Its frontmatter ends at the next line
+  `---` and is a YAML mapping. Its `name` is the skill's name, and its `description` has 1
+  to 1024 characters without surrounding whitespace. Both are the text of a scalar, whatever
+  its type, so `name: 123` names the skill `123`. Other fields, such as `license`,
+  `metadata` or `allowed-tools`, stay in the file and are ignored.
+- A path is relative and has at most 1024 bytes, with `/` between segments of 1 to 255
+  bytes other than `.` and `..`, without `\` or control characters. A path cannot name a
+  file and also the directory of another file.
+- A skill has at most 256 files of at most 10 MiB each, and 40 MiB of files together.
+
+A skill has a version, which every change to its files changes. Writing identical content
+keeps it. Versions are unique within the database, so a recreated skill does not match an
+earlier version. File contents are stored in their own table, not as blobs.
+
+`GET /skills` lists each skill's `name`, `version` and `description`:
+
+```json
+[
+  {
+    "name": "pdf",
+    "version": "7",
+    "description": "Extracts text and tables from PDF files. Use when working with PDFs."
+  }
+]
+```
+
+`GET /skills/{name}` also returns its `files` with their `path` and `size` in bytes, in
+order of path, and a missing skill returns `skill_not_found`:
+
+```json
+{
+  "name": "pdf",
+  "version": "7",
+  "description": "Extracts text and tables from PDF files. Use when working with PDFs.",
+  "files": [
+    { "path": "SKILL.md", "size": 186 },
+    { "path": "scripts/extract.py", "size": 912 }
+  ]
+}
+```
+
+`GET /skills/{name}/{path}`, such as `/skills/pdf/scripts/extract.py`, returns a file's
+bytes as `application/octet-stream` with the skill's quoted version in `ETag`. Paths are
+percent-encoded in URLs. A missing skill or file returns `skill_file_not_found`.
+
+`PUT /skills/{name}/{path}` stores the request body as a file, at most 10 MiB without
+`Content-Encoding`, and requires an `Idempotency-Key`. Send `If-None-Match: *` to create a
+skill with its `SKILL.md`, or `If-Match` with the skill's quoted version to write any file
+of an existing one. `DELETE /skills/{name}/{path}` deletes a file other than `SKILL.md`, and
+`DELETE /skills/{name}` deletes a skill and its files. Both require an `Idempotency-Key` and
+`If-Match`. A changed skill, or a missing skill or file, returns `precondition_failed`, and a
+file that breaks a rule returns `invalid_request` naming the rule. To import a skill, put
+its `SKILL.md`, then its other files with the new version from `GET /skills/{name}`:
+
+```sh
+curl -X PUT http://127.0.0.1:1337/skills/pdf/SKILL.md \
+  -H "Authorization: Bearer $FLEET_ADMIN_TOKEN" \
+  -H "Idempotency-Key: import-pdf" \
+  -H "If-None-Match: *" \
+  --data-binary @pdf/SKILL.md
+```
 
 ## Workspaces
 

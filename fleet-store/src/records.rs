@@ -1,4 +1,4 @@
-use crate::{StoreError, data};
+use crate::{StoreError, data, skill_records::SkillPrecondition};
 use redb::{ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
@@ -152,6 +152,21 @@ pub enum Request {
         name: String,
         expected: u128,
     },
+    PutSkillFile {
+        name: String,
+        path: String,
+        precondition: SkillPrecondition,
+        digest: [u8; 32],
+    },
+    DeleteSkillFile {
+        name: String,
+        path: String,
+        expected: Option<u128>,
+    },
+    DeleteSkill {
+        name: String,
+        expected: u128,
+    },
 }
 
 impl Request {
@@ -172,7 +187,11 @@ impl Request {
             | Self::SetTitle { id, .. }
             | Self::SetPinned { id, .. }
             | Self::SetInbox { id, .. } => Some(*id),
-            Self::PutRole { .. } | Self::DeleteRole { .. } => None,
+            Self::PutRole { .. }
+            | Self::DeleteRole { .. }
+            | Self::PutSkillFile { .. }
+            | Self::DeleteSkillFile { .. }
+            | Self::DeleteSkill { .. } => None,
         }
     }
 }
@@ -212,6 +231,28 @@ impl<T: ReadableTable<&'static [u8], &'static [u8]>> Records<T> {
     pub fn agent(&self, id: u128) -> Result<AgentRecord, StoreError> {
         self.get(&key(AGENT, id, &[]))?
             .ok_or(StoreError::AgentNotFound)
+    }
+
+    /// Returns whether a client request was applied with the idempotency key.
+    ///
+    /// Fails with [`StoreError::IdempotencyConflict`] if the key was used for another request.
+    pub fn applied(&self, idempotency_key: &str, request: &Request) -> Result<bool, StoreError> {
+        let applied = if let Some(previous) =
+            self.get::<Request>(&key(REQUEST, 0, idempotency_key.as_bytes()))?
+        {
+            previous == *request
+        } else if let Some(previous) =
+            self.get::<[u8; 32]>(&key(FINGERPRINT, 0, idempotency_key.as_bytes()))?
+        {
+            previous == request.fingerprint()?
+        } else {
+            return Ok(false);
+        };
+        if applied {
+            Ok(true)
+        } else {
+            Err(StoreError::IdempotencyConflict)
+        }
     }
 }
 

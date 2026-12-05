@@ -13,7 +13,9 @@ use fleet_kit::{
     Preview, Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _, RoleVersion,
     StoredRole, ToolCallRecord, TurnEndEvent, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
 };
-use fleet_store::{Store, StoreError, WorkspaceRelease, WorkspaceReleaseState};
+use fleet_store::{
+    Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease, WorkspaceReleaseState,
+};
 use fleet_workspaces::AgentWorkspaces;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _, future, stream::FuturesUnordered};
 use std::{
@@ -189,6 +191,79 @@ impl Fleet {
         expected: RoleVersion,
     ) -> Result<(), FleetError> {
         self.mutate(async move |fleet| fleet.state.store.delete_role(&key, &name, expected).await)
+            .await
+    }
+
+    /// Lists the stored skills by name.
+    pub async fn skills(&self) -> Result<Vec<Skill>, FleetError> {
+        self.state.store.skills().await.map_err(FleetError::Store)
+    }
+
+    /// Returns a stored skill.
+    pub async fn skill(&self, name: &str) -> Result<Option<Skill>, FleetError> {
+        self.state
+            .store
+            .skill(name)
+            .await
+            .map_err(FleetError::Store)
+    }
+
+    /// Returns a file of a skill and the skill's version.
+    pub async fn skill_file(
+        &self,
+        name: &str,
+        path: &str,
+    ) -> Result<Option<(Vec<u8>, u128)>, FleetError> {
+        self.state
+            .store
+            .skill_file(name, path)
+            .await
+            .map_err(FleetError::Store)
+    }
+
+    /// Creates or replaces a file of a skill if the skill meets the precondition.
+    ///
+    /// A skill is created by writing its `SKILL.md`.
+    pub async fn put_skill_file(
+        &self,
+        key: String,
+        name: String,
+        path: String,
+        content: Vec<u8>,
+        precondition: SkillPrecondition,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| {
+            let store = &fleet.state.store;
+            store
+                .put_skill_file(&key, &name, &path, content, precondition)
+                .await
+        })
+        .await
+    }
+
+    /// Deletes a file of a skill if the skill's version matches, or any version for `None`.
+    pub async fn delete_skill_file(
+        &self,
+        key: String,
+        name: String,
+        path: String,
+        expected: Option<u128>,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| {
+            let store = &fleet.state.store;
+            store.delete_skill_file(&key, &name, &path, expected).await
+        })
+        .await
+    }
+
+    /// Deletes a skill and its files if its version matches.
+    pub async fn delete_skill(
+        &self,
+        key: String,
+        name: String,
+        expected: u128,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| fleet.state.store.delete_skill(&key, &name, expected).await)
             .await
     }
 

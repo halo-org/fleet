@@ -81,6 +81,8 @@ impl Store {
         transaction.open_table(crate::blob_records::UPLOADS)?;
         transaction.open_table(crate::blob_records::CHUNKS)?;
         transaction.open_table(crate::role_records::ROLES)?;
+        transaction.open_table(crate::skill_records::SKILLS)?;
+        transaction.open_table(crate::skill_records::FILES)?;
         transaction.open_table(crate::scope_records::SCOPES)?;
         transaction.open_table(crate::scope_records::REQUESTS)?;
         transaction.commit()?;
@@ -105,24 +107,10 @@ impl Store {
         self.worker()
             .call(move |worker| {
                 let transaction = worker.database.begin_write()?;
-                let request_key = records::key(records::REQUEST, 0, idempotency_key.as_bytes());
                 let (agent_id, interrupt, wake, summary_changed) = {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
-                    if let Some(previous) = records.get::<Request>(&request_key)? {
-                        return if previous == request {
-                            Ok(())
-                        } else {
-                            Err(StoreError::IdempotencyConflict)
-                        };
-                    }
-                    let fingerprint_key =
-                        records::key(records::FINGERPRINT, 0, idempotency_key.as_bytes());
-                    if let Some(previous) = records.get::<[u8; 32]>(&fingerprint_key)? {
-                        return if previous == request.fingerprint()? {
-                            Ok(())
-                        } else {
-                            Err(StoreError::IdempotencyConflict)
-                        };
+                    if records.applied(&idempotency_key, &request)? {
+                        return Ok(());
                     }
                     if crate::role_records::apply(&transaction, &mut records, &request)? {
                         records.put_request(&idempotency_key, &request)?;
@@ -251,7 +239,10 @@ fn apply_collection_request(
         | Request::ResumeAgent(..)
         | Request::ResumeSubtree(..)
         | Request::PutRole { .. }
-        | Request::DeleteRole { .. } => {
+        | Request::DeleteRole { .. }
+        | Request::PutSkillFile { .. }
+        | Request::DeleteSkillFile { .. }
+        | Request::DeleteSkill { .. } => {
             return Ok(None);
         }
     };
@@ -273,7 +264,10 @@ fn apply_resume_request(
         | Request::SetPinned { .. }
         | Request::SetInbox { .. }
         | Request::PutRole { .. }
-        | Request::DeleteRole { .. } => return Ok(None),
+        | Request::DeleteRole { .. }
+        | Request::PutSkillFile { .. }
+        | Request::DeleteSkillFile { .. }
+        | Request::DeleteSkill { .. } => return Ok(None),
     };
     crate::stalls::resume_agents(records, id, subtree).map(Some)
 }
@@ -335,7 +329,10 @@ pub fn apply_agent_request(
         | Request::SetPinned { .. }
         | Request::SetInbox { .. }
         | Request::PutRole { .. }
-        | Request::DeleteRole { .. } => {
+        | Request::DeleteRole { .. }
+        | Request::PutSkillFile { .. }
+        | Request::DeleteSkillFile { .. }
+        | Request::DeleteSkill { .. } => {
             unreachable!()
         }
     };

@@ -73,6 +73,10 @@ where
         return crate::notification_api::route(fleet, &parts, &segments, body).await;
     }
 
+    if segments.get(1) == Some(&"skills") {
+        return crate::skill_api::route(fleet, &parts, &segments, body).await;
+    }
+
     match (&parts.method, segments.as_slice()) {
         (&Method::GET, ["", "plugins"]) => Ok(plugins(fleet)),
         (&Method::PUT, ["", "plugins", name]) => {
@@ -440,7 +444,7 @@ async fn agents_subscription(
     )))
 }
 
-fn expected_version(headers: &HeaderMap, resource: &str) -> Result<u128, ApiError> {
+pub fn expected_version(headers: &HeaderMap, resource: &str) -> Result<u128, ApiError> {
     let mut values = headers.get_all(header::IF_MATCH).iter();
     let expected = values
         .next()
@@ -459,7 +463,10 @@ fn expected_version(headers: &HeaderMap, resource: &str) -> Result<u128, ApiErro
 }
 
 /// Returns the version in If-Match, or `None` for If-None-Match: * to create.
-fn expected_version_or_none(headers: &HeaderMap, resource: &str) -> Result<Option<u128>, ApiError> {
+pub fn expected_version_or_none(
+    headers: &HeaderMap,
+    resource: &str,
+) -> Result<Option<u128>, ApiError> {
     let mut values = headers.get_all(header::IF_NONE_MATCH).iter();
     match (
         values.next(),
@@ -830,7 +837,7 @@ pub fn parse_id<T: From<u128>>(value: &str) -> Result<T, ApiError> {
     })
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
+pub fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
     let mut values = headers.get_all("idempotency-key").iter();
     let value = values
         .next()
@@ -863,7 +870,17 @@ where
         return Err(ApiError::UnsupportedMediaType);
     }
 
-    let body = Limited::new(body, MAX_BODY_BYTES)
+    let body = read_body(body, MAX_BODY_BYTES).await?;
+    serde_json::from_slice(&body).map_err(|error| ApiError::BadRequest(error.to_string()))
+}
+
+/// Reads a request body of at most `limit` bytes.
+pub async fn read_body<B>(body: B, limit: usize) -> Result<Bytes, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    Ok(Limited::new(body, limit)
         .collect()
         .await
         .map_err(|error| {
@@ -873,9 +890,7 @@ where
                 ApiError::BadRequest("Could not read request body".into())
             }
         })?
-        .to_bytes();
-
-    serde_json::from_slice(&body).map_err(|error| ApiError::BadRequest(error.to_string()))
+        .to_bytes())
 }
 
 // === Responses ===
@@ -903,7 +918,7 @@ pub fn empty_response(status: StatusCode) -> Response<ResponseBody> {
     response
 }
 
-fn created_response(location: &str) -> Response<ResponseBody> {
+pub fn created_response(location: &str) -> Response<ResponseBody> {
     let mut response = empty_response(StatusCode::CREATED);
     response.headers_mut().insert(
         header::LOCATION,
@@ -937,6 +952,8 @@ pub enum ApiError {
     NotFound,
     RoleNotFound,
     InvalidRole(String),
+    SkillNotFound,
+    SkillFileNotFound,
     MethodNotAllowed(&'static str),
     UnsupportedMediaType,
     BodyTooLarge,
@@ -963,7 +980,8 @@ impl ApiError {
                 "internal_error",
                 "Internal server error",
             ),
-            Self::BadRequest(message) => {
+            Self::BadRequest(message)
+            | Self::Fleet(FleetError::Store(fleet_store::StoreError::InvalidSkill(message))) => {
                 (StatusCode::BAD_REQUEST, "invalid_request", message.as_str())
             }
             Self::Unauthorized => (
@@ -978,6 +996,12 @@ impl ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "invalid_role",
                 message.as_str(),
+            ),
+            Self::SkillNotFound => (StatusCode::NOT_FOUND, "skill_not_found", "Skill not found"),
+            Self::SkillFileNotFound => (
+                StatusCode::NOT_FOUND,
+                "skill_file_not_found",
+                "Skill or file not found",
             ),
             Self::MethodNotAllowed(_) => (
                 StatusCode::METHOD_NOT_ALLOWED,

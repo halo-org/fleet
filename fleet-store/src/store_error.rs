@@ -24,6 +24,8 @@ pub enum StoreError {
     Conflict(&'static str),
     /// An idempotency key was reused for a different request.
     IdempotencyConflict,
+    /// A skill file breaks a rule of skills.
+    InvalidSkill(String),
     /// The agent does not exist.
     AgentNotFound,
     /// The caller cannot access the agent.
@@ -61,6 +63,7 @@ impl fmt::Display for StoreError {
             Self::PreconditionFailed => f.write_str("resource changed"),
             Self::Conflict(message) => f.write_str(message),
             Self::IdempotencyConflict => f.write_str("idempotency conflict"),
+            Self::InvalidSkill(message) => f.write_str(message),
             Self::AgentNotFound => f.write_str("agent not found"),
             Self::AgentDenied => f.write_str("agent access denied"),
             Self::ScopeClosed => f.write_str("agent scope closed"),
