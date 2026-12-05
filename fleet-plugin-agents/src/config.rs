@@ -2,7 +2,7 @@ use crate::{
     Agents, Recovery, ToolContext, ToolsError, ToolsErrorKind,
     bindings::{
         exports::fleet::providers::setup::{
-            self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess,
+            self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess,
         },
         fleet::providers::configuration,
     },
@@ -80,6 +80,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         credentials: false,
         workspaces: false,
         roles: RoleAccess::Read,
+        skills: SkillAccess::None,
         agents: true,
         tool_calls: true,
         tool_access: false,

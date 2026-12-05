@@ -27,6 +27,15 @@ pub mod role_host {
 
 pub use role_host::fleet::providers::roles;
 
+pub mod skill_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "skill-host",
+    });
+}
+
+pub use skill_host::fleet::providers::skills;
+
 pub mod registry_host {
     wasmtime::component::bindgen!({
         path: "wit",

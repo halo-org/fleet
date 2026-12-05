@@ -44,6 +44,16 @@ interface setup {
         write,
     }
 
+    /// Skill access the provider needs.
+    enum skill-access {
+        /// No skill access.
+        none,
+        /// Reading skills.
+        read,
+        /// Reading, writing and deleting skills.
+        write,
+    }
+
     /// Registry access the provider needs.
     enum registry-access {
         /// No registry access.
@@ -74,6 +84,8 @@ interface setup {
         workspaces: bool,
         /// Role access tool calls need.
         roles: role-access,
+        /// Skill access tool calls need.
+        skills: skill-access,
         /// Whether the provider needs agent access.
         agents: bool,
         /// Whether tool calls need access to their agent's tool calls.

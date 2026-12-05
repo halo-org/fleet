@@ -3,6 +3,7 @@ use crate::{
     WasmProcessAccess, WasmToolAccess, WasmToolCalls, WasmWorkers, WasmWorkspaceAccess,
     bindings::{configuration, credentials, process},
     wasm_roles::WasmAgentRoles,
+    wasm_skills::WasmAgentSkills,
 };
 use std::sync::Arc;
 use wasmtime::{
@@ -36,6 +37,7 @@ pub struct WasmState {
     config: Arc<str>,
     credentials: Option<WasmCredentials>,
     roles: Option<WasmAgentRoles>,
+    skills: Option<WasmAgentSkills>,
     registry: Option<WasmPluginRegistry>,
     workers: Option<WasmWorkers>,
     limits: StoreLimits,
@@ -73,6 +75,7 @@ impl WasmState {
             config,
             credentials,
             roles: None,
+            skills: None,
             registry: None,
             workers,
             limits: StoreLimits::default(),
@@ -144,6 +147,14 @@ impl WasmState {
 
     pub fn set_roles(&mut self, roles: Option<WasmAgentRoles>) {
         self.roles = roles;
+    }
+
+    pub fn skills(&self) -> Option<WasmAgentSkills> {
+        self.skills.clone()
+    }
+
+    pub fn set_skills(&mut self, skills: Option<WasmAgentSkills>) {
+        self.skills = skills;
     }
 
     pub fn registry(&self) -> Option<WasmPluginRegistry> {

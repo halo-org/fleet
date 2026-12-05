@@ -1,7 +1,7 @@
 use crate::bindings::{
     self,
     exports::fleet::providers::{
-        setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
+        setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
         tools::{self, MaxAge, ToolList, ToolsError},
     },
     fleet::providers::types::{ContentBlock, Tool, ToolContext, ToolOutput},
@@ -112,6 +112,7 @@ impl setup::Guest for CodeMode {
             credentials: false,
             workspaces: false,
             roles: RoleAccess::None,
+            skills: SkillAccess::None,
             agents: false,
             tool_calls: false,
             tool_access: true,

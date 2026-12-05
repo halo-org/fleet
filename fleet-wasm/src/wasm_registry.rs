@@ -289,6 +289,7 @@ impl WasmProvider {
         };
         let blob_host = capabilities.blobs;
         let roles = capabilities.roles;
+        let skills = capabilities.skills;
         let registry = capabilities.registry;
         let workers = worker
             .map(|instance| WasmWorkers::new(instance, environment.clone()))
@@ -308,6 +309,7 @@ impl WasmProvider {
         if let Some(tools) = &mut tools {
             tools.set_blobs(blob_host);
             tools.set_roles(roles);
+            tools.set_skills(skills);
             tools.set_registry(registry);
         }
         let prompts = component

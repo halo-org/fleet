@@ -174,6 +174,7 @@ optional `name`:
     "credentials": true,
     "workspaces": false,
     "roles": false,
+    "skills": false,
     "agents": false,
     "tool_calls": false,
     "tool_access": false,
@@ -285,6 +286,7 @@ plugin whose providers to describe:
         "credentials": false,
         "workspaces": false,
         "roles": "read",
+        "skills": false,
         "agents": false,
         "tool_calls": false,
         "tool_access": false,
@@ -299,6 +301,7 @@ plugin whose providers to describe:
         "credentials": false,
         "workspaces": false,
         "roles": "read",
+        "skills": false,
         "agents": false,
         "tool_calls": false,
         "tool_access": false,
@@ -705,7 +708,7 @@ testing clients and changes. It reads `config.json` from the directory in the us
 format and keeps every store in memory, so each start is fresh. Bundled plugins must
 be local, and plugins cannot be installed or previewed from URLs. Providers may use
 only capabilities provided by Fleet: blobs,
-credentials, workers, roles, agents, tool calls, the registry and workspace providers. Providers
+credentials, workers, roles, skills, agents, tool calls, the registry and workspace providers. Providers
 approved for HTTP, filesystem or process access are rejected, whether they are
 written through the API or stored on startup. Plugins that only import those
 interfaces still load. Push notifications are unavailable.
@@ -1046,6 +1049,21 @@ curl -X PUT http://127.0.0.1:1337/skills/pdf/SKILL.md \
   -H "If-None-Match: *" \
   --data-binary @pdf/SKILL.md
 ```
+
+### Plugin access
+
+Approve `"skills": true` in a provider's `capabilities` and have its component import
+`fleet:providers/skills@0.0.0`. Tool calls can then list skills, read their files, and write
+and delete files and skills with the rules and versions of the API. They can also write or
+delete a file whatever the skill's version, and writing `SKILL.md` that way creates a missing
+skill. Use `"skills": "read"` to allow listing and reading only. Model calls and metadata
+lookups receive no skill access. Idempotency keys are scoped to the provider and agent. The
+capability applies no further policy. Plugins that export setup must be rebuilt, since its
+required access gained `skills`.
+
+Agents follow the instructions of skills they load and may run their scripts. Write access
+lets an agent change what every agent loading a skill it can write does. Give it only to
+agents trusted with the access of those agents.
 
 ## Workspaces
 

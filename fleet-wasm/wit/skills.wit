@@ -1,0 +1,125 @@
+/// Reads, writes and deletes stored skills.
+///
+/// A skill is a `SKILL.md` file and any other files, each at a relative path such as
+/// `scripts/extract.py`. `SKILL.md` starts with YAML frontmatter whose `name` is the skill's
+/// name and whose `description` describes it. The host checks names, paths, frontmatter and
+/// sizes when files are written. The host scopes idempotency keys to the calling agent.
+interface skills {
+    /// The version of a stored skill.
+    ///
+    /// Every change to a skill's files gives it a new version. Versions are unique within the
+    /// host, so a recreated skill has a new version.
+    record skill-version {
+        /// The most significant 64 bits.
+        high: u64,
+        /// The least significant 64 bits.
+        low: u64,
+    }
+
+    /// What a write requires of the skill it writes to.
+    variant skill-precondition {
+        /// The skill must not exist, so the write creates it.
+        missing,
+        /// The skill's version must match.
+        version(skill-version),
+        /// The skill may have any version, and writing `SKILL.md` creates a missing skill.
+        any,
+    }
+
+    /// A file of a skill.
+    record skill-file {
+        /// The path relative to the skill.
+        path: string,
+        /// The size in bytes.
+        size: u64,
+    }
+
+    /// A stored skill.
+    record skill {
+        /// The name that uniquely identifies the skill.
+        name: string,
+        /// The version of the skill.
+        version: skill-version,
+        /// The description in the frontmatter of `SKILL.md`.
+        description: string,
+        /// The files of the skill by path, including `SKILL.md`.
+        files: list<skill-file>,
+    }
+
+    /// The content of a file with the version of its skill.
+    record file-content {
+        /// The bytes of the file.
+        content: list<u8>,
+        /// The version of the skill.
+        version: skill-version,
+    }
+
+    /// The kind of error returned by the skills host.
+    enum skills-error-kind {
+        /// The skill's version does not match the expected version, or the skill or file is
+        /// missing.
+        precondition-failed,
+        /// The idempotency key was used with different arguments.
+        idempotency-conflict,
+        /// The host does not accept the name, path or file.
+        invalid-skill,
+        /// An error not covered by any other kind.
+        other,
+    }
+
+    /// An error returned by the skills host.
+    record skills-error {
+        /// The kind of error.
+        kind: skills-error-kind,
+        /// A description of the error.
+        message: string,
+    }
+
+    /// Lists the stored skills by name.
+    %list: async func() -> result<list<skill>, skills-error>;
+
+    /// Returns a stored skill.
+    get: async func(name: string) -> result<option<skill>, skills-error>;
+
+    /// Returns a file of a skill.
+    read: async func(name: string, path: string) -> result<option<file-content>, skills-error>;
+
+    /// Creates or replaces a file of a skill if the skill meets the precondition.
+    ///
+    /// A skill is created by writing its `SKILL.md`, and writing another file to a missing skill
+    /// fails. Writing identical content keeps the version. Retries with the same key and
+    /// arguments succeed without repeating the write, even if the skill has since changed.
+    /// Failed writes do not use up their key.
+    write: async func(
+        idempotency-key: string,
+        name: string,
+        path: string,
+        content: list<u8>,
+        precondition: skill-precondition,
+    ) -> result<_, skills-error>;
+
+    /// Deletes a file other than `SKILL.md` if the skill's version matches, or any version for
+    /// none.
+    ///
+    /// A missing skill or file fails with precondition-failed. Retries with the same key and
+    /// arguments succeed without repeating the delete. Failed deletes do not use up their key.
+    delete-file: async func(
+        idempotency-key: string,
+        name: string,
+        path: string,
+        expected: option<skill-version>,
+    ) -> result<_, skills-error>;
+
+    /// Deletes a skill and its files if its version matches.
+    ///
+    /// A missing skill fails with precondition-failed. Retries with the same key and arguments
+    /// succeed without repeating the delete, even if the skill has since been recreated. Failed
+    /// deletes do not use up their key.
+    delete: async func(idempotency-key: string, name: string, expected: skill-version)
+        -> result<_, skills-error>;
+}
+
+/// A host that provides skills.
+world skill-host {
+    import skills;
+}

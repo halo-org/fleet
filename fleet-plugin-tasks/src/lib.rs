@@ -4,7 +4,7 @@ mod bindings;
 
 pub(crate) use self::bindings::{
     exports::fleet::providers::{
-        setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess},
+        setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
         tools::{Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind},
     },
     fleet::providers::{
@@ -337,6 +337,7 @@ const fn requirements() -> RequiredAccess {
         credentials: false,
         workspaces: false,
         roles: RoleAccess::None,
+        skills: SkillAccess::None,
         agents: false,
         tool_calls: true,
         tool_access: false,
