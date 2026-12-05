@@ -54,9 +54,9 @@ with a path and no query, fragment or credentials.
 
 ## Names and titles
 
-Fleet checks names, titles and descriptions when the API, the roles plugin or the
-registry plugin writes them, and when it reads `config.json` or the sandbox's seed
-files. Stored roles, skills, providers, plugins and agents are not checked when read,
+Fleet checks names, titles and descriptions when the API, the roles plugin, the skills
+plugin or the registry plugin writes them, and when it reads `config.json` or the sandbox's
+seed files. Stored roles, skills, providers, plugins and agents are not checked when read,
 so those written under earlier rules still load and run, but they must follow these rules to
 be written again. A plugin's connections are checked each time a provider of it loads.
 
@@ -732,7 +732,7 @@ URI as usual, or Fleet listens for the callback on a loopback port. Automatic
 clients return to Fleet's `/oauth/callback`. Callbacks for the resource name the
 provider as their issuer.
 
-[`fleet/sandbox`](sandbox) configures the agents, registry, roles, tools and
+[`fleet/sandbox`](sandbox) configures the agents, registry, roles, skills, tools and
 [sandbox](../fleet-plugin-sandbox) plugins with two roles that follow scripts
 sent as messages. From the repository root:
 
@@ -981,8 +981,10 @@ Run `scripts/extract.py` with the file and read `references/REFERENCE.md` for fo
 ```
 
 Fleet adds nothing about skills to an agent's context and treats nothing an agent loads
-specially, including in compaction. Agents load skills through tools as ordinary tool
-results, and a role's system prompt says which skills to use when.
+specially, including in compaction. Agents load skills through tools, such as those of
+[`fleet-plugin-skills`](../fleet-plugin-skills), as ordinary tool results. A role's system
+prompt says which skills to use when, and the config of its tools limits which skills they
+can load or write.
 
 Fleet checks files when they are written:
 
@@ -1058,8 +1060,11 @@ and delete files and skills with the rules and versions of the API. They can als
 delete a file whatever the skill's version, and writing `SKILL.md` that way creates a missing
 skill. Use `"skills": "read"` to allow listing and reading only. Model calls and metadata
 lookups receive no skill access. Idempotency keys are scoped to the provider and agent. The
-capability applies no further policy. Plugins that export setup must be rebuilt, since its
-required access gained `skills`.
+capability applies no further policy. Plugins such as
+[`fleet-plugin-skills`](../fleet-plugin-skills) read which skills each tool may use from
+provider and tool config, so whoever can write a role or set a parameter targeting its tools'
+config chooses them. Plugins that export setup must be rebuilt, since its required access
+gained `skills`.
 
 Agents follow the instructions of skills they load and may run their scripts. Write access
 lets an agent change what every agent loading a skill it can write does. Give it only to

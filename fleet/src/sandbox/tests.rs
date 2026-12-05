@@ -13,6 +13,7 @@ use fleet_core::{
 use fleet_kit::{
     Blobs as _, TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
 };
+use fleet_store::SkillPrecondition;
 use fleet_wasm::{WasmError, WasmRegistry};
 use futures_util::future;
 use http_body_util::{BodyExt as _, Full};
@@ -54,6 +55,7 @@ fn build() -> PathBuf {
         "fleet-plugin-registry",
         "fleet-plugin-roles",
         "fleet-plugin-sandbox",
+        "fleet-plugin-skills",
         "fleet-plugin-sprites",
         "fleet-plugin-tasks",
         "fleet-plugin-tools",
@@ -455,6 +457,7 @@ fn plugins_declare_toolkits() {
             "registry:default",
             "registry:read",
             "roles:default",
+            "skills:default",
             "tasks:default",
             "tools:default",
         ];
@@ -501,6 +504,16 @@ fn plugins_declare_toolkits() {
                     ["list_roles", "roles:list_roles"],
                     ["read_role", "roles:read_role"],
                     ["write_role", "roles:write_role"],
+                ],
+                "skills:default": [
+                    ["copy_skill", "skills:copy_skill"],
+                    ["delete_skill", "skills:delete_skill"],
+                    ["delete_skill_file", "skills:delete_skill_file"],
+                    ["edit_skill_file", "skills:edit_skill_file"],
+                    ["list_skills", "skills:list_skills"],
+                    ["save_skill", "skills:save_skill"],
+                    ["skill", "skills:skill"],
+                    ["write_skill_file", "skills:write_skill_file"],
                 ],
                 "tasks:default": [
                     ["cancel", "tasks:cancel"],
@@ -572,6 +585,329 @@ fn scripted_agents_delete_roles() {
         );
         let (status, _) = call(fleet, "GET", "/roles/temporary", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    });
+}
+
+#[test]
+fn scripted_agents_write_load_and_copy_skills() {
+    run_with(json!({}), async |fleet, registry| {
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "write": { "name": "tools:write" } },
+            "toolkits": { "skills": { "name": "skills:default" } },
+            "workspace": { "name": "sandbox:default" },
+        });
+        let (status, _) = put(fleet, "/roles/author", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let call =
+            |tool: &str, input: Value| json!({ "tool_calls": [{ "tool": tool, "input": input }] });
+        let file =
+            |path: &str, content: &str| json!({ "name": "pdf", "path": path, "content": content });
+        let instructions = "---\nname: pdf\ndescription: Private.\n---\n\nRead the references.\n";
+        let script = json!({
+            "steps": [
+                call("skills__write_skill_file", file("references/forms.md", "Fill forms.")),
+                call("skills__write_skill_file", file("SKILL.md", instructions)),
+                call("skills__write_skill_file", file("references/forms.md", "Fill forms.")),
+                call(
+                    "skills__edit_skill_file",
+                    json!({
+                        "name": "pdf",
+                        "path": "references/forms.md",
+                        "edits": [{ "old": "Fill", "new": "Complete" }],
+                    }),
+                ),
+                call("skills__skill", json!({ "name": "pdf" })),
+                call("skills__skill", json!({ "name": "pdf", "path": "references/forms.md" })),
+                call("skills__copy_skill", json!({ "name": "pdf" })),
+                call("write", json!({ "path": ".agents/skills/pdf/scripts/fill.py", "content": "print()" })),
+                call(
+                    "skills__save_skill",
+                    json!({
+                        "name": "pdf",
+                        "directory": ".agents/skills/pdf",
+                        "paths": ["scripts/fill.py"],
+                    }),
+                ),
+                call("skills__delete_skill_file", json!({ "name": "pdf", "path": "references/forms.md" })),
+                call("skills__skill", json!({ "name": "pdf", "path": "SKILL.md" })),
+                { "text": "Done." },
+            ],
+        });
+
+        start(fleet, "author", &script).await;
+
+        let results: Vec<_> = events(fleet, "1")
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| {
+                let output = &event["output"];
+                json!([output["content"][0]["text"], output["is_error"]])
+            })
+            .collect();
+        assert_eq!(
+            Value::from(results),
+            json!([
+                ["Skill pdf is not available.", true],
+                ["Wrote SKILL.md of skill pdf.", false],
+                ["Wrote references/forms.md of skill pdf.", false],
+                ["Edited references/forms.md of skill pdf.", false],
+                [
+                    "Read the references.\n\nFiles:\n- references/forms.md\n\nCall this tool again \
+                     with a path to read one of these files.",
+                    false,
+                ],
+                ["Complete forms.", false],
+                ["Copied skill pdf to .agents/skills/pdf.", false],
+                [
+                    "Wrote 7 bytes to .agents/skills/pdf/scripts/fill.py.",
+                    false
+                ],
+                ["Saved scripts/fill.py to skill pdf.", false],
+                ["Deleted references/forms.md from skill pdf.", false],
+                ["Read the references.", false],
+            ]),
+        );
+        let copied = workspace_file(registry, "1", ".agents/skills/pdf/SKILL.md").await;
+        assert_eq!(copied.as_deref(), Some(instructions));
+        let skill = fleet.skill("pdf").await.unwrap().unwrap();
+        assert_eq!(
+            skill.files.keys().collect::<Vec<_>>(),
+            ["SKILL.md", "scripts/fill.py"]
+        );
+    });
+}
+
+#[test]
+fn retried_skill_tools_finish_without_repeating_writes() {
+    run_with(json!({}), async |fleet, registry| {
+        put_skill(fleet, "pdf").await;
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "workspace": { "name": "sandbox:default" },
+        });
+        let (status, _) = put(fleet, "/roles/author", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        start(fleet, "author", &json!({ "steps": [{ "text": "Done." }] })).await;
+        let context = workspace("sandbox:default", 1);
+        let write_workspace = async |path: &str, content: &[u8]| {
+            let file = WorkspaceWrite {
+                path: path.into(),
+                content: content.into(),
+                expected: None,
+                create_parents: true,
+            };
+            registry.write(&context, &file).await.unwrap();
+        };
+
+        let input = json!({ "name": "pdf", "path": "notes.md", "content": "One." });
+        let output = execute(registry, "skills:write_skill_file", false, input.clone())
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Wrote notes.md of skill pdf.");
+        fleet
+            .put_skill_file(
+                "edit".into(),
+                "pdf".into(),
+                "notes.md".into(),
+                b"Two.".into(),
+                SkillPrecondition::Any,
+            )
+            .await
+            .unwrap();
+        let output = execute(registry, "skills:write_skill_file", true, input)
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Wrote notes.md of skill pdf.");
+        let (notes, _) = fleet.skill_file("pdf", "notes.md").await.unwrap().unwrap();
+        assert_eq!(notes, b"Two.");
+
+        let copied = ".agents/skills/pdf/notes.md";
+        for is_retry in [false, true] {
+            write_workspace(copied, b"Changed.").await;
+            let output = execute(
+                registry,
+                "skills:copy_skill",
+                is_retry,
+                json!({ "name": "pdf" }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(text(&output), "Copied skill pdf to .agents/skills/pdf.");
+            let notes = workspace_file(registry, "1", copied).await;
+            assert_eq!(notes.as_deref(), Some("Two."));
+        }
+
+        write_workspace("drafts/forms.md", b"Forms.").await;
+        let input = json!({ "name": "pdf", "directory": "drafts", "paths": ["forms.md"] });
+        let output = execute(registry, "skills:save_skill", false, input.clone())
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Saved forms.md to skill pdf.");
+        let version = fleet.skill("pdf").await.unwrap().unwrap().version;
+        fleet
+            .delete_skill("delete".into(), "pdf".into(), version)
+            .await
+            .unwrap();
+        let output = execute(registry, "skills:save_skill", true, input)
+            .await
+            .unwrap();
+        assert_eq!(text(&output), "Saved forms.md to skill pdf.");
+        assert_eq!(fleet.skill("pdf").await.unwrap(), None);
+    });
+}
+
+#[test]
+fn skill_tools_hide_skills_outside_their_lists() {
+    run_with(json!({}), async |fleet, registry| {
+        for name in ["pdf", "secret"] {
+            put_skill(fleet, name).await;
+        }
+        let provider = json!({
+            "plugin": "skills",
+            "config": { "skills": ["secret"] },
+            "capabilities": { "skills": true },
+        });
+        let (status, _) = put_provider(fleet, "limited", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let reader = json!({ "plugin": "skills", "capabilities": { "skills": "read" } });
+        let (status, _) = put_provider(fleet, "reader", None, &reader).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tools = [
+            "skill",
+            "write_skill_file",
+            "delete_skill_file",
+            "save_skill",
+        ];
+        let mut role_tools = json!({});
+        for tool in tools.iter().chain(&["list_skills"]) {
+            role_tools[*tool] =
+                json!({ "name": format!("limited:{tool}"), "config": { "skills": ["pdf*"] } });
+        }
+        let role = json!({ "model": { "name": "sandbox:scripted" }, "tools": role_tools });
+        let (status, _) = put(fleet, "/roles/reader", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let call =
+            |tool: &str, input: Value| json!({ "tool_calls": [{ "tool": tool, "input": input }] });
+        let mut steps = Vec::new();
+        for name in ["secret", "pdf-forms"] {
+            let file = |path: &str| json!({ "name": name, "path": path, "version": "1" });
+            let mut write = file("notes.md");
+            write["content"] = "Notes.".into();
+            let mut malformed = write.clone();
+            malformed["version"] = "latest".into();
+            let save = |paths| json!({ "name": name, "directory": "drafts", "paths": paths });
+            steps.extend([
+                call("skill", json!({ "name": name })),
+                call("write_skill_file", write),
+                call("delete_skill_file", file("SKILL.md")),
+                call("save_skill", save(json!(["notes.md"]))),
+                call("write_skill_file", malformed),
+                call("save_skill", save(json!([]))),
+            ]);
+        }
+        steps.extend([call("list_skills", json!({})), json!({ "text": "Done." })]);
+
+        start(fleet, "reader", &json!({ "steps": steps })).await;
+
+        let outputs: Vec<_> = events(fleet, "1")
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| event["output"].clone())
+            .collect();
+        for (outputs, name) in outputs.chunks(6).zip(["secret", "pdf-forms"]) {
+            let unavailable = format!("Skill {name} is not available.");
+            let texts: Vec<_> = outputs
+                .iter()
+                .map(|output| output["content"][0]["text"].clone())
+                .collect();
+            assert_eq!(
+                Value::from(texts),
+                json!([
+                    unavailable,
+                    unavailable,
+                    unavailable,
+                    unavailable,
+                    "The version must come from list_skills.",
+                    "List at least one file to save.",
+                ]),
+            );
+            assert!(outputs.iter().all(|output| output["is_error"] == true));
+        }
+        let version = fleet.skill("pdf").await.unwrap().unwrap().version;
+        let listed = outputs[12]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(listed).unwrap(),
+            json!([{ "name": "pdf", "version": version.to_string(), "description": "About pdf." }]),
+        );
+        let input = json!({ "name": "secret", "path": "SKILL.md", "content": "" });
+        let error = execute(registry, "reader:write_skill_file", false, input)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("skill writes are not allowed"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn skill_files_are_read_as_text_or_images() {
+    run(async |fleet| {
+        put_skill(fleet, "pdf").await;
+        let image = include_bytes!("../../../fleet-store/tests/fixtures/image.png").to_vec();
+        for (path, content) in [
+            ("assets/logo.png", image),
+            ("assets/data.bin", vec![0, 159]),
+        ] {
+            fleet
+                .put_skill_file(
+                    path.into(),
+                    "pdf".into(),
+                    path.into(),
+                    content,
+                    SkillPrecondition::Any,
+                )
+                .await
+                .unwrap();
+        }
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "skill": { "name": "skills:skill" } },
+        });
+        let (status, _) = put(fleet, "/roles/viewer", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let call = |path: &str| json!({ "tool_calls": [{ "tool": "skill", "input": { "name": "pdf", "path": path } }] });
+        let script = json!({
+            "steps": [call("assets/logo.png"), call("assets/data.bin"), { "text": "Done." }],
+        });
+
+        start(fleet, "viewer", &script).await;
+
+        let outputs: Vec<_> = events(fleet, "1")
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| event["output"].clone())
+            .collect();
+        assert_eq!(
+            outputs[0]["content"][0]["text"],
+            "assets/logo.png: image/png image, 2x1 pixels."
+        );
+        assert_eq!(outputs[0]["content"][1]["type"], "image");
+        assert_eq!(
+            outputs[1],
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": "assets/data.bin is neither text nor an image. Use copy_skill to copy \
+                             the skill into the workspace and use the file there.",
+                }],
+                "is_error": true,
+            }),
+        );
     });
 }
 
@@ -2218,8 +2554,8 @@ fn plugins_are_listed_with_their_schemas() {
         assert_eq!(
             names,
             [
-                "agents", "empty", "fixture", "missing", "registry", "roles", "sandbox", "tasks",
-                "tools"
+                "agents", "empty", "fixture", "missing", "registry", "roles", "sandbox", "skills",
+                "tasks", "tools"
             ]
         );
         assert_eq!(
@@ -4602,6 +4938,21 @@ async fn run_code(fleet: &Fleet, codes: &[&str]) -> Vec<Value> {
         .filter(|event| event["type"] == "tool_result")
         .map(|event| event["output"].clone())
         .collect()
+}
+
+/// Stores a skill with only its instructions, described as "About {name}.".
+async fn put_skill(fleet: &Fleet, name: &str) {
+    let content = format!("---\nname: {name}\ndescription: About {name}.\n---\n\n# {name}\n");
+    fleet
+        .put_skill_file(
+            format!("skill-{name}"),
+            name.into(),
+            "SKILL.md".into(),
+            content.into_bytes(),
+            SkillPrecondition::Missing,
+        )
+        .await
+        .unwrap();
 }
 
 /// Puts a `broken` role whose `missing` tool does not exist, or the same role without it.

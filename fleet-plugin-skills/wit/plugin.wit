@@ -1,0 +1,11 @@
+package fleet:plugin-skills@0.0.0;
+
+/// Tools for loading, copying, writing and deleting skills.
+world plugin {
+    import fleet:providers/blobs@0.0.0;
+    import fleet:providers/configuration@0.0.0;
+    import fleet:providers/skills@0.0.0;
+    import fleet:providers/workspace-access@0.0.0;
+    export fleet:providers/setup@0.0.0;
+    export fleet:providers/tools@0.0.0;
+}

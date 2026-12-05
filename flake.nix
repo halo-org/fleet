@@ -35,6 +35,7 @@
         "registry"
         "roles"
         "sandbox"
+        "skills"
         "sprites"
         "tasks"
         "tools"
