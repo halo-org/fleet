@@ -34,6 +34,8 @@ pub enum StoreError {
     ScopeClosed,
     /// The receipts and state of a driving call exceed their budget.
     BudgetExceeded,
+    /// Another unresolved tool call holds the task handle.
+    TaskHandleInUse,
     /// The message does not exist.
     MessageNotFound,
     /// The requested revision is ahead of the agent.
@@ -68,6 +70,7 @@ impl fmt::Display for StoreError {
             Self::AgentDenied => f.write_str("agent access denied"),
             Self::ScopeClosed => f.write_str("agent scope closed"),
             Self::BudgetExceeded => f.write_str("tool access budget exceeded"),
+            Self::TaskHandleInUse => f.write_str("task handle in use by another tool call"),
             Self::MessageNotFound => f.write_str("message not found"),
             Self::InvalidRevision => f.write_str("invalid revision"),
             Self::UnsupportedFormat => f.write_str("unsupported database format"),

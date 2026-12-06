@@ -1184,38 +1184,50 @@ Approve `"tool_calls": true` in a provider's capabilities and import
 unresolved tool calls, wait for that state to change and interrupt them. The driving call is
 excluded. Access closes once the driving call is absent, resolved or being interrupted.
 
-A tool declares the input property that names its calls with the `fleet.task_handle` extension,
-for example `{"fleet.task_handle": "task_handle"}`. A call whose input holds a string in that
-property has that handle. Fleet resolves handles when the state is read, using the agent's
-current role and the declarations of its tools and of its toolkits' tools. Handles only need to
-be unique among unresolved calls, including those being interrupted, so a handle can be reused
-once its call has a result.
+Task handles let a model name its tool calls. A call binds a handle to itself with `bind`, such
+as a name from its input or an ID it receives from a service. Fleet stores the binding with the
+call. Binding a handle the call already holds succeeds, and a call can hold more than one. Binding
+fails with `handle-in-use` while another unresolved call of the agent holds the handle, including
+one being interrupted, so a handle names at most one unresolved call. It can be bound again once
+its call has a result. A call binds its handles before it reads the state, and before it detaches,
+since the model may learn a handle from the detach's output.
+
 A handle resolves among the calls in the driving call's context: the pending calls of the latest
 compaction before the driving call's response, and the calls of the responses since, up to and
-including that response. It is unknown when none of those calls has it, duplicate when more than
-one that has it is unresolved, pending when one is and otherwise completed with the call that
-finished last. A call never sees later calls that reuse its handle, so a tool can check that its
-own handle is unique when it runs. Calls in the same response see each other.
-
-The state reports each requested handle as unknown, pending, completed or duplicate. Fleet
-does not reject duplicates. A tool that declares a handle can read its own handle and return
-an error, and a tool that waits on or cancels handles reports duplicate and unknown handles in
-its own words. Handles are recomputed from stored history after a restart. Changing a role,
-updating a plugin or a provider listing other tools can change how handles resolve, like any
-other change to a running agent's configuration, and does not wake waiting calls.
+including that response. It is pending while the call that holds it has no result, and otherwise
+completed with the call that finished last. A call never sees later calls that reuse its handle.
+Calls in the same response see each other, whichever runs first. A call is settled once it has
+bound a handle, detached or read the state, or is being interrupted. Each of these changes the
+revision, so a call can wait for them. A detach of a call declared async does not count, since
+Fleet records no event for it. A handle that no call in the context holds is left out of the state
+until every unresolved call in the context is settled, and is unknown after that. A completed
+handle is left out until every unresolved call in the driving call's response is settled, since
+one of them may reuse it. Calls from earlier responses do not hold it back. A pending handle is
+never left out. A misspelled handle is therefore reported only once calls that never bind finish,
+such as a long synchronous call in the same response or a running async call of a tool without
+tool call access. The same calls in the driving call's response delay a completed handle. A handle
+that a call binds after its first, such as a new ID of a retried call, can be reported as unknown,
+or as completed with an earlier call, before it is bound. Tools report unknown handles in their own
+words.
 
 The state also counts the messages the agent had not seen when the driving call was made,
 including those sent since. While access is open, the counts never decrease, even as messages
-are consumed. Calls only become resolved, so a duplicate handle can become pending or completed,
-a pending handle completes with the same call, and a completed handle stays completed unless the
-configuration changes, even when a later call reuses it. Waits on these conditions do not depend
-on timing. Waiting for input suits synchronous waits: a steering message is consumed once the
-wait returns, while queued messages still wait for the turn to end. For calls made before this
-version of Fleet, messages consumed before upgrading are not counted.
+are consumed. A pending handle completes with the same call. A completed handle stays completed,
+even when a later call reuses it, unless a call in the context binds it. Waits on these
+conditions do not depend on timing. Waiting for input suits synchronous waits: a steering message
+is consumed once the wait returns, while queued messages still wait for the turn to end. For calls
+made before this version of Fleet, messages consumed before upgrading are not counted.
+
+Bindings survive restarts and do not change with the agent's role or its tools. Calls made before
+this version of Fleet lose the handles their tools declared. Finished calls keep none, and running
+calls have none until their tools bind them, as the agents plugin does when it retries such a call.
+The database format is unchanged, since the new fields are optional. An older version can drop
+them when it rewrites a call, which loses its handles but nothing else. Providers that import the interface must be rebuilt
+against the updated WIT files.
 
 The [tasks plugin](../fleet-plugin-tasks) provides `wait` and `cancel` tools on this
-interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) names its
-calls with a `task` handle.
+interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) binds its
+`task` input as a handle.
 
 ## Tool access
 
@@ -1247,9 +1259,10 @@ capabilities.
 
 A tool called this way may use scoped capabilities as its caller does. They belong to the
 outermost driving call: agents it creates are owned by that call and run until it ends, tool call
-access sees that call's context, and further calls through tool access share its receipts and
-budget. Its operation keys are namespaced by the keys of the calls leading to it, and it has its
-own state. Images a tool creates are held by the agent, so the driving tool can return them.
+access sees that call's context and binds handles to it, and further calls through tool access
+share its receipts and budget. Its operation keys are namespaced by the keys of the calls leading
+to it, and it has its own state. Images a tool creates are held by the agent, so the driving tool
+can return them.
 
 Receipts and state survive restarts and are deleted when the driving call resolves or the agent is
 deleted. `tool_access_budget_bytes` limits their stored size within a driving call. A call does

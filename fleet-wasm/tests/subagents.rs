@@ -158,6 +158,9 @@ impl Workspaces for Providers {
 
 impl ToolCalls for UnusedToolCalls {
     type Error = Infallible;
+    fn bind(&self, _: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        core::future::pending()
+    }
     fn state(
         &self,
         _: Option<Revision>,

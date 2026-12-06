@@ -110,6 +110,12 @@ pub struct ToolCallRecord {
     /// The call's first detach, absent in earlier records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detach: Option<ToolCallDetach>,
+    /// The task handles bound to the call.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub task_handles: BTreeSet<String>,
+    /// Whether the call has read the state of its agent's tool calls.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub read_tool_calls: bool,
 }
 
 /// A tool call's first detach.

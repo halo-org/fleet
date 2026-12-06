@@ -136,7 +136,7 @@ async fn wait(input: &str) -> Result<String, Error> {
     let tasks = names(input.tasks)?;
     let mut state = read_state(None, &tasks).await?;
     loop {
-        if let Some(text) = wait_output(&state, input.until)? {
+        if let Some(text) = wait_output(&state, &tasks, input.until)? {
             return Ok(text);
         }
         state = read_state(Some(state.revision), &tasks).await?;
@@ -144,13 +144,18 @@ async fn wait(input: &str) -> Result<String, Error> {
 }
 
 /// Returns the wait's output once it is done.
-fn wait_output(state: &ToolCallsState, until: Until) -> Result<Option<String>, Error> {
+fn wait_output(
+    state: &ToolCallsState,
+    tasks: &[String],
+    until: Until,
+) -> Result<Option<String>, Error> {
     check_tasks(state)?;
     let finished = tasks_with(state, |status| matches!(status, TaskStatus::Completed(_)));
     let running = tasks_with(state, |status| matches!(status, TaskStatus::Pending(_)));
+    let unresolved = unresolved(state, tasks);
     let steering = state.messages.steering;
     let done = match until {
-        Until::All => running.is_empty(),
+        Until::All => running.is_empty() && unresolved.is_empty(),
         Until::Any => !finished.is_empty(),
     };
     if !done && steering == 0 {
@@ -164,6 +169,9 @@ fn wait_output(state: &ToolCallsState, until: Until) -> Result<Option<String>, E
     if !running.is_empty() {
         lines.push(format!("Still running: {}.", running.join(", ")));
     }
+    if !unresolved.is_empty() {
+        lines.push(format!("Not found yet: {}.", unresolved.join(", ")));
+    }
     match steering {
         0 => {}
         1 => lines.push("A new message arrived.".into()),
@@ -176,6 +184,9 @@ async fn cancel(input: &str) -> Result<String, Error> {
     let input: CancelInput = parse(input)?;
     let tasks = names(input.tasks)?;
     let mut state = read_state(None, &tasks).await?;
+    while !unresolved(&state, &tasks).is_empty() {
+        state = read_state(Some(state.revision), &tasks).await?;
+    }
     check_tasks(&state)?;
     let mut lines = Vec::new();
     let running = tasks_with(&state, |status| matches!(status, TaskStatus::Pending(_)));
@@ -191,11 +202,12 @@ async fn cancel(input: &str) -> Result<String, Error> {
         .iter()
         .filter_map(|(_, status)| match status {
             TaskStatus::Pending(id) | TaskStatus::Completed(id) => Some(id.clone()),
-            TaskStatus::Unknown | TaskStatus::Duplicate => None,
+            TaskStatus::Unknown => None,
         })
         .collect::<Vec<_>>();
 
-    tool_calls::interrupt("cancel".into(), calls.clone())
+    let key = serde_json::to_string(&calls).expect("call IDs are JSON");
+    tool_calls::interrupt(key, calls.clone())
         .await
         .map_err(|error| tool_calls_error("failed to cancel tasks", &error))?;
     while state
@@ -218,27 +230,25 @@ fn tasks_with(state: &ToolCallsState, filter: impl Fn(&TaskStatus) -> bool) -> V
         .collect()
 }
 
-/// Returns an error naming any unknown and duplicate tasks.
+/// Returns the tasks the state leaves out until calls that might take their names settle.
+fn unresolved<'a>(state: &ToolCallsState, tasks: &'a [String]) -> Vec<&'a str> {
+    tasks
+        .iter()
+        .filter(|task| !state.task_handles.iter().any(|(handle, _)| handle == *task))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Returns an error naming any unknown tasks.
 fn check_tasks(state: &ToolCallsState) -> Result<(), Error> {
     let unknown = tasks_with(state, |status| matches!(status, TaskStatus::Unknown));
-    let duplicate = tasks_with(state, |status| matches!(status, TaskStatus::Duplicate));
-    let mut lines = Vec::new();
-    if !unknown.is_empty() {
-        lines.push(format!(
-            "No call in this conversation uses these task names: {}.",
-            unknown.join(", ")
-        ));
-    }
-    if !duplicate.is_empty() {
-        lines.push(format!(
-            "More than one running call uses these task names: {}.",
-            duplicate.join(", ")
-        ));
-    }
-    if lines.is_empty() {
+    if unknown.is_empty() {
         Ok(())
     } else {
-        Err(Error::Input(lines.join("\n")))
+        Err(Error::Input(format!(
+            "No call in this conversation uses these task names: {}.",
+            unknown.join(", ")
+        )))
     }
 }
 
@@ -265,7 +275,9 @@ fn parse<T: for<'de> Deserialize<'de>>(input: &str) -> Result<T, Error> {
 fn tool_calls_error(context: &str, error: &ToolCallsError) -> Error {
     match error.kind {
         ToolCallsErrorKind::ScopeClosed => Error::Interrupted,
-        ToolCallsErrorKind::Conflict | ToolCallsErrorKind::Other => Error::Tools(ToolsError {
+        ToolCallsErrorKind::Conflict
+        | ToolCallsErrorKind::HandleInUse
+        | ToolCallsErrorKind::Other => Error::Tools(ToolsError {
             kind: ToolsErrorKind::Other,
             recovery: Recovery::Unknown,
             message: format!("{context}: {}", error.message),
@@ -385,8 +397,16 @@ mod tests {
         }
     }
 
-    fn output(state: &ToolCallsState, until: Until) -> Option<String> {
-        match wait_output(state, until) {
+    /// Returns the output of a wait for the tasks in the state and `unresolved`.
+    fn output(state: &ToolCallsState, unresolved: &[&str], until: Until) -> Option<String> {
+        let tasks = state
+            .task_handles
+            .iter()
+            .map(|(task, _)| task.as_str())
+            .chain(unresolved.iter().copied())
+            .map(String::from)
+            .collect::<Vec<_>>();
+        match wait_output(state, &tasks, until) {
             Ok(output) => output,
             Err(Error::Input(message)) => Some(format!("Error: {message}")),
             Err(Error::Interrupted) => panic!("interrupted"),
@@ -406,9 +426,9 @@ mod tests {
                 queued: 1,
             },
         );
-        assert_eq!(output(&partial, Until::All), None);
+        assert_eq!(output(&partial, &[], Until::All), None);
         assert_eq!(
-            output(&partial, Until::Any).unwrap(),
+            output(&partial, &[], Until::Any).unwrap(),
             "Finished: build.\nStill running: tests."
         );
 
@@ -420,17 +440,41 @@ mod tests {
             },
         );
         assert_eq!(
-            output(&interrupted, Until::All).unwrap(),
+            output(&interrupted, &[], Until::All).unwrap(),
             "Still running: tests.\n2 new messages arrived."
         );
     }
 
     #[test]
-    fn waits_reject_unknown_and_duplicate_tasks() {
+    fn waits_for_tasks_that_are_not_found_yet() {
+        let finished = [("build", TaskStatus::Completed("1".into()))];
+        let quiet = state(
+            &finished,
+            MessageCounts {
+                steering: 0,
+                queued: 0,
+            },
+        );
+        let steered = state(
+            &finished,
+            MessageCounts {
+                steering: 1,
+                queued: 0,
+            },
+        );
+
+        assert_eq!(output(&quiet, &["tests"], Until::All), None);
+        assert_eq!(
+            output(&steered, &["tests"], Until::All).unwrap(),
+            "Finished: build.\nNot found yet: tests.\nA new message arrived."
+        );
+    }
+
+    #[test]
+    fn waits_reject_unknown_tasks() {
         let state = state(
             &[
                 ("build", TaskStatus::Unknown),
-                ("tests", TaskStatus::Duplicate),
                 ("lint", TaskStatus::Completed("1".into())),
             ],
             MessageCounts {
@@ -440,9 +484,8 @@ mod tests {
         );
 
         assert_eq!(
-            output(&state, Until::All).unwrap(),
-            "Error: No call in this conversation uses these task names: build.\nMore than one \
-             running call uses these task names: tests."
+            output(&state, &[], Until::All).unwrap(),
+            "Error: No call in this conversation uses these task names: build."
         );
     }
 

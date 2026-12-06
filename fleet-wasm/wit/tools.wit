@@ -79,7 +79,8 @@ interface tools {
     variant tool-event {
         /// The call continues in the background.
         ///
-        /// Only the first detach of a call counts.
+        /// Only the first detach of a call counts. A call that binds task handles binds them
+        /// before it detaches.
         detached(tool-detach),
         /// The output of the call, which ends its execution.
         output(tool-output),

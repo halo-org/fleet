@@ -33,7 +33,6 @@ mod plugin_registry;
 mod plugin_roles;
 mod plugin_skills;
 mod plugin_tool_access;
-mod plugin_tool_calls;
 mod plugins;
 mod provider_store;
 mod providers;
@@ -70,7 +69,6 @@ pub(crate) use self::{
     plugin_roles::PluginRoles,
     plugin_skills::PluginSkills,
     plugin_tool_access::{NestedCalls, PluginToolAccess},
-    plugin_tool_calls::{PluginToolCalls, TaskHandles},
     plugins::{
         PinnedPlugin, Plugin, PluginConfig, PluginEntry, PluginSource, Plugins, ProviderConfig,
         ProviderRequirements,

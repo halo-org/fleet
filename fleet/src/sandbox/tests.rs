@@ -1006,7 +1006,14 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                 { "tool_calls": [delegate("slow", json!({ "text": "Never." }))] },
                 { "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["slow", "missing"] } }] },
                 { "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["slow", "fast"] } }] },
-                { "tool_calls": [delegate("fast", json!({ "text": "Again." })), wait] },
+                {
+                    "tool_calls": [
+                        delegate("fast", json!({ "text": "Again." })),
+                        delegate("twin", json!({ "text": "Twin." })),
+                        delegate("twin", json!({ "text": "Twin." })),
+                        wait,
+                    ],
+                },
                 { "text": "Done." },
             ],
         });
@@ -1026,7 +1033,7 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                     )
                 })
                 .collect();
-            if results.len() == 8 {
+            if results.len() == 10 {
                 break results;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1050,6 +1057,12 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                         .into(),
                     true,
                 ),
+                (
+                    "Another running call already uses the task name twin. Choose a different \
+                     name."
+                        .into(),
+                    true,
+                ),
                 ("Finished: fast.".into(), false),
                 ("Finished: fast.".into(), false),
                 ("Helped.".into(), false),
@@ -1059,6 +1072,7 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                 ),
                 stopped,
                 interrupted,
+                ("Twin.".into(), false),
             ]
         );
     });

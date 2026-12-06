@@ -2,7 +2,7 @@ use crate::conventions::Name;
 use crate::{
     Authentication, AuthenticationError, ErrorChain, Fleet, NestedCalls, PinnedPlugin, Plugin,
     PluginEntry, PluginSource, Plugins, PreparedConnections, ProviderConfig, ProviderCredentials,
-    ProviderRequirements, ProviderStore, StoredPlugin, StoredProvider, TaskHandles,
+    ProviderRequirements, ProviderStore, StoredPlugin, StoredProvider,
     plugins::ProviderCapabilities,
 };
 use core::{error::Error, fmt};
@@ -95,7 +95,6 @@ struct State {
     store: ProviderStore,
     plugins: Plugins,
     registry: Arc<WasmRegistry>,
-    task_handles: Arc<TaskHandles<WasmRegistry>>,
     nested_calls: Arc<NestedCalls<WasmRegistry>>,
     fleet: Fleet,
     authentication: Authentication,
@@ -129,8 +128,6 @@ impl Providers {
         tool_access_budget: u64,
     ) -> Result<Self, ProvidersError> {
         let registry = Arc::new(WasmRegistry::new());
-        let task_handles = Arc::new(TaskHandles::new());
-        task_handles.bind(&registry);
         let nested_calls = Arc::new(NestedCalls::new(tool_access_budget));
         nested_calls.bind(&registry);
         let weak_registry = Arc::downgrade(&registry);
@@ -143,7 +140,6 @@ impl Providers {
             store,
             plugins,
             registry,
-            task_handles,
             nested_calls,
             fleet: fleet.clone(),
             authentication: authentication.clone(),
@@ -782,7 +778,6 @@ impl Providers {
         let capabilities = crate::plugins::capabilities_for(
             &provider.capabilities,
             &state.registry,
-            &state.task_handles,
             &state.nested_calls,
             &WeakProviders(Arc::downgrade(&self.0)),
             &state.fleet,
