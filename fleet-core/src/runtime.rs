@@ -9,11 +9,13 @@ use crate::{
     ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelRequest, ModelResponse,
     ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance, Roles, RuntimeError,
     RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, Stall, StallToken,
-    Tool, ToolCall, ToolCallId, ToolContext, ToolKey, ToolResult, Tools, ToolsErrorKind, Wake,
+    Tool, ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolResult, Tools,
+    ToolsErrorKind, Wake,
 };
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, btree_map},
+    string::String,
     vec::Vec,
 };
 use core::pin::{Pin, pin};
@@ -80,6 +82,7 @@ enum ReconcileAction {
     UpdateToolCalls {
         cursor: EventCursor,
         pending_tool_calls: Vec<ToolCall>,
+        detached_tool_calls: Vec<ToolCallId>,
         completed_tool_calls: Vec<ToolCallId>,
     },
     StartToolCalls {
@@ -331,6 +334,7 @@ where
                 ReconcileAction::UpdateToolCalls {
                     cursor,
                     pending_tool_calls,
+                    detached_tool_calls,
                     completed_tool_calls,
                 } => {
                     for tool_call_id in completed_tool_calls {
@@ -347,6 +351,12 @@ where
                             .tool_calls
                             .entry(tool_call.id.clone())
                             .or_insert_with(|| ToolCallTask::new(tool_call));
+                    }
+
+                    for tool_call_id in detached_tool_calls {
+                        if let Some(task) = state.tool_calls.get_mut(&tool_call_id) {
+                            task.call.is_async = true;
+                        }
                     }
 
                     state.cursor = Some(cursor);
@@ -483,6 +493,7 @@ where
     ) -> ReconcileAction {
         let mut events = pin!(self.events(agent_id, latest_event, state.cursor));
         let mut completed_tool_calls = BTreeSet::new();
+        let mut detached_tool_calls = BTreeSet::new();
         let mut pending_tool_calls = Vec::new();
         let mut latest_compaction = None::<Compaction>;
 
@@ -511,6 +522,9 @@ where
                         }
                     }
                 }
+                EventPayload::ToolCallDetached(call_id, _) => {
+                    detached_tool_calls.insert(call_id);
+                }
                 EventPayload::ToolResult(tool_result) => {
                     completed_tool_calls.insert(tool_result.call_id);
                 }
@@ -531,6 +545,15 @@ where
             );
         }
 
+        for tool_call in &mut pending_tool_calls {
+            tool_call.is_async |= detached_tool_calls.contains(&tool_call.id);
+        }
+
+        let detached_tool_calls = detached_tool_calls
+            .into_iter()
+            .filter(|id| state.tool_calls.contains_key(id))
+            .collect();
+
         let completed_tool_calls = completed_tool_calls
             .into_iter()
             .filter(|id| state.tool_calls.contains_key(id))
@@ -539,6 +562,7 @@ where
         ReconcileAction::UpdateToolCalls {
             cursor: latest_event,
             pending_tool_calls,
+            detached_tool_calls,
             completed_tool_calls,
         }
     }
@@ -772,47 +796,62 @@ where
             let context = agent_role.tool_context(&tool_call)?;
 
             let output = if let Some(context) = context {
-                let is_retry = self
-                    .retry(agent_id, async || {
-                        match self.store.prepare_tool_call(agent_id, &tool_call.id).await {
-                            Ok(is_retry) => Ok(Outcome::Completed(is_retry)),
-                            Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => {
-                                Ok(Outcome::Obsolete)
-                            }
-                            Err(source) => Err(OperationError::PrepareToolCall {
-                                call_id: tool_call.id.clone(),
-                                source,
-                            }),
-                        }
-                    })
-                    .await;
-
-                let Outcome::Completed(is_retry) = is_retry else {
+                let Outcome::Completed((is_retry, resume)) =
+                    self.prepare_tool_call(agent_id, &tool_call.id).await
+                else {
                     return Ok(Outcome::Obsolete);
                 };
 
-                let result = self
-                    .tools
-                    .execute(&context, is_retry, &tool_call.input)
-                    .await;
+                let mut events = pin!(self.tools.execute(
+                    &context,
+                    is_retry,
+                    resume.as_deref(),
+                    &tool_call.input,
+                ));
+                let mut first_detach = None::<ToolDetach>;
 
-                match result {
-                    Ok(output) => output,
-                    Err(error) if error.kind() == ToolsErrorKind::UnsafeToRetry => self
-                        .tools
-                        .interrupted_output(&context, &tool_call.input)
-                        .await
-                        .map_err(|source| OperationError::ProduceInterruptedToolOutput {
-                            tool: context.tool.clone(),
-                            call_id: tool_call.id.clone(),
-                            source,
-                        })?,
-                    Err(source) => {
-                        return Err(OperationError::ExecuteTool {
-                            tool: context.tool.clone(),
-                            call_id: tool_call.id.clone(),
-                            source,
-                        });
+                loop {
+                    match events.next().await {
+                        Some(Ok(ToolEvent::Detached(detach))) => {
+                            if first_detach.is_none() {
+                                self.detach_tool_call(agent_id, &tool_call.id, &detach)
+                                    .await;
+                                first_detach = Some(detach);
+                            }
+                        }
+                        Some(Ok(ToolEvent::Output(output))) => break output,
+                        Some(Err(error)) if error.kind() == ToolsErrorKind::UnsafeToRetry => {
+                            let resume = resume.as_deref().or_else(|| {
+                                first_detach
+                                    .as_ref()
+                                    .and_then(|detach| detach.resume.as_deref())
+                            });
+
+                            break self
+                                .tools
+                                .interrupted_output(&context, resume, &tool_call.input)
+                                .await
+                                .map_err(|source| {
+                                    OperationError::ProduceInterruptedToolOutput {
+                                        tool: context.tool.clone(),
+                                        call_id: tool_call.id.clone(),
+                                        source,
+                                    }
+                                })?;
+                        }
+                        Some(Err(source)) => {
+                            return Err(OperationError::ExecuteTool {
+                                tool: context.tool.clone(),
+                                call_id: tool_call.id.clone(),
+                                source,
+                            });
+                        }
+                        None => {
+                            return Err(OperationError::IncompleteToolOutput {
+                                tool: context.tool.clone(),
+                                call_id: tool_call.id.clone(),
+                            });
+                        }
                     }
                 }
             } else {
@@ -847,8 +886,14 @@ where
             let context = agent_role.tool_context(&tool_call)?;
 
             let output = if let Some(context) = context {
+                let Outcome::Completed((_, resume)) =
+                    self.prepare_tool_call(agent_id, &tool_call.id).await
+                else {
+                    return Ok(Outcome::Obsolete);
+                };
+
                 self.tools
-                    .interrupted_output(&context, &tool_call.input)
+                    .interrupted_output(&context, resume.as_deref(), &tool_call.input)
                     .await
                     .map_err(|source| OperationError::ProduceInterruptedToolOutput {
                         tool: context.tool.clone(),
@@ -874,6 +919,39 @@ where
         .await
     }
 
+    async fn prepare_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+    ) -> Outcome<(bool, Option<String>)> {
+        self.retry(agent_id, async || {
+            match self.store.prepare_tool_call(agent_id, call_id).await {
+                Ok(preparation) => Ok(Outcome::Completed(preparation)),
+                Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => {
+                    Ok(Outcome::Obsolete)
+                }
+                Err(source) => Err(OperationError::PrepareToolCall {
+                    call_id: call_id.clone(),
+                    source,
+                }),
+            }
+        })
+        .await
+    }
+
+    async fn detach_tool_call(&self, agent_id: AgentId, call_id: &ToolCallId, detach: &ToolDetach) {
+        self.retry(agent_id, async || {
+            match self.store.detach_tool_call(agent_id, call_id, detach).await {
+                Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),
+                result => result.map_err(|source| OperationError::DetachToolCall {
+                    call_id: call_id.clone(),
+                    source,
+                }),
+            }
+        })
+        .await;
+    }
+
     async fn abort_interrupted_tool_calls(&self, agent_id: AgentId, state: &ReconcileState) {
         let agent = self
             .retry(agent_id, async || {
@@ -885,8 +963,10 @@ where
             .await;
 
         if let Some(agent) = agent {
-            for task in state.interrupted_tool_calls(&agent) {
-                task.abort_handle.abort();
+            for task in state.tool_calls.values() {
+                if agent.tool_call_interrupt_intents.contains(&task.call.id) {
+                    task.abort_handle.abort();
+                }
             }
         }
     }

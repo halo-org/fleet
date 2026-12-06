@@ -55,9 +55,9 @@ interface tool-access {
     ///
     /// The tool runs with the config and parameters of a direct call and a call ID that stays the
     /// same when the call is retried. An unsafe-to-retry error returns the tool's interrupted
-    /// output. Calls are not async calls, so is-async is ignored. Cancelling a call stops it. A
-    /// call starts only while the retained outputs and state are within the budget, and its output
-    /// is stored even if it exceeds it.
+    /// output. Calls are not async calls, so is-async is ignored, and a call that detaches runs on
+    /// until its output. Cancelling a call stops it. A call starts only while the retained outputs
+    /// and state are within the budget, and its output is stored even if it exceeds it.
     call: async func(key: string, tool: tool-key, input: json-object)
         -> result<tool-output, tool-access-error>;
 

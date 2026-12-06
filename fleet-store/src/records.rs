@@ -107,6 +107,17 @@ pub struct ToolCallRecord {
     pub revision: u128,
     #[serde(default)]
     pub consumed_messages: MessageCounts,
+    /// The call's first detach, absent in earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detach: Option<ToolCallDetach>,
+}
+
+/// A tool call's first detach.
+#[derive(Serialize, Deserialize)]
+pub struct ToolCallDetach {
+    /// The cursor of its event, absent for an async call.
+    pub event: Option<u128>,
+    pub resume: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -451,10 +462,13 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
             data::EventPayload::Input(_, content) => {
                 crate::blob_records::validate(self, crate::blob_records::content_ids(content))?
             }
-            data::EventPayload::ToolResult(result) => crate::blob_records::validate(
-                self,
-                crate::blob_records::content_ids(&result.output.content),
-            )?,
+            data::EventPayload::ToolCallDetached(_, data::ToolDetach { output, .. })
+            | data::EventPayload::ToolResult(data::ToolResult { output, .. }) => {
+                crate::blob_records::validate(
+                    self,
+                    crate::blob_records::content_ids(&output.content),
+                )?
+            }
             data::EventPayload::Compaction(compaction) => {
                 crate::blob_records::validate_input(self, &compaction.input)?
             }
@@ -469,6 +483,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         match &payload {
             data::EventPayload::Input(..)
             | data::EventPayload::ModelResponse(_)
+            | data::EventPayload::ToolCallDetached(..)
             | data::EventPayload::ToolResult(_) => agent.turn_active = true,
             data::EventPayload::TurnEnd(turn_end) => {
                 agent.turn_active = false;
@@ -504,7 +519,7 @@ impl AgentRecord {
     pub fn interrupts_tool_call(&self, call: &ToolCallRecord) -> bool {
         self.tool_call_interrupt_intents.contains(&call.call.id)
             || (self.interrupt_intent
-                && (self.interrupt_includes_async_tool_calls || !call.call.is_async))
+                && (self.interrupt_includes_async_tool_calls || !call.is_async()))
     }
 
     /// Returns whether the agent has no turn, interruption, input or tool call in progress.
@@ -536,6 +551,23 @@ impl AgentRecord {
     }
 }
 
+impl ToolCallRecord {
+    /// Returns whether the agent can continue before the call completes.
+    pub const fn is_async(&self) -> bool {
+        self.call.is_async || self.detach.is_some()
+    }
+
+    /// Returns whether the call was async at the event cursor.
+    pub fn is_async_at(&self, cursor: u128) -> bool {
+        self.call.is_async
+            || self
+                .detach
+                .as_ref()
+                .and_then(|detach| detach.event)
+                .is_some_and(|event| event <= cursor)
+    }
+}
+
 pub fn key(kind: u8, agent_id: u128, suffix: &[u8]) -> Vec<u8> {
     [&[kind], agent_id.to_be_bytes().as_slice(), suffix].concat()
 }
@@ -553,4 +585,85 @@ pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
     let last = end.last_mut().expect("prefix is not empty");
     *last = last.checked_add(1).expect("prefix has a successor");
     end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use redb::ReadableDatabase as _;
+    use serde_json::json;
+
+    async fn stored_format(store: &Store) -> Option<u32> {
+        store
+            .worker()
+            .call(|worker| {
+                let transaction = worker.database.begin_read()?;
+                Records(transaction.open_table(RECORDS)?).get::<u32>(&[])
+            })
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn opening_marks_format_6_databases_as_format_7() {
+        let path =
+            std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
+        let formats = futures_executor::block_on(async {
+            let created = {
+                let store = Store::open(&path).unwrap();
+                store
+                    .worker()
+                    .call(|worker| {
+                        let transaction = worker.database.begin_write()?;
+                        Records(transaction.open_table(RECORDS)?).put(&[], &6_u32)?;
+                        transaction.commit()?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                stored_format(&store).await
+            };
+            let reopened = stored_format(&Store::open(&path).unwrap()).await;
+            (created, reopened)
+        });
+
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(formats, (Some(6), Some(7)));
+    }
+
+    #[test]
+    fn tool_calls_store_a_detach_only_once_detached() {
+        let stored = json!({
+            "call": {
+                "id": "call",
+                "tool": "read",
+                "is_async": false,
+                "input": {},
+            },
+            "created_at": 1,
+            "resolved_at": null,
+            "prepared": true,
+            "revision": 2,
+            "consumed_messages": {
+                "steering": 0,
+                "queued": 0,
+            },
+        });
+        let mut detached = stored.clone();
+        detached["detach"] = json!({
+            "event": 3,
+            "resume": "task",
+        });
+
+        let record = serde_json::from_value::<ToolCallRecord>(stored.clone()).unwrap();
+        let detached_record = serde_json::from_value::<ToolCallRecord>(detached.clone()).unwrap();
+
+        assert!(!record.is_async());
+        assert!(detached_record.is_async());
+        assert!(!detached_record.is_async_at(2));
+        assert!(detached_record.is_async_at(3));
+        assert_eq!(serde_json::to_value(record).unwrap(), stored);
+        assert_eq!(serde_json::to_value(detached_record).unwrap(), detached);
+    }
 }

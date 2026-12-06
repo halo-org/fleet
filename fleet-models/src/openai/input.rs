@@ -1,7 +1,10 @@
 use super::api;
 use crate::{OpenAiError, ToolNames};
-use fleet_core::{ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind};
+use fleet_core::{
+    ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind, ToolResult,
+};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 pub fn encode(
     input: &[ModelInput],
@@ -9,6 +12,7 @@ pub fn encode(
     names: &ToolNames,
 ) -> Result<Vec<Value>, OpenAiError> {
     let mut items = Vec::new();
+    let mut detached = BTreeSet::new();
 
     for input in input {
         match input {
@@ -23,14 +27,14 @@ pub fn encode(
             ModelInput::Assistant(source, output) => {
                 items.extend(encode_output(output, source == provenance, names)?);
             }
-            ModelInput::ToolResult(result) => {
-                let content = encode_content(&result.output.content);
-                items.push(json!({
-                    "type": "function_call_output",
-                    "call_id": result.call_id.as_ref(),
-                    "output": content,
-                }));
+            ModelInput::ToolCallDetached(result) => {
+                detached.insert(&result.call_id);
+                items.push(encode_result(result));
             }
+            ModelInput::ToolResult(result) if detached.contains(&result.call_id) => {
+                items.push(encode_late_result(result));
+            }
+            ModelInput::ToolResult(result) => items.push(encode_result(result)),
             ModelInput::Compaction(source, compaction) => {
                 if let Some(redacted) = &compaction.redacted_content {
                     let state = (source == provenance)
@@ -61,6 +65,43 @@ pub fn encode(
     }
 
     Ok(items)
+}
+
+fn encode_result(result: &ToolResult) -> Value {
+    json!({
+        "type": "function_call_output",
+        "call_id": result.call_id.as_ref(),
+        "output": encode_content(&result.output.content),
+    })
+}
+
+/// Encodes the result of a call whose output was already given when it detached.
+///
+/// A function call has one output, so the result follows as a message that names the call.
+fn encode_late_result(result: &ToolResult) -> Value {
+    let call_id = result
+        .call_id
+        .as_ref()
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    let content = [
+        vec![json!({
+            "type": "input_text",
+            "text": format!(r#"<tool_result call_id="{call_id}">"#),
+        })],
+        encode_content(&result.output.content),
+        vec![json!({
+            "type": "input_text",
+            "text": "</tool_result>",
+        })],
+    ]
+    .concat();
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": content,
+    })
 }
 
 fn encode_content(content: &[ContentBlock]) -> Vec<Value> {

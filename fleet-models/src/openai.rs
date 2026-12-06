@@ -691,6 +691,90 @@ mod tests {
     }
 
     #[test]
+    fn request_replays_results_of_detached_calls_as_messages() {
+        let models = models(TestHttp::default());
+        let context = context();
+        let output = |text: &str| ToolOutput {
+            content: vec![ContentBlock::Text(text.into())],
+            structured_content: None,
+            is_error: false,
+        };
+        let input = [
+            ModelInput::Assistant(
+                models.provenance(&context),
+                vec![ModelOutput::ToolCall(ToolCall {
+                    id: "call-build".into(),
+                    tool: ToolKey::Tool("build".into()),
+                    is_async: false,
+                    input: JsonObject::new(),
+                })],
+            ),
+            ModelInput::ToolCallDetached(ToolResult {
+                call_id: "call-build".into(),
+                output: output("Building as task 786f."),
+            }),
+            ModelInput::Assistant(
+                models.provenance(&context),
+                vec![ModelOutput::Text("Waiting.".into())],
+            ),
+            ModelInput::ToolResult(ToolResult {
+                call_id: "call-build".into(),
+                output: output("Built."),
+            }),
+        ];
+
+        let (request, _) = models.request(&context, None, &input).unwrap();
+        assert_eq!(
+            Value::from(request.input),
+            json!([
+                {
+                    "type": "function_call",
+                    "call_id": "call-build",
+                    "name": "build",
+                    "arguments": "{}",
+                    "status": "completed",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-build",
+                    "output": [{
+                        "type": "input_text",
+                        "text": "Building as task 786f.",
+                    }],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "final_answer",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "Waiting.",
+                    }],
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "<tool_result call_id=\"call-build\">",
+                        },
+                        {
+                            "type": "input_text",
+                            "text": "Built.",
+                        },
+                        {
+                            "type": "input_text",
+                            "text": "</tool_result>",
+                        },
+                    ],
+                },
+            ])
+        );
+    }
+
+    #[test]
     fn generate_rejects_unsupported_provider_tools() {
         let models = models(TestHttp::default());
         let mut context = context();

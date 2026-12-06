@@ -415,9 +415,9 @@ fn tool_call(agent: &AgentRecord, record: records::ToolCallRecord) -> ToolCallRe
     } else {
         ToolCallRecord::Pending {
             interrupt_pending: agent.tool_call_interrupt_intents.contains(&record.call.id),
+            is_async: record.is_async(),
             id: record.call.id.into(),
             tool: data::tool_key(record.call.toolkit, record.call.tool),
-            is_async: record.call.is_async,
         }
     }
 }

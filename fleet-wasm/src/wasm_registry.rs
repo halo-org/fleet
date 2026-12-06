@@ -10,8 +10,8 @@ use core::{fmt, future};
 use fleet_core::{
     AgentId, Configured, ConfiguredTool, ContentBlock, JsonObject, Model, ModelCompactionResponse,
     ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponseChunk, Models, Prompt,
-    PromptContext, PromptName, PromptResponse, Prompts, Tool, ToolCall, ToolContext, ToolKey,
-    ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
+    PromptContext, PromptName, PromptResponse, Prompts, Tool, ToolCall, ToolContext, ToolEvent,
+    ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
 };
 use fleet_kit::{
     Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
@@ -580,30 +580,34 @@ impl Tools for WasmRegistry {
         Ok(loaded)
     }
 
-    async fn execute(
+    fn execute(
         &self,
         context: &ToolContext,
         is_retry: bool,
+        _resume: Option<&str>,
         input: &JsonObject,
-    ) -> Result<ToolOutput, Self::Error> {
-        let target = self.target(context).await?;
-        match target {
-            Target::Tool {
-                tools,
-                name,
-                definition,
-            } => {
-                tools
-                    .execute(&name, definition.as_ref(), context, is_retry, input)
-                    .await
-            }
-            Target::Unknown(output) => Ok(output),
-        }
+    ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
+        stream::once(async move {
+            let target = self.target(context).await?;
+            let output = match target {
+                Target::Tool {
+                    tools,
+                    name,
+                    definition,
+                } => {
+                    Box::pin(tools.execute(&name, definition.as_ref(), context, is_retry, input))
+                        .await?
+                }
+                Target::Unknown(output) => output,
+            };
+            Ok(ToolEvent::Output(output))
+        })
     }
 
     async fn interrupted_output(
         &self,
         context: &ToolContext,
+        _resume: Option<&str>,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
         let target = self.target(context).await?;

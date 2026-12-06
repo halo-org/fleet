@@ -6,13 +6,13 @@
     reason = "the registry and its providers remain available through the assertions"
 )]
 
-use core::time::Duration;
+use core::{pin::pin, time::Duration};
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, Tool, ToolContext,
+    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, Tool, ToolContext, ToolEvent,
     ToolOutput, Tools, ToolsErrorKind,
 };
 use fleet_wasm::{Wasm, WasmCapabilities, WasmComponent, WasmError, WasmProvider, WasmRegistry};
-use futures_util::future;
+use futures_util::{Stream, StreamExt as _, future};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -171,16 +171,28 @@ fn context(tool: ConfiguredTool) -> ToolContext {
 
 /// Executes a tool and describes its output.
 async fn execute(registry: &WasmRegistry, tool: ConfiguredTool) -> Value {
-    let output = registry
-        .execute(&context(tool), false, &JsonObject::new())
-        .await;
+    let output =
+        tool_output(registry.execute(&context(tool), false, None, &JsonObject::new())).await;
     text(output)
+}
+
+/// Returns the output that ends a tool's execution.
+async fn tool_output(
+    events: impl Stream<Item = Result<ToolEvent, WasmError>>,
+) -> Result<ToolOutput, WasmError> {
+    let mut events = pin!(events);
+    loop {
+        match events.next().await.expect("tools end with an output")? {
+            ToolEvent::Output(output) => return Ok(output),
+            ToolEvent::Detached(_) => {}
+        }
+    }
 }
 
 /// Asks for a tool's interrupted output and describes it.
 async fn interrupted_output(registry: &WasmRegistry, tool: ConfiguredTool) -> Value {
     let output = registry
-        .interrupted_output(&context(tool), &JsonObject::new())
+        .interrupted_output(&context(tool), None, &JsonObject::new())
         .await;
     text(output)
 }

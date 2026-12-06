@@ -1,16 +1,16 @@
 //! Tests for the runtime with simulated providers.
 
-use core::{assert_matches, future, task::Poll};
+use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
     ErrorHandler, EventPayload, JsonObject, Message, MessageMode, ModelName, ModelOutput,
     ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName, RoleParameter,
     RoleParameterTarget, RoleTool, RoleToolkit, RuntimeStore as _, StallReason, Timestamp, Tool,
-    ToolCall, ToolCallId, ToolContext, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
-    TurnEnd,
+    ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName, ToolOutput,
+    Toolkit, ToolkitName, Tools, TurnEnd,
 };
 use fleet_simulator::{PartitionId, Scheduler, Simulator, ToolsSimulatorError};
-use futures_util::future::join;
+use futures_util::{Stream, StreamExt as _, future::join, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
@@ -76,6 +76,7 @@ fn run_processes_a_message() {
         let mut inputs = Vec::new();
         let mut last_response = None;
         let mut tool_calls = BTreeSet::new();
+        let mut detached_tool_calls = BTreeSet::new();
         let mut tool_results = BTreeSet::new();
 
         for event in &snapshot.events {
@@ -89,6 +90,11 @@ fn run_processes_a_message() {
                             assert!(tool_calls.insert(&tool_call.id));
                         }
                     }
+                }
+                EventPayload::ToolCallDetached(call_id, _) => {
+                    assert!(tool_calls.contains(call_id));
+                    assert!(!tool_results.contains(call_id));
+                    assert!(detached_tool_calls.insert(call_id));
                 }
                 EventPayload::ToolResult(tool_result) => {
                     assert!(tool_calls.contains(&tool_result.call_id));
@@ -493,10 +499,9 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
         });
 
         let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
-        assert_matches!(
-            &snapshot.events[2].payload,
-            EventPayload::ToolResult(result) if result.call_id == "call".into()
-        );
+        assert!(snapshot.events[2..].iter().any(|event| {
+            matches!(&event.payload, EventPayload::ToolResult(result) if result.call_id == "call".into())
+        }));
         assert_eq!(
             snapshot.events.last().unwrap().payload,
             EventPayload::TurnEnd(TurnEnd::Completed)
@@ -736,6 +741,7 @@ fn run_finishes_async_tool_calls_while_the_model_is_stalled() {
         let call = ToolCallId::from("call");
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(id) => *id == call && !is_stalled(&simulator, &agent),
+            Hold::Detach(_) => false,
             Hold::Error => log.executions.is_empty(),
         });
 
@@ -804,6 +810,7 @@ fn run_keeps_tool_results_that_complete_while_stalling() {
         simulator.models.set_error(&model, Some(Recovery::Never));
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(_) => !log.has_errors,
+            Hold::Detach(_) => false,
             Hold::Error => log.completions.is_empty(),
         });
 
@@ -855,6 +862,7 @@ fn run_finishes_sibling_tool_calls_while_a_tool_call_is_stalled() {
         let running_call = ToolCallId::from("running");
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(id) => *id == running_call && !is_stalled(&simulator, &agent),
+            Hold::Detach(_) => false,
             Hold::Error => !log.executions.iter().any(|(id, _)| *id == running_call),
         });
         let calls = [
@@ -922,6 +930,7 @@ fn run_interrupts_tool_calls_running_while_stalled() {
         simulator.models.set_error(&model, Some(Recovery::Never));
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(_) => true,
+            Hold::Detach(_) => false,
             Hold::Error => log.executions.is_empty(),
         });
 
@@ -985,7 +994,7 @@ fn run_appends_spared_tool_results_after_a_stalled_interrupt_settles() {
         simulator.models.set_error(&model, Some(Recovery::Never));
         let hooks = Hooks::new(&simulator, |hold, _| match hold {
             Hold::ToolCall(_) => !is_stalled(&simulator, &agent),
-            Hold::Error => false,
+            Hold::Detach(_) | Hold::Error => false,
         });
         let calls = [
             tool_call("interrupted", "interrupted", false),
@@ -1042,24 +1051,399 @@ fn run_appends_spared_tool_results_after_a_stalled_interrupt_settles() {
     }
 }
 
+#[test]
+fn run_continues_while_a_detached_tool_call_runs() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        scheduler.disable_suspensions();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let call = ToolCallId::from("call");
+        let hooks = Hooks::new(&simulator, |hold, _| match hold {
+            Hold::ToolCall(id) => *id == call && !is_parked(&simulator, &agent),
+            Hold::Detach(_) | Hold::Error => false,
+        })
+        .detaching(["call"]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        let payloads = snapshot
+            .events
+            .iter()
+            .map(|event| &event.payload)
+            .collect::<Vec<_>>();
+        let result = payloads
+            .iter()
+            .position(|payload| {
+                matches!(payload, EventPayload::ToolResult(result) if result.call_id == call)
+            })
+            .unwrap();
+        assert_eq!(
+            payloads[2],
+            &EventPayload::ToolCallDetached(
+                call.clone(),
+                ToolDetach {
+                    output: text("Detached"),
+                    resume: Some("call".into()),
+                },
+            )
+        );
+        assert_matches!(payloads[3], EventPayload::ModelResponse(_));
+        assert_eq!(
+            payloads[result - 1],
+            &EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+        assert_matches!(payloads[result + 1], EventPayload::ModelResponse(_));
+        assert_eq!(
+            payloads.last(),
+            Some(&&EventPayload::TurnEnd(TurnEnd::Completed))
+        );
+        assert_eq!(hooks.executions("call"), [false]);
+    }
+}
+
+#[test]
+fn run_interrupts_detached_tool_calls_only_for_their_own_intents() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        scheduler.disable_suspensions();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks = Hooks::new(&simulator, |hold, _| match hold {
+            Hold::ToolCall(id) => ["detached", "blocked"].contains(&id.as_ref()),
+            Hold::Detach(_) | Hold::Error => false,
+        })
+        .detaching(["detached"]);
+        let calls = [
+            tool_call("detached", "tool", false),
+            tool_call("blocked", "tool", false),
+        ];
+
+        scheduler.run(async {
+            start_turn(&simulator, partition, &agent, calls).await;
+            let interrupt = async {
+                until(|| hooks.executions("blocked").len() == 1).await;
+                until(|| {
+                    has_event(&simulator, &agent, |payload| {
+                        matches!(payload, EventPayload::ToolCallDetached(..))
+                    })
+                })
+                .await;
+                simulator
+                    .store
+                    .interrupt_agent("interrupt", agent.id, false, None)
+                    .await
+                    .unwrap();
+
+                until(|| {
+                    has_event(&simulator, &agent, |payload| {
+                        matches!(payload, EventPayload::TurnEnd(_))
+                    })
+                })
+                .await;
+                simulator
+                    .store
+                    .interrupt_tool_calls("cancel", agent.id, &["detached".into()])
+                    .await
+                    .unwrap();
+            };
+
+            join(hooks.run(partition), interrupt).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_matches!(
+            &snapshot.events[2].payload,
+            EventPayload::ToolCallDetached(call_id, _) if *call_id == "detached".into()
+        );
+        assert_matches!(
+            &snapshot.events[3].payload,
+            EventPayload::ToolResult(result) if result.call_id == "blocked".into()
+        );
+        assert_eq!(
+            snapshot.events[4].payload,
+            EventPayload::TurnEnd(TurnEnd::Interrupted)
+        );
+        assert_matches!(
+            &snapshot.events[5].payload,
+            EventPayload::ToolResult(result) if result.call_id == "detached".into()
+                && result.output.content
+                    == [ContentBlock::Text(format!("Tool call interrupted: {tool}"))]
+        );
+        assert_eq!(hooks.interruptions("blocked"), [None]);
+        assert_eq!(hooks.interruptions("detached"), [Some("detached".into())]);
+    }
+}
+
+#[test]
+fn run_keeps_tool_calls_blocking_when_they_detach_after_an_interrupt() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        scheduler.disable_suspensions();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks = Hooks::new(&simulator, |hold, _| match hold {
+            Hold::Detach(_) => !simulator.store.snapshot()[&agent.id].interrupt_intent,
+            Hold::ToolCall(_) | Hold::Error => false,
+        })
+        .detaching(["call"]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            let interrupt = async {
+                until(|| hooks.executions("call").len() == 1).await;
+                simulator
+                    .store
+                    .interrupt_agent("interrupt", agent.id, false, None)
+                    .await
+                    .unwrap();
+            };
+
+            join(hooks.run(partition), interrupt).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert!(hooks.is_completed("call"));
+        assert_matches!(
+            &snapshot.events[2].payload,
+            EventPayload::ToolResult(result) if result.call_id == "call".into()
+        );
+        assert_eq!(
+            snapshot.events[3].payload,
+            EventPayload::TurnEnd(TurnEnd::Interrupted)
+        );
+        assert_eq!(snapshot.events.len(), 4);
+        assert_eq!(hooks.interruptions("call"), []);
+    }
+}
+
+#[test]
+fn run_keeps_only_the_resume_value_of_async_tool_calls_that_detach() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        scheduler.disable_suspensions();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        simulator.tools.set_error(&tool, Some(Recovery::Never));
+        let hooks = Hooks::new(&simulator, |_, _| false).detaching(["call"]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", true)],
+            )
+            .await;
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(
+            snapshot.stalled,
+            Some(StallReason::ToolError { tool: tool.clone() })
+        );
+
+        simulator.tools.set_error(&tool, None);
+        scheduler.run(async {
+            simulator
+                .store
+                .resume_agent("resume", agent.id)
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert!(
+            !snapshot
+                .events
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::ToolCallDetached(..)))
+        );
+        assert!(snapshot.events.iter().any(|event| {
+            matches!(&event.payload, EventPayload::ToolResult(result) if result.call_id == "call".into())
+        }));
+        assert_eq!(hooks.executions("call"), [false, true]);
+        assert_eq!(hooks.resumes("call"), [None, Some("call".into())]);
+    }
+}
+
+#[test]
+fn run_resumes_detached_tool_calls_from_compactions() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        scheduler.disable_suspensions();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        simulator.tools.set_error(&tool, Some(Recovery::Never));
+        let store = simulator.store.partition(partition);
+        let hooks = Hooks::new(&simulator, |hold, _| match hold {
+            Hold::ToolCall(id) => {
+                *id == "call".into()
+                    && !has_event(&simulator, &agent, |payload| {
+                        matches!(payload, EventPayload::Compaction(_))
+                    })
+            }
+            Hold::Detach(_) | Hold::Error => false,
+        })
+        .detaching(["call"]);
+        let ModelOutput::ToolCall(call) = tool_call("call", "tool", false) else {
+            unreachable!();
+        };
+        let response = ModelResponse {
+            output: vec![ModelOutput::ToolCall(call.clone())],
+            usage: ModelUsage {
+                input: u32::MAX,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            provenance: ModelProvenance {
+                provider_id: "provider".into(),
+                model_id: "model".into(),
+            },
+            continuation_token: None,
+        };
+
+        scheduler.run(async {
+            simulator
+                .store
+                .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
+                .await
+                .unwrap();
+            store.consume_messages(agent.id, None, true).await.unwrap();
+            store
+                .append_model_response(agent.id, 0.into(), false, &response)
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(
+            snapshot.stalled,
+            Some(StallReason::ToolError { tool: tool.clone() })
+        );
+        assert_matches!(
+            &snapshot.events[3].payload,
+            EventPayload::Compaction(compaction)
+                if compaction.pending_tool_calls == [ToolCall { is_async: true, ..call }]
+        );
+
+        simulator.tools.set_error(&tool, None);
+        scheduler.run(async {
+            simulator
+                .store
+                .resume_agent("resume", agent.id)
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        let detaches = snapshot
+            .events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::ToolCallDetached(..)))
+            .count();
+        assert_eq!(detaches, 1);
+        assert!(snapshot.events[4..].iter().any(|event| {
+            matches!(&event.payload, EventPayload::ToolResult(result) if result.call_id == "call".into())
+        }));
+        assert_eq!(
+            snapshot.events.last().unwrap().payload,
+            EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+        assert_eq!(hooks.executions("call"), [false, true]);
+        assert_eq!(hooks.resumes("call"), [None, Some("call".into())]);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold<'a> {
     ToolCall(&'a ToolCallId),
+    Detach(&'a ToolCallId),
     Error,
 }
 
 #[derive(Default)]
 struct Log {
     executions: Vec<(ToolCallId, bool)>,
+    resumes: Vec<(ToolCallId, Option<String>)>,
+    interruptions: Vec<(ToolCallId, Option<String>)>,
     completions: BTreeSet<ToolCallId>,
     has_errors: bool,
 }
 
-/// Simulated tools and error handling that record tool calls and hold them, or the handling of
-/// errors, while `is_held` returns true.
+/// Simulated tools and error handling that record tool calls and hold them, their detaches, or the
+/// handling of errors, while `is_held` returns true.
+///
+/// Calls with detaching IDs detach first, with their ID as the resume value. Other calls do not
+/// detach.
 struct Hooks<'a, 'sim, H> {
     simulator: &'a Simulator<'sim>,
     is_held: H,
+    detaching: BTreeSet<ToolCallId>,
     log: Mutex<Log>,
 }
 
@@ -1071,8 +1455,14 @@ where
         Self {
             simulator,
             is_held,
+            detaching: BTreeSet::new(),
             log: Mutex::new(Log::default()),
         }
+    }
+
+    fn detaching<const N: usize>(mut self, call_ids: [&str; N]) -> Self {
+        self.detaching = call_ids.into_iter().map(Into::into).collect();
+        self
     }
 
     fn run(&self, partition: PartitionId) -> impl Future<Output = ()> {
@@ -1103,6 +1493,24 @@ where
             .collect()
     }
 
+    fn resumes(&self, call_id: &str) -> Vec<Option<String>> {
+        let log = self.log.lock().expect("never poisoned");
+        log.resumes
+            .iter()
+            .filter(|(id, _)| *id == call_id.into())
+            .map(|(_, resume)| resume.clone())
+            .collect()
+    }
+
+    fn interruptions(&self, call_id: &str) -> Vec<Option<String>> {
+        let log = self.log.lock().expect("never poisoned");
+        log.interruptions
+            .iter()
+            .filter(|(id, _)| *id == call_id.into())
+            .map(|(_, resume)| resume.clone())
+            .collect()
+    }
+
     async fn hold(&self, hold: Hold<'_>) {
         until(|| !(self.is_held)(hold, &self.log.lock().expect("never poisoned"))).await;
     }
@@ -1122,34 +1530,66 @@ where
         self.simulator.tools.load(tools, toolkits)
     }
 
-    async fn execute(
+    fn execute(
         &self,
         context: &ToolContext,
         is_retry: bool,
+        resume: Option<&str>,
         input: &JsonObject,
-    ) -> Result<ToolOutput, Self::Error> {
+    ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
         let call_id = &context.call_id;
-        self.log
-            .lock()
-            .expect("never poisoned")
-            .executions
-            .push((call_id.clone(), is_retry));
-        let output = self.simulator.tools.execute(context, is_retry, input).await;
-        self.hold(Hold::ToolCall(call_id)).await;
-        self.log
-            .lock()
-            .expect("never poisoned")
-            .completions
-            .insert(call_id.clone());
-        output
+        let mut log = self.log.lock().expect("never poisoned");
+        log.executions.push((call_id.clone(), is_retry));
+        log.resumes.push((call_id.clone(), resume.map(Into::into)));
+        drop(log);
+        let detach = self.detaching.contains(call_id).then_some(async move {
+            self.hold(Hold::Detach(call_id)).await;
+            Ok(ToolEvent::Detached(ToolDetach {
+                output: text("Detached"),
+                resume: Some(call_id.to_string()),
+            }))
+        });
+        let output = async move {
+            let mut events = pin!(self.simulator.tools.execute(context, is_retry, None, input));
+            let output = loop {
+                match events
+                    .next()
+                    .await
+                    .expect("simulated tools end with an output")
+                {
+                    Ok(ToolEvent::Detached(_)) => {}
+                    Ok(ToolEvent::Output(output)) => break Ok(ToolEvent::Output(output)),
+                    Err(error) => break Err(error),
+                }
+            };
+            self.hold(Hold::ToolCall(call_id)).await;
+            self.log
+                .lock()
+                .expect("never poisoned")
+                .completions
+                .insert(call_id.clone());
+            output
+        };
+
+        stream::iter(detach)
+            .then(|detach| detach)
+            .chain(stream::once(output))
     }
 
     fn interrupted_output(
         &self,
         context: &ToolContext,
+        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send {
-        self.simulator.tools.interrupted_output(context, input)
+        self.log
+            .lock()
+            .expect("never poisoned")
+            .interruptions
+            .push((context.call_id.clone(), resume.map(Into::into)));
+        self.simulator
+            .tools
+            .interrupted_output(context, None, input)
     }
 
     fn unknown_tool_output(
@@ -1217,6 +1657,14 @@ fn add_tools<'a>(
     let model = role.model.name.clone();
     simulator.roles.insert(role);
     model
+}
+
+fn text(text: &str) -> ToolOutput {
+    ToolOutput {
+        content: vec![ContentBlock::Text(text.into())],
+        structured_content: None,
+        is_error: false,
+    }
 }
 
 fn tool_call(id: &str, alias: &str, is_async: bool) -> ModelOutput {
@@ -1289,10 +1737,32 @@ fn until(condition: impl Fn() -> bool) -> impl Future<Output = ()> {
     })
 }
 
+fn has_event(
+    simulator: &Simulator<'_>,
+    agent: &Agent,
+    is_match: impl Fn(&EventPayload) -> bool,
+) -> bool {
+    simulator
+        .store
+        .snapshot()
+        .get(&agent.id)
+        .is_some_and(|snapshot| snapshot.events.iter().any(|event| is_match(&event.payload)))
+}
+
 fn is_stalled(simulator: &Simulator<'_>, agent: &Agent) -> bool {
     simulator
         .store
         .snapshot()
         .get(&agent.id)
         .is_some_and(|snapshot| snapshot.stalled.is_some())
+}
+
+fn is_parked(simulator: &Simulator<'_>, agent: &Agent) -> bool {
+    simulator
+        .store
+        .snapshot()
+        .get(&agent.id)
+        .is_some_and(|snapshot| {
+            snapshot.parked_at == snapshot.events.last().map(|event| event.cursor)
+        })
 }

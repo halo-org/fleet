@@ -22,6 +22,10 @@ pub enum OperationError<S, R, M, T> {
         call_id: ToolCallId,
         source: S,
     },
+    DetachToolCall {
+        call_id: ToolCallId,
+        source: S,
+    },
     AppendToolResult {
         call_id: ToolCallId,
         source: S,
@@ -113,6 +117,10 @@ pub enum OperationError<S, R, M, T> {
     IncompleteModelResponse {
         model: ModelName,
         latest_event: EventCursor,
+    },
+    IncompleteToolOutput {
+        tool: ConfiguredTool,
+        call_id: ToolCallId,
     },
 }
 
@@ -234,13 +242,15 @@ where
             | Self::StallAgent(_)
             | Self::SettleInterrupt(_)
             | Self::PrepareToolCall { .. }
+            | Self::DetachToolCall { .. }
             | Self::AppendToolResult { .. }
             | Self::AppendModelResponse { .. }
             | Self::AppendCompaction { .. }
             | Self::PublishModelResponseChunk { .. }
             | Self::PublishCompactionStarted { .. }
             | Self::LoadRole { .. }
-            | Self::IncompleteModelResponse { .. } => return None,
+            | Self::IncompleteModelResponse { .. }
+            | Self::IncompleteToolOutput { .. } => return None,
         };
 
         let until = match recovery {
@@ -275,6 +285,9 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
             Self::SettleInterrupt(_) => f.write_str("could not settle interrupt"),
             Self::PrepareToolCall { call_id, source: _ } => {
                 write!(f, r#"could not prepare tool call "{call_id}""#)
+            }
+            Self::DetachToolCall { call_id, source: _ } => {
+                write!(f, r#"could not detach tool call "{call_id}""#)
             }
             Self::AppendToolResult { call_id, source: _ } => {
                 write!(f, r#"could not append result for tool call "{call_id}""#)
@@ -400,6 +413,22 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
                 f,
                 r#"model "{model}" finished streaming without a final response after event {latest_event}"#,
             ),
+            Self::IncompleteToolOutput {
+                tool: ConfiguredTool::Tool(tool),
+                call_id,
+            } => write!(
+                f,
+                r#"tool "{}" finished streaming without an output for tool call "{call_id}""#,
+                tool.name,
+            ),
+            Self::IncompleteToolOutput {
+                tool: ConfiguredTool::Toolkit(toolkit, tool),
+                call_id,
+            } => write!(
+                f,
+                r#"tool "{tool}" of toolkit "{}" finished streaming without an output for tool call "{call_id}""#,
+                toolkit.name,
+            ),
         }
     }
 }
@@ -422,6 +451,7 @@ where
             | Self::StallAgent(source)
             | Self::SettleInterrupt(source)
             | Self::PrepareToolCall { source, .. }
+            | Self::DetachToolCall { source, .. }
             | Self::AppendToolResult { source, .. }
             | Self::AppendModelResponse { source, .. }
             | Self::AppendCompaction { source, .. }
@@ -443,7 +473,8 @@ where
             | Self::ModelNotFound { .. }
             | Self::ToolNotFound { .. }
             | Self::ToolkitNotFound { .. }
-            | Self::IncompleteModelResponse { .. } => None,
+            | Self::IncompleteModelResponse { .. }
+            | Self::IncompleteToolOutput { .. } => None,
         }
     }
 }

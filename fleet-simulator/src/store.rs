@@ -8,7 +8,7 @@ use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, ClientStoreErrorKind, Compaction, Event, EventCursor,
     EventPayload, Message, MessageId, MessageMode, ModelOutput, ModelResponse, ModelResponseChunk,
     RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp, ToolCallId,
-    ToolResult, TurnEnd, Wake,
+    ToolDetach, ToolResult, TurnEnd, Wake,
 };
 use futures_util::{Stream, StreamExt as _, future, stream};
 use std::{
@@ -66,12 +66,18 @@ pub struct AgentSnapshot {
 }
 
 /// The state of an unresolved tool call in the store simulator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallSnapshot {
     /// Whether the call has been prepared at least once.
     pub has_been_prepared: bool,
     /// Whether the model may continue without waiting for the call's result.
+    ///
+    /// This becomes true when the call detaches.
     pub is_async: bool,
+    /// Whether the call has detached.
+    pub is_detached: bool,
+    /// The resume value saved when the call detached.
+    pub resume: Option<String>,
 }
 
 struct State {
@@ -182,6 +188,7 @@ struct StoreSimulatorConfig {
     append_model_response: WrapConfig,
     append_compaction: WrapConfig,
     prepare_tool_call: WrapConfig,
+    detach_tool_call: WrapConfig,
     append_tool_result: WrapConfig,
     create_agent: WrapConfig,
     interrupt_agent: WrapConfig,
@@ -661,7 +668,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(bool, Option<String>), Self::Error> {
         self.store
             .scheduler
             .wrap(
@@ -670,6 +677,25 @@ impl RuntimeStore for StorePartition<'_, '_> {
                 async {
                     self.store
                         .mutate(|state| state.prepare_tool_call(agent_id, call_id))
+                },
+            )
+            .await
+    }
+
+    async fn detach_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        detach: &ToolDetach,
+    ) -> Result<(), Self::Error> {
+        self.store
+            .scheduler
+            .wrap(
+                &self.store.config.detach_tool_call,
+                StoreSimulatorError::random,
+                async {
+                    self.store
+                        .mutate(|state| state.detach_tool_call(agent_id, call_id, detach))
                 },
             )
             .await
@@ -1201,6 +1227,8 @@ impl State {
                     ToolCallSnapshot {
                         has_been_prepared: false,
                         is_async: call.is_async,
+                        is_detached: false,
+                        resume: None,
                     },
                 );
             }
@@ -1251,8 +1279,13 @@ impl State {
                 EventPayload::ModelResponse(response) => {
                     for output in &response.output {
                         if let ModelOutput::ToolCall(call) = output {
-                            pending.insert(&call.id, call);
+                            pending.insert(&call.id, call.clone());
                         }
+                    }
+                }
+                EventPayload::ToolCallDetached(call_id, _) => {
+                    if let Some(call) = pending.get_mut(call_id) {
+                        call.is_async = true;
                     }
                 }
                 EventPayload::ToolResult(result) => {
@@ -1273,7 +1306,7 @@ impl State {
         let provided = compaction
             .pending_tool_calls
             .iter()
-            .map(|call| (&call.id, call))
+            .map(|call| (&call.id, call.clone()))
             .collect::<BTreeMap<_, _>>();
 
         if provided.len() != compaction.pending_tool_calls.len() || provided != pending {
@@ -1295,7 +1328,7 @@ impl State {
         &mut self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> Result<bool, RuntimeError> {
+    ) -> Result<(bool, Option<String>), RuntimeError> {
         let agent = self
             .agents
             .get_mut(&agent_id)
@@ -1313,7 +1346,56 @@ impl State {
         let previously_prepared = call.has_been_prepared;
         call.has_been_prepared = true;
 
-        Ok(previously_prepared)
+        Ok((previously_prepared, call.resume.clone()))
+    }
+
+    fn detach_tool_call(
+        &mut self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        detach: &ToolDetach,
+    ) -> Result<(), RuntimeError> {
+        let agent = self
+            .agents
+            .get_mut(&agent_id)
+            .ok_or_else(|| RuntimeError::conflict("agent does not exist"))?;
+
+        if !agent.tool_call_ids.contains(call_id) {
+            return Err(RuntimeError::conflict("tool call does not exist"));
+        }
+
+        let has_interrupt_intent = agent.tool_call_interrupt_intents().contains(call_id);
+
+        let call = agent
+            .unresolved_tool_calls
+            .get_mut(call_id)
+            .ok_or_else(|| RuntimeError::conflict("tool call is already resolved"))?;
+
+        if call.is_detached {
+            return Ok(());
+        }
+
+        if has_interrupt_intent || (agent.interrupt_intent && !call.is_async) {
+            return Err(RuntimeError::conflict("tool call is interrupted"));
+        }
+
+        let was_async = call.is_async;
+        call.is_async = true;
+        call.is_detached = true;
+        call.resume.clone_from(&detach.resume);
+
+        if !was_async {
+            agent.append_event(EventPayload::ToolCallDetached(
+                call_id.clone(),
+                detach.clone(),
+            ));
+
+            if let Some(owner) = agent.wake_owner {
+                self.enqueue_wake(owner, Wake::Reconcile(agent_id));
+            }
+        }
+
+        Ok(())
     }
 
     fn append_tool_result(
@@ -1786,6 +1868,7 @@ impl StoreSimulatorConfig {
             interrupt_tool_calls: WrapConfig::generate(rng),
             stall: WrapConfig::generate(rng),
             resume_agent: WrapConfig::generate(rng),
+            detach_tool_call: WrapConfig::generate(rng),
         }
     }
 }
@@ -1962,6 +2045,12 @@ mod tests {
         let store = populated_store(&scheduler);
 
         let other_agent = agent(7);
+        let tool_call = |has_been_prepared, is_async| ToolCallSnapshot {
+            has_been_prepared,
+            is_async,
+            is_detached: false,
+            resume: None,
+        };
 
         let queued = Message {
             id: 3.into(),
@@ -2019,20 +2108,8 @@ mod tests {
                 ],
                 pending_messages: vec![message(1), message(2), message(4), queued],
                 unresolved_tool_calls: BTreeMap::from([
-                    (
-                        "a".into(),
-                        ToolCallSnapshot {
-                            has_been_prepared: true,
-                            is_async: true,
-                        },
-                    ),
-                    (
-                        "b".into(),
-                        ToolCallSnapshot {
-                            has_been_prepared: false,
-                            is_async: true,
-                        },
-                    ),
+                    ("a".into(), tool_call(true, true),),
+                    ("b".into(), tool_call(false, true),),
                 ]),
                 parked_at: Some(1.into()),
                 interrupt_intent: true,
@@ -2056,13 +2133,7 @@ mod tests {
                     },
                 ],
                 pending_messages: Vec::new(),
-                unresolved_tool_calls: BTreeMap::from([(
-                    "a".into(),
-                    ToolCallSnapshot {
-                        has_been_prepared: false,
-                        is_async: false,
-                    },
-                )]),
+                unresolved_tool_calls: BTreeMap::from([("a".into(), tool_call(false, false),)]),
                 parked_at: None,
                 interrupt_intent: false,
                 stalled: None,
@@ -2129,15 +2200,17 @@ mod tests {
         assert_eq!(after.pending_messages, before.pending_messages);
         assert_eq!(after.unresolved_tool_calls, before.unresolved_tool_calls);
         assert_eq!(after.parked_at, Some(2.into()));
-        assert!(
+        assert_eq!(
             store
                 .mutate(|state| state.prepare_tool_call(0.into(), &"a".into()))
-                .unwrap()
+                .unwrap(),
+            (true, None)
         );
-        assert!(
-            !store
+        assert_eq!(
+            store
                 .mutate(|state| state.prepare_tool_call(0.into(), &"b".into()))
-                .unwrap()
+                .unwrap(),
+            (false, None)
         );
     }
 
@@ -2372,10 +2445,11 @@ mod tests {
         let store = populated_store(&scheduler);
         let id = AgentId::from(0);
 
-        assert!(
+        assert_eq!(
             store
                 .mutate(|state| state.prepare_tool_call(id, &"a".into()))
-                .unwrap()
+                .unwrap(),
+            (true, None)
         );
 
         store
@@ -2430,6 +2504,92 @@ mod tests {
             store
                 .mutate(|state| state.append_tool_result(id, &tool_result("a")))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn detaches_keep_the_first_resume_value_and_unblock_calls() {
+        let scheduler = Scheduler::new(0);
+        let store = populated_store(&scheduler);
+        let id = AgentId::from(0);
+        let detach = |resume: &str| ToolDetach {
+            output: tool_result("detached").output,
+            resume: Some(resume.into()),
+        };
+
+        store
+            .mutate(|state| state.detach_tool_call(id, &"a".into(), &detach("first")))
+            .unwrap();
+        store
+            .mutate(|state| state.detach_tool_call(id, &"a".into(), &detach("second")))
+            .unwrap();
+        let preparation = store
+            .mutate(|state| state.prepare_tool_call(id, &"a".into()))
+            .unwrap();
+        store
+            .mutate(|state| state.append_tool_result(id, &tool_result("a")))
+            .unwrap();
+        store
+            .mutate(|state| {
+                state.append_model_response(id, 2.into(), false, &response(&[("sync", false)]))
+            })
+            .unwrap();
+        let blocked = store
+            .mutate(|state| state.append_model_response(id, 3.into(), true, &response(&[])))
+            .unwrap_err();
+        store
+            .mutate(|state| state.detach_tool_call(id, &"sync".into(), &detach("task")))
+            .unwrap();
+        store
+            .mutate(|state| state.append_model_response(id, 4.into(), true, &response(&[])))
+            .unwrap();
+        let resolved = store
+            .mutate(|state| state.detach_tool_call(id, &"a".into(), &detach("late")))
+            .unwrap_err();
+        let unknown = store
+            .mutate(|state| state.detach_tool_call(id, &"missing".into(), &detach("late")))
+            .unwrap_err();
+        let synchronous = store
+            .mutate(|state| {
+                state.append_compaction(
+                    id,
+                    6.into(),
+                    &compaction(3, &[("b", true), ("sync", false)]),
+                )
+            })
+            .unwrap_err();
+        store
+            .mutate(|state| {
+                state.append_compaction(
+                    id,
+                    6.into(),
+                    &compaction(4, &[("b", true), ("sync", true)]),
+                )
+            })
+            .unwrap();
+
+        let snapshot = store.snapshot().remove(&id).unwrap();
+        assert_eq!(preparation, (true, Some("first".into())));
+        assert_eq!(blocked.kind(), RuntimeStoreErrorKind::Conflict);
+        assert_eq!(resolved.kind(), RuntimeStoreErrorKind::Conflict);
+        assert_eq!(unknown.kind(), RuntimeStoreErrorKind::Conflict);
+        assert_eq!(synchronous.kind(), RuntimeStoreErrorKind::Conflict);
+        assert_eq!(
+            snapshot.events[2].payload,
+            EventPayload::ToolResult(tool_result("a"))
+        );
+        assert_eq!(
+            snapshot.events[4].payload,
+            EventPayload::ToolCallDetached("sync".into(), detach("task"))
+        );
+        assert_eq!(
+            snapshot.unresolved_tool_calls[&"sync".into()],
+            ToolCallSnapshot {
+                has_been_prepared: false,
+                is_async: true,
+                is_detached: true,
+                resume: Some("task".into()),
+            }
         );
     }
 

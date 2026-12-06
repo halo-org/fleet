@@ -1144,6 +1144,38 @@ workspace resolution live above core, using kit contracts, the store's scope
 reconciler and `fleet-workspaces`. Plugins select workspace sources; the host
 loads current role instances and enforces its approved provider list.
 
+## Detached tool calls
+
+A tool can let a call continue in the background. It first gives an output for the model,
+such as `Running in the background as task 786f.`, and optionally a resume value. Fleet records
+the detach as an event, and from then on the call counts as async. The model continues without
+waiting, interrupting the agent leaves the call running and interrupting the call stops it. Its
+result arrives later, as for an async call, and the agent responds to it. Only the first detach
+of a call counts. A call that is already being interrupted cannot detach. It stays blocking, and
+its resume value is not kept. When a tool declared async detaches, Fleet keeps its resume value
+but records no event, since the model never waited for the call.
+
+Fleet passes the resume value back to the tool when it retries the call, such as after a
+restart, and when it asks for the call's interrupted output. The tool can then resume its work
+or clean it up. The value is private to the tool and is not reported to clients.
+
+The payload of a detach event is
+
+```json
+{
+  "type": "tool_call_detached",
+  "call_id": "call_1",
+  "output": {
+    "content": [{ "type": "text", "text": "Running in the background as task 786f." }],
+    "is_error": false
+  }
+}
+```
+
+Its output has the shape of a tool result's. Compactions include the output as
+`tool_call_detached` model input, and tool call queries report a detached call that is still
+pending with `"is_async": true`.
+
 ## Tool calls
 
 Approve `"tool_calls": true` in a provider's capabilities and import
@@ -1202,7 +1234,8 @@ stored. A call that fails stores no output: the caller gets the error with its r
 calling the key again retries the tool. A caller can fail its own call with that error, and when
 Fleet retries it, replay its calls to continue. Cancelling a call stops the tool. Calls with the
 same key run one at a time, and reusing a key with another tool or input conflicts. Calls ignore a
-tool's `is_async`, and their outputs are limited as for other tool calls.
+tool's `is_async`, a call that detaches runs on until its output, and outputs are limited as for
+other tool calls.
 
 `state` and `checkpoint` let a caller bound its replay. `checkpoint` replaces the caller's opaque
 state and forgets the calls with the given keys in one transaction. A running call cannot be
@@ -1338,9 +1371,9 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 6. Fleet upgrades a format 5 database the first time it opens it by indexing the
-agents holding each blob and the request receipts of each agent. Older Fleet binaries cannot
-open it afterwards.
+uses format 7, which records detached tool calls. Fleet upgrades a format 5 or 6 database the
+first time it opens it, indexing the agents holding each blob and the request receipts of each
+agent in a format 5 database. Older Fleet binaries cannot open it afterwards.
 
 Image uploads accept PNG, JPEG, GIF, and WebP, up to 10 MiB per image. The server validates the
 actual format and decodes with resource limits (8,192 pixels per edge and 32 million pixels).

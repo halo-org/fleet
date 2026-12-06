@@ -58,6 +58,7 @@ where
                 Some(EventPayload::Compaction(_)) | None => break,
                 Some(
                     EventPayload::Input(..)
+                    | EventPayload::ToolCallDetached(..)
                     | EventPayload::ToolResult(_)
                     | EventPayload::TurnEnd(_),
                 ) => {}

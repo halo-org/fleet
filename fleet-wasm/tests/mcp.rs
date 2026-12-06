@@ -14,13 +14,16 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, ToolContext, ToolOutput,
-    Tools, ToolsErrorKind,
+    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, ToolContext, ToolEvent,
+    ToolOutput, Tools, ToolsErrorKind,
 };
 use fleet_kit::{Blobs as _, Credential, Credentials};
 use fleet_store::Store;
 use fleet_wasm::{Wasm, WasmBlobs, WasmCapabilities, WasmCredentials, WasmError, WasmRegistry};
-use futures_util::future::{Either, select};
+use futures_util::{
+    Stream, StreamExt as _,
+    future::{Either, select},
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -418,9 +421,20 @@ async fn call(registry: &WasmRegistry, name: &str, input: Value) -> Result<ToolO
         call_id: name.into(),
         role_extensions: JsonObject::new(),
     };
-    registry
-        .execute(&context, false, input.as_object().unwrap())
-        .await
+    tool_output(registry.execute(&context, false, None, input.as_object().unwrap())).await
+}
+
+/// Returns the output that ends a tool's execution.
+async fn tool_output(
+    events: impl Stream<Item = Result<ToolEvent, WasmError>>,
+) -> Result<ToolOutput, WasmError> {
+    let mut events = pin!(events);
+    loop {
+        match events.next().await.expect("tools end with an output")? {
+            ToolEvent::Output(output) => return Ok(output),
+            ToolEvent::Detached(_) => {}
+        }
+    }
 }
 
 fn text(output: &ToolOutput) -> Value {
@@ -584,8 +598,7 @@ fn retries_are_refused_without_trusted_annotations() {
             role_extensions: JsonObject::new(),
         };
 
-        let error = registry
-            .execute(&context, true, &JsonObject::new())
+        let error = tool_output(registry.execute(&context, true, None, &JsonObject::new()))
             .await
             .unwrap_err();
 

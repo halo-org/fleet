@@ -243,7 +243,7 @@ pub fn append_tool_result(
         .pending_tool_calls
         .checked_sub(1)
         .expect("tool call is pending");
-    if !call.call.is_async {
+    if !call.is_async() {
         agent.synchronous_tool_calls = agent
             .synchronous_tool_calls
             .checked_sub(1)
