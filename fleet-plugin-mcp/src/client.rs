@@ -609,14 +609,16 @@ pub mod testing {
         sync::{Arc, Mutex},
     };
 
-    /// Answers requests with scripted responses and records them.
+    /// Answers requests with scripted responses and records them and the waits of its clients.
     ///
-    /// Requests beyond the script are never answered.
+    /// Requests beyond the script are never answered, so they reach the time limit. Waits end at
+    /// once and are recorded when first polled, so the time limits of answered requests are not.
     #[derive(Clone, Default)]
     pub struct Script {
         pub responses: Arc<Mutex<Vec<Response<Body>>>>,
         pub requests: Arc<Mutex<Vec<Request<Bytes>>>>,
         pub rejected: Arc<Mutex<Vec<Report>>>,
+        pub waits: Arc<Mutex<Vec<Duration>>>,
         pub renew: bool,
     }
 
@@ -625,9 +627,6 @@ pub mod testing {
 
     /// The chunks of a scripted response body.
     pub type Body = Vec<io::Result<Bytes>>;
-
-    /// A timer that never fires, or always has.
-    pub struct Timeout(pub bool);
 
     impl Script {
         pub fn new(responses: impl IntoIterator<Item = Response<Body>>) -> Self {
@@ -639,11 +638,11 @@ pub mod testing {
             }
         }
 
-        pub fn client(&self) -> Client<Self, Self, Timeout> {
+        pub fn client(&self) -> Client<Self, Self, Self> {
             Client::new(
                 self.clone(),
                 self.clone(),
-                Timeout(false),
+                self.clone(),
                 Uri::from_static("https://example.com/mcp?tenant=1"),
                 Duration::from_secs(1),
                 1,
@@ -733,16 +732,10 @@ pub mod testing {
         }
     }
 
-    impl Timer for Timeout {
-        fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send {
-            let fired = self.0;
-            future::poll_fn(move |_| {
-                if fired {
-                    core::task::Poll::Ready(())
-                } else {
-                    core::task::Poll::Pending
-                }
-            })
+    impl Timer for Script {
+        fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+            let waits = self.waits.clone();
+            future::lazy(move |_| waits.lock().unwrap().push(duration))
         }
     }
 }
@@ -1058,8 +1051,8 @@ mod tests {
         let script = Script::new([]);
         let client = Client::new(
             script.clone(),
-            script,
-            Timeout(true),
+            script.clone(),
+            script.clone(),
             Uri::from_static("https://example.com/mcp"),
             Duration::from_secs(300),
             1,
@@ -1071,6 +1064,7 @@ mod tests {
             error.to_string(),
             "the server did not respond within 300 seconds"
         );
+        assert_eq!(*script.waits.lock().unwrap(), [Duration::from_secs(300)]);
     }
 
     #[test]
