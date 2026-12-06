@@ -2,7 +2,8 @@
 
 Provides `wait` and `cancel` for an agent's tasks: its tool calls that bind a task
 handle, such as `oneshot_agent_async` calls in the
-[agents plugin](../fleet-plugin-agents). The plugin needs tool call access. It does
+[agents plugin](../fleet-plugin-agents) and calls that an [MCP](../fleet-plugin-mcp#tasks)
+server runs as tasks. The plugin needs tool call access. It does
 not need process, filesystem or HTTP access. Its
 [toolkit](../fleet/README.md#toolkits) `default` has both tools, each aliased by its
 name.

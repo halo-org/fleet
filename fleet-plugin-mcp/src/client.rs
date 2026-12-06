@@ -52,6 +52,8 @@ pub struct Call<'a> {
     pub headers: &'a [(String, String)],
     /// The most bytes of the response to read.
     pub limit: usize,
+    /// Whether the request declares the Tasks extension.
+    pub tasks: bool,
 }
 
 /// A reply, the bytes read to receive it and the credential the request carried.
@@ -145,6 +147,11 @@ where
     C: Credentials + Sync,
     T: Timer + Sync,
 {
+    /// Waits for time to pass.
+    pub async fn sleep(&self, duration: Duration) {
+        self.timer.sleep(duration).await;
+    }
+
     /// Sends a request and returns its reply.
     ///
     /// Each rejected credential is reported. The request is sent once more when the first
@@ -245,7 +252,7 @@ fn request(
     id: u64,
     credentials: &HeaderMap,
 ) -> Result<Request<Bytes>, Error> {
-    let body = rpc::request(id, call.method, call.params.clone()).to_string();
+    let body = rpc::request(id, call.method, call.params.clone(), call.tasks).to_string();
     let length = HeaderValue::from(body.len());
     let mut request = Request::new(Bytes::from(body));
     *request.method_mut() = Method::POST;
@@ -758,6 +765,7 @@ mod tests {
                 .clone(),
             headers,
             limit: 1024,
+            tasks: false,
         }
     }
 

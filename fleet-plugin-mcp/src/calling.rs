@@ -6,6 +6,7 @@ use crate::{
     headers::InvalidArgument,
     listing,
     rpc::{self, Reply, ResultType},
+    tasks::Task,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fleet_models::{Credentials, Http};
@@ -21,6 +22,15 @@ pub struct Output {
     pub content: Vec<Block>,
     pub structured_content: Option<String>,
     pub is_error: bool,
+}
+
+/// What a tool call returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Called {
+    /// The output of the call.
+    Output(Output),
+    /// A task the server runs the call as.
+    Task(Task),
 }
 
 /// Whether a call may have run before.
@@ -95,39 +105,39 @@ where
     ///
     /// When the server reports mismatched headers, the tools are listed again and the call is
     /// sent once more with headers from the new definition, if that definition still allows
-    /// the attempt.
+    /// the attempt. The call declares the Tasks extension, so the server may run it as a task.
     pub async fn call_tool(
         &self,
         name: &str,
         definition: Option<&Tool>,
         arguments: &Map<String, Value>,
         attempt: Attempt,
-    ) -> Result<Output, Error> {
+    ) -> Result<Called, Error> {
         if !attempt.allows(definition) {
             return Err(Error::UnsafeToRetry);
         }
         let headers =
             match definition.map_or_else(|| Ok(Vec::new()), |tool| mirror(tool, arguments)) {
                 Ok(headers) => headers,
-                Err(error) => return Ok(Output::error(error.to_string())),
+                Err(error) => return Ok(Output::error(error.to_string()).into()),
             };
         let reply = match self.call(name, arguments, &headers).await? {
             Reply::Error(error) if error.code == rpc::HEADER_MISMATCH => {
                 let listing = match self.list_tools().await {
                     Err(Error::Capabilities(capabilities)) => {
-                        return Ok(unsupported_capabilities(&capabilities));
+                        return Ok(unsupported_capabilities(&capabilities).into());
                     }
                     listing => listing?,
                 };
                 let Some(tool) = listing.tools.iter().find(|tool| tool.name == name) else {
-                    return Ok(Output::error("The MCP server no longer lists this tool."));
+                    return Ok(Output::error("The MCP server no longer lists this tool.").into());
                 };
                 if !attempt.allows(Some(tool)) {
                     return Err(Error::UnsafeToRetry);
                 }
                 let headers = match mirror(tool, arguments) {
                     Ok(headers) => headers,
-                    Err(error) => return Ok(Output::error(error.to_string())),
+                    Err(error) => return Ok(Output::error(error.to_string()).into()),
                 };
                 match self.call(name, arguments, &headers).await? {
                     Reply::Error(error) if error.code == rpc::HEADER_MISMATCH => {
@@ -156,6 +166,7 @@ where
             params,
             headers,
             limit: MAX_SIZE,
+            tasks: true,
         };
         Ok(self.send(&call).await?.reply)
     }
@@ -169,6 +180,12 @@ impl Output {
             structured_content: None,
             is_error: true,
         }
+    }
+}
+
+impl From<Output> for Called {
+    fn from(output: Output) -> Self {
+        Self::Output(output)
     }
 }
 
@@ -201,7 +218,7 @@ fn mirror(
     crate::headers::headers(&mirrored, arguments)
 }
 
-fn output(reply: Reply) -> Result<Output, Error> {
+fn output(reply: Reply) -> Result<Called, Error> {
     let result = match reply {
         Reply::Result(result) => result,
         Reply::Error(error) if error.code == rpc::INVALID_PARAMS => {
@@ -210,21 +227,26 @@ fn output(reply: Reply) -> Result<Output, Error> {
                 text.push_str("\n\nDetails: ");
                 text.push_str(&data.to_string());
             }
-            return Ok(Output::error(text));
+            return Ok(Output::error(text).into());
         }
         Reply::Error(error) => {
             return match Error::protocol(error) {
-                Error::Capabilities(capabilities) => Ok(unsupported_capabilities(&capabilities)),
+                Error::Capabilities(capabilities) => {
+                    Ok(unsupported_capabilities(&capabilities).into())
+                }
                 error => Err(error),
             };
         }
     };
     match rpc::result_type(&result).map_err(Error::Malformed)? {
-        ResultType::Complete => complete(result),
-        ResultType::InputRequired => Ok(Output::error(input_required(&result))),
-        ResultType::Task => Ok(Output::error(
-            "The MCP server started this tool as a task, which Fleet does not support yet. The task may still run, but its result cannot be received. Try another approach.",
-        )),
+        ResultType::Complete => complete(result).map(Called::Output),
+        ResultType::InputRequired => Ok(Output::error(input_required(
+            result.get("inputRequests").and_then(Value::as_object),
+        ))
+        .into()),
+        ResultType::Task => serde_json::from_value(Value::Object(result))
+            .map(Called::Task)
+            .map_err(|error| Error::Malformed(format!("the task is invalid: {error}"))),
     }
 }
 
@@ -240,7 +262,8 @@ fn unsupported_capabilities(capabilities: &[String]) -> Output {
     })
 }
 
-fn complete(mut result: Map<String, Value>) -> Result<Output, Error> {
+/// Returns the output of a tool result.
+pub fn complete(mut result: Map<String, Value>) -> Result<Output, Error> {
     let structured_content = result
         .remove("structuredContent")
         .map(|content| content.to_string());
@@ -307,10 +330,9 @@ fn complete(mut result: Map<String, Value>) -> Result<Output, Error> {
     })
 }
 
-fn input_required(result: &Map<String, Value>) -> String {
-    let requests = result
-        .get("inputRequests")
-        .and_then(Value::as_object)
+/// Describes input requests Fleet cannot answer for the model.
+pub fn input_required(requests: Option<&Map<String, Value>>) -> String {
+    let requests = requests
         .map(|requests| {
             let mut needs = requests
                 .values()
@@ -363,6 +385,18 @@ mod tests {
         input: &Value,
         attempt: Attempt,
     ) -> Result<Output, Error> {
+        match send(script, definition, input, attempt)? {
+            Called::Output(output) => Ok(output),
+            Called::Task(task) => panic!("unexpected task: {task:?}"),
+        }
+    }
+
+    fn send(
+        script: &Script,
+        definition: Option<&Tool>,
+        input: &Value,
+        attempt: Attempt,
+    ) -> Result<Called, Error> {
         script
             .client()
             .call_tool("regional", definition, &arguments(input), attempt)
@@ -387,7 +421,10 @@ mod tests {
     }
 
     fn mapped(result: &Value) -> Result<Output, Error> {
-        output(Reply::Result(arguments(result)))
+        match output(Reply::Result(arguments(result)))? {
+            Called::Output(output) => Ok(output),
+            Called::Task(task) => panic!("unexpected task: {task:?}"),
+        }
     }
 
     fn text(text: &str) -> Block {
@@ -598,6 +635,19 @@ mod tests {
                 "This tool needs client capabilities that Fleet does not support yet: elicitation, sampling. Try another approach.",
             ),
             (
+                Reply::Error(rpc::RpcError {
+                    code: rpc::MISSING_CAPABILITY,
+                    message: "Missing capability".into(),
+                    data: Some(json!({
+                        "requiredCapabilities": {
+                            "roots": {},
+                            "extensions": { "com.example/approvals": {} },
+                        },
+                    })),
+                }),
+                "This tool needs client capabilities that Fleet does not support yet: com.example/approvals, roots. Try another approach.",
+            ),
+            (
                 Reply::Result(arguments(&json!({
                     "resultType": "input_required",
                     "inputRequests": {
@@ -614,15 +664,41 @@ mod tests {
                 )),
                 "This tool asked to continue in another request, which Fleet does not support yet. Try another approach.",
             ),
-            (
-                Reply::Result(arguments(&json!({ "resultType": "task", "task": {} }))),
-                "The MCP server started this tool as a task, which Fleet does not support yet. The task may still run, but its result cannot be received. Try another approach.",
-            ),
         ];
 
         for (reply, message) in cases {
-            assert_eq!(output(reply).unwrap(), Output::error(message));
+            assert_eq!(output(reply).unwrap(), Output::error(message).into());
         }
+    }
+
+    #[test]
+    fn calls_declare_tasks_and_may_return_one() {
+        let task = json!({
+            "resultType": "task",
+            "taskId": "786f",
+            "status": "working",
+            "statusMessage": "Queued.",
+            "createdAt": "2026-11-25T10:30:00Z",
+            "lastUpdatedAt": "2026-11-25T10:30:00Z",
+            "ttlMs": null,
+            "pollIntervalMs": 2000,
+        });
+        let script = Script::new([result(1, &task)]);
+
+        let started = send(&script, None, &json!({}), Attempt::First).unwrap();
+
+        assert_eq!(
+            started,
+            Called::Task(Task {
+                id: "786f".into(),
+                status_message: Some("Queued.".into()),
+                poll_interval_ms: Some(2000),
+            }),
+        );
+        assert_eq!(
+            script.bodies()[0]["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+            json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } }),
+        );
     }
 
     #[test]
@@ -690,6 +766,13 @@ mod tests {
                 Reply::Result(arguments(&json!({ "structuredContent": {} }))),
                 false,
                 "the server sent an invalid response: the tool result is invalid: missing field `content`",
+            ),
+            (
+                Reply::Result(arguments(
+                    &json!({ "resultType": "task", "status": "working" }),
+                )),
+                false,
+                "the server sent an invalid response: the task is invalid: missing field `taskId`",
             ),
         ];
 
