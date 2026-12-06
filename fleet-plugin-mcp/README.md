@@ -104,7 +104,8 @@ A role names tools on their own or lists a toolkit:
 Each tool keeps its MCP name and input schema, including `x-mcp-header` annotations, and
 its output schema. The description is the tool's `description`, or its title when it has
 none. The title is in the `fleet.title` extension and the server's annotations, as
-given, in `mcp.annotations`. Tools are not async and take no config.
+given, in `mcp.annotations`. Tools are not async and take no config, but a call can
+continue in the background as a [task](#tasks).
 
 The plugin fetches every page of `tools/list`, at most 100 pages and 8 MiB together.
 Exceeding either fails the listing as final rather than returning part of the list.
@@ -148,7 +149,7 @@ content, so when a result has structured content but no text, its JSON is added 
 
 Calls that need something Fleet does not support yet return a tool error that says so, so
 the model can try another approach: input requests such as elicitation, sampling or roots,
-tasks, and missing client capabilities. Invalid params, including an unknown tool, return
+and missing client capabilities. Invalid params, including an unknown tool, return
 the server's message and any details as a tool error.
 
 Other failures fail the call:
@@ -167,18 +168,75 @@ Other failures fail the call:
 Cancelling a call drops its request, which MCP treats as cancellation. The server may
 still have acted.
 
+## Tasks
+
+Calls declare the [Tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview),
+`io.modelcontextprotocol/tasks`, and the server decides for each call whether to run it as
+a task. Following a task needs no tool call access, since binding a
+[task handle](../fleet/README.md#tool-calls) needs no approval.
+
+When the server starts a task, the call binds the task's ID as its
+[task handle](../fleet/README.md#tool-calls) and then
+[detaches](../fleet/README.md#detached-tool-calls) with an output such as
+`Running in the background as task 786f.`, followed by the server's status message if
+it gives one. The model can pass the ID to the [tasks plugin's](../fleet-plugin-tasks)
+`wait` and `cancel`, and to the server's own tools. The call polls `tasks/get`, waiting
+the server's `pollIntervalMs` between polls, from 1 second to 5 minutes, or 5 seconds
+when it gives none. Requests about a task carry its ID in `Mcp-Name`. The call ends when
+the task does:
+
+- `completed`: the task's result is the call's output, as for a direct result, so
+  `isError` is kept.
+- `failed`: a tool error names the server's JSON-RPC error and any details. A direct
+  call with such an error can fail so that Fleet retries it, but the task has ended, and
+  retrying would only read the failure again.
+- `cancelled`: a tool error says so.
+- `input_required`: the plugin cancels the task and returns a tool error naming what
+  the server asked for, since Fleet cannot answer input requests yet.
+
+A server that no longer knows the task, for example because it expired, ends the call
+with a tool error saying its result is lost. Other failures of `tasks/get` fail the call
+as for other requests.
+
+Fleet keeps the task ID as the call's resume value. A retry, for example after a
+restart, binds the ID again and resumes polling without calling the tool. Interrupting
+the call sends `tasks/cancel` and then returns the interrupted output. Cancellation only
+asks the server to stop, and a server that no longer knows the task needs no
+cancelling. Both use the provider's current config, so after its `url` changes they send
+the ID to the new server.
+
+If another running call of the agent holds the task's ID, the plugin cancels the task
+and returns a tool error without detaching. Another failure to bind the ID before the
+detach also cancels the task and fails the call. A failure to bind it again on a retry
+fails the call and leaves the task running. If Fleet stops after the server starts a task
+but before the detach is stored, a retry calls the tool again, as for any retry, and may
+start a second task.
+
+Calls through tool access ignore detaches, so they poll until the task ends, and Fleet
+keeps no resume value for them. A retry of such a call, for example after a failed poll,
+calls the tool again as any retry does, and interrupting the driving call does not
+cancel the task.
+
+Task IDs are recorded in the agent's history like any tool output. The specification
+lets servers use them as bearer tokens, but also requires servers to authorize each
+request about a task.
+
 ## Retries
 
 MCP has no idempotency key, and the specification treats tool annotations as untrusted.
 A call Fleet retries, which may already have run, fails as unsafe to retry unless
 `trust_annotations` is `true` and the definition marks the tool `readOnlyHint` or
-`idempotentHint`. Without a definition, a retry is unsafe. An interrupted call returns
-a tool error saying its effects may have occurred.
+`idempotentHint`. Without a definition, a retry is unsafe. A retry of a call that
+detached as a task resumes the task instead. An interrupted call returns a tool error
+saying its effects may have occurred.
 
 ## Not supported
 
 - Earlier MCP revisions, the initialization handshake, sessions and stdio.
-- Elicitation, sampling and roots. The client declares no capabilities.
-- Tasks, resources, prompts, subscriptions and change notifications.
+- Elicitation, sampling and roots. The client declares no capabilities other than the
+  Tasks extension.
+- Input for tasks with `tasks/update`, task status notifications and the experimental
+  tasks of MCP `2025-11-25`.
+- Resources, prompts, subscriptions and change notifications.
 - Audio and binary resource content, which become notes.
 - Following redirects.

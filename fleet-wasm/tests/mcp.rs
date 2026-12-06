@@ -14,19 +14,24 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, ToolContext, ToolEvent,
-    ToolOutput, Tools, ToolsErrorKind,
+    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, ToolCallId, ToolContext,
+    ToolEvent, ToolOutput, Tools, ToolsErrorKind,
 };
-use fleet_kit::{Blobs as _, Credential, Credentials};
+use fleet_kit::{
+    Blobs as _, Credential, Credentials, Revision, ToolCalls, ToolCallsErrorKind, ToolCallsState,
+};
 use fleet_store::Store;
-use fleet_wasm::{Wasm, WasmBlobs, WasmCapabilities, WasmCredentials, WasmError, WasmRegistry};
+use fleet_wasm::{
+    Wasm, WasmBlobs, WasmCapabilities, WasmCredentials, WasmError, WasmRegistry, WasmToolCalls,
+};
 use futures_util::{
     Stream, StreamExt as _,
-    future::{Either, select},
+    future::{Either, lazy, select},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fmt,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -114,6 +119,15 @@ struct Renewing(Arc<Mutex<Vec<Rejection>>>);
 /// The token and challenge of a rejected request.
 type Rejection = (Option<String>, Option<String>);
 
+/// Tool call access, which records the task handles it binds and refuses handle `taken`. Calls
+/// must not read the state.
+#[derive(Clone, Default)]
+struct Handles(Arc<Mutex<Vec<String>>>);
+
+/// An error of tool call access.
+#[derive(Debug)]
+struct Refused(ToolCallsErrorKind);
+
 impl Server {
     /// Starts serving connections one at a time.
     fn start(&self) -> Serving {
@@ -195,6 +209,14 @@ impl Server {
             params["_meta"]["io.modelcontextprotocol/protocolVersion"],
             "2026-07-28"
         );
+        let tasks = params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+            .get("io.modelcontextprotocol/tasks")
+            .is_some();
+        assert_eq!(tasks, method != "tools/list");
+        if let Some(task) = params.get("taskId").and_then(Value::as_str) {
+            assert_eq!(received.headers["mcp-name"], task);
+            return self.task(id, method, task);
+        }
         if method == "tools/list" {
             let first = params.get("cursor").is_none();
             let mut lists = self.lists.lock().unwrap();
@@ -240,6 +262,12 @@ impl Server {
                 headers: vec![("content-type", "text/event-stream".into())],
                 body: vec![": keep-alive\n\n".into()],
             },
+            "slow" => {
+                let mut task = task(arguments["task"].as_str().unwrap(), "working");
+                task["resultType"] = "task".into();
+                task["statusMessage"] = "Queued.".into();
+                json(id, &task)
+            }
             "image" => json(
                 id,
                 &json!({
@@ -251,6 +279,44 @@ impl Server {
             ),
             _ => error(400, id, -32602, &format!("Unknown tool: {name}")),
         }
+    }
+
+    /// Answers a request for a task. Task `gone` is unknown, and others complete when polled again.
+    fn task(&self, id: &Value, method: &str, task_id: &str) -> Response {
+        let polls = self
+            .requests()
+            .into_iter()
+            .filter(|request| *request == ("tasks/get".into(), task_id.into()))
+            .count();
+        match (method, task_id) {
+            ("tasks/cancel", _) => json(id, &json!({})),
+            (_, "gone") => error(400, id, -32602, "Task not found"),
+            _ if polls == 0 => json(id, &task(task_id, "working")),
+            _ => {
+                let mut task = task(task_id, "completed");
+                task["result"] = json!({ "content": [{ "type": "text", "text": format!("finished {task_id}") }] });
+                json(id, &task)
+            }
+        }
+    }
+
+    /// Returns the method and `Mcp-Name` header of each accepted request other than listing.
+    fn requests(&self) -> Vec<(String, String)> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|received| {
+                received.headers.get("authorization").map(String::as_str) == Some("Bearer fresh")
+                    && received.body["method"] != "tools/list"
+            })
+            .map(|received| {
+                (
+                    received.body["method"].as_str().unwrap().into(),
+                    received.headers["mcp-name"].clone(),
+                )
+            })
+            .collect()
     }
 
     /// Returns the values of a header in calls, in order.
@@ -310,6 +376,58 @@ impl Credentials for Renewing {
     }
 }
 
+impl Handles {
+    /// Returns access for every call.
+    fn tool_calls(&self) -> WasmToolCalls {
+        let handles = self.clone();
+        WasmToolCalls::new(move |_, _| handles.clone())
+    }
+}
+
+impl ToolCalls for Handles {
+    type Error = Refused;
+
+    fn bind(&self, task_handle: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        if task_handle == "taken" {
+            return future::ready(Err(Refused(ToolCallsErrorKind::HandleInUse)));
+        }
+        self.0.lock().unwrap().push(task_handle.into());
+        future::ready(Ok(()))
+    }
+
+    fn state(
+        &self,
+        _: Option<Revision>,
+        _: &[String],
+    ) -> impl Future<Output = Result<ToolCallsState, Self::Error>> + Send {
+        lazy(|_| -> Result<ToolCallsState, Self::Error> {
+            panic!("the call read the tool call state")
+        })
+    }
+
+    fn interrupt(
+        &self,
+        _: &str,
+        _: &[ToolCallId],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        future::pending()
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "refused: {}", self.0)
+    }
+}
+
+impl core::error::Error for Refused {}
+
+impl fleet_core::Error<ToolCallsErrorKind> for Refused {
+    fn kind(&self) -> ToolCallsErrorKind {
+        self.0
+    }
+}
+
 /// Returns a page of the tool list. Only later lists mirror `zone` into a header.
 fn tools(first: bool, relisted: bool) -> Value {
     let schema = |properties: Value| json!({ "type": "object", "properties": properties });
@@ -337,6 +455,7 @@ fn tools(first: bool, relisted: bool) -> Value {
             { "name": "relocated", "inputSchema": schema(json!({ "zone": string(relisted.then_some("Zone")) })) },
             { "name": "missing", "inputSchema": schema(json!({})) },
             { "name": "stall", "inputSchema": schema(json!({})) },
+            { "name": "slow", "inputSchema": schema(json!({ "task": string(None) })) },
             { "name": "invalid", "inputSchema": schema(json!({ "count": { "type": "number", "x-mcp-header": "Count" } })) },
         ],
         "ttlMs": 0,
@@ -344,10 +463,26 @@ fn tools(first: bool, relisted: bool) -> Value {
     })
 }
 
-/// Returns a complete result.
+/// Returns a task with a status, which asks to be polled again after a millisecond.
+fn task(id: &str, status: &str) -> Value {
+    json!({
+        "taskId": id,
+        "status": status,
+        "createdAt": "2026-11-25T10:30:00Z",
+        "lastUpdatedAt": "2026-11-25T10:30:00Z",
+        "ttlMs": null,
+        "pollIntervalMs": 1,
+    })
+}
+
+/// Returns a result, which is complete unless it has another type.
 fn json(id: &Value, result: &Value) -> Response {
     let mut result = result.clone();
-    result["resultType"] = "complete".into();
+    result
+        .as_object_mut()
+        .unwrap()
+        .entry("resultType")
+        .or_insert("complete".into());
     let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
     Response {
         status: 200,
@@ -374,6 +509,14 @@ fn error(status: u16, id: &Value, code: i64, message: &str) -> Response {
 
 /// Runs a test with a registry holding an `mcp` provider of a new server.
 fn run(test: impl AsyncFnOnce(&WasmRegistry, &Server, &Renewing, &Store)) {
+    run_with(Handles::default().tool_calls(), test);
+}
+
+/// Runs a test with a provider given `tool_calls`.
+fn run_with(
+    tool_calls: WasmToolCalls,
+    test: impl AsyncFnOnce(&WasmRegistry, &Server, &Renewing, &Store),
+) {
     let server = Server::default();
     let serving = server.start();
     let url = serving.url.clone();
@@ -393,6 +536,7 @@ fn run(test: impl AsyncFnOnce(&WasmRegistry, &Server, &Renewing, &Store)) {
                 blobs: Some(
                     WasmBlobs::new(store.clone()).with_agents(move |_, _| blob_store.clone()),
                 ),
+                tool_calls: Some(tool_calls),
                 ..WasmCapabilities::default()
             },
         )
@@ -407,9 +551,9 @@ fn run(test: impl AsyncFnOnce(&WasmRegistry, &Server, &Renewing, &Store)) {
     serving.stop();
 }
 
-/// Calls a tool through the `default` toolkit.
-async fn call(registry: &WasmRegistry, name: &str, input: Value) -> Result<ToolOutput, WasmError> {
-    let context = ToolContext {
+/// Returns the context of a call to a tool through the `default` toolkit.
+fn context(name: &str) -> ToolContext {
+    ToolContext {
         tool: ConfiguredTool::Toolkit(
             Configured {
                 name: "mcp:default".into(),
@@ -420,8 +564,27 @@ async fn call(registry: &WasmRegistry, name: &str, input: Value) -> Result<ToolO
         agent_id: 1.into(),
         call_id: name.into(),
         role_extensions: JsonObject::new(),
-    };
-    tool_output(registry.execute(&context, false, None, input.as_object().unwrap())).await
+    }
+}
+
+/// Calls a tool through the `default` toolkit.
+async fn call(registry: &WasmRegistry, name: &str, input: Value) -> Result<ToolOutput, WasmError> {
+    tool_output(registry.execute(&context(name), false, None, input.as_object().unwrap())).await
+}
+
+/// Runs `slow`, which the server runs as the task named by `task`, and returns its events.
+async fn slow(registry: &WasmRegistry, resume: Option<&str>, task: &str) -> Vec<ToolEvent> {
+    let input = json!({ "task": task });
+    registry
+        .execute(
+            &context("slow"),
+            resume.is_some(),
+            resume,
+            input.as_object().unwrap(),
+        )
+        .map(Result::unwrap)
+        .collect()
+        .await
 }
 
 /// Returns the output that ends a tool's execution.
@@ -485,6 +648,7 @@ fn toolkits_group_the_listed_tools() {
                         ["missing", "mcp:missing"],
                         ["regional", "mcp:regional"],
                         ["relocated", "mcp:relocated"],
+                        ["slow", "mcp:slow"],
                         ["stall", "mcp:stall"],
                         ["stream", "mcp:stream"],
                     ],
@@ -622,5 +786,153 @@ fn dropping_a_call_closes_its_request() {
         tokio::time::timeout(Duration::from_secs(10), server.closed.notified())
             .await
             .unwrap();
+    });
+}
+
+#[test]
+fn tasks_detach_with_their_id_and_end_with_their_result() {
+    let handles = Handles::default();
+    run_with(handles.tool_calls(), async |registry, server, _, _| {
+        let events = slow(registry, None, "786f").await;
+
+        let [ToolEvent::Detached(detach), ToolEvent::Output(output)] = events.as_slice() else {
+            panic!("expected a detach and an output: {events:?}")
+        };
+        assert_eq!(
+            text(&detach.output),
+            json!({ "text": ["Running in the background as task 786f.\nQueued."], "is_error": false }),
+        );
+        assert_eq!(detach.resume.as_deref(), Some("786f"));
+        assert_eq!(
+            text(output),
+            json!({ "text": ["finished 786f"], "is_error": false })
+        );
+        assert_eq!(*handles.0.lock().unwrap(), ["786f"]);
+        assert_eq!(
+            server.requests(),
+            [
+                ("tools/call".into(), "slow".into()),
+                ("tasks/get".into(), "786f".into()),
+                ("tasks/get".into(), "786f".into()),
+            ],
+        );
+    });
+}
+
+#[test]
+fn retried_tasks_resume_polling_without_calling_the_tool() {
+    let handles = Handles::default();
+    run_with(handles.tool_calls(), async |registry, server, _, _| {
+        let resumed = slow(registry, Some("786f"), "786f").await;
+        let gone = slow(registry, Some("gone"), "gone").await;
+
+        let [ToolEvent::Output(resumed)] = resumed.as_slice() else {
+            panic!("expected an output: {resumed:?}")
+        };
+        let [ToolEvent::Output(gone)] = gone.as_slice() else {
+            panic!("expected an output: {gone:?}")
+        };
+        assert_eq!(
+            text(resumed),
+            json!({ "text": ["finished 786f"], "is_error": false })
+        );
+        assert_eq!(
+            text(gone),
+            json!({
+                "text": [
+                    "The MCP server no longer knows task gone: Task not found\n\nThe task's effects may have occurred, but its result is lost."
+                ],
+                "is_error": true,
+            }),
+        );
+        assert_eq!(*handles.0.lock().unwrap(), ["786f", "gone"]);
+        assert_eq!(
+            server.requests(),
+            [
+                ("tasks/get".into(), "786f".into()),
+                ("tasks/get".into(), "786f".into()),
+                ("tasks/get".into(), "gone".into()),
+            ],
+        );
+    });
+}
+
+#[test]
+fn tasks_whose_id_is_in_use_are_cancelled() {
+    let handles = Handles::default();
+    run_with(handles.tool_calls(), async |registry, server, _, _| {
+        let events = slow(registry, None, "taken").await;
+
+        let [ToolEvent::Output(output)] = events.as_slice() else {
+            panic!("expected only an output: {events:?}")
+        };
+        assert_eq!(
+            text(output),
+            json!({
+                "text": [
+                    "The MCP server started task taken, but another running call already uses that task ID. Fleet asked the MCP server to cancel task taken."
+                ],
+                "is_error": true,
+            }),
+        );
+        assert_eq!(
+            server.requests(),
+            [
+                ("tools/call".into(), "slow".into()),
+                ("tasks/cancel".into(), "taken".into()),
+            ],
+        );
+    });
+}
+
+#[test]
+fn tasks_need_no_tool_calls_grant() {
+    let handles = Handles::default();
+    let tool_calls = handles.tool_calls().bind_only();
+    run_with(tool_calls, async |registry, server, _, _| {
+        let events = slow(registry, None, "786f").await;
+
+        let [ToolEvent::Detached(detach), ToolEvent::Output(output)] = events.as_slice() else {
+            panic!("expected a detach and an output: {events:?}")
+        };
+        assert_eq!(detach.resume.as_deref(), Some("786f"));
+        assert_eq!(
+            text(output),
+            json!({ "text": ["finished 786f"], "is_error": false })
+        );
+        assert_eq!(*handles.0.lock().unwrap(), ["786f"]);
+        assert_eq!(
+            server.requests(),
+            [
+                ("tools/call".into(), "slow".into()),
+                ("tasks/get".into(), "786f".into()),
+                ("tasks/get".into(), "786f".into()),
+            ],
+        );
+    });
+}
+
+#[test]
+fn interrupting_a_task_cancels_it() {
+    run(async |registry, server, _, _| {
+        let input = json!({ "task": "786f" });
+        let input = input.as_object().unwrap();
+
+        let resumed = registry
+            .interrupted_output(&context("slow"), Some("786f"), input)
+            .await
+            .unwrap();
+        let fresh = registry
+            .interrupted_output(&context("slow"), None, input)
+            .await
+            .unwrap();
+
+        let interrupted = json!({
+            "text": ["The tool call was interrupted. Its effects may have already occurred."],
+            "is_error": true,
+        });
+        assert_eq!(text(&resumed), interrupted);
+        assert_eq!(text(&fresh), interrupted);
+        assert_eq!(server.requests(), [("tasks/cancel".into(), "786f".into())]);
     });
 }

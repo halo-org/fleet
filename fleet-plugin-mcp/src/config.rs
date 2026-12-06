@@ -287,7 +287,7 @@ mod tests {
             let access = requirements(&json!({ "url": url }).to_string()).unwrap();
             assert_eq!(access.http, [origin]);
             assert!(access.credentials && access.blobs);
-            assert!(!access.workers && !access.workspaces && !access.agents);
+            assert!(!access.workers && !access.workspaces && !access.agents && !access.tool_calls);
         }
     }
 }

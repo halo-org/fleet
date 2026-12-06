@@ -1230,7 +1230,8 @@ against the updated WIT files.
 
 The [tasks plugin](../fleet-plugin-tasks) provides `wait` and `cancel` tools on this
 interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) binds its
-`task` input as a handle.
+`task` input as a handle. The [MCP plugin](../fleet-plugin-mcp#tasks) binds the IDs of tasks
+that servers start for its calls.
 
 ## Tool access
 

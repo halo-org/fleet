@@ -9,28 +9,32 @@ mod headers;
 mod listing;
 mod rpc;
 mod sse;
+mod tasks;
 mod wasi_http;
 
 pub(crate) use self::{
     authentication::HostCredentials,
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, Toolkit, ToolsError,
+            ToolsErrorKind,
         },
         fleet::providers::{
             blobs::{self, BlobsErrorKind},
+            tool_calls::{self, ToolCallsErrorKind},
             types::{AgentId, BlobId, ContentBlock, Tool, ToolContext, ToolOutput},
         },
     },
     config::Config,
 };
-use calling::{Attempt, Block, Output};
+use calling::{Attempt, Block, Called, Output};
 use core::time::Duration;
 use fleet_core::Timestamp;
 use http::StatusCode;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
-use wit_bindgen::StreamReader;
+use tasks::Task;
+use wit_bindgen::{StreamReader, StreamWriter};
 
 struct Mcp;
 
@@ -70,71 +74,171 @@ impl Guest for Mcp {
     async fn execute(
         context: ToolContext,
         is_retry: bool,
-        _resume: Option<String>,
+        resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
-        output_stream(async move {
-            let config = Config::load().map_err(rejected)?;
-            let attempt = if is_retry {
-                Attempt::Retry {
-                    trust_annotations: config.trust_annotations,
-                }
-            } else {
-                Attempt::First
-            };
-            let arguments =
-                serde_json::from_str::<Map<String, Value>>(&input).map_err(|error| ToolsError {
-                    kind: ToolsErrorKind::Other,
-                    recovery: Recovery::Unknown,
-                    message: format!("invalid tool input: {error}"),
-                })?;
-            let output = config
-                .client()
-                .call_tool(
-                    &context.tool.name,
-                    context.definition.as_ref(),
-                    &arguments,
-                    attempt,
-                )
-                .await
-                .map_err(|error| {
-                    tools_error(
-                        &format!(
-                            "could not call {} on the MCP server at {}",
-                            context.tool.name, config.url
-                        ),
-                        &error,
-                    )
-                })?;
-            store(context.agent_id, output).await
-        })
+        let (mut writer, reader) = bindings::wit_stream::new();
+        drop(wit_bindgen::spawn_local(async move {
+            let output = execute(&context, is_retry, resume, &input, &mut writer).await;
+            drop(writer.write_one(output.map(ToolEvent::Output)).await);
+        }));
+        reader
     }
 
-    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         _context: ToolContext,
-        _resume: Option<String>,
+        resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
-        Ok(ToolOutput {
-            content: vec![ContentBlock::Text(
-                "The tool call was interrupted. Its effects may have already occurred.".into(),
-            )],
-            structured_content: None,
-            is_error: true,
-        })
+        if let Some(id) = resume {
+            let config = Config::load().map_err(rejected)?;
+            config.client().cancel_task(&id).await.map_err(|error| {
+                tools_error(
+                    &format!(
+                        "could not cancel task {id} on the MCP server at {}",
+                        config.url
+                    ),
+                    &error,
+                )
+            })?;
+        }
+        Ok(interrupted())
     }
 }
 
-/// Streams the output of an execution that does not detach.
-fn output_stream(
-    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
-) -> StreamReader<Result<ToolEvent, ToolsError>> {
-    let (mut writer, reader) = bindings::wit_stream::new();
-    drop(wit_bindgen::spawn_local(async move {
-        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
-    }));
-    reader
+/// Calls a tool and returns its output.
+///
+/// When the server runs the call as a task, the call binds the task's ID as its task handle,
+/// detaches and polls the task until it ends. A retry with the ID resumes polling.
+async fn execute(
+    context: &ToolContext,
+    is_retry: bool,
+    resume: Option<String>,
+    input: &str,
+    writer: &mut StreamWriter<Result<ToolEvent, ToolsError>>,
+) -> Result<ToolOutput, ToolsError> {
+    let config = Config::load().map_err(rejected)?;
+    let client = config.client();
+    let (id, delay) = if let Some(id) = resume {
+        tool_calls::bind(id.clone()).await.map_err(|error| {
+            bind_error(format!(
+                "could not bind task {id} to the call: {}",
+                error.message
+            ))
+        })?;
+        (id, Duration::ZERO)
+    } else {
+        let task = match call(&config, context, is_retry, input).await? {
+            Called::Output(output) => return store(context.agent_id, output).await,
+            Called::Task(task) => task,
+        };
+        if let Err(error) = tool_calls::bind(task.id.clone()).await {
+            let cancelled = client.abandon_task(&task.id).await;
+            return match error.kind {
+                ToolCallsErrorKind::HandleInUse => Ok(ToolOutput {
+                    content: vec![ContentBlock::Text(format!(
+                        "The MCP server started task {}, but another running call already uses that task ID. {cancelled}",
+                        task.id
+                    ))],
+                    structured_content: None,
+                    is_error: true,
+                }),
+                _ => Err(bind_error(format!(
+                    "could not bind task {} to the call: {}. {cancelled}",
+                    task.id, error.message
+                ))),
+            };
+        }
+        let detach = ToolDetach {
+            output: ToolOutput {
+                content: vec![ContentBlock::Text(detached(&task))],
+                structured_content: None,
+                is_error: false,
+            },
+            resume: Some(task.id.clone()),
+        };
+        drop(writer.write_one(Ok(ToolEvent::Detached(detach))).await);
+        let delay = task.poll_interval();
+        (task.id, delay)
+    };
+    let output = client.finish_task(&id, delay).await.map_err(|error| {
+        tools_error(
+            &format!(
+                "could not follow task {id} on the MCP server at {}",
+                config.url
+            ),
+            &error,
+        )
+    })?;
+    store(context.agent_id, output).await
+}
+
+/// Sends a call, which may return a task.
+async fn call(
+    config: &Config,
+    context: &ToolContext,
+    is_retry: bool,
+    input: &str,
+) -> Result<Called, ToolsError> {
+    let attempt = if is_retry {
+        Attempt::Retry {
+            trust_annotations: config.trust_annotations,
+        }
+    } else {
+        Attempt::First
+    };
+    let arguments =
+        serde_json::from_str::<Map<String, Value>>(input).map_err(|error| ToolsError {
+            kind: ToolsErrorKind::Other,
+            recovery: Recovery::Unknown,
+            message: format!("invalid tool input: {error}"),
+        })?;
+    config
+        .client()
+        .call_tool(
+            &context.tool.name,
+            context.definition.as_ref(),
+            &arguments,
+            attempt,
+        )
+        .await
+        .map_err(|error| {
+            tools_error(
+                &format!(
+                    "could not call {} on the MCP server at {}",
+                    context.tool.name, config.url
+                ),
+                &error,
+            )
+        })
+}
+
+/// Returns the output that tells the model the call continues as a task.
+fn detached(task: &Task) -> String {
+    let mut text = format!("Running in the background as task {}.", task.id);
+    if let Some(message) = &task.status_message {
+        text.push('\n');
+        text.push_str(message);
+    }
+    text
+}
+
+fn interrupted() -> ToolOutput {
+    ToolOutput {
+        content: vec![ContentBlock::Text(
+            "The tool call was interrupted. Its effects may have already occurred.".into(),
+        )],
+        structured_content: None,
+        is_error: true,
+    }
+}
+
+const fn bind_error(message: String) -> ToolsError {
+    ToolsError {
+        kind: ToolsErrorKind::Other,
+        recovery: Recovery::Unknown,
+        message,
+    }
 }
 
 /// Returns a toolkit of tools, each aliased by its own name.

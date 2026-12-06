@@ -68,6 +68,7 @@ where
                 params,
                 headers: &[],
                 limit: MAX_SIZE.saturating_sub(size),
+                tasks: false,
             };
             let received = self.send(&call).await.map_err(|error| match error {
                 Error::TooLarge(_) => Error::ListTooLarge(MAX_SIZE),

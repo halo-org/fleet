@@ -1,10 +1,13 @@
 //! JSON-RPC messages of MCP revision 2026-07-28.
 
 use core::fmt;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 /// The MCP revision this client speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
+/// The identifier of the Tasks extension.
+pub const TASKS: &str = "io.modelcontextprotocol/tasks";
 
 /// The request is not valid JSON.
 pub const PARSE_ERROR: i64 = -32700;
@@ -31,7 +34,7 @@ pub enum Reply {
 }
 
 /// A JSON-RPC error.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
@@ -66,13 +69,18 @@ pub enum ResultType {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Malformed(pub &'static str);
 
-/// Returns the body of a request.
-pub fn request(id: u64, method: &str, mut params: Map<String, Value>) -> Value {
+/// Returns the body of a request, which declares the Tasks extension when `tasks` is set.
+pub fn request(id: u64, method: &str, mut params: Map<String, Value>, tasks: bool) -> Value {
+    let capabilities = if tasks {
+        json!({ "extensions": { TASKS: {} } })
+    } else {
+        json!({})
+    };
     params.insert(
         "_meta".into(),
         json!({
             "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
             "io.modelcontextprotocol/clientInfo": {
                 "name": env!("CARGO_PKG_NAME"),
                 "title": "Fleet",
@@ -163,13 +171,24 @@ impl RpcError {
             .unwrap_or_default()
     }
 
-    /// Returns the client capabilities a missing capability error names.
+    /// Returns the client capabilities a missing capability error names, with each extension
+    /// named by its identifier.
     pub fn required_capabilities(&self) -> Vec<&str> {
         self.data
             .as_ref()
             .and_then(|data| data.get("requiredCapabilities"))
             .and_then(Value::as_object)
-            .map(|capabilities| capabilities.keys().map(String::as_str).collect())
+            .map(|capabilities| {
+                capabilities
+                    .iter()
+                    .flat_map(|(name, capability)| match capability.as_object() {
+                        Some(extensions) if name == "extensions" => {
+                            extensions.keys().map(String::as_str).collect()
+                        }
+                        _ => vec![name.as_str()],
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -194,8 +213,13 @@ mod tests {
     fn requests_carry_the_protocol_metadata() {
         let params = json!({ "name": "echo" }).as_object().unwrap().clone();
 
-        let body = request(3, "tools/call", params);
+        let body = request(3, "tools/call", params.clone(), false);
+        let tasks = request(3, "tools/call", params, true);
 
+        assert_eq!(
+            tasks["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+            json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } }),
+        );
         assert_eq!(
             body,
             json!({
