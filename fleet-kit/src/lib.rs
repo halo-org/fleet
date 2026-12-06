@@ -36,8 +36,7 @@ pub use self::{
     roles::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole},
     tool_access::{AgentTool, ToolAccess, ToolAccessErrorKind},
     tool_calls::{
-        MessageCounts, PendingToolCall, TaskHandleProperty, TaskStatus, ToolCalls,
-        ToolCallsErrorKind, ToolCallsState,
+        MessageCounts, PendingToolCall, TaskStatus, ToolCalls, ToolCallsErrorKind, ToolCallsState,
     },
     types::{
         AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,

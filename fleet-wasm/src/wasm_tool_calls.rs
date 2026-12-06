@@ -16,6 +16,7 @@ pub struct WasmToolCalls {
 type ToolCallsFactory = dyn Fn(AgentId, ToolCallId) -> Arc<dyn ToolCallsObject> + Send + Sync;
 
 trait ToolCallsObject: Send + Sync {
+    fn bind(&self, task_handle: String) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn state(
         &self,
         after: Option<Revision>,
@@ -54,6 +55,14 @@ impl fmt::Debug for WasmToolCalls {
 }
 
 impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
+    fn bind(&self, task_handle: String) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::bind(self, &task_handle)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
+
     fn state(
         &self,
         after: Option<Revision>,
@@ -83,6 +92,13 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
 impl tool_calls::Host for WasmState {}
 
 impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
+    async fn bind(
+        store: &Accessor<WasmState, Self>,
+        task_handle: String,
+    ) -> Result<(), tool_calls::ToolCallsError> {
+        host(store)?.bind(task_handle).await
+    }
+
     async fn state(
         store: &Accessor<WasmState, Self>,
         after: Option<tool_calls::Revision>,
@@ -134,6 +150,7 @@ fn error(error: &impl fleet_core::Error<ToolCallsErrorKind>) -> tool_calls::Tool
         kind: match error.kind() {
             ToolCallsErrorKind::ScopeClosed => tool_calls::ToolCallsErrorKind::ScopeClosed,
             ToolCallsErrorKind::Conflict => tool_calls::ToolCallsErrorKind::Conflict,
+            ToolCallsErrorKind::HandleInUse => tool_calls::ToolCallsErrorKind::HandleInUse,
             ToolCallsErrorKind::Other => tool_calls::ToolCallsErrorKind::Other,
         },
         message,
@@ -161,7 +178,6 @@ impl From<ToolCallsState> for tool_calls::ToolCallsState {
                         TaskStatus::Unknown => tool_calls::TaskStatus::Unknown,
                         TaskStatus::Pending(id) => tool_calls::TaskStatus::Pending(id.into()),
                         TaskStatus::Completed(id) => tool_calls::TaskStatus::Completed(id.into()),
-                        TaskStatus::Duplicate => tool_calls::TaskStatus::Duplicate,
                     };
                     (handle, status)
                 })

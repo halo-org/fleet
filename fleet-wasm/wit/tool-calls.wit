@@ -3,15 +3,25 @@
 /// Access closes once the driving call is absent, resolved or being interrupted. The driving call
 /// is not listed and cannot be interrupted.
 ///
-/// Task handles let a model name its tool calls. A tool declares the input property that holds one
-/// with the `fleet.task_handle` extension. Handles are resolved within the driving call's context:
-/// the tool calls the model could see when it made the driving call. Handles only need to be
-/// unique among unresolved calls. A call never sees later calls that reuse its handle, while calls
-/// in the same response see each other. Tools decide how to report duplicate and unknown handles.
+/// Task handles let a model name its tool calls. A driving call binds its own handles with `bind`
+/// before it reads the state or detaches. No two unresolved calls of an agent hold the same handle,
+/// and a handle can be bound again once its call has a result. A tool called through tool access
+/// binds handles to the outermost driving call.
+///
+/// Handles are resolved within the driving call's context: the tool calls the model could see when
+/// it made the driving call. A call never sees later calls that reuse its handle, while calls in
+/// the same response see each other. A call is settled once it has bound a handle, detached or read
+/// the state, or is being interrupted. Each of these changes the revision, except a detach of a
+/// call declared async, which does not count. A handle that no call in the context holds is left
+/// out of the state until every unresolved call in the context is settled, and is unknown after
+/// that. A completed handle is left out until every unresolved call in the driving call's response
+/// is settled. A pending handle is never left out. A handle that a call binds after its first can
+/// be reported as unknown, or as completed with an earlier call, before it is bound. Tools decide
+/// how to report unknown handles.
 ///
 /// While access is open, message counts never decrease. A pending handle completes with the same
-/// call, and a completed handle stays completed unless the agent's role or the tool declarations
-/// change. Waits on these conditions do not depend on timing.
+/// call, and a completed handle stays completed unless a call in the context binds it later. Waits
+/// on these conditions do not depend on timing.
 interface tool-calls {
     use types.{tool-call-id, tool-key};
 
@@ -37,12 +47,10 @@ interface tool-calls {
     variant task-status {
         /// No tool call has the handle.
         unknown,
-        /// One tool call with the handle has no result yet.
+        /// The tool call with the handle has no result yet.
         pending(tool-call-id),
         /// Every tool call with the handle has a committed result. This call's came last.
         completed(tool-call-id),
-        /// More than one tool call with the handle has no result yet.
-        duplicate,
     }
 
     /// Message counts by mode.
@@ -59,7 +67,7 @@ interface tool-calls {
         revision: revision,
         /// The agent's other unresolved tool calls, ordered by ID.
         pending-tool-calls: list<pending-tool-call>,
-        /// The status of each requested task handle.
+        /// The status of each requested task handle that is not left out.
         task-handles: list<tuple<string, task-status>>,
         /// Messages the agent had not seen when the driving call was made, including those sent
         /// since. Consuming a message does not change these counts.
@@ -72,6 +80,8 @@ interface tool-calls {
         scope-closed,
         /// State or operation arguments conflict.
         conflict,
+        /// Another unresolved call holds the task handle.
+        handle-in-use,
         /// An error not covered by any other kind.
         other,
     }
@@ -83,6 +93,16 @@ interface tool-calls {
         /// A description of the error.
         message: string,
     }
+
+    /// Binds a task handle to the driving call.
+    ///
+    /// Binding a handle the driving call already holds succeeds, and a call can hold more than one
+    /// handle. Fails with `handle-in-use` while another unresolved call of the agent holds the
+    /// handle.
+    ///
+    /// A call that detaches binds first. The model may learn the handle from the detach's output,
+    /// and a refused bind must be reported before the model learns anything of the call.
+    bind: async func(task-handle: string) -> result<_, tool-calls-error>;
 
     /// Returns the state once it is newer than `after`.
     ///

@@ -33,8 +33,9 @@
 //! `Store::reconcile_agent_scopes` on startup and after `Store::agent_scopes_changed` to stop
 //! execution whose driving call has ended. Scope records are preserved with all feature sets.
 //!
-//! The `tool-calls` feature provides `ToolCallAccess` to an agent's own tool calls. Consumed message
-//! counts are recorded with all feature sets.
+//! The `tool-calls` feature provides `ToolCallAccess`, which implements `fleet_kit::ToolCalls` for an
+//! agent's own tool calls. Consumed message counts are recorded, and task handles and state reads
+//! preserved, with all feature sets.
 //!
 //! The `tool-access` feature provides `ToolAccessScope`, the receipts and state of tool calls made
 //! within a driving call through tool access. They are deleted with all feature sets when the
@@ -89,7 +90,7 @@ pub use self::releases::{WorkspaceRelease, WorkspaceReleaseState};
 #[cfg(feature = "tool-access")]
 pub use self::tool_access::{ToolAccessReceipt, ToolAccessScope};
 #[cfg(feature = "tool-calls")]
-pub use self::tool_call_access::{ContextToolCall, ToolCallAccess, ToolCallSnapshot};
+pub use self::tool_call_access::ToolCallAccess;
 pub(crate) use self::{
     listeners::{Listeners, Topic},
     worker::WorkerHandle,

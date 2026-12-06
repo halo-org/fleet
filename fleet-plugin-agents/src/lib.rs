@@ -13,7 +13,7 @@ pub(crate) use self::{
             agents::{self, AgentsError, EventDirection, EventPayload, EventQuery, TurnEnd},
             blobs::{self, BlobsErrorKind},
             roles,
-            tool_calls::{self, TaskStatus, ToolCallsErrorKind},
+            tool_calls::{self, ToolCallsErrorKind},
             types::{
                 AgentId, BlobId, Configured, ContentBlock, ModelOutput, Tool, ToolContext,
                 ToolOutput,
@@ -133,7 +133,7 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
     }
     let input: Input = serde_json::from_value(Value::Object(input))?;
     if let Some(task) = &input.task {
-        check_task(task).await?;
+        bind_task(task).await?;
     }
     let role = roles::get(input.role.clone())
         .await
@@ -206,25 +206,18 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
     response(agent, message).await
 }
 
-async fn check_task(task: &str) -> Result<(), Error> {
-    let state = tool_calls::state(None, vec![task.into()])
+async fn bind_task(task: &str) -> Result<(), Error> {
+    tool_calls::bind(task.into())
         .await
         .map_err(|error| match error.kind {
             ToolCallsErrorKind::ScopeClosed => Error::Interrupted,
+            ToolCallsErrorKind::HandleInUse => Error::Input(format!(
+                "Another running call already uses the task name {task}. Choose a different name."
+            )),
             ToolCallsErrorKind::Conflict | ToolCallsErrorKind::Other => {
-                service_error("failed to read tool calls", &error.message)
+                service_error("failed to bind task", &error.message)
             }
-        })?;
-    if state
-        .task_handles
-        .iter()
-        .any(|(_, status)| matches!(status, TaskStatus::Duplicate))
-    {
-        return Err(Error::Input(format!(
-            "Another running call already uses the task name {task}. Choose a different name."
-        )));
-    }
-    Ok(())
+        })
 }
 
 async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutput, Error> {
@@ -406,7 +399,6 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
         },
     });
     let mut required = vec!["role", "prompt"];
-    let mut extensions = Map::from_iter([("fleet.title".into(), title.into())]);
     if is_async {
         properties
             .as_object_mut()
@@ -419,7 +411,6 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
                 }),
             );
         required.push("task");
-        extensions.insert("fleet.task_handle".into(), "task".into());
     }
     Tool {
         name: name.into(),
@@ -433,7 +424,10 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
         })
         .to_string(),
         output_schema: None,
-        extensions: Value::Object(extensions).to_string(),
+        extensions: json!({
+            "fleet.title": title,
+        })
+        .to_string(),
     }
 }
 
