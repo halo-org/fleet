@@ -5,7 +5,7 @@ use crate::{
 use core::{fmt, num::NonZeroUsize};
 use fleet_core::{
     AgentId, Compaction, Configured, ContentBlock, Event, EventCursor, EventPayload, JsonObject,
-    MessageId, RoleName, ToolCallId, TurnEnd,
+    MessageId, RoleName, ToolCallId, ToolResult, TurnEnd,
 };
 use fleet_kit::{Agents, AgentsErrorKind, EventDirection, EventQuery, TurnEndEvent};
 use futures_util::future::BoxFuture;
@@ -290,6 +290,13 @@ impl From<Event> for agents::Event {
                 )),
                 EventPayload::ModelResponse(response) => {
                     agents::EventPayload::ModelResponse((&response).into())
+                }
+                EventPayload::ToolCallDetached(call_id, detach) => {
+                    let result = ToolResult {
+                        call_id,
+                        output: detach.output,
+                    };
+                    agents::EventPayload::ToolCallDetached((&result).into())
                 }
                 EventPayload::ToolResult(result) => {
                     agents::EventPayload::ToolResult((&result).into())

@@ -29,6 +29,8 @@ pub struct ToolCallSnapshot {
     /// call's response and ends with that response. It includes the driving call.
     pub context: Vec<ContextToolCall>,
     /// The agent's other unresolved tool calls, ordered by ID.
+    ///
+    /// Detached calls are async.
     pub pending_tool_calls: Vec<ToolCall>,
     /// Messages the agent had not seen when the driving call was made, including those sent since.
     ///
@@ -185,7 +187,10 @@ fn read_state(
         let id = id?;
         if id != driving_call.call.id {
             let record = tool_call(records, agent_id, &id)?.ok_or(StoreError::UnsupportedFormat)?;
-            pending_tool_calls.push(record.call.into());
+            let is_async = record.is_async();
+            let mut call = ToolCall::from(record.call);
+            call.is_async = is_async;
+            pending_tool_calls.push(call);
         }
     }
 

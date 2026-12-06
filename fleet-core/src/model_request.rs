@@ -1,7 +1,8 @@
 use crate::{
-    Event, EventLog, EventPayload, ModelContext, ModelContinuation, ModelInput, ModelsErrorKind,
+    Event, EventLog, EventPayload, ModelContext, ModelContinuation, ModelInput, ModelOutput,
+    ModelsErrorKind, ToolCallId, ToolResult,
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::pin::Pin;
 use futures_util::TryStream;
 
@@ -126,6 +127,8 @@ where
         let mut input_buffer = Vec::new();
         let mut continuation = None;
         let mut last_compacted_event = None;
+        let mut unmatched_results = BTreeSet::new();
+        let mut hidden_detach = None;
 
         for index in 0.. {
             let Some(event) = self.event_log.get(index).await? else {
@@ -141,24 +144,47 @@ where
                     input_buffer.push(ModelInput::User(content.clone()));
                 }
                 EventPayload::ModelResponse(response) => {
+                    for output in &response.output {
+                        if let ModelOutput::ToolCall(call) = output {
+                            unmatched_results.remove(&call.id);
+                        }
+                    }
+
                     let can_use_continuation =
                         self.include_continuation && last_compacted_event.is_none();
-
-                    if can_use_continuation && let Some(token) = &response.continuation_token {
-                        continuation = Some(ModelContinuation {
+                    let response_continuation = response
+                        .continuation_token
+                        .as_ref()
+                        .filter(|_| can_use_continuation)
+                        .map(|token| ModelContinuation {
                             token: token.clone(),
                             provenance: response.provenance.clone(),
                         });
+                    let response_input =
+                        ModelInput::Assistant(response.provenance.clone(), response.output.clone());
 
-                        break;
+                    if let Some(response_continuation) = response_continuation {
+                        if hidden_detach.is_none_or(|detach| detach < index) {
+                            hidden_detach = self.hidden_detach(index, &unmatched_results).await?;
+                        }
+
+                        if hidden_detach.is_none() {
+                            continuation = Some(response_continuation);
+                            break;
+                        }
                     }
 
-                    input_buffer.push(ModelInput::Assistant(
-                        response.provenance.clone(),
-                        response.output.clone(),
-                    ));
+                    input_buffer.push(response_input);
+                }
+                EventPayload::ToolCallDetached(call_id, detach) => {
+                    unmatched_results.remove(call_id);
+                    input_buffer.push(ModelInput::ToolCallDetached(ToolResult {
+                        call_id: call_id.clone(),
+                        output: detach.output.clone(),
+                    }));
                 }
                 EventPayload::ToolResult(result) => {
+                    unmatched_results.insert(result.call_id.clone());
                     input_buffer.push(ModelInput::ToolResult(result.clone()));
                 }
                 EventPayload::Compaction(compaction) => {
@@ -182,14 +208,73 @@ where
 
         Ok(())
     }
+
+    /// Returns the position of the detach of one of the given calls that precedes `index`.
+    ///
+    /// A continuation from the event at `index` would hide the detach that tells the model
+    /// provider the calls' results come late. Calls replaced by a compaction count as async calls,
+    /// unless the compaction retains their detaches.
+    async fn hidden_detach(
+        &mut self,
+        index: usize,
+        calls: &BTreeSet<ToolCallId>,
+    ) -> Result<Option<usize>, S::Error> {
+        let mut calls = calls.clone();
+        let mut last_compacted_event = None;
+
+        for index in index.saturating_add(1).. {
+            if calls.is_empty() {
+                break;
+            }
+
+            let Some(event) = self.event_log.get(index).await? else {
+                break;
+            };
+
+            if last_compacted_event.is_some_and(|cursor| cursor >= event.cursor) {
+                break;
+            }
+
+            match &event.payload {
+                EventPayload::ModelResponse(response) => {
+                    for output in &response.output {
+                        if let ModelOutput::ToolCall(call) = output {
+                            calls.remove(&call.id);
+                        }
+                    }
+                }
+                EventPayload::ToolCallDetached(call_id, _) if calls.contains(call_id) => {
+                    return Ok(Some(index));
+                }
+                EventPayload::Compaction(compaction) => {
+                    let retains_detach = compaction.input.iter().any(|input| {
+                        matches!(input, ModelInput::ToolCallDetached(result) if calls.contains(&result.call_id))
+                    });
+
+                    if retains_detach {
+                        return Ok(Some(index));
+                    }
+
+                    last_compacted_event.get_or_insert(compaction.last_event);
+                }
+                EventPayload::Input(..)
+                | EventPayload::ToolCallDetached(..)
+                | EventPayload::ToolResult(_)
+                | EventPayload::TurnEnd(_) => {}
+            }
+        }
+
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        Compaction, Configured, ContentBlock, JsonObject, ModelCompaction, ModelOutput,
-        ModelProvenance, ModelProviderToolCall, ModelResponse, ModelUsage, TurnEnd,
+        Compaction, Configured, ContentBlock, JsonObject, ModelCompaction, ModelProvenance,
+        ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolDetach, ToolKey,
+        ToolOutput, TurnEnd,
     };
     use alloc::vec;
     use core::fmt;
@@ -238,6 +323,34 @@ mod tests {
                 provenance: provenance(),
                 continuation_token: Some(continuation_token.into()),
             }),
+        }
+    }
+
+    fn tool_call(cursor: u128, is_async: bool, continuation_token: &str) -> Event {
+        Event {
+            cursor: cursor.into(),
+            payload: EventPayload::ModelResponse(ModelResponse {
+                output: vec![ModelOutput::ToolCall(ToolCall {
+                    id: "call".into(),
+                    tool: ToolKey::Tool("build".into()),
+                    is_async,
+                    input: JsonObject::new(),
+                })],
+                usage: USAGE,
+                provenance: provenance(),
+                continuation_token: Some(continuation_token.into()),
+            }),
+        }
+    }
+
+    fn tool_result(output: &str) -> ToolResult {
+        ToolResult {
+            call_id: "call".into(),
+            output: ToolOutput {
+                content: vec![ContentBlock::Text(output.into())],
+                structured_content: None,
+                is_error: false,
+            },
         }
     }
 
@@ -370,6 +483,83 @@ mod tests {
                 .unwrap();
             assert_eq!(request.input(), &expected);
         });
+    }
+
+    #[test]
+    fn prepare_keeps_detaches_before_their_late_results() {
+        let detached = Event {
+            cursor: 3.into(),
+            payload: EventPayload::ToolCallDetached(
+                "call".into(),
+                ToolDetach {
+                    output: tool_result("Building").output,
+                    resume: Some("task".into()),
+                },
+            ),
+        };
+        let retained = Event {
+            cursor: 2.into(),
+            payload: EventPayload::Compaction(Compaction {
+                last_event: 1.into(),
+                input: vec![ModelInput::ToolCallDetached(tool_result("Building"))],
+                pending_tool_calls: Vec::new(),
+                usage: USAGE,
+            }),
+        };
+        let cases = [
+            (
+                vec![
+                    tool_call(2, false, "call"),
+                    detached,
+                    model_response(4, "detached"),
+                ],
+                Some("call"),
+                vec![
+                    ModelInput::ToolCallDetached(tool_result("Building")),
+                    ModelInput::Assistant(provenance(), vec![]),
+                ],
+            ),
+            (
+                vec![tool_call(2, true, "call"), model_response(4, "later")],
+                Some("later"),
+                vec![],
+            ),
+            (
+                vec![retained, model_response(4, "compacted")],
+                None,
+                vec![
+                    ModelInput::ToolCallDetached(tool_result("Building")),
+                    ModelInput::Assistant(provenance(), vec![]),
+                ],
+            ),
+        ];
+
+        for (mut events, token, mut expected) in cases {
+            events.insert(0, input(1, "request"));
+            events.push(Event {
+                cursor: 5.into(),
+                payload: EventPayload::ToolResult(tool_result("Built")),
+            });
+            events.reverse();
+            expected.push(ModelInput::ToolResult(tool_result("Built")));
+
+            let stream = stream::iter(events.into_iter().map(Ok::<_, fmt::Error>));
+
+            let mut event_log = EventLog::new(stream);
+
+            futures_executor::block_on(async {
+                let request = ModelRequest::prepare(&mut event_log, context(), 4096, false)
+                    .await
+                    .unwrap();
+                assert_eq!(request.input(), &expected);
+                assert_eq!(
+                    request
+                        .continuation()
+                        .map(|continuation| continuation.token.as_str()),
+                    token
+                );
+            });
+        }
     }
 
     #[test]

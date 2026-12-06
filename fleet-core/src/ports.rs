@@ -2,10 +2,10 @@ use crate::{
     Agent, AgentId, AgentState, Compaction, Event, EventCursor, JsonObject, Message, Model,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
     ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
-    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolName,
-    ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
+    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolDetach,
+    ToolEvent, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
 };
-use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
 use futures_util::Stream;
 
@@ -142,17 +142,25 @@ pub trait Tools {
         toolkits: &[ToolkitName],
     ) -> impl Future<Output = Result<(Vec<Tool>, Vec<Toolkit>), Self::Error>> + Send;
 
-    /// Executes a tool.
+    /// Streams the execution of a tool.
     ///
     /// `is_retry` indicates whether this tool call may have been attempted before. An earlier
-    /// attempt may still be running or may already have completed.
+    /// attempt may still be running or may already have completed. `resume` is the value saved
+    /// when an earlier attempt detached the call. Like `is_retry`, it belongs to the call, so it
+    /// reaches whichever tool the call's key resolves to.
+    ///
+    /// A successful stream emits exactly one [`Output`](ToolEvent::Output) as its final item.
+    /// Before it, a [`Detached`](ToolEvent::Detached) lets the call continue in the background.
+    /// Ending without an output means an incomplete execution.
     ///
     /// # Errors
     ///
-    /// Returns errors with the following error kinds:
+    /// Yields errors with the following error kinds:
     ///
     /// - [`UnsafeToRetry`](ToolsErrorKind::UnsafeToRetry) when a retry cannot be executed safely.
     /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
+    ///
+    /// An error terminates the stream.
     ///
     /// Note that tool outputs can signal their own errors via [`ToolOutput::is_error`]. These are
     /// still considered successful so shouldn't be retried.
@@ -160,13 +168,15 @@ pub trait Tools {
         &self,
         context: &ToolContext,
         is_retry: bool,
+        resume: Option<&str>,
         input: &JsonObject,
-    ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send;
+    ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send;
 
     /// Returns the output for an interrupted tool call.
     ///
-    /// This does not interrupt any ongoing tool calls, but simply returns what the output of an
-    /// interrupted one should be.
+    /// The runtime has stopped executing the call. The tool may clean up work that continues
+    /// elsewhere, such as the work identified by `resume`, the value saved when the call
+    /// detached. This may be called more than once for a call.
     ///
     /// # Errors
     ///
@@ -175,6 +185,7 @@ pub trait Tools {
     fn interrupted_output(
         &self,
         context: &ToolContext,
+        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send;
 
@@ -296,9 +307,11 @@ pub trait RuntimeStore {
     /// once. There is outstanding work when there are unprocessed events, pending messages,
     /// unresolved tool calls, or an interrupt intent for the agent.
     ///
-    /// New activity is caused by mutations made by the corresponding [`ClientStore`]. Mutations
-    /// made by the runtime do not trigger new wakes. A stalled agent has no outstanding work, so it
-    /// is only woken by the client mutations that clear the stall or by its deadline passing.
+    /// New activity is caused by mutations made by the corresponding [`ClientStore`] and by detach
+    /// events appended by [`detach_tool_call`](Self::detach_tool_call). Other mutations made by the
+    /// runtime do not trigger new wakes. A stalled agent has no outstanding work, so it is only woken
+    /// by the client mutations that clear the stall, by its deadline passing, or by a detach, which
+    /// does not clear the stall.
     ///
     /// # Partitioning
     ///
@@ -351,7 +364,7 @@ pub trait RuntimeStore {
     ///   - the event log's latest event doesn't match `expected_latest_event`.
     ///   - the agent has no interrupt intent.
     ///   - the provided results do not correspond exactly to the unresolved synchronous tool calls
-    ///     and those with interrupt intents.
+    ///     and those with interrupt intents. Detached calls are not synchronous.
     /// - [`Other`](RuntimeStoreErrorKind::Other) when there are any other provider specific errors.
     fn settle_interrupt(
         &self,
@@ -516,7 +529,7 @@ pub trait RuntimeStore {
     ///   - there are unresolved synchronous tool calls at the compaction's
     ///     [`last_event`](Compaction::last_event).
     ///   - the compaction's pending tool calls do not match the unresolved async tool calls at its
-    ///     [`last_event`](Compaction::last_event).
+    ///     [`last_event`](Compaction::last_event), with calls detached by then marked as async.
     /// - [`Other`](RuntimeStoreErrorKind::Other) when there are any other provider specific errors.
     fn append_compaction(
         &self,
@@ -527,9 +540,9 @@ pub trait RuntimeStore {
 
     /// Prepares a tool call.
     ///
-    /// Returns whether the same tool call has previously been prepared. The first preparation for a
-    /// given agent ID and call ID pair returns `false`, and any subsequent preparations return
-    /// `true`.
+    /// Returns whether the same tool call has previously been prepared and the resume value of its
+    /// detach. The first preparation for a given agent ID and call ID pair returns `false`, and any
+    /// subsequent preparations return `true`.
     ///
     /// A previous preparation does not guarantee that execution actually began.
     ///
@@ -545,7 +558,31 @@ pub trait RuntimeStore {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(bool, Option<String>), Self::Error>> + Send;
+
+    /// Records that a tool call continues in the background.
+    ///
+    /// Appends a [`ToolCallDetached`](crate::EventPayload::ToolCallDetached) event, after which the
+    /// call counts as async and the agent is woken. For a call that is already async, only saves
+    /// the resume value. The first detach of a call wins. Later ones succeed without changing
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors with the following error kinds:
+    ///
+    /// - [`Conflict`](RuntimeStoreErrorKind::Conflict) when:
+    ///   - there is no agent with the provided ID.
+    ///   - there is no unresolved tool call with the provided ID.
+    ///   - the call has not detached and is interrupted. That is, it has an interrupt intent, or
+    ///     the agent has one and the call is synchronous.
+    /// - [`Other`](RuntimeStoreErrorKind::Other) when there are any other provider specific errors.
+    fn detach_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        detach: &ToolDetach,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends a tool result to the agent's event log.
     ///
@@ -799,17 +836,19 @@ macro_rules! impl_tools_for_pointer {
                 &self,
                 context: &ToolContext,
                 is_retry: bool,
+                resume: Option<&str>,
                 input: &JsonObject,
-            ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send {
-                (**self).execute(context, is_retry, input)
+            ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
+                (**self).execute(context, is_retry, resume, input)
             }
 
             fn interrupted_output(
                 &self,
                 context: &ToolContext,
+                resume: Option<&str>,
                 input: &JsonObject,
             ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send {
-                (**self).interrupted_output(context, input)
+                (**self).interrupted_output(context, resume, input)
             }
 
             fn unknown_tool_output(
@@ -1012,8 +1051,17 @@ macro_rules! impl_runtime_store_for_pointer {
                 &self,
                 agent_id: AgentId,
                 call_id: &ToolCallId,
-            ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            ) -> impl Future<Output = Result<(bool, Option<String>), Self::Error>> + Send {
                 (**self).prepare_tool_call(agent_id, call_id)
+            }
+
+            fn detach_tool_call(
+                &self,
+                agent_id: AgentId,
+                call_id: &ToolCallId,
+                detach: &ToolDetach,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                (**self).detach_tool_call(agent_id, call_id, detach)
             }
 
             fn append_tool_result(

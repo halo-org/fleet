@@ -332,12 +332,26 @@ impl State {
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
+        let detached_calls = history
+            .iter()
+            .filter_map(|input| match input {
+                ModelInput::ToolCallDetached(result) => Some(&result.call_id),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
 
         let mut retained = Vec::new();
 
         for input in &history {
-            let ModelInput::Assistant(provenance, output) = input else {
-                continue;
+            let (provenance, output) = match input {
+                ModelInput::Assistant(provenance, output) => (provenance, output),
+                ModelInput::ToolCallDetached(result)
+                    if !resolved_calls.contains(&result.call_id) =>
+                {
+                    retained.push(input.clone());
+                    continue;
+                }
+                _ => continue,
             };
 
             let mut pending = Vec::new();
@@ -346,7 +360,7 @@ impl State {
                 if let ModelOutput::ToolCall(call) = output
                     && !resolved_calls.contains(&call.id)
                 {
-                    if !call.is_async {
+                    if !call.is_async && !detached_calls.contains(&call.id) {
                         return Err(ModelsSimulatorError::other(
                             "unresolved synchronous tool call",
                         ));

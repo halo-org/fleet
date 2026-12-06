@@ -4,8 +4,8 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload, JsonObject,
     Message, MessageMode, ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning,
-    ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult,
-    TurnEnd, Wake,
+    ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolDetach, ToolKey, ToolOutput,
+    ToolResult, TurnEnd, Wake,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -105,7 +105,7 @@ fn open_preserves_records_and_idempotency() {
                 .prepare_tool_call(agent.id, &"async".into())
                 .await
                 .unwrap();
-            assert!(!prepared);
+            assert_eq!(prepared, (false, None));
         }
 
         let store = Store::open(&path).unwrap();
@@ -117,7 +117,7 @@ fn open_preserves_records_and_idempotency() {
             .prepare_tool_call(agent.id, &"async".into())
             .await
             .unwrap();
-        assert!(prepared);
+        assert_eq!(prepared, (true, None));
         let stored_agent = store.agent(agent.id).await.unwrap().unwrap();
         assert_eq!(stored_agent, agent);
         let events = store
@@ -391,6 +391,210 @@ fn append_compaction_validates_calls_at_its_boundary() {
             .await
             .unwrap_err();
         assert_matches!(error, StoreError::Conflict(_));
+    });
+}
+
+#[test]
+fn detach_tool_call_unblocks_synchronous_calls_once() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let message = message(1, MessageMode::Steer);
+    let calls = response(vec![
+        ModelOutput::ToolCall(tool_call("sync", false)),
+        ModelOutput::ToolCall(tool_call("async", true)),
+    ]);
+    let detach = |resume: &str| ToolDetach {
+        output: tool_result("sync").output,
+        resume: Some(resume.into()),
+    };
+    let compaction = |last_event: u128, is_async| Compaction {
+        last_event: last_event.into(),
+        input: vec![],
+        pending_tool_calls: vec![tool_call("async", true), tool_call("sync", is_async)],
+        usage: calls.usage,
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), false, &calls)
+            .await
+            .unwrap();
+        store
+            .detach_tool_call(agent.id, &"async".into(), &detach("async task"))
+            .await
+            .unwrap();
+        let blocked = store
+            .append_model_response(agent.id, 1.into(), false, &response(vec![]))
+            .await
+            .unwrap_err();
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach("sync task"))
+            .await
+            .unwrap();
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach("again"))
+            .await
+            .unwrap();
+        let prepared = [
+            store
+                .prepare_tool_call(agent.id, &"sync".into())
+                .await
+                .unwrap(),
+            store
+                .prepare_tool_call(agent.id, &"async".into())
+                .await
+                .unwrap(),
+        ];
+        let synchronous = store
+            .append_compaction(agent.id, 2.into(), &compaction(1, false))
+            .await
+            .unwrap_err();
+        store
+            .append_compaction(agent.id, 2.into(), &compaction(2, true))
+            .await
+            .unwrap();
+        store
+            .append_model_response(agent.id, 3.into(), true, &response(vec![]))
+            .await
+            .unwrap();
+        store
+            .append_tool_result(agent.id, &tool_result("sync"))
+            .await
+            .unwrap();
+        let resolved = store
+            .detach_tool_call(agent.id, &"sync".into(), &detach("late"))
+            .await
+            .unwrap_err();
+        let events = store
+            .events(agent.id, 6.into(), None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_matches!(blocked, StoreError::Conflict(_));
+        assert_eq!(
+            prepared,
+            [
+                (false, Some("sync task".into())),
+                (false, Some("async task".into())),
+            ]
+        );
+        assert_matches!(synchronous, StoreError::Conflict(_));
+        assert_matches!(resolved, StoreError::Conflict(_));
+        assert_eq!(events.len(), 7);
+        assert_eq!(
+            events[4].payload,
+            EventPayload::ToolCallDetached("sync".into(), detach("sync task"))
+        );
+    });
+}
+
+#[test]
+fn detach_tool_call_wakes_agents_unless_calls_are_interrupted() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let message = message(1, MessageMode::Steer);
+    let calls = response(vec![
+        ModelOutput::ToolCall(tool_call("sync", false)),
+        ModelOutput::ToolCall(tool_call("cancelled", false)),
+        ModelOutput::ToolCall(tool_call("interrupted", false)),
+        ModelOutput::ToolCall(tool_call("async", true)),
+        ModelOutput::ToolCall(tool_call("all", true)),
+    ]);
+    let detach = ToolDetach {
+        output: tool_result("sync").output,
+        resume: Some("task".into()),
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), false, &calls)
+            .await
+            .unwrap();
+        let mut wakes = pin!(store.wakes());
+        while wakes.next().await.unwrap().unwrap() != Wake::Idle {}
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach)
+            .await
+            .unwrap();
+        let wake = wakes.next().await.unwrap().unwrap();
+        store
+            .interrupt_tool_calls("cancel", agent.id, &["cancelled".into()])
+            .await
+            .unwrap();
+        let cancelled = store
+            .detach_tool_call(agent.id, &"cancelled".into(), &detach)
+            .await
+            .unwrap_err();
+        store
+            .interrupt_agent("interrupt", agent.id, false, None)
+            .await
+            .unwrap();
+        let interrupted = store
+            .detach_tool_call(agent.id, &"interrupted".into(), &detach)
+            .await
+            .unwrap_err();
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach)
+            .await
+            .unwrap();
+        store
+            .detach_tool_call(agent.id, &"async".into(), &detach)
+            .await
+            .unwrap();
+        let interrupt_wake = wakes.next().await.unwrap().unwrap();
+        store
+            .interrupt_agent("interrupt all", agent.id, true, None)
+            .await
+            .unwrap();
+        let all = store
+            .detach_tool_call(agent.id, &"all".into(), &detach)
+            .await
+            .unwrap_err();
+        let mut prepared = Vec::new();
+        for call_id in ["cancelled", "interrupted", "async", "all"] {
+            let preparation = store
+                .prepare_tool_call(agent.id, &call_id.into())
+                .await
+                .unwrap();
+            prepared.push(preparation);
+        }
+        let state = store.agent_state(agent.id).await.unwrap().unwrap();
+        let events = store
+            .events(agent.id, 2.into(), None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(wake, Wake::Reconcile(agent.id));
+        assert_eq!(interrupt_wake, Wake::Interrupt(agent.id));
+        assert_matches!(cancelled, StoreError::Conflict(_));
+        assert_matches!(interrupted, StoreError::Conflict(_));
+        assert_matches!(all, StoreError::Conflict(_));
+        assert_eq!(
+            prepared,
+            [
+                (false, None),
+                (false, None),
+                (false, Some("task".into())),
+                (false, None),
+            ]
+        );
+        assert_eq!(state.latest_event, Some(2.into()));
+        assert_eq!(
+            events[0].payload,
+            EventPayload::ToolCallDetached("sync".into(), detach)
+        );
     });
 }
 

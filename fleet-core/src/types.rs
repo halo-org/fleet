@@ -198,6 +198,11 @@ pub enum ModelInput {
     User(Vec<ContentBlock>),
     /// Content of the previous model responses.
     Assistant(ModelProvenance, Vec<ModelOutput>),
+    /// Output of a tool call that continues in the background.
+    ///
+    /// The call's result follows as a later [`ToolResult`](Self::ToolResult). Input with that
+    /// result also has this output, unless a compaction replaced the call.
+    ToolCallDetached(ToolResult),
     /// Content of a tool result.
     ToolResult(ToolResult),
     /// Compacted context from a model.
@@ -453,6 +458,32 @@ pub struct ToolOutput {
     pub is_error: bool,
 }
 
+/// An event of a tool call's execution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ToolEvent {
+    /// The call continues in the background.
+    ///
+    /// Only the first detach of a call counts.
+    Detached(ToolDetach),
+    /// The output of the call, which ends its execution.
+    Output(ToolOutput),
+}
+
+/// A tool call that continues in the background.
+///
+/// Once its detach is recorded, a call counts as an async call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ToolDetach {
+    /// The output the model sees until the call has a result.
+    ///
+    /// The output of an async call is not shown.
+    pub output: ToolOutput,
+    /// A value passed back to the tool when the call is retried or interrupted.
+    ///
+    /// This is opaque to core.
+    pub resume: Option<String>,
+}
+
 // === Toolkits ===
 
 /// The metadata of a toolkit.
@@ -582,7 +613,8 @@ pub enum MessageMode {
     ///
     /// This will cause the message to be added to the conversation after the current turn finishes.
     /// Only one queued message will be added at a time. Others will wait for their turn. Pending
-    /// steering messages take priority. Outstanding async tool calls do not delay the next turn.
+    /// steering messages take priority. Outstanding async and detached tool calls do not delay the
+    /// next turn.
     Queue,
 }
 
@@ -599,6 +631,8 @@ pub struct Compaction {
     /// The input that replaces the compacted context.
     pub input: Vec<ModelInput>,
     /// All unresolved async tool calls from before this compaction.
+    ///
+    /// Detached calls are included as async calls.
     pub pending_tool_calls: Vec<ToolCall>,
     /// How many tokens were used for compaction.
     pub usage: ModelUsage,
@@ -741,6 +775,8 @@ pub enum EventPayload {
     Input(MessageId, Vec<ContentBlock>),
     /// Response from the agent.
     ModelResponse(ModelResponse),
+    /// A tool call that continues in the background.
+    ToolCallDetached(ToolCallId, ToolDetach),
     /// Result of a tool called by the agent.
     ToolResult(ToolResult),
     /// Replacement model context and pending tool calls.

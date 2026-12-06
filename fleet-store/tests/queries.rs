@@ -6,7 +6,7 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage,
-    RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    RuntimeStore as _, ToolCall, ToolDetach, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
@@ -321,6 +321,57 @@ fn updates_resume_complete_revisions_after_reopening() {
     });
 
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tool_calls_report_only_detaches_that_unblock_calls() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let calls = response(vec![tool_call("async", true), tool_call("sync", false)]);
+    let detach = ToolDetach {
+        output: tool_result("sync").output,
+        resume: Some("task".into()),
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), false, &calls)
+            .await
+            .unwrap();
+        let start = store.tool_calls(agent.id, None).await.unwrap().revision;
+        store
+            .detach_tool_call(agent.id, &"async".into(), &detach)
+            .await
+            .unwrap();
+        let unchanged = store.tool_calls(agent.id, Some(start)).await.unwrap();
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach)
+            .await
+            .unwrap();
+        let changed = store.tool_calls(agent.id, Some(start)).await.unwrap();
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach)
+            .await
+            .unwrap();
+        let repeated = store.tool_calls(agent.id, None).await.unwrap();
+
+        assert_eq!((unchanged.revision, unchanged.value), (start, vec![]));
+        assert_eq!(
+            changed.value,
+            [ToolCallRecord::Pending {
+                id: "sync".into(),
+                tool: ToolKey::Tool("shell".into()),
+                is_async: true,
+                interrupt_pending: false,
+            }]
+        );
+        assert_eq!(repeated.revision, changed.revision);
+    });
 }
 
 #[test]

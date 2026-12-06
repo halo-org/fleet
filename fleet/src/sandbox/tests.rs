@@ -7,15 +7,15 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolOutput, ToolkitName,
-    Tools, TurnEnd,
+    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolEvent, ToolOutput,
+    ToolkitName, Tools, TurnEnd,
 };
 use fleet_kit::{
     Blobs as _, TurnEndEvent, WorkspaceContext, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::SkillPrecondition;
 use fleet_wasm::{WasmError, WasmRegistry};
-use futures_util::future;
+use futures_util::{StreamExt as _, future};
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
     Request, Response, StatusCode,
@@ -4840,7 +4840,7 @@ async fn list_roles(registry: &WasmRegistry, provider: &str) -> Result<ToolOutpu
         call_id: "call".into(),
         role_extensions: JsonObject::new(),
     };
-    registry.execute(&context, false, &JsonObject::new()).await
+    output(registry, &context, false, &JsonObject::new()).await
 }
 
 /// Runs a tool with an input object, as a first attempt unless `is_retry`.
@@ -4862,7 +4862,23 @@ async fn execute(
     let Value::Object(input) = input else {
         panic!("input must be an object")
     };
-    registry.execute(&context, is_retry, &input).await
+    output(registry, &context, is_retry, &input).await
+}
+
+/// Runs a tool and returns its output.
+async fn output(
+    registry: &WasmRegistry,
+    context: &ToolContext,
+    is_retry: bool,
+    input: &JsonObject,
+) -> Result<ToolOutput, WasmError> {
+    let mut events = pin!(registry.execute(context, is_retry, None, input));
+    loop {
+        match events.next().await.expect("tools end with an output")? {
+            ToolEvent::Output(output) => return Ok(output),
+            ToolEvent::Detached(_) => {}
+        }
+    }
 }
 
 /// Returns the text of a tool output with one text block.

@@ -893,6 +893,8 @@ pub enum ApiModelInput {
         /// The output blocks.
         output: Vec<ApiModelOutput>,
     },
+    /// Output of a tool call that continues in the background.
+    ToolCallDetached(ApiToolResult),
     /// A tool result.
     ToolResult(ApiToolResult),
     /// Compacted model context.
@@ -1191,6 +1193,8 @@ pub enum ApiEventPayload {
     },
     /// A model response.
     ModelResponse(ApiModelResponse),
+    /// Output of a tool call that continues in the background.
+    ToolCallDetached(ApiToolResult),
     /// A tool result.
     ToolResult(ApiToolResult),
     /// Compacted model context.
@@ -1490,6 +1494,7 @@ impl From<ModelInput> for ApiModelInput {
                 provenance: provenance.into(),
                 output: output.into_iter().map(Into::into).collect(),
             },
+            ModelInput::ToolCallDetached(result) => Self::ToolCallDetached(result.into()),
             ModelInput::ToolResult(result) => Self::ToolResult(result.into()),
             ModelInput::Compaction(provenance, compaction) => Self::Compaction {
                 provenance: provenance.into(),
@@ -1757,6 +1762,13 @@ impl From<EventPayload> for ApiEventPayload {
                 content: content.into_iter().map(Into::into).collect(),
             },
             EventPayload::ModelResponse(response) => Self::ModelResponse(response.into()),
+            EventPayload::ToolCallDetached(call_id, detach) => Self::ToolCallDetached(
+                ToolResult {
+                    call_id,
+                    output: detach.output,
+                }
+                .into(),
+            ),
             EventPayload::ToolResult(result) => Self::ToolResult(result.into()),
             EventPayload::Compaction(compaction) => Self::Compaction(compaction.into()),
             EventPayload::TurnEnd(turn_end) => Self::TurnEnd {

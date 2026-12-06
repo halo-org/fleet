@@ -323,10 +323,11 @@ mod tests {
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
         ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleTool, RoleToolkit, Tool,
-        ToolCall, ToolContext, ToolOutput, ToolResult, Toolkit, ToolkitName, ToolsErrorKind,
+        ToolCall, ToolContext, ToolEvent, ToolOutput, ToolResult, Toolkit, ToolkitName,
+        ToolsErrorKind,
     };
     use fleet_kit::RoleStore as _;
-    use futures_util::future;
+    use futures_util::{Stream, future, stream};
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -383,14 +384,16 @@ mod tests {
             &self,
             _: &ToolContext,
             _: bool,
+            _: Option<&str>,
             _: &JsonObject,
-        ) -> impl Future<Output = Result<ToolOutput, Unavailable>> + Send {
-            future::ready(Err(Unavailable))
+        ) -> impl Stream<Item = Result<ToolEvent, Unavailable>> + Send {
+            stream::iter([Err(Unavailable)])
         }
 
         fn interrupted_output(
             &self,
             _: &ToolContext,
+            _: Option<&str>,
             _: &JsonObject,
         ) -> impl Future<Output = Result<ToolOutput, Unavailable>> + Send {
             future::ready(Err(Unavailable))

@@ -296,7 +296,9 @@ fn usage(input: &[ModelInput], output: usize) -> ModelUsage {
         .map(|input| match input {
             ModelInput::User(content) => blocks(content),
             ModelInput::Assistant((_, output)) => size(output),
-            ModelInput::ToolResult(result) => blocks(&result.output.content),
+            ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result) => {
+                blocks(&result.output.content)
+            }
             ModelInput::Compaction((_, compaction)) => {
                 compaction.content.as_ref().map_or(0, String::len)
             }

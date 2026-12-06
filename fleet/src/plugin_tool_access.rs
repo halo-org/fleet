@@ -1,11 +1,12 @@
-use core::{error::Error, fmt};
+use core::{error::Error, fmt, pin::pin};
 use fleet_core::{
     Agent, AgentId, ConfiguredTool, JsonObject, ParametersError, Recovery, Role, RoleInstance,
-    RoleName, Roles as _, RuntimeStore as _, ToolCallId, ToolContext, ToolKey, ToolOutput, Tools,
-    ToolsErrorKind,
+    RoleName, Roles as _, RuntimeStore as _, ToolCallId, ToolContext, ToolEvent, ToolKey,
+    ToolOutput, Tools, ToolsErrorKind,
 };
 use fleet_kit::{AgentTool, ToolAccess, ToolAccessErrorKind};
 use fleet_store::{Store, StoreError, ToolAccessReceipt, ToolAccessScope};
+use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -115,6 +116,8 @@ pub enum PluginToolAccessError<E> {
         /// The error from the tools provider.
         source: E,
     },
+    /// The tool ended its execution without an output.
+    IncompleteOutput(ToolKey),
     /// A call to forget is running.
     CallRunning(String),
 }
@@ -321,25 +324,30 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
             call_id: running.id.1.clone(),
             role_extensions,
         };
-        let output = match tools.execute(&context, is_retry, input).await {
-            Ok(output) => output,
-            Err(error)
-                if fleet_core::Error::<ToolsErrorKind>::kind(&error)
-                    == ToolsErrorKind::UnsafeToRetry =>
-            {
-                tools
-                    .interrupted_output(&context, input)
-                    .await
-                    .map_err(|source| PluginToolAccessError::ProduceInterruptedOutput {
+        let mut events = pin!(tools.execute(&context, is_retry, None, input));
+        let output = loop {
+            match events.next().await {
+                Some(Ok(ToolEvent::Detached(_))) => {}
+                Some(Ok(ToolEvent::Output(output))) => break output,
+                Some(Err(error))
+                    if fleet_core::Error::<ToolsErrorKind>::kind(&error)
+                        == ToolsErrorKind::UnsafeToRetry =>
+                {
+                    break tools
+                        .interrupted_output(&context, None, input)
+                        .await
+                        .map_err(|source| PluginToolAccessError::ProduceInterruptedOutput {
+                            tool: tool.clone(),
+                            source,
+                        })?;
+                }
+                Some(Err(source)) => {
+                    return Err(PluginToolAccessError::ExecuteTool {
                         tool: tool.clone(),
                         source,
-                    })?
-            }
-            Err(source) => {
-                return Err(PluginToolAccessError::ExecuteTool {
-                    tool: tool.clone(),
-                    source,
-                });
+                    });
+                }
+                None => return Err(PluginToolAccessError::IncompleteOutput(tool.clone())),
             }
         };
         self.records
@@ -501,6 +509,9 @@ impl<E> fmt::Display for PluginToolAccessError<E> {
                     describe(tool)
                 )
             }
+            Self::IncompleteOutput(tool) => {
+                write!(f, "tool {} ended without an output", describe(tool))
+            }
             Self::CallRunning(key) => write!(f, "call {key} cannot be forgotten while it runs"),
         }
     }
@@ -518,6 +529,7 @@ impl<E: Error + 'static> Error for PluginToolAccessError<E> {
             | Self::ToolNotFound(_)
             | Self::Unlisted { .. }
             | Self::ToolsUnavailable
+            | Self::IncompleteOutput(_)
             | Self::CallRunning(_) => None,
         }
     }
@@ -537,7 +549,8 @@ impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAcces
             | Self::ToolsUnavailable
             | Self::LoadTools { .. }
             | Self::ExecuteTool { .. }
-            | Self::ProduceInterruptedOutput { .. } => ToolAccessErrorKind::Other,
+            | Self::ProduceInterruptedOutput { .. }
+            | Self::IncompleteOutput(_) => ToolAccessErrorKind::Other,
         }
     }
 
@@ -550,7 +563,10 @@ impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAcces
             Self::LoadTools { source, .. }
             | Self::ExecuteTool { source, .. }
             | Self::ProduceInterruptedOutput { source, .. } => source.recovery(),
-            Self::Store(_) | Self::ToolsUnavailable | Self::CallRunning(_) => Recovery::Unknown,
+            Self::Store(_)
+            | Self::ToolsUnavailable
+            | Self::IncompleteOutput(_)
+            | Self::CallRunning(_) => Recovery::Unknown,
         }
     }
 }
@@ -563,18 +579,20 @@ mod tests {
     use fleet_core::{
         ClientStore as _, Configured, ContentBlock, Error as _, Message, MessageMode, ModelOutput,
         ModelProvenance, ModelResponse, ModelUsage, RoleParameter, RoleParameterTarget, RoleTool,
-        RoleToolkit, Tool, ToolCall, ToolName, ToolResult, Toolkit, ToolkitName,
+        RoleToolkit, Tool, ToolCall, ToolDetach, ToolName, ToolResult, Toolkit, ToolkitName,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::{
-        FutureExt as _,
+        FutureExt as _, Stream,
         future::{self, Either},
+        stream,
     };
     use serde_json::json;
 
     /// Tools that behave as their names say and record their executions.
     ///
-    /// `echo` returns its input's `text` and `flaky` fails its first execution until a time.
+    /// Every tool detaches before its output. `echo` returns its input's `text` and `flaky` fails
+    /// its first execution until a time.
     /// `unsafe` never completes a first attempt and is unsafe to retry. `gate` waits to be notified.
     /// `nested` calls `echo` through tool access and adds its scope and state as structured content.
     #[derive(Default)]
@@ -610,7 +628,43 @@ mod tests {
             )))
         }
 
-        async fn execute(
+        fn execute(
+            &self,
+            context: &ToolContext,
+            is_retry: bool,
+            _: Option<&str>,
+            input: &JsonObject,
+        ) -> impl Stream<Item = Result<ToolEvent, Failed>> + Send {
+            let detach = ToolDetach {
+                output: text("detached"),
+                resume: None,
+            };
+            stream::iter([Ok(ToolEvent::Detached(detach))]).chain(
+                stream::once(self.output(context, is_retry, input))
+                    .map(|output| output.map(ToolEvent::Output)),
+            )
+        }
+
+        fn interrupted_output(
+            &self,
+            _: &ToolContext,
+            _: Option<&str>,
+            _: &JsonObject,
+        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
+            future::ready(Ok(text("interrupted")))
+        }
+
+        fn unknown_tool_output(
+            &self,
+            _: AgentId,
+            _: &ToolCall,
+        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
+            future::ready(Err(Failed(ToolsErrorKind::Other)))
+        }
+    }
+
+    impl Script {
+        async fn output(
             &self,
             context: &ToolContext,
             is_retry: bool,
@@ -638,24 +692,6 @@ mod tests {
             }
         }
 
-        fn interrupted_output(
-            &self,
-            _: &ToolContext,
-            _: &JsonObject,
-        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
-            future::ready(Ok(text("interrupted")))
-        }
-
-        fn unknown_tool_output(
-            &self,
-            _: AgentId,
-            _: &ToolCall,
-        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
-            future::ready(Err(Failed(ToolsErrorKind::Other)))
-        }
-    }
-
-    impl Script {
         /// Calls `echo` and returns its output with the caller's scope and state.
         async fn nested(&self, context: &ToolContext, input: &JsonObject) -> ToolOutput {
             let calls = self.calls.get().unwrap();

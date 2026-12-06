@@ -2,12 +2,12 @@
 
 #![cfg(test)]
 
-use core::{convert::Infallible, future::ready, time::Duration};
+use core::{convert::Infallible, future::ready, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _,
     JsonObject, Message, MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
-    Role, RuntimeStore as _, ToolCall, ToolContext, ToolKey, ToolResult, Tools as _,
-    ToolsErrorKind,
+    Role, RuntimeStore as _, ToolCall, ToolContext, ToolEvent, ToolKey, ToolOutput, ToolResult,
+    Tools as _, ToolsErrorKind,
 };
 use fleet_kit::{
     AgentCollection as _, AgentsQuery, Blobs as _, Queries as _, Revision, RoleStore as _,
@@ -20,6 +20,7 @@ use fleet_wasm::{
     WasmRoles, WasmToolCalls, WasmWorkspaceAccess,
 };
 use fleet_workspaces::AgentWorkspaces;
+use futures_util::{Stream, StreamExt as _};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -353,6 +354,19 @@ async fn queued_child(store: &Store) -> AgentId {
     }
 }
 
+/// Returns the output that ends a tool's execution.
+async fn tool_output(
+    events: impl Stream<Item = Result<ToolEvent, WasmError>>,
+) -> Result<ToolOutput, WasmError> {
+    let mut events = pin!(events);
+    loop {
+        match events.next().await.expect("tools end with an output")? {
+            ToolEvent::Output(output) => return Ok(output),
+            ToolEvent::Detached(_) => {}
+        }
+    }
+}
+
 #[test]
 fn parent_workspace_on_root_returns_tool_errors() {
     let wasm = Wasm::new().unwrap();
@@ -398,8 +412,7 @@ fn parent_workspace_on_root_returns_tool_errors() {
                     call_id: name.into(),
                     role_extensions: JsonObject::new(),
                 };
-                let output = tools
-                    .execute(&context, false, &object(input))
+                let output = tool_output(tools.execute(&context, false, None, &object(input)))
                     .await
                     .unwrap();
 
@@ -446,10 +459,14 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
                 role_extensions: JsonObject::new(),
             };
 
-            let error = tools
-                .execute(&context, false, &object(json!({ "path": "file" })))
-                .await
-                .unwrap_err();
+            let error = tool_output(tools.execute(
+                &context,
+                false,
+                None,
+                &object(json!({ "path": "file" })),
+            ))
+            .await
+            .unwrap_err();
             let kind: ToolsErrorKind = error.kind();
 
             assert_eq!(kind, ToolsErrorKind::Other);
@@ -487,8 +504,9 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                     role_extensions: JsonObject::new(),
                 };
                 let input = object(json!({ "role": "child", "prompt": "Read the file" }));
-                let (output, child) =
-                    futures_util::future::join(registry.execute(&context, false, &input), async {
+                let (output, child) = futures_util::future::join(
+                    tool_output(registry.execute(&context, false, None, &input)),
+                    async {
                         let child = queued_child(&store).await;
                         let context = ToolContext {
                             tool: ConfiguredTool::Tool(configured("tools:read")),
@@ -496,10 +514,14 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                             call_id: "read".into(),
                             role_extensions: JsonObject::new(),
                         };
-                        let output = tools_registry
-                            .execute(&context, false, &object(json!({ "path": "file" })))
-                            .await
-                            .unwrap();
+                        let output = tool_output(tools_registry.execute(
+                            &context,
+                            false,
+                            None,
+                            &object(json!({ "path": "file" })),
+                        ))
+                        .await
+                        .unwrap();
                         assert!(!output.is_error);
                         store.consume_messages(child, None, true).await.unwrap();
                         store
@@ -512,22 +534,23 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                             .await
                             .unwrap();
                         child
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 let output = output.unwrap();
                 assert_eq!(output.content, [ContentBlock::Text("Done".into())]);
                 assert_eq!(output.structured_content, None);
-                let retry = registry
-                    .execute(
-                        &ToolContext {
-                            tool: ConfiguredTool::Tool(configured("alias:oneshot_agent")),
-                            ..context
-                        },
-                        true,
-                        &input,
-                    )
-                    .await
-                    .unwrap();
+                let retry = tool_output(registry.execute(
+                    &ToolContext {
+                        tool: ConfiguredTool::Tool(configured("alias:oneshot_agent")),
+                        ..context
+                    },
+                    true,
+                    None,
+                    &input,
+                ))
+                .await
+                .unwrap();
                 assert_eq!(retry, output);
                 let (workspace, path) = reads.lock().unwrap().first().unwrap().clone();
                 assert_eq!(workspace.agent_id, child);
@@ -604,8 +627,9 @@ fn delegation_forwards_and_returns_images() {
                 }));
                 let text = "Cropped as image reference 2, not 3.";
 
-                let (output, ()) =
-                    futures_util::future::join(registry.execute(&context, false, &input), async {
+                let (output, ()) = futures_util::future::join(
+                    tool_output(registry.execute(&context, false, None, &input)),
+                    async {
                         let child = queued_child(&store).await;
                         let context = ToolContext {
                             tool: ConfiguredTool::Tool(configured("tools:write")),
@@ -614,10 +638,8 @@ fn delegation_forwards_and_returns_images() {
                             role_extensions: JsonObject::new(),
                         };
                         let input = object(json!({ "path": "image.png", "blob": "1" }));
-                        let output = tools_registry
-                            .execute(&context, false, &input)
-                            .await
-                            .unwrap();
+                        let events = tools_registry.execute(&context, false, None, &input);
+                        let output = tool_output(events).await.unwrap();
                         assert!(!output.is_error);
                         let (workspace, write) = writes.lock().unwrap().first().unwrap().clone();
                         assert_eq!(workspace.agent_id, child);
@@ -645,8 +667,9 @@ fn delegation_forwards_and_returns_images() {
                             )
                             .await
                             .unwrap();
-                    })
-                    .await;
+                    },
+                )
+                .await;
 
                 assert_eq!(
                     output.unwrap().content,
@@ -700,7 +723,9 @@ fn delegation_rejects_unavailable_images() {
                     "prompt": "Crop the image",
                     "images": [reference],
                 }));
-                let output = registry.execute(&context, false, &input).await.unwrap();
+                let output = tool_output(registry.execute(&context, false, None, &input))
+                    .await
+                    .unwrap();
 
                 assert!(output.is_error);
                 assert_eq!(

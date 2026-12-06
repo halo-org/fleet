@@ -44,7 +44,7 @@ pub fn validate_input<T: ReadableTable<&'static [u8], &'static [u8]>>(
     for item in input {
         match item {
             data::ModelInput::User(content) => ids.extend(validate(records, content_ids(content))?),
-            data::ModelInput::ToolResult(result) => {
+            data::ModelInput::ToolCallDetached(result) | data::ModelInput::ToolResult(result) => {
                 ids.extend(validate(records, content_ids(&result.output.content))?);
             }
             data::ModelInput::Assistant(..) | data::ModelInput::Compaction(..) => {}

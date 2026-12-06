@@ -6,9 +6,10 @@ use core::fmt;
 use fastrand::Rng;
 use fleet_core::{
     AgentId, ConfiguredTool, ContentBlock, JsonObject, JsonValue, Recovery, Tool, ToolCall,
-    ToolCallId, ToolContext, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
-    ToolsErrorKind,
+    ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName, ToolOutput, Toolkit,
+    ToolkitName, Tools, ToolsErrorKind,
 };
+use futures_util::{Stream, StreamExt as _, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
@@ -28,6 +29,7 @@ struct State {
     tools: BTreeMap<ToolName, ToolState>,
     errors: BTreeMap<ToolName, Recovery>,
     non_retry_calls: BTreeSet<(AgentId, ToolCallId)>,
+    detached_calls: BTreeSet<(AgentId, ToolCallId)>,
 }
 
 struct ToolState {
@@ -61,6 +63,7 @@ struct ToolsSimulatorConfig {
     generate_structured_output: Probability,
     description_content: ContentConfig,
     output_content: ContentConfig,
+    detach: Probability,
 }
 
 impl<'sim> ToolsSimulator<'sim> {
@@ -78,6 +81,7 @@ impl<'sim> ToolsSimulator<'sim> {
                 tools,
                 errors: BTreeMap::new(),
                 non_retry_calls: BTreeSet::new(),
+                detached_calls: BTreeSet::new(),
             }),
         }
     }
@@ -95,6 +99,8 @@ impl<'sim> ToolsSimulator<'sim> {
 
     /// Makes executions and interrupted outputs of a tool fail with the given recovery, or succeed
     /// again.
+    ///
+    /// Failing executions do not detach.
     pub fn set_error(&self, name: &ToolName, recovery: Option<Recovery>) {
         let errors = &mut self.state.lock().expect("never poisoned").errors;
 
@@ -209,30 +215,40 @@ impl Tools for ToolsSimulator<'_> {
             .await
     }
 
-    async fn execute(
+    fn execute(
         &self,
         context: &ToolContext,
         is_retry: bool,
+        resume: Option<&str>,
         input: &JsonObject,
-    ) -> Result<ToolOutput, Self::Error> {
-        self.state.lock().expect("never poisoned").record_attempt(
-            context.agent_id,
-            &context.call_id,
+    ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
+        let detach = self.state.lock().expect("never poisoned").record_attempt(
+            &self.config,
+            context,
             is_retry,
+            resume,
+        );
+        let output = self.scheduler.wrap(
+            &self.config.execute,
+            ToolsSimulatorError::random,
+            async move { self.execute_tool(context, is_retry, input).await },
         );
 
-        self.scheduler
-            .wrap(&self.config.execute, ToolsSimulatorError::random, async {
-                self.execute_tool(context, is_retry, input).await
-            })
-            .await
+        stream::iter(detach.map(|detach| Ok(ToolEvent::Detached(detach))))
+            .chain(stream::once(output).map(|output| output.map(ToolEvent::Output)))
     }
 
     async fn interrupted_output(
         &self,
         context: &ToolContext,
+        resume: Option<&str>,
         _input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
+        self.state
+            .lock()
+            .expect("never poisoned")
+            .check_resume(context, resume);
+
         self.scheduler
             .try_suspend(&self.config.interrupted_output, ToolsSimulatorError::random)
             .await?;
@@ -290,10 +306,50 @@ impl Tools for ToolsSimulator<'_> {
 }
 
 impl State {
-    fn record_attempt(&mut self, agent_id: AgentId, call_id: &ToolCallId, is_retry: bool) {
+    fn record_attempt(
+        &mut self,
+        config: &ToolsSimulatorConfig,
+        context: &ToolContext,
+        is_retry: bool,
+        resume: Option<&str>,
+    ) -> Option<ToolDetach> {
+        let call = (context.agent_id, context.call_id.clone());
+
         assert!(
-            is_retry || self.non_retry_calls.insert((agent_id, call_id.clone())),
+            is_retry || self.non_retry_calls.insert(call.clone()),
             "tool call must have at most one non-retry execution",
+        );
+        assert!(
+            resume.is_none() || is_retry,
+            "only a retry can resume a tool call",
+        );
+        self.check_resume(context, resume);
+
+        let fails = matches!(&context.tool, ConfiguredTool::Tool(tool) if self.errors.contains_key(&tool.name));
+
+        (!fails && config.detach.sample(&mut self.rng)).then(|| {
+            self.detached_calls.insert(call);
+
+            ToolDetach {
+                output: ToolOutput {
+                    content: content::generate(&mut self.rng, &config.output_content),
+                    structured_content: None,
+                    is_error: false,
+                },
+                resume: Some(context.call_id.to_string()),
+            }
+        })
+    }
+
+    fn check_resume(&self, context: &ToolContext, resume: Option<&str>) {
+        assert!(
+            resume.is_none_or(|resume| {
+                resume == context.call_id.as_ref()
+                    && self
+                        .detached_calls
+                        .contains(&(context.agent_id, context.call_id.clone()))
+            }),
+            "tool call must resume with the value of its detach",
         );
     }
 }
@@ -376,6 +432,7 @@ impl ToolsSimulatorConfig {
             generate_structured_output: Probability::generate(rng),
             description_content: ContentConfig::generate(rng, 6),
             output_content: ContentConfig::generate(rng, MAX_OUTPUT_TEXT_LENGTH_LOG2),
+            detach: Probability::generate(rng),
         }
     }
 }
@@ -439,6 +496,7 @@ fn string_object_schema(field: &str) -> JsonObject {
 mod tests {
     use super::*;
     use crate::models::MIN_CONTEXT_WINDOW;
+    use core::pin::pin;
     use fleet_core::Configured;
     use futures_util::FutureExt as _;
 
@@ -456,6 +514,28 @@ mod tests {
         simulator.state.get_mut().unwrap().tools =
             generate_tools(&mut Rng::with_seed(0), &simulator.config);
         simulator
+    }
+
+    impl ToolsSimulator<'_> {
+        async fn output(
+            &self,
+            context: &ToolContext,
+            is_retry: bool,
+            input: &JsonObject,
+        ) -> Result<ToolOutput, ToolsSimulatorError> {
+            let mut events = pin!(self.execute(context, is_retry, None, input));
+
+            loop {
+                match events
+                    .next()
+                    .await
+                    .expect("execution ends with an output")?
+                {
+                    ToolEvent::Output(output) => return Ok(output),
+                    ToolEvent::Detached(_) => {}
+                }
+            }
+        }
     }
 
     fn context(id: usize) -> ToolContext {
@@ -491,7 +571,7 @@ mod tests {
 
                 for is_retry in attempts {
                     let result = simulator
-                        .execute(&context(0), is_retry, &input("valid".into()))
+                        .output(&context(0), is_retry, &input("valid".into()))
                         .now_or_never()
                         .unwrap();
 
@@ -521,7 +601,7 @@ mod tests {
 
         for is_retry in [false, true, false] {
             let _result = simulator
-                .execute(&context(0), is_retry, &input("valid".into()))
+                .output(&context(0), is_retry, &input("valid".into()))
                 .now_or_never()
                 .unwrap();
         }
@@ -548,7 +628,7 @@ mod tests {
 
         for (index, input) in invalid.iter().enumerate() {
             let output = simulator
-                .execute(&context(index), false, input)
+                .output(&context(index), false, input)
                 .now_or_never()
                 .unwrap()
                 .unwrap();
@@ -559,7 +639,7 @@ mod tests {
         }
 
         let valid = simulator
-            .execute(&context(3), false, &input(String::new()))
+            .output(&context(3), false, &input(String::new()))
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -576,7 +656,7 @@ mod tests {
         let input = input("valid".into());
 
         let empty = simulator
-            .execute(&context(0), false, &input)
+            .output(&context(0), false, &input)
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -593,7 +673,7 @@ mod tests {
 
         for id in 1..=8 {
             let output = simulator
-                .execute(&context(id), false, &input)
+                .output(&context(id), false, &input)
                 .now_or_never()
                 .unwrap()
                 .unwrap();
@@ -621,7 +701,7 @@ mod tests {
             .output_schema = None;
 
         let unstructured = simulator
-            .execute(&context(9), false, &input)
+            .output(&context(9), false, &input)
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -629,7 +709,7 @@ mod tests {
         assert!(unstructured.structured_content.is_none());
 
         let retry = simulator
-            .execute(&context(9), true, &input)
+            .output(&context(9), true, &input)
             .now_or_never()
             .unwrap();
 

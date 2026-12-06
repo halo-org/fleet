@@ -7,7 +7,7 @@ use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
-    ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult,
+    ToolCall, ToolCallId, ToolDetach, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::MessageCounts;
 use fleet_store::{ContextToolCall, Store, StoreError};
@@ -157,6 +157,45 @@ fn state_lists_calls_in_context_since_the_latest_compaction() {
             state.pending_tool_calls,
             [call("b"), call("c"), call("f"), call("g")]
         );
+    });
+}
+
+#[test]
+fn state_reports_detached_calls_as_async() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &[]).await;
+        let sync = ToolCall {
+            is_async: false,
+            ..call("sync")
+        };
+        let response = ModelResponse {
+            output: vec![ModelOutput::ToolCall(sync.clone())],
+            ..response(&[])
+        };
+        let detach = ToolDetach {
+            output: result("sync").output,
+            resume: None,
+        };
+        let access = store.tool_call_access(1.into(), "drive".into());
+
+        store
+            .append_model_response(1.into(), 1.into(), false, &response)
+            .await
+            .unwrap();
+        let before = access.state(None).await.unwrap();
+        store
+            .detach_tool_call(1.into(), &"sync".into(), &detach)
+            .await
+            .unwrap();
+        let after = access.state(None).await.unwrap();
+
+        let detached = ToolCall {
+            is_async: true,
+            ..sync.clone()
+        };
+        assert_eq!(before.pending_tool_calls, [sync]);
+        assert_eq!(after.pending_tool_calls, [detached]);
     });
 }
 

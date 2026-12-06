@@ -5,7 +5,7 @@ use crate::{
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message,
     ModelResponse, ModelResponseChunk, RuntimeStore, StallReason, StallToken, Timestamp,
-    ToolCallId, ToolResult, Wake,
+    ToolCallId, ToolDetach, ToolResult, Wake,
 };
 use futures_util::{Stream, stream};
 use redb::ReadableDatabase as _;
@@ -35,9 +35,9 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 databases are upgraded transactionally to format 6, which indexes the agents
-    /// holding each blob and the request receipts of each agent. Older binaries cannot reopen an
-    /// upgraded database.
+    /// Format 5 and 6 databases are upgraded transactionally to format 7, which records detached
+    /// tool calls. Format 5 databases also gain indexes of the agents holding each blob and the
+    /// request receipts of each agent. Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -64,12 +64,12 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(6) => {}
-                None => records.put(&[], &6_u32)?,
+                Some(7) => {}
+                Some(6) | None => records.put(&[], &7_u32)?,
                 Some(5) => {
                     crate::blob_records::index_holders(&mut records)?;
                     records.index_requests()?;
-                    records.put(&[], &6_u32)?;
+                    records.put(&[], &7_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -404,6 +404,43 @@ fn interrupt_tool_calls(
     Ok((agent, true, ancestors))
 }
 
+fn detach_synchronous_tool_call(
+    records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
+    agent: &mut AgentRecord,
+    mut record: ToolCallRecord,
+    call_id: String,
+    detach: data::ToolDetach,
+) -> Result<(), StoreError> {
+    agent.synchronous_tool_calls = agent
+        .synchronous_tool_calls
+        .checked_sub(1)
+        .expect("synchronous call is pending");
+    let resume = detach.resume.clone();
+    let event =
+        records.append_event(agent, data::EventPayload::ToolCallDetached(call_id, detach))?;
+    record.detach = Some(records::ToolCallDetach {
+        event: Some(event),
+        resume,
+    });
+    records.change(
+        agent.agent.id,
+        records::TOOL_CALL,
+        record.call.id.as_bytes(),
+        Some(record.revision),
+        agent.revision,
+    )?;
+    record.revision = agent.revision;
+    records.put(
+        &records::key(
+            records::TOOL_CALL,
+            agent.agent.id,
+            record.call.id.as_bytes(),
+        ),
+        &record,
+    )?;
+    Ok(())
+}
+
 fn tool_call_interrupt_intents<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     agent: &AgentRecord,
@@ -694,7 +731,7 @@ impl RuntimeStore for Store {
                                 id.as_bytes(),
                             ))?
                             .expect("pending tool call exists");
-                        if !call.call.is_async || intents.contains(&id) {
+                        if !call.is_async() || intents.contains(&id) {
                             interrupted.insert(id);
                         }
                     }
@@ -937,6 +974,7 @@ impl RuntimeStore for Store {
                                 prepared: false,
                                 revision: agent.revision,
                                 consumed_messages: agent.consumed_messages,
+                                detach: None,
                             },
                         )?;
                         records.put(
@@ -1007,7 +1045,12 @@ impl RuntimeStore for Store {
                                         .resolved_at
                                         .is_none_or(|cursor| cursor > compaction.last_event) =>
                             {
-                                Some(Ok((record.call.id.clone(), record.call)))
+                                let is_async = record.is_async_at(compaction.last_event);
+                                let call = data::ToolCall {
+                                    is_async,
+                                    ..record.call
+                                };
+                                Some(Ok((call.id.clone(), call)))
                             }
                             Ok(_) => None,
                             Err(error) => Some(Err(error)),
@@ -1042,7 +1085,7 @@ impl RuntimeStore for Store {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(bool, Option<String>), StoreError> {
         let call_id = call_id.clone();
         self.worker()
             .call(move |worker| {
@@ -1060,8 +1103,64 @@ impl RuntimeStore for Store {
                     }
                     let prepared = core::mem::replace(&mut record.prepared, true);
                     records.put(&key, &record)?;
-                    Ok(prepared)
+                    let resume = record.detach.and_then(|detach| detach.resume);
+                    Ok((prepared, resume))
                 })
+            })
+            .await
+    }
+
+    async fn detach_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        detach: &ToolDetach,
+    ) -> Result<(), StoreError> {
+        let call_id = String::from(call_id.clone());
+        let detach: data::ToolDetach = detach.clone().into();
+        self.worker()
+            .call(move |worker| {
+                let key = records::key(records::TOOL_CALL, agent_id.into(), call_id.as_bytes());
+                let transaction = worker.database.begin_write()?;
+                let synchronous = {
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    let agent = records.agent(agent_id.into())?;
+                    let mut record = records
+                        .get::<ToolCallRecord>(&key)?
+                        .ok_or(StoreError::Conflict("tool call does not exist"))?;
+                    if record.resolved_at.is_some() {
+                        return Err(StoreError::Conflict("tool call is already resolved"));
+                    }
+                    if record.detach.is_some() {
+                        return Ok(());
+                    }
+                    if agent.tool_call_interrupt_intents.contains(&call_id)
+                        || (agent.interrupt_intent
+                            && (agent.interrupt_includes_async_tool_calls || !record.call.is_async))
+                    {
+                        return Err(StoreError::Conflict("tool call is interrupted"));
+                    }
+                    if record.call.is_async {
+                        record.detach = Some(records::ToolCallDetach {
+                            event: None,
+                            resume: detach.resume.clone(),
+                        });
+                        records.put(&key, &record)?;
+                        None
+                    } else {
+                        Some(record)
+                    }
+                };
+                let Some(record) = synchronous else {
+                    transaction.commit()?;
+                    return Ok(());
+                };
+                transaction.abort()?;
+                worker.mutate(agent_id.into(), |records, agent| {
+                    detach_synchronous_tool_call(records, agent, record, call_id, detach)
+                })?;
+                worker.notify_wake(agent_id.into(), false);
+                Ok(())
             })
             .await
     }

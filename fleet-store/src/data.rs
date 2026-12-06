@@ -38,6 +38,7 @@ pub struct Event {
 pub enum EventPayload {
     Input(u128, Vec<ContentBlock>),
     ModelResponse(ModelResponse),
+    ToolCallDetached(String, ToolDetach),
     ToolResult(ToolResult),
     Compaction(Compaction),
     TurnEnd(TurnEnd),
@@ -100,6 +101,7 @@ pub struct Compaction {
 pub enum ModelInput {
     User(Vec<ContentBlock>),
     Assistant(ModelProvenance, Vec<ModelOutput>),
+    ToolCallDetached(ToolResult),
     ToolResult(ToolResult),
     Compaction(ModelProvenance, ModelCompaction),
 }
@@ -135,6 +137,12 @@ pub struct ToolOutput {
     #[serde(default = "present_null", skip_serializing_if = "is_present_null")]
     pub structured_content: Option<JsonValue>,
     pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDetach {
+    pub output: ToolOutput,
+    pub resume: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +362,9 @@ impl From<fleet_core::EventPayload> for EventPayload {
                 value_1.into_iter().map(Into::into).collect(),
             ),
             fleet_core::EventPayload::ModelResponse(value_0) => Self::ModelResponse(value_0.into()),
+            fleet_core::EventPayload::ToolCallDetached(value_0, value_1) => {
+                Self::ToolCallDetached(value_0.into(), value_1.into())
+            }
             fleet_core::EventPayload::ToolResult(value_0) => Self::ToolResult(value_0.into()),
             fleet_core::EventPayload::Compaction(value_0) => Self::Compaction(value_0.into()),
             fleet_core::EventPayload::TurnEnd(value_0) => Self::TurnEnd(value_0.into()),
@@ -369,6 +380,9 @@ impl From<EventPayload> for fleet_core::EventPayload {
                 value_1.into_iter().map(Into::into).collect(),
             ),
             EventPayload::ModelResponse(value_0) => Self::ModelResponse(value_0.into()),
+            EventPayload::ToolCallDetached(value_0, value_1) => {
+                Self::ToolCallDetached(value_0.into(), value_1.into())
+            }
             EventPayload::ToolResult(value_0) => Self::ToolResult(value_0.into()),
             EventPayload::Compaction(value_0) => Self::Compaction(value_0.into()),
             EventPayload::TurnEnd(value_0) => Self::TurnEnd(value_0.into()),
@@ -544,6 +558,9 @@ impl From<fleet_core::ModelInput> for ModelInput {
                 value_0.into(),
                 value_1.into_iter().map(Into::into).collect(),
             ),
+            fleet_core::ModelInput::ToolCallDetached(value_0) => {
+                Self::ToolCallDetached(value_0.into())
+            }
             fleet_core::ModelInput::ToolResult(value_0) => Self::ToolResult(value_0.into()),
             fleet_core::ModelInput::Compaction(value_0, value_1) => {
                 Self::Compaction(value_0.into(), value_1.into())
@@ -560,6 +577,7 @@ impl From<ModelInput> for fleet_core::ModelInput {
                 value_0.into(),
                 value_1.into_iter().map(Into::into).collect(),
             ),
+            ModelInput::ToolCallDetached(value_0) => Self::ToolCallDetached(value_0.into()),
             ModelInput::ToolResult(value_0) => Self::ToolResult(value_0.into()),
             ModelInput::Compaction(value_0, value_1) => {
                 Self::Compaction(value_0.into(), value_1.into())
@@ -647,6 +665,24 @@ impl From<ToolOutput> for fleet_core::ToolOutput {
             content: value.content.into_iter().map(Into::into).collect(),
             structured_content: value.structured_content,
             is_error: value.is_error,
+        }
+    }
+}
+
+impl From<fleet_core::ToolDetach> for ToolDetach {
+    fn from(value: fleet_core::ToolDetach) -> Self {
+        Self {
+            output: value.output.into(),
+            resume: value.resume,
+        }
+    }
+}
+
+impl From<ToolDetach> for fleet_core::ToolDetach {
+    fn from(value: ToolDetach) -> Self {
+        Self {
+            output: value.output.into(),
+            resume: value.resume,
         }
     }
 }

@@ -140,7 +140,7 @@ pub fn position(input: &[ModelInput]) -> Option<Position> {
                     });
                 }
             }
-            ModelInput::ToolResult(_) => {}
+            ModelInput::ToolCallDetached(_) | ModelInput::ToolResult(_) => {}
         }
     }
     None

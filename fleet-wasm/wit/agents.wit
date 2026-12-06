@@ -54,6 +54,8 @@ interface agents {
         /// The input that replaces the compacted context.
         input: list<model-input>,
         /// All unresolved async tool calls from before this compaction.
+        ///
+        /// Detached calls are included as async calls.
         pending-tool-calls: list<tool-call>,
         /// How many tokens were used for compaction.
         usage: model-usage,
@@ -65,6 +67,8 @@ interface agents {
         input(tuple<message-id, list<content-block>>),
         /// Response from the agent.
         model-response(model-response),
+        /// Output of a tool call that continues in the background.
+        tool-call-detached(tool-result),
         /// Result of a tool called by the agent.
         tool-result(tool-result),
         /// Replacement model context and pending tool calls.

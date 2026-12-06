@@ -67,6 +67,11 @@ interface types {
         user(list<content-block>),
         /// Content of previous model responses.
         assistant(tuple<model-provenance, list<model-output>>),
+        /// Output of a tool call that continues in the background.
+        ///
+        /// The call's result follows as a later tool-result. Input with that result also has this
+        /// output, unless a compaction replaced the call.
+        tool-call-detached(tool-result),
         /// Content of a tool result.
         tool-result(tool-result),
         /// Compacted context from a model.

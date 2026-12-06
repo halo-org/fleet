@@ -220,6 +220,9 @@ impl TryFrom<types::ModelInput> for ModelInput {
                     .map(TryInto::try_into)
                     .collect::<Result<_, _>>()?,
             ),
+            types::ModelInput::ToolCallDetached(result) => {
+                Self::ToolCallDetached(result.try_into()?)
+            }
             types::ModelInput::ToolResult(result) => Self::ToolResult(result.try_into()?),
             types::ModelInput::Compaction((source, value)) => {
                 Self::Compaction(source.into(), value.into())
@@ -235,6 +238,7 @@ impl From<ModelInput> for types::ModelInput {
             ModelInput::Assistant(source, output) => {
                 Self::Assistant((source.into(), output.into_iter().map(Into::into).collect()))
             }
+            ModelInput::ToolCallDetached(result) => Self::ToolCallDetached(result.into()),
             ModelInput::ToolResult(result) => Self::ToolResult(result.into()),
             ModelInput::Compaction(source, value) => {
                 Self::Compaction((source.into(), value.into()))
