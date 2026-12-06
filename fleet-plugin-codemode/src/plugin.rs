@@ -2,12 +2,13 @@ use crate::bindings::{
     self,
     exports::fleet::providers::{
         setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
-        tools::{self, MaxAge, ToolList, ToolsError},
+        tools::{self, MaxAge, ToolEvent, ToolList, ToolsError},
     },
     fleet::providers::types::{ContentBlock, Tool, ToolContext, ToolOutput},
 };
 use serde::Deserialize;
 use serde_json::json;
+use wit_bindgen::StreamReader;
 
 const DESCRIPTION: &str = "\
 Runs JavaScript that calls tools and processes their results. The code is the body of an async \
@@ -63,28 +64,40 @@ impl tools::Guest for CodeMode {
         })
     }
 
-    #[expect(
-        clippy::future_not_send,
-        reason = "QuickJS values are not Send and the export does not need it"
-    )]
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
         _context: ToolContext,
         _is_retry: bool,
+        _resume: Option<String>,
         input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        match serde_json::from_str::<Input>(&input) {
-            Ok(input) => crate::script::run(&input.code).await,
-            Err(error) => Ok(error_output(error.to_string())),
-        }
+    ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        output_stream(async move {
+            match serde_json::from_str::<Input>(&input) {
+                Ok(input) => crate::script::run(&input.code).await,
+                Err(error) => Ok(error_output(error.to_string())),
+            }
+        })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         _context: ToolContext,
+        _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
         Ok(error_output("The script was interrupted.".into()))
     }
+}
+
+/// Streams the output of an execution that does not detach.
+fn output_stream(
+    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
+) -> StreamReader<Result<ToolEvent, ToolsError>> {
+    let (mut writer, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
+    }));
+    reader
 }
 
 fn error_output(text: String) -> ToolOutput {

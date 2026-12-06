@@ -6,10 +6,19 @@ use crate::{
     },
     wasm_tool_list::{Reuse, ToolList},
 };
-use core::time::Duration;
-use fleet_core::{ContentBlock, JsonObject, Tool, ToolContext, ToolOutput};
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use fleet_core::{ContentBlock, JsonObject, Tool, ToolContext, ToolDetach, ToolEvent, ToolOutput};
+use futures_channel::{mpsc, oneshot};
+use futures_util::{Sink as _, Stream, StreamExt as _, future, stream};
 use std::sync::Arc;
-use wasmtime::{Store, component::InstancePre};
+use wasmtime::{
+    Store, StoreContextMut,
+    component::{InstancePre, Source, StreamConsumer, StreamResult},
+};
 
 const OUTPUT_LIMIT: usize = 128 * 1024;
 const MARKER_LIMIT: usize = 64;
@@ -18,7 +27,8 @@ const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
 
 /// A WebAssembly tool provider.
 ///
-/// Clones share the provider's tool list.
+/// Clones share the provider's tool list. An execution keeps its instance until the call's output
+/// or until its stream is dropped.
 #[derive(Clone)]
 pub struct WasmTools {
     list: WasmToolList,
@@ -29,6 +39,11 @@ pub struct WasmTools {
     instance: ToolProviderPre<WasmState>,
     environment: WasmEnvironment,
     workers: Option<WasmWorkers>,
+}
+
+struct EventConsumer {
+    sender: mpsc::Sender<Result<ToolEvent, WasmError>>,
+    done: Option<oneshot::Sender<()>>,
 }
 
 impl WasmTools {
@@ -119,12 +134,86 @@ impl WasmTools {
         Ok((ToolList::new(definitions, toolkits)?, max_age))
     }
 
-    pub(crate) async fn execute(
+    pub(crate) fn execute(
         &self,
         name: &str,
         definition: Option<&Tool>,
         context: &ToolContext,
         is_retry: bool,
+        resume: Option<&str>,
+        input: &JsonObject,
+    ) -> impl Stream<Item = Result<ToolEvent, WasmError>> + Send + use<> {
+        let tools = self.clone();
+        let tool_context = types::ToolContext::new(name, definition, context);
+        let mut store = self.execution_store(context);
+        let resume = resume.map(Into::into);
+        let input = serde_json::to_string(input);
+        let (sender, receiver) = mpsc::channel(0);
+        let run = async move {
+            let input = input?;
+            let instance = tools
+                .instance
+                .instantiate_async(&mut store)
+                .await
+                .map_err(WasmError::runtime)?;
+            let (done, finished) = oneshot::channel();
+            store
+                .run_concurrent(async |accessor| {
+                    let events = instance
+                        .fleet_providers_tools()
+                        .call_execute(accessor, tool_context, is_retry, resume, input)
+                        .await
+                        .map_err(WasmError::runtime)?;
+                    accessor
+                        .with(|mut access| {
+                            events.pipe(
+                                &mut access,
+                                EventConsumer {
+                                    sender,
+                                    done: Some(done),
+                                },
+                            )
+                        })
+                        .map_err(WasmError::runtime)?;
+                    finished.await.unwrap_or_default();
+                    Ok::<_, WasmError>(())
+                })
+                .await
+                .map_err(WasmError::runtime)?
+        };
+        let errors = stream::once(run)
+            .filter_map(|result| future::ready(result.err().map(Err)))
+            .boxed();
+        let tools = self.clone();
+        let context = context.clone();
+
+        stream::select(receiver, errors).then(move |event| {
+            let tools = tools.clone();
+            let context = context.clone();
+            async move {
+                match event? {
+                    ToolEvent::Detached(detach) => Ok(ToolEvent::Detached(ToolDetach {
+                        output: tools
+                            .validate_output(&context, limit_output(detach.output))
+                            .await?,
+                        resume: detach.resume,
+                    })),
+                    ToolEvent::Output(output) => Ok(ToolEvent::Output(
+                        tools
+                            .validate_output(&context, limit_output(output))
+                            .await?,
+                    )),
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn interrupted_output(
+        &self,
+        name: &str,
+        definition: Option<&Tool>,
+        context: &ToolContext,
+        resume: Option<&str>,
         input: &JsonObject,
     ) -> Result<ToolOutput, WasmError> {
         let tool_context = types::ToolContext::new(name, definition, context);
@@ -135,6 +224,29 @@ impl WasmTools {
             .await
             .map_err(WasmError::runtime)?;
         let input = serde_json::to_string(input)?;
+        store.data_mut().set_blobs(
+            self.blobs
+                .as_ref()
+                .and_then(|blobs| blobs.for_call(context.agent_id, context.call_id.clone())),
+        );
+        let output = store
+            .run_concurrent(async |accessor| {
+                instance
+                    .fleet_providers_tools()
+                    .call_interrupted_output(accessor, tool_context, resume.map(Into::into), input)
+                    .await
+            })
+            .await
+            .flatten()
+            .map_err(WasmError::runtime)?
+            .map_err(WasmError::from_tool)?;
+
+        self.validate_output(context, limit_output(output.try_into()?))
+            .await
+    }
+
+    fn execution_store(&self, context: &ToolContext) -> Store<WasmState> {
+        let mut store = self.store();
         store.data_mut().set_blobs(
             self.blobs
                 .as_ref()
@@ -175,56 +287,7 @@ impl WasmTools {
                 .as_ref()
                 .map(|access| access.for_agent(context.agent_id)),
         );
-        let output = store
-            .run_concurrent(async |accessor| {
-                instance
-                    .fleet_providers_tools()
-                    .call_execute(accessor, tool_context, is_retry, input)
-                    .await
-            })
-            .await
-            .flatten()
-            .map_err(WasmError::runtime)?
-            .map_err(WasmError::from_tool)?;
-
-        self.validate_output(context, limit_output(output.try_into()?))
-            .await
-    }
-
-    pub(crate) async fn interrupted_output(
-        &self,
-        name: &str,
-        definition: Option<&Tool>,
-        context: &ToolContext,
-        input: &JsonObject,
-    ) -> Result<ToolOutput, WasmError> {
-        let tool_context = types::ToolContext::new(name, definition, context);
-        let mut store = self.store();
-        let instance = self
-            .instance
-            .instantiate_async(&mut store)
-            .await
-            .map_err(WasmError::runtime)?;
-        let input = serde_json::to_string(input)?;
-        store.data_mut().set_blobs(
-            self.blobs
-                .as_ref()
-                .and_then(|blobs| blobs.for_call(context.agent_id, context.call_id.clone())),
-        );
-        let output = store
-            .run_concurrent(async |accessor| {
-                instance
-                    .fleet_providers_tools()
-                    .call_interrupted_output(accessor, tool_context, input)
-                    .await
-            })
-            .await
-            .flatten()
-            .map_err(WasmError::runtime)?
-            .map_err(WasmError::from_tool)?;
-
-        self.validate_output(context, limit_output(output.try_into()?))
-            .await
+        store
     }
 
     async fn validate_output(
@@ -263,6 +326,53 @@ impl WasmTools {
                 structured_content: None,
                 is_error: true,
             }),
+        }
+    }
+}
+
+impl StreamConsumer<WasmState> for EventConsumer {
+    type Item = Result<tools::ToolEvent, tools::ToolsError>;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<WasmState>,
+        mut source: Source<'_, Self::Item>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.sender).poll_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) => return Poll::Ready(Ok(StreamResult::Dropped)),
+            Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
+            Poll::Pending => return Poll::Pending,
+        }
+
+        let mut event = None;
+        source.read(&mut store, &mut event)?;
+        if let Some(event) = event {
+            let event = event
+                .map_err(WasmError::from_tool)
+                .and_then(|event| match event {
+                    tools::ToolEvent::Detached(detach) => {
+                        detach.try_into().map(ToolEvent::Detached)
+                    }
+                    tools::ToolEvent::Output(output) => output.try_into().map(ToolEvent::Output),
+                });
+            let finished = matches!(&event, Ok(ToolEvent::Output(_)) | Err(_));
+            if Pin::new(&mut this.sender).start_send(event).is_err() || finished {
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+        }
+
+        Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
+impl Drop for EventConsumer {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            done.send(()).unwrap_or_default();
         }
     }
 }

@@ -1157,6 +1157,91 @@ fn tools_call_the_tools_of_their_agents_role() {
 }
 
 #[test]
+fn detached_tool_calls_outlast_their_turn_until_they_are_interrupted() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["detach"] },
+            "capabilities": { "workers": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "detach": { "name": "fixture:detach" } },
+        });
+        let (status, _) = put(fleet, "/roles/detacher", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "detach", "input": {} }] },
+                { "text": "Waiting." },
+                { "text": "Done." },
+            ],
+        });
+        let types = async || {
+            events(fleet, "1")
+                .await
+                .iter()
+                .map(|event| event["type"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let end = start(fleet, "detacher", &script).await;
+        let (_, calls) = call(fleet, "GET", "/agents/1/tool-calls", None).await;
+        let interrupt = json!({ "include_async_tool_calls": false });
+        let (status, _) = call(fleet, "POST", "/agents/1/interrupts", Some(&interrupt)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        while types().await.len() < 6 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let call_id = calls[0]["id"].as_str().unwrap();
+        let interrupt = json!({ "call_ids": [call_id] });
+        let path = "/agents/1/tool-calls/interrupts";
+        let (status, _) = call(fleet, "POST", path, Some(&interrupt)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        while types().await.len() < 9 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(calls[0]["is_async"], true);
+        assert_eq!(
+            types().await,
+            [
+                "input",
+                "model_response",
+                "tool_call_detached",
+                "model_response",
+                "turn_end",
+                "turn_end",
+                "tool_result",
+                "model_response",
+                "turn_end",
+            ]
+        );
+        let events = events(fleet, "1").await;
+        assert_eq!(
+            events[2],
+            json!({
+                "type": "tool_call_detached",
+                "call_id": call_id,
+                "output": {
+                    "content": [{ "type": "text", "text": "Running in the background." }],
+                    "is_error": false,
+                },
+            })
+        );
+        assert_eq!(events[5]["reason"], "interrupted");
+        assert_eq!(
+            events[6]["output"]["content"][0]["text"],
+            format!("Stopped task {call_id}.")
+        );
+        assert_eq!(reply(fleet).await, "Done.");
+    });
+}
+
+#[test]
 fn agents_created_in_nested_calls_belong_to_the_driving_call() {
     run_config(fixture_config(), async |fleet, providers| {
         let provider = json!({

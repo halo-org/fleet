@@ -7,7 +7,7 @@ mod workspaces;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             agents::{self, AgentsError, EventDirection, EventPayload, EventQuery, TurnEnd},
@@ -25,6 +25,7 @@ pub(crate) use self::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use wit_bindgen::StreamReader;
 
 const IMAGE_COUNT_LIMIT: usize = 20;
 const IMAGE_SIZE_LIMIT: u64 = 40 * 1024 * 1024;
@@ -79,32 +80,48 @@ impl Guest for Agents {
         })
     }
 
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
         context: ToolContext,
         _is_retry: bool,
+        _resume: Option<String>,
         input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        if !matches!(
-            context.tool.name.as_str(),
-            "oneshot_agent" | "oneshot_agent_async"
-        ) {
-            return Ok(error_output("The tool is not available."));
-        }
-        match oneshot(&context, &input).await {
-            Ok(output) => Ok(output),
-            Err(Error::Input(message)) => Ok(error_output(message)),
-            Err(Error::Interrupted) => Ok(interrupted_output()),
-            Err(Error::Tools(error)) => Err(error),
-        }
+    ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        output_stream(async move {
+            if !matches!(
+                context.tool.name.as_str(),
+                "oneshot_agent" | "oneshot_agent_async"
+            ) {
+                return Ok(error_output("The tool is not available."));
+            }
+            match oneshot(&context, &input).await {
+                Ok(output) => Ok(output),
+                Err(Error::Input(message)) => Ok(error_output(message)),
+                Err(Error::Interrupted) => Ok(interrupted_output()),
+                Err(Error::Tools(error)) => Err(error),
+            }
+        })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         _context: ToolContext,
+        _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
         Ok(interrupted_output())
     }
+}
+
+/// Streams the output of an execution that does not detach.
+fn output_stream(
+    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
+) -> StreamReader<Result<ToolEvent, ToolsError>> {
+    let (mut writer, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
+    }));
+    reader
 }
 
 async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error> {

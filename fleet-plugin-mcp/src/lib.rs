@@ -15,7 +15,7 @@ pub(crate) use self::{
     authentication::HostCredentials,
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             blobs::{self, BlobsErrorKind},
@@ -30,6 +30,7 @@ use fleet_core::Timestamp;
 use http::StatusCode;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+use wit_bindgen::StreamReader;
 
 struct Mcp;
 
@@ -65,49 +66,54 @@ impl Guest for Mcp {
         })
     }
 
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
         context: ToolContext,
         is_retry: bool,
+        _resume: Option<String>,
         input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        let config = Config::load().map_err(rejected)?;
-        let attempt = if is_retry {
-            Attempt::Retry {
-                trust_annotations: config.trust_annotations,
-            }
-        } else {
-            Attempt::First
-        };
-        let arguments =
-            serde_json::from_str::<Map<String, Value>>(&input).map_err(|error| ToolsError {
-                kind: ToolsErrorKind::Other,
-                recovery: Recovery::Unknown,
-                message: format!("invalid tool input: {error}"),
-            })?;
-        let output = config
-            .client()
-            .call_tool(
-                &context.tool.name,
-                context.definition.as_ref(),
-                &arguments,
-                attempt,
-            )
-            .await
-            .map_err(|error| {
-                tools_error(
-                    &format!(
-                        "could not call {} on the MCP server at {}",
-                        context.tool.name, config.url
-                    ),
-                    &error,
+    ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        output_stream(async move {
+            let config = Config::load().map_err(rejected)?;
+            let attempt = if is_retry {
+                Attempt::Retry {
+                    trust_annotations: config.trust_annotations,
+                }
+            } else {
+                Attempt::First
+            };
+            let arguments =
+                serde_json::from_str::<Map<String, Value>>(&input).map_err(|error| ToolsError {
+                    kind: ToolsErrorKind::Other,
+                    recovery: Recovery::Unknown,
+                    message: format!("invalid tool input: {error}"),
+                })?;
+            let output = config
+                .client()
+                .call_tool(
+                    &context.tool.name,
+                    context.definition.as_ref(),
+                    &arguments,
+                    attempt,
                 )
-            })?;
-        store(context.agent_id, output).await
+                .await
+                .map_err(|error| {
+                    tools_error(
+                        &format!(
+                            "could not call {} on the MCP server at {}",
+                            context.tool.name, config.url
+                        ),
+                        &error,
+                    )
+                })?;
+            store(context.agent_id, output).await
+        })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         _context: ToolContext,
+        _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
         Ok(ToolOutput {
@@ -118,6 +124,17 @@ impl Guest for Mcp {
             is_error: true,
         })
     }
+}
+
+/// Streams the output of an execution that does not detach.
+fn output_stream(
+    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
+) -> StreamReader<Result<ToolEvent, ToolsError>> {
+    let (mut writer, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
+    }));
+    reader
 }
 
 /// Returns a toolkit of tools, each aliased by its own name.

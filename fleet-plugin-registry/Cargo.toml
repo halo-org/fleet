@@ -16,4 +16,4 @@ workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "std"] }
-wit-bindgen = { workspace = true, features = ["async", "macros", "realloc", "std"] }
+wit-bindgen = { workspace = true, features = ["async", "async-spawn", "macros", "realloc", "std"] }

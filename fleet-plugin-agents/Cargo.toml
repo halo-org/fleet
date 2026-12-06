@@ -17,4 +17,4 @@ workspace = true
 fleet-kit.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
-wit-bindgen = { workspace = true, features = ["async", "macros", "realloc", "std"] }
+wit-bindgen = { workspace = true, features = ["async", "async-spawn", "macros", "realloc", "std"] }

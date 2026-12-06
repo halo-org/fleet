@@ -8,7 +8,7 @@ mod role;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             roles::{self, RolesError, RolesErrorKind},
@@ -21,6 +21,7 @@ pub(crate) use self::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use wit_bindgen::StreamReader;
 
 struct Roles;
 
@@ -169,29 +170,34 @@ impl Guest for Roles {
         })
     }
 
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
         context: ToolContext,
         is_retry: bool,
+        _resume: Option<String>,
         input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        let result = match context.tool.name.as_str() {
-            "list_roles" => list(&input).await,
-            "read_role" => read(&input).await,
-            "write_role" => write(&context, &input).await,
-            "edit_role" => edit(&context, is_retry, &input).await,
-            "delete_role" => delete(&context, &input).await,
-            _ => return Ok(error_output("The tool is not available.")),
-        };
-        match result {
-            Ok(output) => Ok(output),
-            Err(Error::Input(message)) => Ok(error_output(message)),
-            Err(Error::Tools(error)) => Err(error),
-        }
+    ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        output_stream(async move {
+            let result = match context.tool.name.as_str() {
+                "list_roles" => list(&input).await,
+                "read_role" => read(&input).await,
+                "write_role" => write(&context, &input).await,
+                "edit_role" => edit(&context, is_retry, &input).await,
+                "delete_role" => delete(&context, &input).await,
+                _ => return Ok(error_output("The tool is not available.")),
+            };
+            match result {
+                Ok(output) => Ok(output),
+                Err(Error::Input(message)) => Ok(error_output(message)),
+                Err(Error::Tools(error)) => Err(error),
+            }
+        })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         context: ToolContext,
+        _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
         Ok(error_output(match context.tool.name.as_str() {
@@ -205,6 +211,17 @@ impl Guest for Roles {
             _ => "The tool call was interrupted.",
         }))
     }
+}
+
+/// Streams the output of an execution that does not detach.
+fn output_stream(
+    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
+) -> StreamReader<Result<ToolEvent, ToolsError>> {
+    let (mut writer, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
+    }));
+    reader
 }
 
 async fn list(input: &str) -> Result<ToolOutput, Error> {

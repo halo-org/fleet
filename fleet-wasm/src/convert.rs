@@ -1,10 +1,13 @@
-use crate::{WasmError, bindings::types};
+use crate::{
+    WasmError,
+    bindings::{tools::exports::fleet::providers::tools, types},
+};
 use fleet_core::{
     AgentId, ConfiguredTool, ContentBlock, JsonObject, Model, ModelCompaction,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
     ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
     ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall,
-    ToolContext, ToolKey, ToolOutput, ToolResult,
+    ToolContext, ToolDetach, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
     CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
@@ -451,6 +454,17 @@ impl TryFrom<types::ToolResult> for ToolResult {
         Ok(Self {
             call_id: value.call_id.into(),
             output: value.output.try_into()?,
+        })
+    }
+}
+
+impl TryFrom<tools::ToolDetach> for ToolDetach {
+    type Error = WasmError;
+
+    fn try_from(value: tools::ToolDetach) -> Result<Self, Self::Error> {
+        Ok(Self {
+            output: value.output.try_into()?,
+            resume: value.resume,
         })
     }
 }
