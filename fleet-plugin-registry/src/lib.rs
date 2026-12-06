@@ -6,7 +6,7 @@ mod schema;
 
 pub(crate) use self::bindings::{
     exports::fleet::providers::tools::{
-        Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+        Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
     },
     fleet::providers::{
         registry::{self, RegistryError, RegistryErrorKind},
@@ -15,6 +15,7 @@ pub(crate) use self::bindings::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use wit_bindgen::StreamReader;
 
 struct Registry;
 
@@ -275,32 +276,37 @@ impl Guest for Registry {
         })
     }
 
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
         context: ToolContext,
         is_retry: bool,
+        _resume: Option<String>,
         input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        let result = match context.tool.name.as_str() {
-            "list_plugins" => list_plugins(&input).await,
-            "list_providers" => list_providers(&input).await,
-            "preview_plugin" => preview_plugin(&input).await,
-            "preview_provider" => preview_provider(&input).await,
-            "install_plugin" => install_plugin(&input).await,
-            "remove_plugin" => remove_plugin(is_retry, &input).await,
-            "write_provider" => write_provider(&input).await,
-            "remove_provider" => remove_provider(is_retry, &input).await,
-            _ => return Ok(error_output("The tool is not available.")),
-        };
-        match result {
-            Ok(output) => Ok(output),
-            Err(Error::Input(message)) => Ok(error_output(message)),
-            Err(Error::Tools(error)) => Err(error),
-        }
+    ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        output_stream(async move {
+            let result = match context.tool.name.as_str() {
+                "list_plugins" => list_plugins(&input).await,
+                "list_providers" => list_providers(&input).await,
+                "preview_plugin" => preview_plugin(&input).await,
+                "preview_provider" => preview_provider(&input).await,
+                "install_plugin" => install_plugin(&input).await,
+                "remove_plugin" => remove_plugin(is_retry, &input).await,
+                "write_provider" => write_provider(&input).await,
+                "remove_provider" => remove_provider(is_retry, &input).await,
+                _ => return Ok(error_output("The tool is not available.")),
+            };
+            match result {
+                Ok(output) => Ok(output),
+                Err(Error::Input(message)) => Ok(error_output(message)),
+                Err(Error::Tools(error)) => Err(error),
+            }
+        })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         context: ToolContext,
+        _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
         Ok(error_output(match context.tool.name.as_str() {
@@ -319,6 +325,17 @@ impl Guest for Registry {
             _ => "The tool call was interrupted.",
         }))
     }
+}
+
+/// Streams the output of an execution that does not detach.
+fn output_stream(
+    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
+) -> StreamReader<Result<ToolEvent, ToolsError>> {
+    let (mut writer, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
+    }));
+    reader
 }
 
 async fn list_plugins(input: &str) -> Result<ToolOutput, Error> {

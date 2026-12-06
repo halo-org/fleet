@@ -23,4 +23,4 @@ http = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "std"] }
 sha2.workspace = true
-wit-bindgen = { workspace = true, features = ["async", "macros", "realloc", "std"] }
+wit-bindgen = { workspace = true, features = ["async", "async-spawn", "macros", "realloc", "std"] }

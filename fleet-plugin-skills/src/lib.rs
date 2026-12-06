@@ -8,7 +8,7 @@ mod write;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
         },
         fleet::providers::{
             blobs::{self, BlobsError, BlobsErrorKind},
@@ -24,6 +24,7 @@ pub(crate) use self::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use wit_bindgen::StreamReader;
 
 /// The file every skill has.
 const SKILL_FILE: &str = "SKILL.md";
@@ -51,33 +52,38 @@ impl Guest for Skills {
         })
     }
 
+    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
         context: ToolContext,
         is_retry: bool,
+        _resume: Option<String>,
         input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        let config = Config::load(&context)?;
-        let result = match context.tool.name.as_str() {
-            "skill" => crate::load::skill(&context, &config, &input).await,
-            "list_skills" => crate::load::list(&config, &input).await,
-            "copy_skill" => crate::load::copy(&config, &input).await,
-            "save_skill" => crate::write::save(&context, &config, is_retry, &input).await,
-            "write_skill_file" => crate::write::write(&context, &config, &input).await,
-            "edit_skill_file" => crate::write::edit(&context, &config, is_retry, &input).await,
-            "delete_skill_file" => crate::write::delete_file(&context, &config, &input).await,
-            "delete_skill" => crate::write::delete(&context, &config, &input).await,
-            _ => return Ok(error_output("The tool is not available.")),
-        };
-        match result {
-            Ok(output) => Ok(output),
-            Err(Error::Input(message)) => Ok(error_output(message)),
-            Err(Error::Tools(error)) => Err(error),
-        }
+    ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        output_stream(async move {
+            let config = Config::load(&context)?;
+            let result = match context.tool.name.as_str() {
+                "skill" => crate::load::skill(&context, &config, &input).await,
+                "list_skills" => crate::load::list(&config, &input).await,
+                "copy_skill" => crate::load::copy(&config, &input).await,
+                "save_skill" => crate::write::save(&context, &config, is_retry, &input).await,
+                "write_skill_file" => crate::write::write(&context, &config, &input).await,
+                "edit_skill_file" => crate::write::edit(&context, &config, is_retry, &input).await,
+                "delete_skill_file" => crate::write::delete_file(&context, &config, &input).await,
+                "delete_skill" => crate::write::delete(&context, &config, &input).await,
+                _ => return Ok(error_output("The tool is not available.")),
+            };
+            match result {
+                Ok(output) => Ok(output),
+                Err(Error::Input(message)) => Ok(error_output(message)),
+                Err(Error::Tools(error)) => Err(error),
+            }
+        })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         context: ToolContext,
+        _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
         Ok(error_output(match context.tool.name.as_str() {
@@ -91,6 +97,17 @@ impl Guest for Skills {
             _ => "The tool call was interrupted.",
         }))
     }
+}
+
+/// Streams the output of an execution that does not detach.
+fn output_stream(
+    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
+) -> StreamReader<Result<ToolEvent, ToolsError>> {
+    let (mut writer, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
+    }));
+    reader
 }
 
 /// Returns a skill the tool may use.

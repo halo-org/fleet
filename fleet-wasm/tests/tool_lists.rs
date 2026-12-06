@@ -8,11 +8,11 @@
 
 use core::{pin::pin, time::Duration};
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, Tool, ToolContext, ToolEvent,
-    ToolOutput, Tools, ToolsErrorKind,
+    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, Tool, ToolContext,
+    ToolDetach, ToolEvent, ToolOutput, Tools, ToolsErrorKind,
 };
 use fleet_wasm::{Wasm, WasmCapabilities, WasmComponent, WasmError, WasmProvider, WasmRegistry};
-use futures_util::{Stream, StreamExt as _, future};
+use futures_util::{FutureExt as _, Stream, StreamExt as _, future};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -529,6 +529,43 @@ fn executed_tools_receive_their_listed_definitions() {
                 "config": { "limit": 1 },
                 "definition": null,
             })
+        );
+    });
+}
+
+#[test]
+fn executions_stream_detaches_and_interruptions_receive_resume_values() {
+    run(async |wasm, component| {
+        let registry = registry([(
+            "test",
+            provider(wasm, component, json!({ "tools": ["detach"] })),
+        )]);
+        let context = context(tool("test:detach"));
+        let input = JsonObject::new();
+
+        let mut events = pin!(registry.execute(&context, false, None, &input));
+        let detached = events.next().await.unwrap().unwrap();
+        let running = events.next().now_or_never();
+        let interrupted = registry
+            .interrupted_output(&context, Some("task call"), &input)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            detached,
+            ToolEvent::Detached(ToolDetach {
+                output: ToolOutput {
+                    content: vec![ContentBlock::Text("Running in the background.".into())],
+                    structured_content: None,
+                    is_error: false,
+                },
+                resume: Some("task call".into()),
+            })
+        );
+        assert!(running.is_none());
+        assert_eq!(
+            interrupted.content,
+            [ContentBlock::Text("Stopped task call.".into())]
         );
     });
 }

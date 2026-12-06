@@ -1,8 +1,9 @@
 /// Provides access to tools.
 ///
 /// Tools should keep their output to a sensible size for a model's context. For outputs from
-/// execute and interrupted-output, the host keeps the start and end of text content over
-/// 128 KiB across all blocks. It drops structured content over 128 KiB of JSON.
+/// execute, including those of detaches, and interrupted-output, the host keeps the start and end
+/// of text content over 128 KiB across all blocks. It drops structured content over 128 KiB of
+/// JSON.
 interface tools {
     use types.{
         json-object, tool, tool-alias, tool-name, toolkit-name, tool-context, tool-output, recovery,
@@ -62,6 +63,28 @@ interface tools {
         max-age: max-age,
     }
 
+    /// A tool call that continues in the background.
+    ///
+    /// Once its detach is recorded, a call counts as an async call.
+    record tool-detach {
+        /// The output the model sees until the call has a result.
+        ///
+        /// The output of an async call is not shown.
+        output: tool-output,
+        /// A value passed back to the tool when the call is retried or interrupted.
+        resume: option<string>,
+    }
+
+    /// An event of a tool call's execution.
+    variant tool-event {
+        /// The call continues in the background.
+        ///
+        /// Only the first detach of a call counts.
+        detached(tool-detach),
+        /// The output of the call, which ends its execution.
+        output(tool-output),
+    }
+
     /// Returns all of the provider's tools and toolkits.
     ///
     /// The host looks tools and toolkits up in the latest list. A list with a toolkit that names
@@ -69,24 +92,33 @@ interface tools {
     /// treats it as a failed call.
     list-tools: async func() -> result<tool-list, tools-error>;
 
-    /// Executes a tool.
+    /// Streams the execution of a tool.
     ///
     /// The context names one tool, also when a model called it through a toolkit.
     ///
     /// is-retry indicates whether this call may have been attempted before.
-    /// An earlier attempt may still be running or may already have completed.
+    /// An earlier attempt may still be running or may already have completed. Resume is the value
+    /// saved when an earlier attempt detached the call.
+    ///
+    /// A successful stream emits exactly one output as its final item. Before it, detached lets
+    /// the call continue in the background. Ending without an output means an incomplete
+    /// execution. An error ends the stream.
     /// Tool outputs with is-error set are successful results and should not be retried.
     execute: async func(
         context: tool-context,
         is-retry: bool,
+        resume: option<string>,
         input: json-object,
-    ) -> result<tool-output, tools-error>;
+    ) -> stream<result<tool-event, tools-error>>;
 
     /// Returns the output for an interrupted tool call.
     ///
-    /// This does not interrupt ongoing calls. It only builds their interrupted output.
+    /// The host has stopped executing the call. The tool may clean up work that continues
+    /// elsewhere, such as the work identified by resume, the value saved when the call detached.
+    /// This may be called more than once for a call.
     interrupted-output: async func(
         context: tool-context,
+        resume: option<string>,
         input: json-object,
     ) -> result<tool-output, tools-error>;
 }

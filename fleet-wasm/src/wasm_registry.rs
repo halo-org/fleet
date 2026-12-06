@@ -17,7 +17,7 @@ use fleet_kit::{
     Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
     WorkspaceResolution, WorkspaceResolvers, WorkspaceWrite, Workspaces,
 };
-use futures_util::{Stream, future::Either, stream};
+use futures_util::{Stream, StreamExt as _, future::Either, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
@@ -584,30 +584,33 @@ impl Tools for WasmRegistry {
         &self,
         context: &ToolContext,
         is_retry: bool,
-        _resume: Option<&str>,
+        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
-        stream::once(async move {
-            let target = self.target(context).await?;
-            let output = match target {
-                Target::Tool {
-                    tools,
-                    name,
-                    definition,
-                } => {
-                    Box::pin(tools.execute(&name, definition.as_ref(), context, is_retry, input))
-                        .await?
-                }
-                Target::Unknown(output) => output,
-            };
-            Ok(ToolEvent::Output(output))
+        stream::once(self.target(context)).flat_map(move |target| match target {
+            Ok(Target::Tool {
+                tools,
+                name,
+                definition,
+            }) => Either::Left(tools.execute(
+                &name,
+                definition.as_ref(),
+                context,
+                is_retry,
+                resume,
+                input,
+            )),
+            Ok(Target::Unknown(output)) => {
+                Either::Right(stream::iter([Ok(ToolEvent::Output(output))]))
+            }
+            Err(error) => Either::Right(stream::iter([Err(error)])),
         })
     }
 
     async fn interrupted_output(
         &self,
         context: &ToolContext,
-        _resume: Option<&str>,
+        resume: Option<&str>,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
         let target = self.target(context).await?;
@@ -618,7 +621,7 @@ impl Tools for WasmRegistry {
                 definition,
             } => {
                 tools
-                    .interrupted_output(&name, definition.as_ref(), context, input)
+                    .interrupted_output(&name, definition.as_ref(), context, resume, input)
                     .await
             }
             Target::Unknown(output) => Ok(output),

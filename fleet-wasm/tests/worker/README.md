@@ -10,12 +10,14 @@ names. Each tool's description counts the lists so far, which the `tools` worker
 counts. The config's `max_age_ms` is the list's maximum age in milliseconds, and
 lists after the first `fail_after` fail. Executing a tool, or asking for its
 interrupted output, returns the tool name, config and definition it received as
-JSON text. Two tools behave differently when executed. `image` creates an image
-and returns it. `compose` runs the `steps` of its input through tool access,
-each `{"list": null}`, `{"call": [key, tool, input]}` with a tool alias or a
-toolkit and alias pair, `{"state": null}` or `{"checkpoint": [state, keys]}`.
-It returns a JSON array with the result or error kind of each step, followed by
-the images that calls returned.
+JSON text. Three tools behave differently when executed. `image` creates an
+image and returns it. `detach` continues in the background with the resume value
+`task <call ID>` and runs until it is interrupted. Interrupted output with a
+resume value is `Stopped <resume>.`. `compose` runs the `steps` of its input
+through tool access, each `{"list": null}`, `{"call": [key, tool, input]}` with
+a tool alias or a toolkit and alias pair, `{"state": null}` or
+`{"checkpoint": [state, keys]}`. It returns a JSON array with the result or
+error kind of each step, followed by the images that calls returned.
 
 Its setup export describes a write-only `token` property. Its requirements
 name workers, and credentials when the config has a `token`. A `requirements`

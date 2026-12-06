@@ -22,7 +22,10 @@ mod component {
             },
             prompts,
             setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
-            tools::{self, MaxAge, Recovery, ToolList, Toolkit, ToolsError, ToolsErrorKind},
+            tools::{
+                self, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, Toolkit, ToolsError,
+                ToolsErrorKind,
+            },
             worker,
         },
         fleet::providers::{
@@ -156,6 +159,14 @@ mod component {
             input_schema: r#"{"type":"object"}"#.into(),
             output_schema: None,
             extensions: "{}".into(),
+        }
+    }
+
+    fn text(text: String) -> ToolOutput {
+        ToolOutput {
+            content: vec![ContentBlock::Text(text)],
+            structured_content: None,
+            is_error: false,
         }
     }
 
@@ -330,24 +341,49 @@ mod component {
             })
         }
 
+        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
         async fn execute(
             context: ToolContext,
             _is_retry: bool,
+            _resume: Option<String>,
             input: String,
-        ) -> Result<ToolOutput, ToolsError> {
-            match context.tool.name.as_str() {
-                "compose" => Ok(compose(&input).await),
-                "image" => image(&context).await,
-                _ => Ok(output(context, "executed")),
-            }
+        ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+            let (mut writer, reader) = bindings::wit_stream::new();
+            drop(wit_bindgen::spawn_local(async move {
+                let output = match context.tool.name.as_str() {
+                    "compose" => Ok(compose(&input).await),
+                    "detach" => {
+                        let detach = ToolDetach {
+                            output: text("Running in the background.".into()),
+                            resume: Some(format!("task {}", context.call_id)),
+                        };
+                        if writer
+                            .write_one(Ok(ToolEvent::Detached(detach)))
+                            .await
+                            .is_none()
+                        {
+                            monotonic_clock::wait_for(u64::MAX).await;
+                        }
+                        return;
+                    }
+                    "image" => image(&context).await,
+                    _ => Ok(output(context, "executed")),
+                };
+                drop(writer.write_one(output.map(ToolEvent::Output)).await);
+            }));
+            reader
         }
 
         #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
         async fn interrupted_output(
             context: ToolContext,
+            resume: Option<String>,
             _input: String,
         ) -> Result<ToolOutput, ToolsError> {
-            Ok(output(context, "interrupted"))
+            Ok(resume.map_or_else(
+                || output(context, "interrupted"),
+                |resume| text(format!("Stopped {resume}.")),
+            ))
         }
     }
 

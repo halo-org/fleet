@@ -1174,7 +1174,8 @@ The payload of a detach event is
 
 Its output has the shape of a tool result's. Compactions include the output as
 `tool_call_detached` model input, and tool call queries report a detached call that is still
-pending with `"is_async": true`.
+pending with `"is_async": true`. Tool providers must be rebuilt against the updated WIT files,
+since `execute` now streams the events of a call.
 
 ## Tool calls
 
