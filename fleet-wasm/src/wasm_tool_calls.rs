@@ -11,6 +11,7 @@ use wasmtime::component::{Accessor, HasSelf};
 pub struct WasmToolCalls {
     factory: Arc<ToolCallsFactory>,
     access: Option<Arc<dyn ToolCallsObject>>,
+    bind_only: bool,
 }
 
 type ToolCallsFactory = dyn Fn(AgentId, ToolCallId) -> Arc<dyn ToolCallsObject> + Send + Sync;
@@ -37,13 +38,26 @@ impl WasmToolCalls {
         Self {
             factory: Arc::new(move |agent, call| Arc::new(factory(agent, call))),
             access: None,
+            bind_only: false,
         }
+    }
+
+    /// Restricts access to binding task handles, which does not count as a grant.
+    #[must_use]
+    pub const fn bind_only(mut self) -> Self {
+        self.bind_only = true;
+        self
+    }
+
+    pub(crate) const fn grants(&self) -> bool {
+        !self.bind_only
     }
 
     pub(crate) fn for_call(&self, agent: AgentId, call: ToolCallId) -> Self {
         Self {
             factory: self.factory.clone(),
             access: Some((self.factory)(agent, call)),
+            bind_only: self.bind_only,
         }
     }
 }
@@ -104,7 +118,7 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         after: Option<tool_calls::Revision>,
         task_handles: Vec<String>,
     ) -> Result<tool_calls::ToolCallsState, tool_calls::ToolCallsError> {
-        host(store)?
+        granted(store)?
             .state(after.map(Into::into), task_handles)
             .await
     }
@@ -114,28 +128,34 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         key: String,
         calls: Vec<String>,
     ) -> Result<(), tool_calls::ToolCallsError> {
-        host(store)?
+        granted(store)?
             .interrupt(key, calls.into_iter().map(Into::into).collect())
             .await
     }
 }
 
+fn granted(
+    store: &Accessor<WasmState, HasSelf<WasmState>>,
+) -> Result<Arc<dyn ToolCallsObject>, tool_calls::ToolCallsError> {
+    store
+        .with(|mut access| access.get().require(WasmCapability::ToolCalls))
+        .map_err(other)?;
+    host(store)
+}
+
 fn host(
     store: &Accessor<WasmState, HasSelf<WasmState>>,
 ) -> Result<Arc<dyn ToolCallsObject>, tool_calls::ToolCallsError> {
-    store.with(|mut access| {
-        let state = access.get();
-        state
-            .tool_calls()
-            .and_then(|host| host.access)
-            .ok_or_else(|| tool_calls::ToolCallsError {
-                kind: tool_calls::ToolCallsErrorKind::Other,
-                message: state.unavailable(
-                    WasmCapability::ToolCalls,
-                    "tool calls are not available in this operation",
-                ),
-            })
-    })
+    store
+        .with(|mut access| access.get().tool_calls().and_then(|host| host.access))
+        .ok_or_else(|| other("tool calls are not available in this operation".into()))
+}
+
+const fn other(message: String) -> tool_calls::ToolCallsError {
+    tool_calls::ToolCallsError {
+        kind: tool_calls::ToolCallsErrorKind::Other,
+        message,
+    }
 }
 
 fn error(error: &impl fleet_core::Error<ToolCallsErrorKind>) -> tool_calls::ToolCallsError {
@@ -209,10 +229,154 @@ impl From<tool_calls::Revision> for Revision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{WasmCapabilities, WasmEnvironment};
     use core::assert_matches;
-    use fleet_core::ToolKey;
+    use fleet_core::{
+        Agent, ClientStore as _, Configured, JsonObject, Message, MessageMode, ModelOutput,
+        ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
+    };
     use fleet_kit::{MessageCounts, PendingToolCall};
     use std::collections::BTreeMap;
+    use wasmtime::{Config, Engine, Store};
+
+    type Host = HasSelf<WasmState>;
+
+    /// Creates a store whose agent made calls `a` and `b`.
+    async fn store() -> fleet_store::Store {
+        let store = fleet_store::Store::memory().unwrap();
+        let agent = Agent {
+            id: 1.into(),
+            role: Configured {
+                name: "assistant".into(),
+                config: JsonObject::new(),
+            },
+            extensions: JsonObject::new(),
+        };
+        let message = Message {
+            id: 1.into(),
+            mode: MessageMode::Queue,
+            content: Vec::new(),
+        };
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        let call = |id: &str| {
+            ModelOutput::ToolCall(ToolCall {
+                id: id.into(),
+                tool: ToolKey::Tool("task".into()),
+                is_async: true,
+                input: JsonObject::new(),
+            })
+        };
+        let response = ModelResponse {
+            output: vec![call("a"), call("b")],
+            usage: ModelUsage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            provenance: ModelProvenance {
+                provider_id: "provider".into(),
+                model_id: "model".into(),
+            },
+            continuation_token: None,
+        };
+        store
+            .append_model_response(agent.id, 0.into(), false, &response)
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Runs a test within a call of a provider given `tool_calls`.
+    async fn run(
+        tool_calls: WasmToolCalls,
+        call: &str,
+        test: impl AsyncFnOnce(&Accessor<WasmState>),
+    ) {
+        let capabilities = WasmCapabilities {
+            tool_calls: Some(tool_calls),
+            ..WasmCapabilities::default()
+        };
+        let environment = WasmEnvironment {
+            granted: capabilities.granted(),
+            ..WasmEnvironment::default()
+        };
+        let mut state = WasmState::new(environment, None);
+        state.set_tool_calls(
+            capabilities
+                .tool_calls
+                .map(|tool_calls| tool_calls.for_call(1.into(), call.into())),
+        );
+        let mut config = Config::new();
+        config.wasm_component_model_async(true);
+        let mut store = Store::new(&Engine::new(&config).unwrap(), state);
+        store
+            .run_concurrent(async |accessor| test(accessor).await)
+            .await
+            .unwrap();
+    }
+
+    async fn bind(
+        accessor: &Accessor<WasmState>,
+        task_handle: &str,
+    ) -> Result<(), tool_calls::ToolCallsError> {
+        <Host as tool_calls::HostWithStore<WasmState>>::bind(accessor, task_handle.into()).await
+    }
+
+    #[test]
+    fn binding_needs_no_grant() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = store().await;
+                let granted =
+                    WasmToolCalls::new(move |agent, call| store.tool_call_access(agent, call));
+                let bind_only = granted.clone().bind_only();
+
+                run(granted.clone(), "a", async |accessor| {
+                    bind(accessor, "y").await.unwrap();
+                })
+                .await;
+                run(bind_only, "b", async |accessor| {
+                    bind(accessor, "x").await.unwrap();
+                    let taken = bind(accessor, "y").await.unwrap_err();
+                    let denied = [
+                        <Host as tool_calls::HostWithStore<WasmState>>::state(
+                            accessor,
+                            None,
+                            Vec::new(),
+                        )
+                        .await
+                        .map(drop),
+                        <Host as tool_calls::HostWithStore<WasmState>>::interrupt(
+                            accessor,
+                            "key".into(),
+                            vec!["a".into()],
+                        )
+                        .await,
+                    ];
+
+                    assert_matches!(taken.kind, tool_calls::ToolCallsErrorKind::HandleInUse);
+                    for error in denied {
+                        let error = error.unwrap_err();
+                        assert_matches!(error.kind, tool_calls::ToolCallsErrorKind::Other);
+                        assert_eq!(error.message, "this provider was not granted tool calls");
+                    }
+                })
+                .await;
+                run(granted, "a", async |accessor| {
+                    let taken = bind(accessor, "x").await.unwrap_err();
+                    assert_matches!(taken.kind, tool_calls::ToolCallsErrorKind::HandleInUse);
+                })
+                .await;
+            });
+    }
 
     #[test]
     fn pending_tool_calls_carry_toolkits() {

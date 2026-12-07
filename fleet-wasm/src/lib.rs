@@ -14,8 +14,8 @@
 //! is available through the `configuration` import and is separate from call config.
 //! WASI 0.3 capabilities are configured per provider. Components may import every
 //! host interface. Fleet interface calls without the matching [`WasmCapabilities`]
-//! grant are denied, and imports the host cannot satisfy fail when a provider is
-//! configured. WASI operations require
+//! grant are denied, except binding task handles, and imports the host cannot
+//! satisfy fail when a provider is configured. WASI operations require
 //! a Tokio runtime with I/O and time enabled, as do host processes.
 //! Clocks and randomness are available. The guest does not inherit environment
 //! variables or standard streams, and raw sockets are unavailable. Outgoing HTTP

@@ -3,6 +3,9 @@
 /// Access closes once the driving call is absent, resolved or being interrupted. The driving call
 /// is not listed and cannot be interrupted.
 ///
+/// Every tool call can bind task handles. Reading the state and interrupting need tool call access
+/// granted to the provider, and fail with `other` without it.
+///
 /// Task handles let a model name its tool calls. A driving call binds its own handles with `bind`
 /// before it reads the state or detaches. No two unresolved calls of an agent hold the same handle,
 /// and a handle can be bound again once its call has a result. A tool called through tool access
