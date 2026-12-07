@@ -683,9 +683,11 @@ pub fn capabilities_for(
             }
         },
         agents: capabilities.agents.then(|| agents(fleet, nested_calls)),
-        tool_calls: capabilities
-            .tool_calls
-            .then(|| tool_calls(fleet, nested_calls)),
+        tool_calls: Some(if capabilities.tool_calls {
+            tool_calls(fleet, nested_calls)
+        } else {
+            tool_calls(fleet, nested_calls).bind_only()
+        }),
         tool_access: capabilities
             .tool_access
             .then(|| tool_access(fleet, nested_calls)),

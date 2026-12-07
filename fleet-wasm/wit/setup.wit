@@ -88,7 +88,7 @@ interface setup {
         skills: skill-access,
         /// Whether the provider needs agent access.
         agents: bool,
-        /// Whether tool calls need access to their agent's tool calls.
+        /// Whether tool calls need to read or interrupt their agent's tool calls.
         tool-calls: bool,
         /// Whether tool calls need access to the tools of their agent's role.
         tool-access: bool,

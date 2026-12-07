@@ -336,7 +336,8 @@ providers. The component stays in the cache.
 As with `fleet lock`, Fleet downloads components on behalf of whoever holds the
 admin token or [registry](#plugin-access) write access, so use HTTPS unless the network
 is trusted. Installing a plugin grants
-nothing, and a component's unapproved imports give it no access.
+nothing, and a component's unapproved imports give it no access beyond binding
+[task handles](#tool-calls).
 
 ### Upgrading plugins
 
@@ -435,9 +436,9 @@ to plugins and agents trusted with that.
 
 Capabilities are approved per provider and default to no access. A component may
 import every interface Fleet provides, so one plugin can serve providers with
-different approvals. Without approval, Fleet interfaces deny every call, no
-directories are visible and HTTP requests are denied. A component with imports
-Fleet cannot satisfy fails to load. HTTP lists the
+different approvals. Without approval, Fleet interfaces deny every call except
+binding [task handles](#tool-calls), no directories are visible and HTTP requests
+are denied. A component with imports Fleet cannot satisfy fails to load. HTTP lists the
 origins that outgoing requests may use, each `http` or `https`, a host and an
 optional port from 1 to 65535 without leading zeros, as in `http://127.0.0.1:8080`.
 A host is a domain name, an IPv4 address or an IPv6 address in brackets. A domain
@@ -763,7 +764,7 @@ not locked. Each request of a download has 120 seconds, and each response may
 have at most 128 MiB.
 
 Changing the lockfile never grants additional capabilities. A component's
-unapproved imports give it no access.
+unapproved imports give it no access beyond binding [task handles](#tool-calls).
 
 The plugins in this repository are published for each commit on `main`, for example
 `oci://ghcr.io/halo-org/fleet-plugin-tools:<commit>` with the full commit hash.
@@ -1182,7 +1183,9 @@ since `execute` now streams the events of a call.
 Approve `"tool_calls": true` in a provider's capabilities and import
 `fleet:providers/tool-calls@0.0.0`. A tool call can read the state of its agent's other
 unresolved tool calls, wait for that state to change and interrupt them. The driving call is
-excluded. Access closes once the driving call is absent, resolved or being interrupted.
+excluded. Access closes once the driving call is absent, resolved or being interrupted. Binding
+task handles needs no approval, since it only names the driving call, so any tool call can use
+`bind`. Without approval, `state` and `interrupt` are denied.
 
 Task handles let a model name its tool calls. A call binds a handle to itself with `bind`, such
 as a name from its input or an ID it receives from a service. Fleet stores the binding with the
@@ -1204,8 +1207,8 @@ until every unresolved call in the context is settled, and is unknown after that
 handle is left out until every unresolved call in the driving call's response is settled, since
 one of them may reuse it. Calls from earlier responses do not hold it back. A pending handle is
 never left out. A misspelled handle is therefore reported only once calls that never bind finish,
-such as a long synchronous call in the same response or a running async call of a tool without
-tool call access. The same calls in the driving call's response delay a completed handle. A handle
+such as a long synchronous call in the same response or a running async call of a tool that binds
+no handle. The same calls in the driving call's response delay a completed handle. A handle
 that a call binds after its first, such as a new ID of a retried call, can be reported as unknown,
 or as completed with an earlier call, before it is bound. Tools report unknown handles in their own
 words.

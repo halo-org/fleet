@@ -30,7 +30,7 @@ pub struct WasmRequirements {
     pub skills: WasmSkillAccess,
     /// Whether the provider needs agent access.
     pub agents: bool,
-    /// Whether tool calls need access to their agent's tool calls.
+    /// Whether tool calls need to read or interrupt their agent's tool calls.
     pub tool_calls: bool,
     /// Whether tool calls need access to the tools of their agent's role.
     pub tool_access: bool,

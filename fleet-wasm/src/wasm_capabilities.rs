@@ -9,8 +9,9 @@ use wasmtime_wasi::{FsPerms, WasiCtx, filesystem::WasiFilesystemCtx};
 /// Access granted to a WebAssembly provider.
 ///
 /// Defaults to no access. Components may import every host interface regardless.
-/// Fleet interface calls without the matching grant are denied, HTTP requests are
-/// denied unless an origin is listed, and only mounted directories are visible.
+/// Fleet interface calls without the matching grant are denied, except binding task
+/// handles, HTTP requests are denied unless an origin is listed, and only mounted
+/// directories are visible.
 #[derive(Clone, Debug, Default)]
 pub struct WasmCapabilities {
     /// Blobs available to model and tool calls.
@@ -34,6 +35,8 @@ pub struct WasmCapabilities {
     /// Agents available within tool calls and workspace resolution.
     pub agents: Option<WasmAgents>,
     /// Access to the calling agent's own tool calls, available within tool calls.
+    ///
+    /// Access restricted to binding task handles is not a grant.
     pub tool_calls: Option<WasmToolCalls>,
     /// The tools of the calling agent's role, available within tool calls.
     pub tool_access: Option<WasmToolAccess>,
@@ -86,7 +89,10 @@ impl WasmCapabilities {
             WasmCapability::Skills => self.skills.is_some(),
             WasmCapability::WorkspaceAccess => self.workspace_access.is_some(),
             WasmCapability::Agents => self.agents.is_some(),
-            WasmCapability::ToolCalls => self.tool_calls.is_some(),
+            WasmCapability::ToolCalls => match &self.tool_calls {
+                Some(tool_calls) => tool_calls.grants(),
+                None => false,
+            },
             WasmCapability::ToolAccess => self.tool_access.is_some(),
             WasmCapability::Registry => self.registry.is_some(),
         }
