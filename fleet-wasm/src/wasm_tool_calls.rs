@@ -241,6 +241,29 @@ mod tests {
 
     type Host = HasSelf<WasmState>;
 
+    /// Access to an agent's own tool calls in which no call declares a task handle.
+    struct Access(fleet_store::ToolCallAccess);
+
+    impl ToolCalls for Access {
+        type Error = fleet_store::StoreError;
+
+        async fn bind(&self, task_handle: &str) -> Result<(), Self::Error> {
+            self.0.bind(task_handle).await
+        }
+
+        async fn state(
+            &self,
+            after: Option<Revision>,
+            task_handles: &[String],
+        ) -> Result<ToolCallsState, Self::Error> {
+            self.0.state(after, task_handles, &BTreeMap::new()).await
+        }
+
+        async fn interrupt(&self, key: &str, calls: &[ToolCallId]) -> Result<(), Self::Error> {
+            self.0.interrupt(key, calls).await
+        }
+    }
+
     /// Creates a store whose agent made calls `a` and `b`.
     async fn store() -> fleet_store::Store {
         let store = fleet_store::Store::memory().unwrap();
@@ -335,8 +358,9 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let store = store().await;
-                let granted =
-                    WasmToolCalls::new(move |agent, call| store.tool_call_access(agent, call));
+                let granted = WasmToolCalls::new(move |agent, call| {
+                    Access(store.tool_call_access(agent, call))
+                });
                 let bind_only = granted.clone().bind_only();
 
                 run(granted.clone(), "a", async |accessor| {

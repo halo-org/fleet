@@ -399,6 +399,7 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
         },
     });
     let mut required = vec!["role", "prompt"];
+    let mut extensions = Map::from_iter([("fleet.title".into(), title.into())]);
     if is_async {
         properties
             .as_object_mut()
@@ -411,6 +412,7 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
                 }),
             );
         required.push("task");
+        extensions.insert("fleet.task_handle".into(), "task".into());
     }
     Tool {
         name: name.into(),
@@ -424,10 +426,7 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
         })
         .to_string(),
         output_schema: None,
-        extensions: json!({
-            "fleet.title": title,
-        })
-        .to_string(),
+        extensions: Value::Object(extensions).to_string(),
     }
 }
 
@@ -444,3 +443,19 @@ fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit
 
 #[cfg(target_arch = "wasm32")]
 bindings::export!(Agents with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_delegation_declares_its_task_as_a_task_handle() {
+        let extensions = |is_async| {
+            let tool = metadata("delegate", "Delegate", "Delegates.", is_async);
+            serde_json::from_str::<Map<String, Value>>(&tool.extensions).unwrap()
+        };
+
+        assert_eq!(extensions(true)["fleet.task_handle"], "task");
+        assert_eq!(extensions(false).get("fleet.task_handle"), None);
+    }
+}

@@ -1195,31 +1195,41 @@ one being interrupted, so a handle names at most one unresolved call. It can be 
 its call has a result. A call binds its handles before it reads the state, and before it detaches,
 since the model may learn a handle from the detach's output.
 
+A tool that takes a name chosen by the model declares the input property that holds it in its
+extensions, such as `"fleet.task_handle": "task"`. A call with a string in that property declares
+the name, and one without declares nothing. The tool still binds the name itself, before any other
+handle, whenever the call carries one, whether or not the call is async or detaches. Only `bind`
+claims a name, and the tool reports a refused bind in its own words. A name a tool invents while it
+runs, such as an ID from a service, needs no declaration, since the model only learns it after the
+bind.
+
 A handle resolves among the calls in the driving call's context: the pending calls of the latest
 compaction before the driving call's response, and the calls of the responses since, up to and
 including that response. It is pending while the call that holds it has no result, and otherwise
 completed with the call that finished last. A call never sees later calls that reuse its handle.
-Calls in the same response see each other, whichever runs first. A call is settled once it has
-bound a handle, detached or read the state, or is being interrupted. Each of these changes the
-revision, so a call can wait for them. A detach of a call declared async does not count, since
-Fleet records no event for it. A handle that no call in the context holds is left out of the state
-until every unresolved call in the context is settled, and is unknown after that. A completed
-handle is left out until every unresolved call in the driving call's response is settled, since
-one of them may reuse it. Calls from earlier responses do not hold it back. A pending handle is
-never left out. A misspelled handle is therefore reported only once calls that never bind finish,
-such as a long synchronous call in the same response or a running async call of a tool that binds
-no handle. The same calls in the driving call's response delay a completed handle. A handle
-that a call binds after its first, such as a new ID of a retried call, can be reported as unknown,
-or as completed with an earlier call, before it is bound. Tools report unknown handles in their own
-words.
+Calls in the same response see each other, whichever runs first. A pending handle is never left
+out of the state. Any other requested handle is left out while another unresolved call in the
+context declares it and has bound no handle, and is reported once that call binds a handle or has
+a result. Each of these changes the revision, so a call can wait for them. Nothing else holds a
+handle back: a misspelled handle is unknown at once, even while calls that never bind run beside
+it. A call that declares a handle and never binds it holds back only that handle, until it has a
+result. A tool that binds a name chosen by the model without declaring it still works, except that
+a call in the same response can report the name as unknown, or as completed with an earlier call,
+before it is bound. Tools report unknown handles in their own words.
+
+Declarations are read from the agent's current role and tool listings when the state is read, and
+only for unresolved calls that have bound no handle. A change to the role, a plugin or its
+listings can therefore change what such a call declares. Such a change does not change the
+revision, so a waiting call sees it once something else does.
 
 The state also counts the messages the agent had not seen when the driving call was made,
 including those sent since. While access is open, the counts never decrease, even as messages
 are consumed. A pending handle completes with the same call. A completed handle stays completed,
-even when a later call reuses it, unless a call in the context binds it. Waits on these
-conditions do not depend on timing. Waiting for input suits synchronous waits: a steering message
-is consumed once the wait returns, while queued messages still wait for the turn to end. For calls
-made before this version of Fleet, messages consumed before upgrading are not counted.
+even when a later call reuses it, unless a call in the context binds it. A change to the role or
+tools can still leave it out while an unbound call declares it. Waits on these conditions do not
+depend on timing. Waiting for input suits synchronous waits: a steering message is consumed once
+the wait returns, while queued messages still wait for the turn to end. For calls made before
+this version of Fleet, messages consumed before upgrading are not counted.
 
 Bindings survive restarts and do not change with the agent's role or its tools. Calls made before
 this version of Fleet lose the handles their tools declared. Finished calls keep none, and running
@@ -1229,8 +1239,8 @@ them when it rewrites a call, which loses its handles but nothing else. Provider
 against the updated WIT files.
 
 The [tasks plugin](../fleet-plugin-tasks) provides `wait` and `cancel` tools on this
-interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) binds its
-`task` input as a handle. The [MCP plugin](../fleet-plugin-mcp#tasks) binds the IDs of tasks
+interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) declares and
+binds its `task` input as a handle. The [MCP plugin](../fleet-plugin-mcp#tasks) binds the IDs of tasks
 that servers start for its calls.
 
 ## Tool access
@@ -1264,7 +1274,9 @@ capabilities.
 A tool called this way may use scoped capabilities as its caller does. They belong to the
 outermost driving call: agents it creates are owned by that call and run until it ends, tool call
 access sees that call's context and binds handles to it, and further calls through tool access
-share its receipts and budget. Its operation keys are namespaced by the keys of the calls leading
+share its receipts and budget. Only the driving call's own tool and input declare handles, so a
+call in the same response can report a handle that a nested tool binds as unknown before it is
+bound. Its operation keys are namespaced by the keys of the calls leading
 to it, and it has its own state. Images a tool creates are held by the agent, so the driving tool
 can return them.
 

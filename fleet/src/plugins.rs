@@ -1,6 +1,6 @@
 use crate::{
     Config, ErrorChain, Fleet, NestedCalls, PluginRegistry, PluginRoles, PluginSkills,
-    PluginToolAccess, ProviderCredentials, StoredPlugin, WeakProviders,
+    PluginToolAccess, PluginToolCalls, ProviderCredentials, StoredPlugin, WeakProviders,
 };
 use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
@@ -684,9 +684,9 @@ pub fn capabilities_for(
         },
         agents: capabilities.agents.then(|| agents(fleet, nested_calls)),
         tool_calls: Some(if capabilities.tool_calls {
-            tool_calls(fleet, nested_calls)
+            tool_calls(fleet, registry, nested_calls)
         } else {
-            tool_calls(fleet, nested_calls).bind_only()
+            tool_calls(fleet, registry, nested_calls).bind_only()
         }),
         tool_access: capabilities
             .tool_access
@@ -850,12 +850,18 @@ fn agents(fleet: &Fleet, nested_calls: &Arc<NestedCalls<WasmRegistry>>) -> WasmA
     })
 }
 
-fn tool_calls(fleet: &Fleet, nested_calls: &Arc<NestedCalls<WasmRegistry>>) -> WasmToolCalls {
+fn tool_calls(
+    fleet: &Fleet,
+    registry: &Arc<WasmRegistry>,
+    nested_calls: &Arc<NestedCalls<WasmRegistry>>,
+) -> WasmToolCalls {
     let store = fleet.blob_store().clone();
+    let registry = Arc::downgrade(registry);
     let nested_calls = nested_calls.clone();
     WasmToolCalls::new(move |agent, call| {
         let scope = nested_calls.scope(agent, call);
-        store.tool_call_access(agent, scope.call).nested(scope.keys)
+        let access = store.tool_call_access(agent, scope.call).nested(scope.keys);
+        PluginToolCalls::new(store.clone(), agent, access, registry.clone())
     })
 }
 

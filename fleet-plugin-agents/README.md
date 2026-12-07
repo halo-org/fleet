@@ -24,12 +24,14 @@ Neither tool steers the child.
 
 `oneshot_agent_async` also requires `task`, a name that tools such as the
 [tasks plugin](../fleet-plugin-tasks) use to wait for or cancel the call. The
-call binds it as its task handle before it starts an agent. A call whose name is
-held by another running call returns an error without starting an agent. When
-calls in the same response use one name, the first to bind it runs. Names of
-finished calls can be reused. Calls made before `task` existed still run without
-a name. `oneshot_agent_async` binds its task through tool call access, so approve
-`tool_calls` for providers that offer it. Without it, those calls fail.
+tool declares `task` as the call's task handle, and the call binds it before it
+starts an agent, so a wait in the same response finds the task whichever call runs
+first. A call whose name is held by another running call returns an error without
+starting an agent. When calls in the same response use one name, the first to bind
+it runs. Names of finished calls can be reused. Calls made before `task` existed
+still run without a name. `oneshot_agent_async` binds its task through tool call
+access, so approve `tool_calls` for providers that offer it. Without it, those
+calls fail.
 
 The driving tool call owns execution until its result is durably committed or
 it is interrupted. Ending a parent turn, retrying a call or dropping an attempt

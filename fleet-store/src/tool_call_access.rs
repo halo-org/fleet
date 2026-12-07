@@ -2,19 +2,19 @@ use crate::{
     Store, StoreError, Topic, data,
     records::{self, AgentRecord, EventRecord, MessageRecord, Records, Request, ToolCallRecord},
     scope_records::REQUESTS,
-    worker::Worker,
 };
 use fleet_core::{AgentId, ToolCall, ToolCallId};
 use fleet_kit::{
-    MessageCounts, PendingToolCall, Revision, TaskStatus, ToolCalls, ToolCallsErrorKind,
-    ToolCallsState,
+    MessageCounts, PendingToolCall, Revision, TaskStatus, ToolCallsErrorKind, ToolCallsState,
 };
 use redb::{ReadableDatabase as _, ReadableTable as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Access to an agent's own tool calls within a driving tool call.
 ///
-/// Access closes once the driving call is absent, resolved or being interrupted.
+/// Access closes once the driving call is absent, resolved or being interrupted. The store keeps
+/// task handle bindings but does not read tool definitions, so callers supply the handles that
+/// unbound calls declare when they read the state.
 #[derive(Clone)]
 pub struct ToolCallAccess {
     store: Store,
@@ -46,10 +46,6 @@ impl ToolCallAccess {
         self.keys = keys;
         self
     }
-}
-
-impl ToolCalls for ToolCallAccess {
-    type Error = StoreError;
 
     /// Binds a task handle to the driving call.
     ///
@@ -57,7 +53,7 @@ impl ToolCalls for ToolCallAccess {
     ///
     /// Returns [`StoreError::ScopeClosed`] once access closes and
     /// [`StoreError::TaskHandleInUse`] while another unresolved call of the agent holds the handle.
-    async fn bind(&self, task_handle: &str) -> Result<(), StoreError> {
+    pub async fn bind(&self, task_handle: &str) -> Result<(), StoreError> {
         let agent_id = u128::from(self.agent);
         let call = self.call.to_string();
         let task_handle = task_handle.to_owned();
@@ -90,33 +86,52 @@ impl ToolCalls for ToolCallAccess {
             .await
     }
 
+    /// Returns the other unresolved calls in the driving call's context that have bound no task
+    /// handle, in event order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ScopeClosed`] once access closes.
+    pub async fn unbound_calls(&self) -> Result<Vec<ToolCall>, StoreError> {
+        let agent_id = u128::from(self.agent);
+        let call = self.call.to_string();
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                let driving_call = driving_call(&records, &records.agent(agent_id)?, &call)?;
+                Ok(context(&records, agent_id, &driving_call)?
+                    .into_iter()
+                    .filter(|record| unbound(&driving_call, record))
+                    .map(|record| record.call.into())
+                    .collect())
+            })
+            .await
+    }
+
     /// Returns the state once the agent's revision is newer than `after`.
     ///
-    /// Without `after`, returns the current state. Reading the state is recorded with the driving
-    /// call, which changes the revision the first time.
+    /// Without `after`, returns the current state. `declared` holds the task handles that calls
+    /// declare, by call. A requested handle that is not pending is left out while another
+    /// unresolved call in the context declares it and has bound no handle.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::ScopeClosed`] once access closes and
     /// [`StoreError::InvalidRevision`] when `after` is newer than the agent's revision.
-    async fn state(
+    pub async fn state(
         &self,
         after: Option<Revision>,
         task_handles: &[String],
+        declared: &BTreeMap<ToolCallId, String>,
     ) -> Result<ToolCallsState, StoreError> {
         let agent_id = u128::from(self.agent);
-        let call = self.call.to_string();
-        self.store
-            .worker()
-            .call({
-                let call = call.clone();
-                move |worker| record_read(worker, agent_id, &call)
-            })
-            .await?;
         loop {
             let notified = self.store.listeners().listen(Topic::Agent(agent_id));
-            let call = call.clone();
+            let call = self.call.to_string();
             let task_handles = task_handles.to_vec();
+            let declared = declared.clone();
             let state = self
                 .store
                 .worker()
@@ -128,7 +143,8 @@ impl ToolCalls for ToolCallAccess {
                     match after.map(u128::from) {
                         Some(after) if after > agent.revision => Err(StoreError::InvalidRevision),
                         Some(after) if after == agent.revision => Ok(None),
-                        _ => read_state(&records, &agent, &driving_call, &task_handles).map(Some),
+                        _ => read_state(&records, &agent, &driving_call, &task_handles, &declared)
+                            .map(Some),
                     }
                 })
                 .await?;
@@ -149,7 +165,7 @@ impl ToolCalls for ToolCallAccess {
     /// Returns [`StoreError::ScopeClosed`] for new operations once access closes,
     /// [`StoreError::IdempotencyConflict`] when a key is reused with different calls and
     /// [`StoreError::Conflict`] when the calls include the driving call.
-    async fn interrupt(&self, key: &str, calls: &[ToolCallId]) -> Result<(), StoreError> {
+    pub async fn interrupt(&self, key: &str, calls: &[ToolCallId]) -> Result<(), StoreError> {
         let agent_id = u128::from(self.agent);
         let call = self.call.to_string();
         let receipt = if self.keys.is_empty() {
@@ -208,53 +224,29 @@ impl ToolCalls for ToolCallAccess {
     }
 }
 
-/// Records that the driving call has read the state, unless it already has.
-fn record_read(worker: &mut Worker, agent_id: u128, call: &str) -> Result<(), StoreError> {
-    let mut record = {
-        let transaction = worker.database.begin_read()?;
-        let records = Records(transaction.open_table(records::RECORDS)?);
-        driving_call(&records, &records.agent(agent_id)?, call)?
-    };
-    if record.read_tool_calls {
-        return Ok(());
-    }
-    let key = records::key(records::TOOL_CALL, agent_id, call.as_bytes());
-    worker.mutate(agent_id, |records, _| {
-        record.read_tool_calls = true;
-        records.put(&key, &record)
-    })
-}
-
 /// Reads the state.
 ///
-/// A requested handle that no call in the context holds is left out while a call in the context
-/// might still bind it. A completed handle is left out while a call in the driving call's response
-/// might still bind it.
+/// A requested handle that is not pending is left out while an unbound call declares it.
 fn read_state(
     records: &ReadRecords,
     agent: &AgentRecord,
     driving_call: &ToolCallRecord,
     task_handles: &[String],
+    declared: &BTreeMap<ToolCallId, String>,
 ) -> Result<ToolCallsState, StoreError> {
     let agent_id = agent.agent.id;
 
     let mut statuses = BTreeMap::new();
     if !task_handles.is_empty() {
         let context = context(records, agent_id, driving_call)?;
-        let binding = context
+        let held = context
             .iter()
-            .filter(|record| may_bind(agent, record))
-            .collect::<Vec<_>>();
+            .filter(|record| unbound(driving_call, record))
+            .filter_map(|record| declared.get(&ToolCallId::from(record.call.id.as_str())))
+            .collect::<BTreeSet<_>>();
         for task_handle in task_handles {
             let status = task_status(&context, task_handle);
-            let left_out = match status {
-                TaskStatus::Unknown => !binding.is_empty(),
-                TaskStatus::Pending(_) => false,
-                TaskStatus::Completed(_) => binding
-                    .iter()
-                    .any(|record| record.created_at == driving_call.created_at),
-            };
-            if !left_out {
+            if matches!(status, TaskStatus::Pending(_)) || !held.contains(task_handle) {
                 statuses.insert(task_handle.clone(), status);
             }
         }
@@ -383,19 +375,11 @@ fn task_status(calls: &[ToolCallRecord], task_handle: &str) -> TaskStatus {
         })
 }
 
-/// Returns whether a call might still bind a handle.
-///
-/// A call binds its handles before it reads the state or detaches, and cannot bind once access
-/// closes. Only detaches with an event count, since only they change the revision.
-fn may_bind(agent: &AgentRecord, record: &ToolCallRecord) -> bool {
-    record.resolved_at.is_none()
+/// Returns whether a call other than the driving call has neither bound a handle nor a result.
+fn unbound(driving_call: &ToolCallRecord, record: &ToolCallRecord) -> bool {
+    record.call.id != driving_call.call.id
+        && record.resolved_at.is_none()
         && record.task_handles.is_empty()
-        && record
-            .detach
-            .as_ref()
-            .is_none_or(|detach| detach.event.is_none())
-        && !record.read_tool_calls
-        && !agent.interrupts_tool_call(record)
 }
 
 fn driving_call<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(

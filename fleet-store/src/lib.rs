@@ -33,9 +33,9 @@
 //! `Store::reconcile_agent_scopes` on startup and after `Store::agent_scopes_changed` to stop
 //! execution whose driving call has ended. Scope records are preserved with all feature sets.
 //!
-//! The `tool-calls` feature provides `ToolCallAccess`, which implements `fleet_kit::ToolCalls` for an
-//! agent's own tool calls. Consumed message counts are recorded, and task handles and state reads
-//! preserved, with all feature sets.
+//! The `tool-calls` feature provides `ToolCallAccess`, which binds task handles, reads the state
+//! of an agent's own tool calls and interrupts them for `fleet_kit::ToolCalls`. Consumed message
+//! counts are recorded, and task handles preserved, with all feature sets.
 //!
 //! The `tool-access` feature provides `ToolAccessScope`, the receipts and state of tool calls made
 //! within a driving call through tool access. They are deleted with all feature sets when the

@@ -1,7 +1,8 @@
-use crate::Revision;
+use crate::{Extension, Revision};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
 use fleet_core::{ToolCallId, ToolKey};
+use serde::{Deserialize, Serialize};
 
 /// Access to the calling agent's own tool calls within a driving tool call.
 ///
@@ -12,20 +13,24 @@ use fleet_core::{ToolCallId, ToolKey};
 /// reads the state or detaches. No two unresolved calls of an agent hold the same handle, and a
 /// handle can be bound again once its call has a result.
 ///
+/// A tool that takes a name chosen by the model declares the input property that holds it with
+/// [`TaskHandleProperty`]. A call with a string there binds that name before any other handle,
+/// whether or not it is async or detaches. A name a tool invents while it runs needs no
+/// declaration, since the model only learns it after the bind.
+///
 /// Handles are resolved within the driving call's context: the tool calls the model could see when
 /// it made the driving call. A call never sees later calls that reuse its handle, while calls in
-/// the same response see each other. A call is settled once it has bound a handle, detached or read
-/// the state, or is being interrupted. Each of these changes the revision, except a detach of a
-/// call declared async, which does not count. A handle that no call in the context holds is left
-/// out of the state until every unresolved call in the context is settled, and is unknown after
-/// that. A completed handle is left out until every unresolved call in the driving call's response
-/// is settled. A pending handle is never left out. A handle that a call binds after its first can
-/// be reported as unknown, or as completed with an earlier call, before it is bound. Tools decide
-/// how to report unknown handles.
+/// the same response see each other. A pending handle is never left out of the state. Any other
+/// requested handle is left out while another unresolved call in the context declares it and has
+/// bound no handle. Binding and resolving change the revision. Declarations are read with the
+/// state, so a change to the agent's tools can change what such a call declares without changing
+/// the revision. A handle that a call binds without declaring it can be reported as unknown, or as
+/// completed with an earlier call, before it is bound. Tools decide how to report unknown handles.
 ///
 /// While access is open, message counts never decrease. A pending handle completes with the same
-/// call, and a completed handle stays completed unless a call in the context binds it later. Waits
-/// on these conditions do not depend on timing.
+/// call, and a completed handle stays completed unless a call in the context binds it later. A
+/// change to the agent's tools can still leave a completed handle out while an unbound call
+/// declares it. Waits on these conditions do not depend on timing.
 pub trait ToolCalls {
     /// Provider error.
     type Error: fleet_core::Error<ToolCallsErrorKind> + Send + 'static;
@@ -105,6 +110,14 @@ pub struct MessageCounts {
     pub queued: u64,
 }
 
+/// The input property that holds the task handle a tool call binds.
+///
+/// Tools declare this in their extensions. A call with a string in the property declares that it
+/// binds that name. Calls without one declare nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TaskHandleProperty(pub String);
+
 /// The kind of error returned by tool call access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCallsErrorKind {
@@ -116,6 +129,10 @@ pub enum ToolCallsErrorKind {
     HandleInUse,
     /// An error not covered by another kind.
     Other,
+}
+
+impl Extension for TaskHandleProperty {
+    const KEY: &'static str = "fleet.task_handle";
 }
 
 impl fmt::Display for ToolCallsErrorKind {

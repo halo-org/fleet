@@ -113,9 +113,6 @@ pub struct ToolCallRecord {
     /// The task handles bound to the call.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub task_handles: BTreeSet<String>,
-    /// Whether the call has read the state of its agent's tool calls.
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub read_tool_calls: bool,
 }
 
 /// A tool call's first detach.
@@ -671,5 +668,27 @@ mod tests {
         assert!(detached_record.is_async_at(3));
         assert_eq!(serde_json::to_value(record).unwrap(), stored);
         assert_eq!(serde_json::to_value(detached_record).unwrap(), detached);
+    }
+
+    #[test]
+    fn tool_calls_that_recorded_reading_tool_calls_still_load() {
+        let stored = json!({
+            "call": {
+                "id": "call",
+                "tool": "read",
+                "is_async": false,
+                "input": {},
+            },
+            "created_at": 1,
+            "resolved_at": null,
+            "prepared": true,
+            "revision": 2,
+            "task_handles": ["tests"],
+            "read_tool_calls": true,
+        });
+
+        let record = serde_json::from_value::<ToolCallRecord>(stored).unwrap();
+
+        assert_eq!(record.task_handles, BTreeSet::from(["tests".into()]));
     }
 }
