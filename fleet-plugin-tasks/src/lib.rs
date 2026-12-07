@@ -184,10 +184,9 @@ async fn cancel(input: &str) -> Result<String, Error> {
     let input: CancelInput = parse(input)?;
     let tasks = names(input.tasks)?;
     let mut state = read_state(None, &tasks).await?;
-    while !unresolved(&state, &tasks).is_empty() {
+    while !found(&state, &tasks)? {
         state = read_state(Some(state.revision), &tasks).await?;
     }
-    check_tasks(&state)?;
     let mut lines = Vec::new();
     let running = tasks_with(&state, |status| matches!(status, TaskStatus::Pending(_)));
     if !running.is_empty() {
@@ -230,13 +229,19 @@ fn tasks_with(state: &ToolCallsState, filter: impl Fn(&TaskStatus) -> bool) -> V
         .collect()
 }
 
-/// Returns the tasks the state leaves out until calls that might take their names settle.
+/// Returns the tasks the state leaves out until the calls that declare them take them or finish.
 fn unresolved<'a>(state: &ToolCallsState, tasks: &'a [String]) -> Vec<&'a str> {
     tasks
         .iter()
         .filter(|task| !state.task_handles.iter().any(|(handle, _)| handle == *task))
         .map(String::as_str)
         .collect()
+}
+
+/// Returns whether the state reports every task, or an error naming any unknown tasks.
+fn found(state: &ToolCallsState, tasks: &[String]) -> Result<bool, Error> {
+    check_tasks(state)?;
+    Ok(unresolved(state, tasks).is_empty())
 }
 
 /// Returns an error naming any unknown tasks.
@@ -487,6 +492,25 @@ mod tests {
             output(&state, &[], Until::All).unwrap(),
             "Error: No call in this conversation uses these task names: build."
         );
+    }
+
+    #[test]
+    fn cancels_reject_unknown_tasks_while_others_are_not_found_yet() {
+        let state = state(
+            &[("typo", TaskStatus::Unknown)],
+            MessageCounts {
+                steering: 0,
+                queued: 0,
+            },
+        );
+
+        let error = found(&state, &["tests".into(), "typo".into()]).unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Input(message)
+                if message == "No call in this conversation uses these task names: typo."
+        ));
     }
 
     #[test]

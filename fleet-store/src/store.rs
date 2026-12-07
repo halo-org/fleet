@@ -976,7 +976,6 @@ impl RuntimeStore for Store {
                                 consumed_messages: agent.consumed_messages,
                                 detach: None,
                                 task_handles: BTreeSet::new(),
-                                read_tool_calls: false,
                             },
                         )?;
                         records.put(

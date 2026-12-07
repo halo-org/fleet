@@ -9,7 +9,7 @@ use fleet_core::{
     MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
     ToolCall, ToolCallId, ToolDetach, ToolKey, ToolOutput, ToolResult,
 };
-use fleet_kit::{MessageCounts, PendingToolCall, TaskStatus, ToolCalls as _};
+use fleet_kit::{MessageCounts, PendingToolCall, TaskStatus};
 use fleet_store::{Store, StoreError};
 use futures_util::future::{self, Either};
 use std::collections::BTreeMap;
@@ -104,7 +104,22 @@ async fn bind(store: &Store, call: &str, task_handle: &str) -> Result<(), StoreE
         .await
 }
 
-/// Returns the statuses that the state seen from a call of the agent reports for handles.
+/// Appends a response with the given calls.
+async fn respond(store: &Store, calls: &[&str]) {
+    let latest = store
+        .agent_state(1.into())
+        .await
+        .unwrap()
+        .unwrap()
+        .latest_event;
+    store
+        .append_model_response(1.into(), latest.unwrap(), false, &response(calls))
+        .await
+        .unwrap();
+}
+
+/// Returns the statuses that the state seen from a call of the agent reports for handles, where
+/// no call declares a handle.
 async fn statuses(
     store: &Store,
     call: &str,
@@ -113,10 +128,17 @@ async fn statuses(
     let task_handles = task_handles.iter().map(|handle| (*handle).into());
     store
         .tool_call_access(1.into(), call.into())
-        .state(None, &task_handles.collect::<Vec<_>>())
+        .state(None, &task_handles.collect::<Vec<_>>(), &BTreeMap::new())
         .await
         .unwrap()
         .task_handles
+}
+
+fn declared(calls: &[(&str, &str)]) -> BTreeMap<ToolCallId, String> {
+    calls
+        .iter()
+        .map(|(call, handle)| ((*call).into(), (*handle).into()))
+        .collect()
 }
 
 fn handles(statuses: &[(&str, TaskStatus)]) -> BTreeMap<String, TaskStatus> {
@@ -202,7 +224,7 @@ fn handles_resolve_among_calls_in_context_since_the_latest_compaction() {
         let statuses = statuses(&store, "e", &["a", "b", "c", "d", "e", "f", "g"]).await;
         let state = store
             .tool_call_access(1.into(), "e".into())
-            .state(None, &[])
+            .state(None, &[], &BTreeMap::new())
             .await
             .unwrap();
 
@@ -269,221 +291,201 @@ fn handles_are_bound_to_one_unresolved_call() {
 }
 
 #[test]
-fn unknown_handles_are_left_out_until_calls_in_context_settle() {
+fn handles_are_left_out_only_while_an_unbound_call_declares_them() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
-        agent(&store, &[]).await;
-        let sync = ToolCall {
-            is_async: false,
-            ..call("detached")
-        };
-        let calls = ModelResponse {
-            output: vec![
-                ModelOutput::ToolCall(sync),
-                ModelOutput::ToolCall(call("spawn")),
-                ModelOutput::ToolCall(call("wait")),
-            ],
-            ..response(&[])
-        };
-        store
-            .append_tool_result(1.into(), &result("drive"))
+        agent(&store, &["long", "spawn", "task"]).await;
+        bind(&store, "task", "786f").await.unwrap();
+        let access = store.tool_call_access(1.into(), "drive".into());
+        let task_handles = ["786f".into(), "mistyped".into(), "tests".into()];
+
+        let state = access
+            .state(None, &task_handles, &declared(&[("spawn", "tests")]))
             .await
             .unwrap();
-        store
-            .append_model_response(1.into(), 2.into(), false, &calls)
-            .await
-            .unwrap();
-        let access = store.tool_call_access(1.into(), "wait".into());
-        let task_handles = ["x".into(), "missing".into()];
-        let detach = ToolDetach {
-            output: result("detached").output,
-            resume: None,
-        };
 
-        let unsettled = access.state(None, &task_handles).await.unwrap();
-        let (detached, detach) = woken(
-            &store,
-            access.state(Some(unsettled.revision), &task_handles),
-            store.detach_tool_call(1.into(), &"detached".into(), &detach),
-        )
-        .await;
-        detach.unwrap();
-        let detached = detached.unwrap();
-        let (bound, binding) = woken(
-            &store,
-            access.state(Some(detached.revision), &task_handles),
-            bind(&store, "spawn", "x"),
-        )
-        .await;
-        binding.unwrap();
-        let bound = bound.unwrap();
-
-        assert_eq!(unsettled.task_handles, handles(&[]));
-        assert_eq!(detached.task_handles, handles(&[]));
         assert_eq!(
-            bound.task_handles,
+            state.task_handles,
             handles(&[
-                ("x", TaskStatus::Pending("spawn".into())),
-                ("missing", TaskStatus::Unknown),
+                ("786f", TaskStatus::Pending("task".into())),
+                ("mistyped", TaskStatus::Unknown),
             ])
         );
     });
 }
 
 #[test]
-fn completed_handles_are_left_out_until_calls_in_the_response_settle() {
+fn declared_handles_are_reported_once_bound_whichever_call_runs_first() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
-        agent(&store, &["x", "y"]).await;
-        bind(&store, "x", "x").await.unwrap();
-        bind(&store, "y", "y").await.unwrap();
-        store
-            .append_tool_result(1.into(), &result("x"))
-            .await
-            .unwrap();
-        store
-            .append_tool_result(1.into(), &result("y"))
-            .await
-            .unwrap();
-        store
-            .append_model_response(
-                1.into(),
-                3.into(),
-                false,
-                &response(&["spawn", "other", "wait"]),
-            )
-            .await
-            .unwrap();
+        agent(&store, &["build", "tests", "wait"]).await;
         let access = store.tool_call_access(1.into(), "wait".into());
-        let task_handles = ["x".into(), "y".into()];
+        let task_handles = ["build".into(), "tests".into()];
+        let declared = declared(&[("build", "build"), ("tests", "tests")]);
 
-        let unsettled = access.state(None, &task_handles).await.unwrap();
+        bind(&store, "build", "build").await.unwrap();
+        let held = access.state(None, &task_handles, &declared).await.unwrap();
         let (bound, binding) = woken(
             &store,
-            access.state(Some(unsettled.revision), &task_handles),
-            bind(&store, "spawn", "x"),
+            access.state(Some(held.revision), &task_handles, &declared),
+            bind(&store, "tests", "tests"),
         )
         .await;
         binding.unwrap();
         let bound = bound.unwrap();
-        store
-            .append_tool_result(1.into(), &result("spawn"))
-            .await
-            .unwrap();
-        let finished = access
-            .state(Some(bound.revision), &task_handles)
-            .await
-            .unwrap();
-        let (settled, _) = woken(
-            &store,
-            access.state(Some(finished.revision), &task_handles),
-            statuses(&store, "other", &[]),
-        )
-        .await;
-        let settled = settled.unwrap();
 
-        assert_eq!(unsettled.task_handles, handles(&[]));
+        assert_eq!(
+            held.task_handles,
+            handles(&[("build", TaskStatus::Pending("build".into()))])
+        );
         assert_eq!(
             bound.task_handles,
-            handles(&[("x", TaskStatus::Pending("spawn".into()))])
-        );
-        assert_eq!(finished.task_handles, handles(&[]));
-        assert_eq!(
-            settled.task_handles,
             handles(&[
-                ("x", TaskStatus::Completed("spawn".into())),
-                ("y", TaskStatus::Completed("y".into())),
+                ("build", TaskStatus::Pending("build".into())),
+                ("tests", TaskStatus::Pending("tests".into())),
             ])
         );
     });
 }
 
 #[test]
-fn completed_handles_do_not_wait_for_calls_of_earlier_responses() {
+fn reused_handles_are_left_out_until_bound_again() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
-        agent(&store, &["x", "earlier"]).await;
-        bind(&store, "x", "x").await.unwrap();
+        agent(&store, &["x"]).await;
+        bind(&store, "x", "tests").await.unwrap();
         store
             .append_tool_result(1.into(), &result("x"))
             .await
             .unwrap();
+        respond(&store, &["spawn", "wait"]).await;
+        let access = store.tool_call_access(1.into(), "wait".into());
+        let task_handles = ["tests".into()];
+        let declared = declared(&[("spawn", "tests")]);
+
+        let held = access.state(None, &task_handles, &declared).await.unwrap();
+        let (bound, binding) = woken(
+            &store,
+            access.state(Some(held.revision), &task_handles, &declared),
+            bind(&store, "spawn", "tests"),
+        )
+        .await;
+        binding.unwrap();
+        let bound = bound.unwrap();
+
+        assert_eq!(held.task_handles, handles(&[]));
+        assert_eq!(
+            bound.task_handles,
+            handles(&[("tests", TaskStatus::Pending("spawn".into()))])
+        );
+    });
+}
+
+#[test]
+fn declared_handles_are_reported_once_their_unbound_calls_resolve() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["x", "holder"]).await;
+        bind(&store, "x", "build").await.unwrap();
+        bind(&store, "holder", "tests").await.unwrap();
         store
-            .append_model_response(1.into(), 2.into(), false, &response(&["wait"]))
+            .append_tool_result(1.into(), &result("x"))
             .await
             .unwrap();
+        respond(&store, &["late", "refused", "wait"]).await;
+        let access = store.tool_call_access(1.into(), "wait".into());
+        let task_handles = ["build".into(), "tests".into()];
+        let declared = declared(&[("late", "build"), ("refused", "tests")]);
 
-        let statuses = statuses(&store, "wait", &["x", "missing"]).await;
+        let refused = bind(&store, "refused", "tests").await.unwrap_err();
+        let held = access.state(None, &task_handles, &declared).await.unwrap();
+        let (holder, _) = woken(
+            &store,
+            access.state(Some(held.revision), &task_handles, &declared),
+            store.append_tool_result(1.into(), &result("holder")),
+        )
+        .await;
+        let holder = holder.unwrap();
+        let (late, _) = woken(
+            &store,
+            access.state(Some(holder.revision), &task_handles, &declared),
+            store.append_tool_result(1.into(), &result("late")),
+        )
+        .await;
+        let late = late.unwrap();
+        let (resolved, _) = woken(
+            &store,
+            access.state(Some(late.revision), &task_handles, &declared),
+            store.append_tool_result(1.into(), &result("refused")),
+        )
+        .await;
+        let resolved = resolved.unwrap();
+
+        assert_matches!(refused, StoreError::TaskHandleInUse);
+        assert_eq!(
+            held.task_handles,
+            handles(&[("tests", TaskStatus::Pending("holder".into()))])
+        );
+        assert_eq!(holder.task_handles, handles(&[]));
+        assert_eq!(
+            late.task_handles,
+            handles(&[("build", TaskStatus::Completed("x".into()))])
+        );
+        assert_eq!(
+            resolved.task_handles,
+            handles(&[
+                ("build", TaskStatus::Completed("x".into())),
+                ("tests", TaskStatus::Completed("holder".into())),
+            ])
+        );
+    });
+}
+
+#[test]
+fn unbound_calls_of_earlier_responses_hold_their_declared_handles() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["spawn"]).await;
+        respond(&store, &["wait"]).await;
+        let access = store.tool_call_access(1.into(), "wait".into());
+        let task_handles = ["tests".into()];
+        let declared = declared(&[("spawn", "tests")]);
+
+        let unbound = access.unbound_calls().await.unwrap();
+        let held = access.state(None, &task_handles, &declared).await.unwrap();
+        let (resolved, _) = woken(
+            &store,
+            access.state(Some(held.revision), &task_handles, &declared),
+            store.append_tool_result(1.into(), &result("spawn")),
+        )
+        .await;
+        let resolved = resolved.unwrap();
+
+        assert_eq!(unbound, [call("drive"), call("spawn")]);
+        assert_eq!(held.task_handles, handles(&[]));
+        assert_eq!(
+            resolved.task_handles,
+            handles(&[("tests", TaskStatus::Unknown)])
+        );
+    });
+}
+
+#[test]
+fn bindings_survive_a_restart() {
+    let path = std::env::temp_dir().join(format!("fleet-handles-{}.redb", std::process::id()));
+    futures_executor::block_on(async {
+        {
+            let store = Store::open(&path).unwrap();
+            agent(&store, &["spawn"]).await;
+            bind(&store, "spawn", "x").await.unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+
+        let statuses = statuses(&store, "drive", &["x"]).await;
 
         assert_eq!(
             statuses,
-            handles(&[("x", TaskStatus::Completed("x".into()))])
-        );
-    });
-}
-
-#[test]
-fn sibling_reads_of_unknown_handles_settle_each_other() {
-    futures_executor::block_on(async {
-        let store = Store::memory().unwrap();
-        agent(&store, &["bound", "resolved", "interrupted", "wait"]).await;
-        bind(&store, "bound", "x").await.unwrap();
-        store
-            .append_tool_result(1.into(), &result("resolved"))
-            .await
-            .unwrap();
-        store
-            .tool_call_access(1.into(), "drive".into())
-            .interrupt("stop", &["interrupted".into()])
-            .await
-            .unwrap();
-        let access = store.tool_call_access(1.into(), "drive".into());
-        let task_handles = ["missing".into()];
-
-        let first = access.state(None, &task_handles).await.unwrap();
-        let (drive, wait) = woken(
-            &store,
-            access.state(Some(first.revision), &task_handles),
-            statuses(&store, "wait", &["other"]),
-        )
-        .await;
-        let drive = drive.unwrap();
-
-        assert_eq!(first.task_handles, handles(&[]));
-        assert_eq!(
-            drive.task_handles,
-            handles(&[("missing", TaskStatus::Unknown)])
-        );
-        assert_eq!(wait, handles(&[("other", TaskStatus::Unknown)]));
-    });
-}
-
-#[test]
-fn bindings_and_reads_survive_a_restart() {
-    let path = std::env::temp_dir().join(format!("fleet-handles-{}.redb", std::process::id()));
-    futures_executor::block_on(async {
-        let before = {
-            let store = Store::open(&path).unwrap();
-            agent(&store, &["spawn", "reader", "late"]).await;
-            bind(&store, "spawn", "x").await.unwrap();
-            statuses(&store, "reader", &[]).await;
-            statuses(&store, "drive", &["x", "missing"]).await
-        };
-        let store = Store::open(&path).unwrap();
-
-        statuses(&store, "late", &[]).await;
-        let after = statuses(&store, "drive", &["x", "missing"]).await;
-
-        assert_eq!(
-            before,
             handles(&[("x", TaskStatus::Pending("spawn".into()))])
-        );
-        assert_eq!(
-            after,
-            handles(&[
-                ("x", TaskStatus::Pending("spawn".into())),
-                ("missing", TaskStatus::Unknown),
-            ])
         );
     });
     std::fs::remove_file(&path).unwrap();
@@ -512,12 +514,12 @@ fn state_reports_detached_calls_as_async() {
             .append_model_response(1.into(), 1.into(), false, &response)
             .await
             .unwrap();
-        let before = access.state(None, &[]).await.unwrap();
+        let before = access.state(None, &[], &BTreeMap::new()).await.unwrap();
         store
             .detach_tool_call(1.into(), &"sync".into(), &detach)
             .await
             .unwrap();
-        let after = access.state(None, &[]).await.unwrap();
+        let after = access.state(None, &[], &BTreeMap::new()).await.unwrap();
 
         let detached = PendingToolCall {
             id: "sync".into(),
@@ -541,7 +543,7 @@ fn state_counts_messages_since_the_driving_call() {
         agent(&store, &[]).await;
         let access = store.tool_call_access(1.into(), "drive".into());
 
-        let state = access.state(None, &[]).await.unwrap();
+        let state = access.state(None, &[], &BTreeMap::new()).await.unwrap();
         assert_eq!(state.messages, MessageCounts::default());
 
         store
@@ -563,7 +565,7 @@ fn state_counts_messages_since_the_driving_call() {
             .await
             .unwrap();
 
-        let state = access.state(None, &[]).await.unwrap();
+        let state = access.state(None, &[], &BTreeMap::new()).await.unwrap();
         assert_eq!(
             state.messages,
             MessageCounts {
@@ -580,14 +582,17 @@ fn state_waits_for_a_newer_revision() {
         let store = Store::memory().unwrap();
         agent(&store, &[]).await;
         let access = store.tool_call_access(1.into(), "drive".into());
-        let current = access.state(None, &[]).await.unwrap();
+        let current = access.state(None, &[], &BTreeMap::new()).await.unwrap();
 
-        let (state, ()) = future::join(access.state(Some(current.revision), &[]), async {
-            store
-                .send_message("steer", 1.into(), &message(2, MessageMode::Steer))
-                .await
-                .unwrap();
-        })
+        let (state, ()) = future::join(
+            access.state(Some(current.revision), &[], &BTreeMap::new()),
+            async {
+                store
+                    .send_message("steer", 1.into(), &message(2, MessageMode::Steer))
+                    .await
+                    .unwrap();
+            },
+        )
         .await;
         let state = state.unwrap();
         assert!(state.revision > current.revision);
@@ -630,13 +635,20 @@ fn access_closes_once_the_driving_call_is_interrupted() {
         agent(&store, &["a"]).await;
         let access = store.tool_call_access(1.into(), "drive".into());
         access.interrupt("stop", &["a".into()]).await.unwrap();
-        let before = access.state(None, &[]).await.unwrap().revision;
+        let before = access
+            .state(None, &[], &BTreeMap::new())
+            .await
+            .unwrap()
+            .revision;
 
         store
             .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
             .await
             .unwrap();
-        let error = access.state(Some(before), &[]).await.unwrap_err();
+        let error = access
+            .state(Some(before), &[], &BTreeMap::new())
+            .await
+            .unwrap_err();
         assert_matches!(error, StoreError::ScopeClosed);
         access.interrupt("stop", &["a".into()]).await.unwrap();
         let error = access.interrupt("stop", &[]).await.unwrap_err();
@@ -652,7 +664,10 @@ fn access_closes_once_the_driving_call_is_interrupted() {
             .await
             .unwrap()
             .revision;
-        let error = access.state(Some(current), &[]).await.unwrap_err();
+        let error = access
+            .state(Some(current), &[], &BTreeMap::new())
+            .await
+            .unwrap_err();
         assert_matches!(error, StoreError::ScopeClosed);
     });
 }

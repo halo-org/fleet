@@ -1008,7 +1008,7 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
                 { "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["slow", "fast"] } }] },
                 {
                     "tool_calls": [
-                        delegate("fast", json!({ "text": "Again." })),
+                        delegate("fast", json!({ "text": "Again.", "delay_ms": 100 })),
                         delegate("twin", json!({ "text": "Twin." })),
                         delegate("twin", json!({ "text": "Twin." })),
                         wait,
@@ -1045,6 +1045,13 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
         let stopped = ("Stopped: slow.\nAlready finished: fast.".into(), false);
         let position = |result| results.iter().position(|other| other == result).unwrap();
         assert!(position(&interrupted) < position(&stopped));
+        let text = |text: &str| results.iter().position(|(other, _)| other == text).unwrap();
+        let waits = results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (text, _))| (text == "Finished: fast.").then_some(index))
+            .collect::<Vec<_>>();
+        assert!(text("Helped.") < waits[0] && text("Again.") < waits[1]);
         let mut results = results;
         results.sort();
         assert_eq!(
