@@ -2,8 +2,8 @@
 
 `oneshot_agent` and `oneshot_agent_async` run a task in a new child agent and
 return its response. `parent` resolves a workspace from the parent
-agent's current role. The plugin needs agent, blob, tool call and read-only role
-access; it does not need workspace I/O, process, filesystem or HTTP access. Its
+agent's current role. The plugin needs agent, blob and read-only role access; it
+does not need tool call, workspace I/O, process, filesystem or HTTP access. Its
 [toolkit](../fleet/README.md#toolkits) `default` has both tools, each aliased by its
 name.
 
@@ -29,9 +29,7 @@ starts an agent, so a wait in the same response finds the task whichever call ru
 first. A call whose name is held by another running call returns an error without
 starting an agent. When calls in the same response use one name, the first to bind
 it runs. Names of finished calls can be reused. Calls made before `task` existed
-still run without a name. `oneshot_agent_async` binds its task through tool call
-access, so approve `tool_calls` for providers that offer it. Without it, those
-calls fail.
+still run without a name. Binding a task needs no tool call approval.
 
 The driving tool call owns execution until its result is durably committed or
 it is interrupted. Ending a parent turn, retrying a call or dropping an attempt
@@ -81,8 +79,7 @@ Then create the providers with `PUT /providers/helpers`:
   "capabilities": {
     "agents": true,
     "blobs": true,
-    "roles": "read",
-    "tool_calls": true
+    "roles": "read"
   }
 }
 ```
@@ -106,7 +103,7 @@ Agent metadata reads are restricted to relatives; conversation reads are
 restricted to the caller and its descendants. An agent ID alone grants no access.
 
 The plugin's [setup](../fleet/README.md#setup) schema describes `roles`. Its requirements are
-agents, blobs, tool calls and `"roles": "read"`, and an invalid config is rejected.
+agents, blobs and `"roles": "read"`, and an invalid config is rejected.
 
 Give the calling role a tool:
 

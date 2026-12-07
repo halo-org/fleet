@@ -3,7 +3,6 @@
   "capabilities": {
     "agents": true,
     "blobs": true,
-    "roles": "read",
-    "tool_calls": true
+    "roles": "read"
   }
 }
