@@ -82,7 +82,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         roles: RoleAccess::Read,
         skills: SkillAccess::None,
         agents: true,
-        tool_calls: true,
+        tool_calls: false,
         tool_access: false,
         registry: RegistryAccess::None,
     })
@@ -128,9 +128,9 @@ mod tests {
     }
 
     #[test]
-    fn requirements_name_agents_blobs_tool_calls_and_role_reads() {
+    fn requirements_name_agents_blobs_and_role_reads() {
         let access = requirements(r#"{ "roles": ["reviewer"] }"#).unwrap();
-        assert!(access.agents && access.blobs && access.tool_calls);
+        assert!(access.agents && access.blobs && !access.tool_calls);
         assert_eq!(access.roles, RoleAccess::Read);
         assert!(!access.workspaces && access.http.is_empty());
 
