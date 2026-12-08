@@ -85,6 +85,10 @@ pub const fn legacy_interrupt_includes_async_tool_calls() -> bool {
 pub struct EventRecord {
     pub event: data::Event,
     pub revision: u128,
+    /// When the store appended the event in Unix milliseconds, not when it was produced. Absent in
+    /// earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appended_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -502,6 +506,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
             &EventRecord {
                 event: data::Event { cursor, payload },
                 revision: agent.revision,
+                appended_at: Some(crate::agents::now_millis()),
             },
         )?;
         self.change(
@@ -594,8 +599,27 @@ pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::Store;
+    use fleet_core::{
+        Agent, ClientStore as _, Configured, Event, EventPayload, JsonObject, RuntimeStore as _,
+        TurnEnd,
+    };
+    use futures_util::TryStreamExt as _;
     use redb::ReadableDatabase as _;
     use serde_json::json;
+
+    async fn store_with_agent() -> Store {
+        let store = Store::memory().unwrap();
+        let agent = Agent {
+            id: 1.into(),
+            role: Configured {
+                name: "assistant".into(),
+                config: JsonObject::new(),
+            },
+            extensions: JsonObject::new(),
+        };
+        store.create_agent("create", &agent, None).await.unwrap();
+        store
+    }
 
     async fn stored_format(store: &Store) -> Option<u32> {
         store
@@ -633,6 +657,135 @@ mod tests {
 
         std::fs::remove_file(path).unwrap();
         assert_eq!(formats, (Some(6), Some(8)));
+    }
+
+    #[test]
+    fn events_record_when_they_were_appended() {
+        let usage = data::ModelUsage {
+            input: 1,
+            output: 1,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        let output = data::ToolOutput {
+            content: Vec::new(),
+            structured_content: None,
+            is_error: false,
+        };
+        let payloads = vec![
+            data::EventPayload::Input(1, Vec::new()),
+            data::EventPayload::ModelResponse(data::ModelResponse {
+                output: Vec::new(),
+                usage: usage.clone(),
+                provenance: data::ModelProvenance {
+                    provider_id: "test".into(),
+                    model_id: "test".into(),
+                },
+                continuation_token: None,
+            }),
+            data::EventPayload::ToolCallDetached(
+                "call".into(),
+                data::ToolDetach {
+                    output: output.clone(),
+                    resume: None,
+                },
+            ),
+            data::EventPayload::ToolResult(data::ToolResult {
+                call_id: "call".into(),
+                output,
+            }),
+            data::EventPayload::Compaction(data::Compaction {
+                last_event: 3,
+                input: Vec::new(),
+                pending_tool_calls: Vec::new(),
+                usage,
+            }),
+            data::EventPayload::TurnEnd(data::TurnEnd::Completed),
+        ];
+
+        let (before, times, after) = futures_executor::block_on(async {
+            let store = store_with_agent().await;
+            let before = crate::agents::now_millis();
+            let times = store
+                .worker()
+                .call(move |worker| {
+                    let transaction = worker.database.begin_write()?;
+                    {
+                        let mut records = Records(transaction.open_table(RECORDS)?);
+                        let mut agent = records.agent(1)?;
+                        for payload in payloads {
+                            records.append_event(&mut agent, payload)?;
+                        }
+                        records.save_agent(&agent)?;
+                    }
+                    transaction.commit()?;
+                    let transaction = worker.database.begin_read()?;
+                    Records(transaction.open_table(RECORDS)?)
+                        .prefix::<EventRecord>(&key(EVENT, 1, &[]))?
+                        .map(|record| record.map(|record| record.appended_at))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .unwrap();
+            (before, times, crate::agents::now_millis())
+        });
+
+        assert_eq!(times.len(), 6);
+        assert!(
+            times
+                .iter()
+                .all(|time| time.is_some_and(|time| (before..=after).contains(&time)))
+        );
+    }
+
+    #[test]
+    fn events_stored_without_a_time_still_load() {
+        let stored = json!({
+            "event": {
+                "cursor": 0,
+                "payload": {
+                    "TurnEnd": "Completed",
+                },
+            },
+            "revision": 1,
+        });
+
+        let record = serde_json::from_value::<EventRecord>(stored.clone()).unwrap();
+        let events = futures_executor::block_on(async {
+            let store = store_with_agent().await;
+            let legacy = stored.clone();
+            store
+                .worker()
+                .call(move |worker| {
+                    let transaction = worker.database.begin_write()?;
+                    {
+                        let mut records = Records(transaction.open_table(RECORDS)?);
+                        let mut agent = records.agent(1)?;
+                        records.put(&key(EVENT, 1, &0_u128.to_be_bytes()), &legacy)?;
+                        agent.latest_event = Some(0);
+                        records.save_agent(&agent)?;
+                    }
+                    transaction.commit()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            store
+                .events(1.into(), 0.into(), None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        });
+
+        assert_eq!(record.appended_at, None);
+        assert_eq!(serde_json::to_value(record).unwrap(), stored);
+        assert_eq!(
+            events,
+            [Event {
+                cursor: 0.into(),
+                payload: EventPayload::TurnEnd(TurnEnd::Completed),
+            }]
+        );
     }
 
     #[test]
