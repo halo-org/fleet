@@ -4,7 +4,7 @@ use crate::{
 };
 use fleet_core::{ModelResponseChunk, Wake};
 use futures_channel::oneshot;
-use redb::ReadableDatabase as _;
+use redb::{ReadableDatabase as _, WriteTransaction};
 use std::{collections::BTreeMap, sync::mpsc, thread};
 
 pub struct Worker {
@@ -80,6 +80,19 @@ impl Worker {
             &mut AgentRecord,
         ) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.mutate_in(agent_id, |_, records, agent| operation(records, agent))
+    }
+
+    /// Mutates an agent with access to the transaction's other tables.
+    pub fn mutate_in<T>(
+        &mut self,
+        agent_id: u128,
+        operation: impl FnOnce(
+            &WriteTransaction,
+            &mut Records<redb::Table<'_, &[u8], &[u8]>>,
+            &mut AgentRecord,
+        ) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let transaction = self.database.begin_write()?;
         let (result, latest_event, interrupted, summary_changed) = {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
@@ -89,7 +102,7 @@ impl Worker {
                 .revision
                 .checked_add(1)
                 .expect("revisions do not overflow");
-            let result = operation(&mut records, &mut agent)?;
+            let result = operation(&transaction, &mut records, &mut agent)?;
             records.update_activity(&mut agent, &activity)?;
             records.save_agent(&agent)?;
             let summary_changed =

@@ -40,6 +40,11 @@
 //! The `tool-access` feature provides `ToolAccessScope`, the receipts and state of tool calls made
 //! within a driving call through tool access. They are deleted with all feature sets when the
 //! driving call resolves or its agent is deleted.
+//!
+//! The `usage` feature implements `fleet_kit::UsageLedger`. Appending a model response or
+//! compaction adds its token usage to totals by UTC hour, model, role name and kind, with all
+//! feature sets. A compaction's model is the one named by the compaction entries of its input, or
+//! unknown. The totals live in their own table and are kept when agents are deleted.
 
 #[cfg(feature = "subagents")]
 mod agent_access;
@@ -74,6 +79,9 @@ mod tool_access;
 mod tool_access_records;
 #[cfg(feature = "tool-calls")]
 mod tool_call_access;
+#[cfg(feature = "usage")]
+mod usage;
+mod usage_records;
 mod worker;
 
 #[cfg(feature = "queries")]

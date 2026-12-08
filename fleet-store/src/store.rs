@@ -85,6 +85,7 @@ impl Store {
         transaction.open_table(crate::skill_records::FILES)?;
         transaction.open_table(crate::scope_records::SCOPES)?;
         transaction.open_table(crate::scope_records::REQUESTS)?;
+        transaction.open_table(crate::usage_records::USAGE)?;
         transaction.commit()?;
         let listeners = Listeners::default();
         let worker = Arc::new(WorkerHandle::new(database, listeners.clone())?);
@@ -919,7 +920,7 @@ impl RuntimeStore for Store {
         let response: data::ModelResponse = response.clone().into();
         self.worker()
             .call(move |worker| {
-                let notified = worker.mutate(agent_id.into(), |records, agent| {
+                let notified = worker.mutate_in(agent_id.into(), |tx, records, agent| {
                     agent.check_latest_event(Some(expected_latest_event.into()))?;
                     if agent.parked_at == agent.latest_event {
                         return Err(StoreError::Conflict("agent is parked at the input cursor"));
@@ -951,6 +952,7 @@ impl RuntimeStore for Store {
                             }
                         }
                     }
+                    crate::usage_records::record_response(tx, agent, &response)?;
                     let cursor =
                         records.append_event(agent, data::EventPayload::ModelResponse(response))?;
                     for call in tool_calls {
@@ -1021,7 +1023,7 @@ impl RuntimeStore for Store {
         let compaction: data::Compaction = compaction.clone().into();
         self.worker()
             .call(move |worker| {
-                worker.mutate(agent_id.into(), |records, agent| {
+                worker.mutate_in(agent_id.into(), |tx, records, agent| {
                     agent.check_latest_event(Some(expected_latest_event.into()))?;
                     if records
                         .get::<EventRecord>(&records::key(
@@ -1071,6 +1073,7 @@ impl RuntimeStore for Store {
                     {
                         return Err(StoreError::Conflict("pending tool calls do not match"));
                     }
+                    crate::usage_records::record_compaction(tx, agent, &compaction)?;
                     let parked = agent.parked_at == agent.latest_event;
                     records.append_event(agent, data::EventPayload::Compaction(compaction))?;
                     if parked {
