@@ -11,8 +11,8 @@ mod tests {
         RuntimeStore as _,
     };
     use fleet_kit::{
-        AgentCollection as _, AgentMetadata, AgentsQuery, EventQuery, InboxAction, InboxState,
-        Queries, QueryUpdate,
+        AgentCollection as _, AgentKind, AgentMetadata, AgentsQuery, EventQuery, InboxAction,
+        InboxState, Queries, QueryUpdate,
     };
     use fleet_store::{Store, StoreError};
     use futures_util::{StreamExt as _, future};
@@ -406,13 +406,25 @@ mod tests {
             assert!(after.version > before.version);
             assert_eq!(after.position, before.position);
             assert_eq!(after.since, before.since);
-            assert_eq!(after.until, before.until);
-            assert_eq!(after.inbox, InboxState::Snoozed);
+            assert_eq!(after.kind, before.kind);
+            assert_matches!(
+                after.kind,
+                AgentKind::Root {
+                    inbox: InboxState::Snoozed,
+                    ..
+                }
+            );
             assert_eq!(deadline, Some(u64::MAX));
 
             store.expire_snoozes(u64::MAX).await.unwrap();
             let expired = store.agents(AgentsQuery::default()).await.unwrap();
-            assert_eq!(expired.agents[0].inbox, InboxState::Pending);
+            assert_matches!(
+                expired.agents[0].kind,
+                AgentKind::Root {
+                    inbox: InboxState::Pending,
+                    ..
+                }
+            );
             assert_eq!(expired.agents[0].title, after.title);
             assert_eq!(expired.agents[0].metadata_version, after.metadata_version);
         });

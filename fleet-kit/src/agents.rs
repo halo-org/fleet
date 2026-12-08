@@ -58,7 +58,7 @@ impl fmt::Display for CollectionRevision {
     }
 }
 
-/// An agent's inbox section.
+/// A root agent's inbox section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InboxState {
     /// Idle and awaiting attention.
@@ -71,7 +71,21 @@ pub enum InboxState {
     Settled,
 }
 
-/// The sections to scan.
+/// A child agent's state.
+///
+/// A child is live until the scope of the call that created it has closed and its
+/// remaining work has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChildState {
+    /// Live and not working.
+    Idle,
+    /// Live and waiting for or executing a turn.
+    Working,
+    /// No longer live. A child never leaves this state.
+    Ended,
+}
+
+/// The inbox sections to scan.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum InboxFilter {
     /// Every section.
@@ -83,18 +97,70 @@ pub enum InboxFilter {
     State(InboxState),
 }
 
+/// The child states to scan.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ChildFilter {
+    /// Every state.
+    #[default]
+    All,
+    /// Idle and working children.
+    Live,
+    /// One state.
+    State(ChildState),
+}
+
+/// The agents to scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsFilter {
+    /// Agents without a parent, in these inbox sections.
+    Roots(InboxFilter),
+    /// The children of this agent, in these states.
+    Children(AgentId, ChildFilter),
+}
+
+/// A section of a scan: an inbox section for root agents or a state for children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AgentSection {
+    /// A root agent's inbox section.
+    Inbox(InboxState),
+    /// A child agent's state.
+    Child(ChildState),
+}
+
 /// An exclusive scan position, ordered by section, section order, then agent ID.
 ///
 /// Section order is entry time, except snoozes which use their wake deadline.
 /// Positions remain valid bounds after the referenced agent moves or disappears.
+/// Bound a scan only with positions of its own kind of section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentPosition {
     /// The section containing this position.
-    pub inbox: InboxState,
+    pub section: AgentSection,
     /// The provider's section ordering value; not a synchronization revision.
     pub order: u128,
     /// The tie-breaking agent ID.
     pub id: AgentId,
+}
+
+/// Whether an agent is a root or a child, with its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentKind {
+    /// An agent without a parent, managed in the inbox.
+    Root {
+        /// The inbox section.
+        inbox: InboxState,
+        /// The snooze deadline, in Unix milliseconds, if snoozed.
+        until: Option<u64>,
+        /// When the agent was pinned, in Unix milliseconds.
+        pinned: Option<u64>,
+    },
+    /// An agent created by a tool call.
+    Child {
+        /// The tool call that created the agent.
+        parent: AgentParent,
+        /// The child's state.
+        state: ChildState,
+    },
 }
 
 /// The current, small collection representation of an agent.
@@ -104,22 +170,16 @@ pub struct AgentSummary {
     pub id: AgentId,
     /// Its configured role.
     pub role: RoleName,
-    /// The tool call that created the agent, if any.
-    pub parent: Option<AgentParent>,
     /// The optional display title.
     pub title: Option<String>,
-    /// When the agent was pinned, in Unix milliseconds.
-    pub pinned: Option<u64>,
     /// Last metadata change, in this agent's revision sequence.
     pub metadata_version: Revision,
     /// Last collection change to this summary.
     pub version: CollectionRevision,
-    /// The inbox section.
-    pub inbox: InboxState,
-    /// When the agent entered this section, in Unix milliseconds.
+    /// Whether the agent is a root or a child, with its state.
+    pub kind: AgentKind,
+    /// When the agent entered its section, in Unix milliseconds.
     pub since: u64,
-    /// The snooze deadline, in Unix milliseconds, if snoozed.
-    pub until: Option<u64>,
     /// Whether an agent-wide interrupt is pending.
     pub interrupt_pending: bool,
     /// Why the agent is stalled, if it is.
@@ -139,10 +199,8 @@ pub struct AgentSummary {
 /// for those transitions. A page's revision covers only its scanned range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentsQuery {
-    /// Scans the children of this agent, or agents without a parent when `None`.
-    pub parent: Option<AgentId>,
-    /// Sections to scan.
-    pub inbox: InboxFilter,
+    /// The agents and sections to scan.
+    pub filter: AgentsFilter,
     /// Exclusive starting position.
     pub from: Option<AgentPosition>,
     /// Exclusive stopping position.
@@ -158,8 +216,7 @@ pub struct AgentsQuery {
 impl Default for AgentsQuery {
     fn default() -> Self {
         Self {
-            parent: None,
-            inbox: InboxFilter::All,
+            filter: AgentsFilter::Roots(InboxFilter::All),
             from: None,
             until: None,
             direction: EventDirection::Forward,
@@ -241,7 +298,7 @@ pub trait AgentCollection {
     ///
     /// `expected` is [`AgentSummary::metadata_version`], not its collection version.
     /// Pinning records the current time and keeps an existing pin. Settled agents
-    /// cannot be pinned. Activity does not prevent changes.
+    /// cannot be pinned, and children have no pin. Activity does not prevent changes.
     fn set_pinned(
         &self,
         idempotency_key: &str,
@@ -252,7 +309,7 @@ pub trait AgentCollection {
 
     /// Applies an idempotent action if the agent is idle at `expected`.
     ///
-    /// Settling also unpins the agent.
+    /// Settling also unpins the agent. Children have no inbox.
     fn set_inbox(
         &self,
         idempotency_key: &str,

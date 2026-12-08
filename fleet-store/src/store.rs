@@ -35,9 +35,10 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 and 6 databases are upgraded transactionally to format 7, which records detached
-    /// tool calls. Format 5 databases also gain indexes of the agents holding each blob and the
-    /// request receipts of each agent. Older binaries cannot reopen an upgraded database.
+    /// Format 5 to 7 databases are upgraded transactionally to format 8, which records detached
+    /// tool calls and gives child agents a state instead of an inbox section. Format 5 databases
+    /// also gain indexes of the agents holding each blob and the request receipts of each agent.
+    /// Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -64,12 +65,16 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(7) => {}
-                Some(6) | None => records.put(&[], &7_u32)?,
-                Some(5) => {
-                    crate::blob_records::index_holders(&mut records)?;
-                    records.index_requests()?;
-                    records.put(&[], &7_u32)?;
+                Some(8) => {}
+                None => records.put(&[], &8_u32)?,
+                Some(format @ 5..=7) => {
+                    if format == 5 {
+                        crate::blob_records::index_holders(&mut records)?;
+                        records.index_requests()?;
+                    }
+                    let scopes = transaction.open_table(crate::scope_records::SCOPES)?;
+                    crate::agents::restate_children(&mut records, &scopes)?;
+                    records.put(&[], &8_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }

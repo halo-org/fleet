@@ -9,8 +9,9 @@ use fleet_core::{
     ToolCall, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
-    AgentCollection as _, AgentParent, AgentSummary, AgentsQuery, CollectionRevision,
-    EventDirection, Extension as _, InboxAction, InboxFilter, InboxState, Queries, QueryUpdate,
+    AgentCollection as _, AgentKind, AgentParent, AgentSection, AgentSummary, AgentsFilter,
+    AgentsQuery, ChildFilter, ChildState, CollectionRevision, EventDirection, Extension as _,
+    InboxAction, InboxFilter, InboxState, Queries, QueryUpdate,
 };
 use fleet_store::{Store, StoreError, WorkspaceRelease, WorkspaceReleaseState};
 use futures_util::future;
@@ -81,6 +82,20 @@ fn agents(releases: &[WorkspaceRelease]) -> Vec<AgentId> {
     releases.iter().map(WorkspaceRelease::agent).collect()
 }
 
+fn inbox(summary: &AgentSummary) -> InboxState {
+    let AgentKind::Root { inbox, .. } = summary.kind else {
+        panic!("agent is a child");
+    };
+    inbox
+}
+
+fn pinned_at(summary: &AgentSummary) -> Option<u64> {
+    let AgentKind::Root { pinned, .. } = summary.kind else {
+        panic!("agent is a child");
+    };
+    pinned
+}
+
 async fn summary(store: &Store, id: u128) -> AgentSummary {
     store
         .agents(AgentsQuery::default())
@@ -108,7 +123,7 @@ fn raced_scans_resume_from_the_minimum_and_coalesce_superseded_versions() {
             .unwrap();
         let unsettled = store
             .agents(AgentsQuery {
-                inbox: InboxFilter::Unsettled,
+                filter: AgentsFilter::Roots(InboxFilter::Unsettled),
                 ..AgentsQuery::default()
             })
             .await
@@ -121,7 +136,7 @@ fn raced_scans_resume_from_the_minimum_and_coalesce_superseded_versions() {
             .unwrap();
         let settled = store
             .agents(AgentsQuery {
-                inbox: InboxFilter::State(InboxState::Settled),
+                filter: AgentsFilter::Roots(InboxFilter::State(InboxState::Settled)),
                 ..AgentsQuery::default()
             })
             .await
@@ -131,7 +146,7 @@ fn raced_scans_resume_from_the_minimum_and_coalesce_superseded_versions() {
             .agents_updates(unsettled.revision.min(settled.revision))
             .await
             .unwrap();
-        assert_eq!(update.agents[0].inbox, InboxState::Busy);
+        assert_eq!(inbox(&update.agents[0]), InboxState::Busy);
 
         store.consume_messages(1.into(), None, true).await.unwrap();
         store
@@ -151,7 +166,7 @@ fn raced_scans_resume_from_the_minimum_and_coalesce_superseded_versions() {
         let catchup = store.agents_updates(update.revision).await.unwrap();
         assert_eq!(catchup.agents, later.agents);
         assert_eq!(catchup.revision, later.revision);
-        assert_eq!(catchup.agents[0].inbox, InboxState::Settled);
+        assert_eq!(inbox(&catchup.agents[0]), InboxState::Settled);
         assert_eq!(
             store.agents_updates(update.revision).await.unwrap(),
             catchup
@@ -184,7 +199,7 @@ fn messages_reopen_settled_agents_before_consumption() {
             let busy = summary(&store, 1).await;
             let state = store.agent_state(1.into()).await.unwrap().unwrap();
 
-            assert_eq!(busy.inbox, InboxState::Busy);
+            assert_eq!(inbox(&busy), InboxState::Busy);
             assert!(busy.version > settled.version);
             assert_eq!(state.latest_event, None);
 
@@ -226,7 +241,7 @@ fn pages_are_scans_and_a_removed_boundary_still_works() {
                 .unwrap();
         }
         let query = AgentsQuery {
-            inbox: InboxFilter::State(InboxState::Settled),
+            filter: AgentsFilter::Roots(InboxFilter::State(InboxState::Settled)),
             direction: EventDirection::Backward,
             limit: NonZeroUsize::new(2).unwrap(),
             ..AgentsQuery::default()
@@ -339,7 +354,7 @@ fn snoozes_are_idle_only_version_checked_and_cancelled_by_activity() {
         );
         assert_eq!(store.next_snooze().await.unwrap(), Some(deadline));
         let snoozed = summary(&store, 1).await;
-        assert_eq!(snoozed.inbox, InboxState::Snoozed);
+        assert_eq!(inbox(&snoozed), InboxState::Snoozed);
         // An acknowledged retry remains successful after the version changes.
         store
             .set_inbox(
@@ -369,9 +384,9 @@ fn snoozes_are_idle_only_version_checked_and_cancelled_by_activity() {
             .await
             .unwrap();
         let busy = summary(&store, 1).await;
-        assert_eq!(busy.inbox, InboxState::Busy);
+        assert_eq!(inbox(&busy), InboxState::Busy);
         assert!(busy.version > snoozed.version);
-        assert_eq!(busy.until, None);
+        assert_matches!(busy.kind, AgentKind::Root { until: None, .. });
         assert_eq!(store.next_snooze().await.unwrap(), None);
         assert!(matches!(
             store
@@ -387,7 +402,7 @@ fn snoozes_are_idle_only_version_checked_and_cancelled_by_activity() {
             .await
             .unwrap();
         let idle = summary(&store, 1).await;
-        assert_eq!(idle.inbox, InboxState::Pending);
+        assert_eq!(inbox(&idle), InboxState::Pending);
         assert!(matches!(
             store
                 .set_inbox("late-click", 1.into(), snoozed.version, InboxAction::Settle)
@@ -409,7 +424,7 @@ fn snoozes_are_idle_only_version_checked_and_cancelled_by_activity() {
         assert_eq!(store.collection_revision().await.unwrap(), before_expiry);
         store.expire_snoozes(deadline + 1000).await.unwrap();
         let expired = store.agents_updates(before_expiry).await.unwrap();
-        assert_eq!(expired.agents[0].inbox, InboxState::Pending);
+        assert_eq!(inbox(&expired.agents[0]), InboxState::Pending);
         assert_eq!(expired.agents[0].since, deadline);
         assert_eq!(store.next_snooze().await.unwrap(), None);
     });
@@ -534,7 +549,7 @@ fn releases_wait_for_tool_calls_and_keep_agents_settled() {
         store.complete_workspace_release(&due[0]).await.unwrap();
         store.complete_workspace_release(&due[0]).await.unwrap();
         assert_eq!(releases(&store, u64::MAX).await, (vec![], None));
-        assert_eq!(summary(&store, 1).await.inbox, InboxState::Settled);
+        assert_eq!(inbox(&summary(&store, 1).await), InboxState::Settled);
     });
 }
 
@@ -547,15 +562,15 @@ fn pins_survive_activity_and_snoozes_but_not_settling() {
             .await
             .unwrap();
         let busy = summary(&store, 1).await;
-        assert_eq!(busy.inbox, InboxState::Busy);
-        assert_eq!(busy.pinned, None);
+        assert_eq!(inbox(&busy), InboxState::Busy);
+        assert_eq!(pinned_at(&busy), None);
 
         store
             .set_pinned("pin", 1.into(), busy.metadata_version, true)
             .await
             .unwrap();
         let pinned = summary(&store, 1).await;
-        assert!(pinned.pinned.is_some());
+        assert!(pinned_at(&pinned).is_some());
         assert!(pinned.metadata_version > busy.metadata_version);
         store
             .set_pinned("pin", 1.into(), busy.metadata_version, true)
@@ -573,8 +588,8 @@ fn pins_survive_activity_and_snoozes_but_not_settling() {
             .await
             .unwrap();
         let idle = summary(&store, 1).await;
-        assert_eq!(idle.inbox, InboxState::Pending);
-        assert_eq!(idle.pinned, pinned.pinned);
+        assert_eq!(inbox(&idle), InboxState::Pending);
+        assert_eq!(pinned_at(&idle), pinned_at(&pinned));
 
         let deadline = now() + 60_000;
         store
@@ -588,8 +603,8 @@ fn pins_survive_activity_and_snoozes_but_not_settling() {
             .unwrap();
         store.expire_snoozes(deadline).await.unwrap();
         let woken = summary(&store, 1).await;
-        assert_eq!(woken.inbox, InboxState::Pending);
-        assert_eq!(woken.pinned, pinned.pinned);
+        assert_eq!(inbox(&woken), InboxState::Pending);
+        assert_eq!(pinned_at(&woken), pinned_at(&pinned));
         assert_eq!(woken.metadata_version, pinned.metadata_version);
 
         store
@@ -598,8 +613,8 @@ fn pins_survive_activity_and_snoozes_but_not_settling() {
             .unwrap();
         let settled = summary(&store, 1).await;
         let metadata = Queries::agent(&store, 1.into(), None).await.unwrap().value;
-        assert_eq!(settled.inbox, InboxState::Settled);
-        assert_eq!(settled.pinned, None);
+        assert_eq!(inbox(&settled), InboxState::Settled);
+        assert_eq!(pinned_at(&settled), None);
         assert!(settled.metadata_version > woken.metadata_version);
         assert_matches!(
             metadata,
@@ -620,7 +635,7 @@ fn pins_survive_activity_and_snoozes_but_not_settling() {
 }
 
 #[test]
-fn children_are_scanned_by_parent_instead_of_the_inbox() {
+fn children_are_scanned_by_parent_without_an_inbox() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
         let parent = AgentParent {
@@ -636,20 +651,46 @@ fn children_are_scanned_by_parent_instead_of_the_inbox() {
         let roots = store.agents(AgentsQuery::default()).await.unwrap();
         let children = store
             .agents(AgentsQuery {
-                parent: Some(1.into()),
+                filter: AgentsFilter::Children(1.into(), ChildFilter::All),
                 ..AgentsQuery::default()
             })
             .await
             .unwrap();
         let update = store.agents_updates(before).await.unwrap();
+        let summary = children.agents[0].clone();
+        let inbox = store
+            .set_inbox("settle", 2.into(), summary.version, InboxAction::Settle)
+            .await
+            .unwrap_err();
+        let pin = store
+            .set_pinned("pin", 2.into(), summary.metadata_version, true)
+            .await
+            .unwrap_err();
 
         assert_eq!(roots.agents.len(), 1);
-        assert_eq!(roots.agents[0].id, 1.into());
-        assert_eq!(roots.agents[0].parent, None);
+        assert_matches!(
+            roots.agents[0].kind,
+            AgentKind::Root {
+                inbox: InboxState::Pending,
+                ..
+            }
+        );
         assert_eq!(children.agents.len(), 1);
-        assert_eq!(children.agents[0].id, 2.into());
-        assert_eq!(children.agents[0].parent, Some(parent));
+        assert_eq!(summary.id, 2.into());
+        assert_eq!(
+            summary.kind,
+            AgentKind::Child {
+                parent,
+                state: ChildState::Idle,
+            }
+        );
+        assert_eq!(
+            summary.position.section,
+            AgentSection::Child(ChildState::Idle)
+        );
         assert_eq!(update.agents, children.agents);
+        assert_matches!(inbox, StoreError::Conflict("child agents have no inbox"));
+        assert_matches!(pin, StoreError::Conflict("child agents cannot be pinned"));
     });
 }
 
@@ -697,7 +738,7 @@ fn internal_and_preview_writes_do_not_republish_summaries() {
                 .unwrap();
         })
         .await;
-        assert_eq!(update.unwrap().agents[0].inbox, InboxState::Pending);
+        assert_eq!(inbox(&update.unwrap().agents[0]), InboxState::Pending);
     });
 }
 
@@ -720,7 +761,7 @@ fn collection_resume_and_deadlines_survive_reopening() {
             let store = Store::open(&path).unwrap();
             assert_eq!(store.next_snooze().await.unwrap(), Some(deadline));
             assert_eq!(
-                store.agents_updates(cursor).await.unwrap().agents[0].inbox,
+                inbox(&store.agents_updates(cursor).await.unwrap().agents[0]),
                 InboxState::Snoozed
             );
             store.expire_snoozes(deadline).await.unwrap();
@@ -728,7 +769,7 @@ fn collection_resume_and_deadlines_survive_reopening() {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(
-            store.agents_updates(cursor).await.unwrap().agents[0].inbox,
+            inbox(&store.agents_updates(cursor).await.unwrap().agents[0]),
             InboxState::Settled
         );
         assert_eq!(

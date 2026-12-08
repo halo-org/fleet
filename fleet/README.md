@@ -1139,11 +1139,49 @@ set or change it.
 Operation keys are scoped to the calling agent and call, not provider names.
 Images sent to a child must be readable by its caller or an agent created by the same call.
 
-Children do not appear in the root inbox or notifications. `GET /agents?parent=1`
-scans agent `1`'s children; collection updates include them. Subagent execution and
-workspace resolution live above core, using kit contracts, the store's scope
-reconciler and `fleet-workspaces`. Plugins select workspace sources; the host
-loads current role instances and enforces its approved provider list.
+Children do not appear in the root inbox or notifications. They have no inbox
+section, snooze or pin. Instead a child's summary has a `state`: `working` while it
+waits for or executes a turn, `idle` otherwise, and `ended` once its scope has closed
+and its work has stopped. Working and idle children are live. A child whose scope is
+closing stays live, reporting `working` or `idle` as usual with `interrupt_pending`,
+until Fleet has stopped its remaining work and removed the scope. Ending is permanent
+and survives restarts.
+
+`GET /agents?parent=1` scans agent `1`'s children. `state` selects `live`, `working`,
+`idle` or `ended` children, and all by default. Children are ordered by state, idle
+then working then ended, and then by when they entered it, so
+`?parent=1&state=ended&direction=backward` lists the most recently ended first.
+Paging works as for root agents, and positions name the state, such as
+`ended:1765195200000:42`. Combining `inbox` with `parent`, or using `state` or a
+child's position without `parent`, returns 400. Setting a child's inbox or pin
+returns 409. Collection updates include children, including when they end. A child's
+summary looks like this:
+
+```json
+{
+  "id": "42",
+  "role": "researcher",
+  "title": null,
+  "metadata_version": "1",
+  "version": "17",
+  "parent": {
+    "agent": "1",
+    "call": "call_1"
+  },
+  "state": "ended",
+  "since": 1765195200000,
+  "interrupt_pending": false,
+  "stalled": null,
+  "stalled_until": null,
+  "stalled_descendants": 0,
+  "position": "ended:1765195200000:42"
+}
+```
+
+Subagent execution and workspace resolution live above core, using kit contracts,
+the store's scope reconciler and `fleet-workspaces`. Plugins select workspace
+sources; the host loads current role instances and enforces its approved provider
+list.
 
 ## Detached tool calls
 
@@ -1401,9 +1439,11 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 7, which records detached tool calls. Fleet upgrades a format 5 or 6 database the
-first time it opens it, indexing the agents holding each blob and the request receipts of each
-agent in a format 5 database. Older Fleet binaries cannot open it afterwards.
+uses format 8, which records detached tool calls and gives child agents a state. Fleet upgrades
+a format 5, 6 or 7 database the first time it opens it. Children whose scope has closed become
+`ended`, keeping the time they entered their previous section. A format 5 database also gains
+indexes of the agents holding each blob and the request receipts of each agent. Older Fleet
+binaries cannot open it afterwards.
 
 Image uploads accept PNG, JPEG, GIF, and WebP, up to 10 MiB per image. The server validates the
 actual format and decodes with resource limits (8,192 pixels per edge and 32 million pixels).
