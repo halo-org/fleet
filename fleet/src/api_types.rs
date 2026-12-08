@@ -378,8 +378,10 @@ pub struct EventsQuery {
 pub struct AgentsReadQuery {
     #[serde(default, deserialize_with = "deserialize_optional_id")]
     parent: Option<u128>,
-    #[serde(default)]
-    inbox: ApiInboxFilter,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    inbox: Option<ApiInboxFilter>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    state: Option<ApiChildFilter>,
     #[serde(default, deserialize_with = "deserialize_agent_position")]
     from: Option<fleet_kit::AgentPosition>,
     #[serde(default, deserialize_with = "deserialize_agent_position")]
@@ -407,6 +409,17 @@ enum ApiInboxFilter {
     Settled,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApiChildFilter {
+    #[default]
+    All,
+    Live,
+    Idle,
+    Working,
+    Ended,
+}
+
 impl FromStr for AgentsReadQuery {
     type Err = serde::de::value::Error;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -416,54 +429,102 @@ impl FromStr for AgentsReadQuery {
     }
 }
 
-impl From<AgentsReadQuery> for fleet_kit::AgentsQuery {
-    fn from(value: AgentsReadQuery) -> Self {
-        use fleet_kit::{InboxFilter, InboxState};
-        Self {
-            parent: value.parent.map(Into::into),
-            inbox: match value.inbox {
-                ApiInboxFilter::All => InboxFilter::All,
-                ApiInboxFilter::Unsettled => InboxFilter::Unsettled,
-                ApiInboxFilter::Pending => InboxFilter::State(InboxState::Pending),
-                ApiInboxFilter::Busy => InboxFilter::State(InboxState::Busy),
-                ApiInboxFilter::Snoozed => InboxFilter::State(InboxState::Snoozed),
-                ApiInboxFilter::Settled => InboxFilter::State(InboxState::Settled),
-            },
+impl TryFrom<AgentsReadQuery> for fleet_kit::AgentsQuery {
+    type Error = &'static str;
+
+    fn try_from(value: AgentsReadQuery) -> Result<Self, Self::Error> {
+        use fleet_kit::{AgentSection, AgentsFilter};
+        let filter = match (value.parent, value.inbox, value.state) {
+            (Some(_), Some(_), _) => return Err("inbox cannot be combined with parent"),
+            (None, _, Some(_)) => return Err("state requires parent"),
+            (None, inbox, None) => AgentsFilter::Roots(inbox.unwrap_or_default().into()),
+            (Some(parent), None, state) => {
+                AgentsFilter::Children(parent.into(), state.unwrap_or_default().into())
+            }
+        };
+        let children = matches!(filter, AgentsFilter::Children(..));
+        if [value.from, value.until]
+            .into_iter()
+            .flatten()
+            .any(|position| matches!(position.section, AgentSection::Child(_)) != children)
+        {
+            return Err("agent position belongs to another scan");
+        }
+        Ok(Self {
+            filter,
             from: value.from,
             until: value.until,
             direction: value.direction.into(),
             limit: value.limit,
             since: value.since.map(fleet_kit::CollectionRevision),
+        })
+    }
+}
+
+impl From<ApiInboxFilter> for fleet_kit::InboxFilter {
+    fn from(value: ApiInboxFilter) -> Self {
+        use fleet_kit::InboxState;
+        match value {
+            ApiInboxFilter::All => Self::All,
+            ApiInboxFilter::Unsettled => Self::Unsettled,
+            ApiInboxFilter::Pending => Self::State(InboxState::Pending),
+            ApiInboxFilter::Busy => Self::State(InboxState::Busy),
+            ApiInboxFilter::Snoozed => Self::State(InboxState::Snoozed),
+            ApiInboxFilter::Settled => Self::State(InboxState::Settled),
         }
     }
 }
 
-const fn inbox_name(value: fleet_kit::InboxState) -> &'static str {
-    use fleet_kit::InboxState;
+impl From<ApiChildFilter> for fleet_kit::ChildFilter {
+    fn from(value: ApiChildFilter) -> Self {
+        use fleet_kit::ChildState;
+        match value {
+            ApiChildFilter::All => Self::All,
+            ApiChildFilter::Live => Self::Live,
+            ApiChildFilter::Idle => Self::State(ChildState::Idle),
+            ApiChildFilter::Working => Self::State(ChildState::Working),
+            ApiChildFilter::Ended => Self::State(ChildState::Ended),
+        }
+    }
+}
+
+const fn section_name(value: fleet_kit::AgentSection) -> &'static str {
+    use fleet_kit::{AgentSection, ChildState, InboxState};
     match value {
-        InboxState::Pending => "pending",
-        InboxState::Busy => "busy",
-        InboxState::Snoozed => "snoozed",
-        InboxState::Settled => "settled",
+        AgentSection::Inbox(InboxState::Pending) => "pending",
+        AgentSection::Inbox(InboxState::Busy) => "busy",
+        AgentSection::Inbox(InboxState::Snoozed) => "snoozed",
+        AgentSection::Inbox(InboxState::Settled) => "settled",
+        AgentSection::Child(ChildState::Idle) => "idle",
+        AgentSection::Child(ChildState::Working) => "working",
+        AgentSection::Child(ChildState::Ended) => "ended",
     }
 }
 
 fn agent_position(value: fleet_kit::AgentPosition) -> String {
-    format!("{}:{}:{}", inbox_name(value.inbox), value.order, value.id)
+    format!(
+        "{}:{}:{}",
+        section_name(value.section),
+        value.order,
+        value.id
+    )
 }
 
 fn deserialize_agent_position<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<fleet_kit::AgentPosition>, D::Error> {
-    use fleet_kit::InboxState;
+    use fleet_kit::{AgentSection, ChildState, InboxState};
     let value = String::deserialize(deserializer)?;
     let invalid = || serde::de::Error::custom("invalid agent position");
     let mut parts = value.split(':');
-    let inbox = match parts.next() {
-        Some("pending") => InboxState::Pending,
-        Some("busy") => InboxState::Busy,
-        Some("snoozed") => InboxState::Snoozed,
-        Some("settled") => InboxState::Settled,
+    let section = match parts.next() {
+        Some("pending") => AgentSection::Inbox(InboxState::Pending),
+        Some("busy") => AgentSection::Inbox(InboxState::Busy),
+        Some("snoozed") => AgentSection::Inbox(InboxState::Snoozed),
+        Some("settled") => AgentSection::Inbox(InboxState::Settled),
+        Some("idle") => AgentSection::Child(ChildState::Idle),
+        Some("working") => AgentSection::Child(ChildState::Working),
+        Some("ended") => AgentSection::Child(ChildState::Ended),
         _ => return Err(invalid()),
     };
     let order = parts
@@ -480,7 +541,7 @@ fn deserialize_agent_position<'de, D: Deserializer<'de>>(
         return Err(invalid());
     }
     Ok(Some(fleet_kit::AgentPosition {
-        inbox,
+        section,
         order,
         id: id.into(),
     }))
@@ -521,18 +582,14 @@ pub struct ApiAgentSummary {
     #[serde(serialize_with = "serialize_id")]
     id: u128,
     role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<ApiAgentParent>,
     title: Option<String>,
-    pinned: Option<u64>,
     #[serde(serialize_with = "serialize_id")]
     metadata_version: u128,
     #[serde(serialize_with = "serialize_id")]
     version: u128,
-    inbox: &'static str,
+    #[serde(flatten)]
+    kind: ApiAgentKind,
     since: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    until: Option<u64>,
     interrupt_pending: bool,
     stalled: Option<ApiStallReason>,
     stalled_until: Option<u64>,
@@ -540,19 +597,47 @@ pub struct ApiAgentSummary {
     position: String,
 }
 
+/// A root agent's inbox fields or a child's parent and state.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ApiAgentKind {
+    Root {
+        pinned: Option<u64>,
+        inbox: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+    },
+    Child {
+        parent: ApiAgentParent,
+        state: &'static str,
+    },
+}
+
 impl From<fleet_kit::AgentSummary> for ApiAgentSummary {
     fn from(value: fleet_kit::AgentSummary) -> Self {
+        use fleet_kit::{AgentKind, AgentSection};
         Self {
             id: value.id.into(),
             role: value.role.to_string(),
-            parent: value.parent.map(Into::into),
             title: value.title,
-            pinned: value.pinned,
             metadata_version: value.metadata_version.into(),
             version: value.version.0,
-            inbox: inbox_name(value.inbox),
+            kind: match value.kind {
+                AgentKind::Root {
+                    inbox,
+                    until,
+                    pinned,
+                } => ApiAgentKind::Root {
+                    pinned,
+                    inbox: section_name(AgentSection::Inbox(inbox)),
+                    until,
+                },
+                AgentKind::Child { parent, state } => ApiAgentKind::Child {
+                    parent: parent.into(),
+                    state: section_name(AgentSection::Child(state)),
+                },
+            },
             since: value.since,
-            until: value.until,
             interrupt_pending: value.interrupt_pending,
             stalled: value.stalled.map(Into::into),
             stalled_until: value.stalled_until.map(Into::into),

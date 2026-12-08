@@ -3,14 +3,16 @@
 #![cfg(test)]
 #![cfg(feature = "subagents")]
 
-use core::assert_matches;
+use core::{assert_matches, num::NonZeroUsize};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
     ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
-    AgentActivity, Agents as _, EventQuery, MessageRecord, Queries as _, QueryUpdate, TurnStatus,
+    AgentActivity, AgentCollection as _, AgentKind, AgentSummary, Agents as _, AgentsFilter,
+    AgentsQuery, ChildFilter, ChildState, EventDirection, EventQuery, MessageRecord, Queries as _,
+    QueryUpdate, TurnStatus,
 };
 use fleet_store::{Store, StoreError, WorkspaceRelease};
 
@@ -90,6 +92,43 @@ async fn released(store: &Store) -> Vec<AgentId> {
     due.iter().map(WorkspaceRelease::agent).collect()
 }
 
+/// Scans children one summary per page.
+async fn scan(store: &Store, mut query: AgentsQuery) -> Vec<AgentSummary> {
+    query.limit = NonZeroUsize::MIN;
+    let mut agents = Vec::new();
+    loop {
+        let page = store.agents(query).await.unwrap();
+        agents.extend(page.agents);
+        let Some(next) = page.next else {
+            return agents;
+        };
+        query.from = Some(next);
+    }
+}
+
+async fn summary(store: &Store, parent: AgentId, child: AgentId) -> AgentSummary {
+    let query = AgentsQuery {
+        filter: AgentsFilter::Children(parent, ChildFilter::All),
+        ..AgentsQuery::default()
+    };
+    scan(store, query)
+        .await
+        .into_iter()
+        .find(|agent| agent.id == child)
+        .unwrap()
+}
+
+fn state(summary: &AgentSummary) -> ChildState {
+    let AgentKind::Child { state, .. } = summary.kind else {
+        panic!("agent is a root");
+    };
+    state
+}
+
+fn ids(summaries: &[AgentSummary]) -> Vec<AgentId> {
+    summaries.iter().map(|summary| summary.id).collect()
+}
+
 async fn answer(store: &Store, id: AgentId, output: Vec<ModelOutput>) {
     let state = store.agent_state(id).await.unwrap().unwrap();
     store
@@ -158,6 +197,231 @@ fn responses_keep_background_work_until_the_driving_call_ends() {
             .await
             .unwrap();
         assert_eq!(repeated, second);
+    });
+}
+
+#[test]
+fn children_work_until_their_scope_ends() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        let child = access
+            .create("child", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let mut states = vec![state(&summary(&store, 1.into(), child).await)];
+        for key in ["first", "second"] {
+            access.send(key, child, &[]).await.unwrap();
+            states.push(state(&summary(&store, 1.into(), child).await));
+            answer(&store, child, vec![ModelOutput::Text("Done".into())]).await;
+            states.push(state(&summary(&store, 1.into(), child).await));
+        }
+
+        access.send("queued", child, &[]).await.unwrap();
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        let before = store.collection_revision().await.unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+        let update = store.agents_updates(before).await.unwrap();
+        store
+            .interrupt_agent("interrupt", child, true, None)
+            .await
+            .unwrap();
+        let interrupted = summary(&store, 1.into(), child).await;
+
+        assert_eq!(
+            states,
+            [
+                ChildState::Idle,
+                ChildState::Working,
+                ChildState::Idle,
+                ChildState::Working,
+                ChildState::Idle,
+            ]
+        );
+        assert_eq!(update.revision.0, before.0 + 1);
+        assert_eq!(ids(&update.agents), [child]);
+        assert_eq!(state(&update.agents[0]), ChildState::Ended);
+        assert!(interrupted.interrupt_pending);
+        assert_eq!(state(&interrupted), ChildState::Ended);
+        assert_eq!(interrupted.since, update.agents[0].since);
+    });
+}
+
+#[test]
+fn nested_children_end_with_their_ancestors_scope() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        let child = access
+            .create("child", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        access.send("start", child, &[]).await.unwrap();
+        answer(&store, child, vec![call("nested")]).await;
+        let grandchild = store
+            .agent_access(child)
+            .for_call("nested".into())
+            .create("grandchild", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+        let closing = summary(&store, 1.into(), child).await;
+        let nested = summary(&store, child, grandchild).await;
+        let latest = store
+            .agent_state(child)
+            .await
+            .unwrap()
+            .unwrap()
+            .latest_event;
+        store
+            .settle_interrupt(child, latest, &[result("nested")])
+            .await
+            .unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+        let ended = summary(&store, 1.into(), child).await;
+
+        assert!(closing.interrupt_pending);
+        assert_eq!(state(&closing), ChildState::Idle);
+        assert_eq!(state(&nested), ChildState::Ended);
+        assert_eq!(state(&ended), ChildState::Ended);
+    });
+}
+
+/// Creates two ended children of the call `drive`, then a working and two idle children of
+/// `other`, and scans them forward.
+async fn children_in_each_state(store: &Store) -> Vec<AgentSummary> {
+    root(store).await;
+    let drive = store.agent_access(1.into()).for_call("drive".into());
+    let other = store.agent_access(1.into()).for_call("other".into());
+    for key in ["first", "second"] {
+        drive
+            .create(key, &role(), &JsonObject::new())
+            .await
+            .unwrap();
+    }
+    store
+        .append_tool_result(1.into(), &result("drive"))
+        .await
+        .unwrap();
+    store.reconcile_agent_scopes().await.unwrap();
+    let working = other
+        .create("working", &role(), &JsonObject::new())
+        .await
+        .unwrap();
+    other.send("start", working, &[]).await.unwrap();
+    for key in ["first", "second"] {
+        other
+            .create(key, &role(), &JsonObject::new())
+            .await
+            .unwrap();
+    }
+    scan(store, children(ChildFilter::All, EventDirection::Forward)).await
+}
+
+fn children(filter: ChildFilter, direction: EventDirection) -> AgentsQuery {
+    AgentsQuery {
+        filter: AgentsFilter::Children(1.into(), filter),
+        direction,
+        ..AgentsQuery::default()
+    }
+}
+
+#[test]
+fn child_scans_page_through_each_state_in_both_directions() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let all = children_in_each_state(&store).await;
+        let filters = [
+            (ChildFilter::All, &*all),
+            (ChildFilter::Live, &all[..3]),
+            (ChildFilter::State(ChildState::Idle), &all[..2]),
+            (ChildFilter::State(ChildState::Working), &all[2..3]),
+            (ChildFilter::State(ChildState::Ended), &all[3..]),
+        ];
+        let mut scans = Vec::new();
+        for (filter, expected) in filters {
+            let forward = scan(&store, children(filter, EventDirection::Forward)).await;
+            let backward = scan(&store, children(filter, EventDirection::Backward)).await;
+            scans.push((expected, forward, backward));
+        }
+
+        assert_eq!(
+            all.iter().map(state).collect::<Vec<_>>(),
+            [
+                ChildState::Idle,
+                ChildState::Idle,
+                ChildState::Working,
+                ChildState::Ended,
+                ChildState::Ended,
+            ]
+        );
+        assert!(all.is_sorted_by_key(|summary| summary.position));
+        for (expected, forward, backward) in scans {
+            assert_eq!(forward, expected);
+            assert!(backward.iter().rev().eq(expected));
+        }
+    });
+}
+
+#[test]
+fn child_positions_are_exclusive_bounds_after_children_move() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let all = children_in_each_state(&store).await;
+        let bounded = scan(
+            &store,
+            AgentsQuery {
+                from: Some(all[1].position),
+                until: Some(all[4].position),
+                ..children(ChildFilter::All, EventDirection::Forward)
+            },
+        )
+        .await;
+        let bounded_backward = scan(
+            &store,
+            AgentsQuery {
+                from: Some(all[3].position),
+                until: Some(all[0].position),
+                ..children(ChildFilter::All, EventDirection::Backward)
+            },
+        )
+        .await;
+        store
+            .agent_access(1.into())
+            .for_call("other".into())
+            .send("resume", all[1].id, &[])
+            .await
+            .unwrap();
+        let after_move = scan(
+            &store,
+            AgentsQuery {
+                from: Some(all[1].position),
+                ..children(ChildFilter::Live, EventDirection::Forward)
+            },
+        )
+        .await;
+        let moved = scan(&store, children(ChildFilter::Live, EventDirection::Forward)).await;
+
+        assert_eq!(ids(&bounded), ids(&all[2..4]));
+        assert_eq!(ids(&bounded_backward), [all[2].id, all[1].id]);
+        assert_eq!(ids(&moved[..1]), [all[0].id]);
+        assert_eq!(after_move, moved[1..]);
+        assert!(ids(&after_move).contains(&all[1].id));
+        assert!(
+            after_move
+                .iter()
+                .all(|summary| state(summary) == ChildState::Working)
+        );
     });
 }
 
@@ -444,6 +708,10 @@ fn restart_recovers_closed_scopes_and_operation_receipts() {
         let store = Store::open(&path).unwrap();
         let remaining = store.reconcile_agent_scopes().await.unwrap();
         assert_eq!(remaining, 0);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let ended = summary(&store, 1.into(), child).await;
+        assert_eq!(state(&ended), ChildState::Ended);
         let access = store.agent_access(1.into()).for_call("drive".into());
         let repeated = access
             .create("child", &role(), &JsonObject::new())

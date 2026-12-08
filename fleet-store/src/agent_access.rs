@@ -52,7 +52,8 @@ impl Store {
     /// Stops execution whose driving call has ended. Returns the number of remaining scopes.
     ///
     /// Run after changes and on startup. Pending input is withdrawn before interruption. A scope
-    /// remains closed until its agent settles, which schedules the release of its workspace.
+    /// remains closed until its agent settles, which ends the agent and schedules the release of
+    /// its workspace.
     ///
     /// # Errors
     ///
@@ -63,6 +64,7 @@ impl Store {
                 let transaction = worker.database.begin_write()?;
                 let mut changed = Vec::new();
                 let mut ancestors = Vec::new();
+                let mut summaries = false;
                 let mut released = false;
                 let remaining = {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
@@ -101,31 +103,29 @@ impl Store {
                             }
                             records.update_activity(&mut agent, &activity)?;
                             records.save_agent(&agent)?;
-                            crate::agents::sync_agent(
-                                &mut records,
-                                &agent,
-                                crate::agents::now_millis(),
-                            )?;
                             changed.push((id, agent.interrupt_intent));
                         }
+                        let now = crate::agents::now_millis();
                         if agent.idle() {
                             scopes.remove(id)?;
                             crate::release_records::schedule(
                                 &mut records,
                                 crate::release_records::ENDED,
-                                crate::agents::now_millis(),
+                                now,
                                 id,
                                 agent.revision,
                             )?;
+                            summaries |= crate::agents::end(&mut records, &agent, now)?;
                             released = true;
                         } else {
+                            summaries |= crate::agents::sync_agent(&mut records, &agent, now)?;
                             scopes.insert(id, serde_json::to_vec(&scope)?.as_slice())?;
                         }
                     }
                     scopes.len()?
                 };
                 transaction.commit()?;
-                if !changed.is_empty() {
+                if summaries {
                     worker.listeners.notify(Topic::Agents);
                 }
                 worker.notify_changed(&ancestors);

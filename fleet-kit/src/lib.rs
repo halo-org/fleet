@@ -22,9 +22,9 @@ mod workspaces;
 pub use self::{
     agent_access::{Agents, AgentsErrorKind},
     agents::{
-        AgentCollection, AgentParent, AgentPosition, AgentSummary, AgentsPage, AgentsQuery,
-        AgentsUpdates, CollectionRevision, InboxAction, InboxFilter, InboxState, agent_pinned,
-        agent_title,
+        AgentCollection, AgentKind, AgentParent, AgentPosition, AgentSection, AgentSummary,
+        AgentsFilter, AgentsPage, AgentsQuery, AgentsUpdates, ChildFilter, ChildState,
+        CollectionRevision, InboxAction, InboxFilter, InboxState, agent_pinned, agent_title,
     },
     authentication::{
         AuthenticationKind, AuthenticationMethod, Connection, Credential, Credentials, OAuthClient,
