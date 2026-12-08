@@ -1126,6 +1126,7 @@ impl Error for WorkspaceReleaseError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::assert_matches;
     use fleet_core::{
         Compaction, Configured, ContentBlock, JsonObject, MessageMode, ModelOutput,
         ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RoleTool,
@@ -1948,7 +1949,13 @@ mod tests {
             .await
             .unwrap();
             let page = fleet.agents(AgentsQuery::default()).await.unwrap();
-            assert_eq!(page.agents[0].inbox, fleet_kit::InboxState::Pending);
+            assert_matches!(
+                page.agents[0].kind,
+                fleet_kit::AgentKind::Root {
+                    inbox: fleet_kit::InboxState::Pending,
+                    ..
+                }
+            );
             assert_eq!(page.agents[0].since, deadline);
             // Shutdown must also interrupt a wait on a future deadline.
             fleet
@@ -2299,7 +2306,13 @@ mod tests {
                     .unwrap();
                 assert_eq!(*releases.released.lock().unwrap(), [AgentId::from(1)]);
                 let page = fleet.agents(AgentsQuery::default()).await.unwrap();
-                assert_eq!(page.agents[0].inbox, fleet_kit::InboxState::Settled);
+                assert_matches!(
+                    page.agents[0].kind,
+                    fleet_kit::AgentKind::Root {
+                        inbox: fleet_kit::InboxState::Settled,
+                        ..
+                    }
+                );
 
                 set_inbox(&fleet, "restore-again", 1, InboxAction::Pending).await;
                 fleet.shutdown();
@@ -2660,6 +2673,112 @@ mod tests {
     }
 
     #[test]
+    fn collection_http_scans_children_by_state_without_an_inbox() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = async |fleet: &Fleet, path: &str| {
+            let response = crate::api::handle(fleet.clone(), request(path))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        runtime.block_on(async {
+            let fleet = idle_fleet().await;
+            let child = Agent {
+                id: 2.into(),
+                role: Configured {
+                    name: "role-0".into(),
+                    config: JsonObject::new(),
+                },
+                extensions: JsonObject::from_iter([(
+                    "fleet.parent".into(),
+                    json!({
+                        "agent": "1",
+                        "call": "call",
+                    }),
+                )]),
+            };
+            fleet
+                .state
+                .store
+                .create_agent("child", &child, None)
+                .await
+                .unwrap();
+
+            let roots = read(&fleet, "/agents").await;
+            let live = read(&fleet, "/agents?parent=1&state=live").await;
+            let ended = read(&fleet, "/agents?parent=1&state=ended").await;
+            let root = &roots["agents"][0];
+            let child = &live["agents"][0];
+            let mut writes = Vec::new();
+            for (path, version, body) in [
+                ("/agents/2/inbox", "version", r#"{"state":"settled"}"#),
+                ("/agents/2/pinned", "metadata_version", r#"{"pinned":true}"#),
+            ] {
+                let request = Request::builder()
+                    .method("PUT")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", path)
+                    .header("if-match", child[version].to_string())
+                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+                    .unwrap();
+                let response = crate::api::handle(fleet.clone(), request).await.unwrap();
+                writes.push(response.status());
+            }
+
+            assert_eq!(roots["agents"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                root,
+                &json!({
+                    "id": "1",
+                    "role": "role-0",
+                    "title": null,
+                    "metadata_version": "1",
+                    "version": root["version"],
+                    "pinned": null,
+                    "inbox": "pending",
+                    "since": root["since"],
+                    "interrupt_pending": false,
+                    "stalled": null,
+                    "stalled_until": null,
+                    "stalled_descendants": 0,
+                    "position": format!("pending:{}:1", root["since"]),
+                })
+            );
+            assert_eq!(
+                child,
+                &json!({
+                    "id": "2",
+                    "role": "role-0",
+                    "title": null,
+                    "metadata_version": "1",
+                    "version": child["version"],
+                    "parent": {
+                        "agent": "1",
+                        "call": "call",
+                    },
+                    "state": "idle",
+                    "since": child["since"],
+                    "interrupt_pending": false,
+                    "stalled": null,
+                    "stalled_until": null,
+                    "stalled_descendants": 0,
+                    "position": format!("idle:{}:2", child["since"]),
+                })
+            );
+            assert_eq!(live["next"], Value::Null);
+            assert_eq!(ended["agents"], json!([]));
+            assert_eq!(writes, [StatusCode::CONFLICT; 2]);
+        });
+    }
+
+    #[test]
     fn collection_rejects_ambiguous_resume_and_invalid_scans() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2671,8 +2790,13 @@ mod tests {
                 "/agents?inbox=unknown",
                 "/agents?limit=0",
                 "/agents?inbox=settled&inbox=pending",
+                "/agents?parent=1&inbox=pending",
+                "/agents?state=live",
+                "/agents?parent=1&state=busy",
                 "/agents?from=bad",
                 "/agents?from=busy:1:2:3",
+                "/agents?from=ended:1:2",
+                "/agents?parent=1&until=pending:1:2",
                 "/agents?since=999",
                 "/agents/subscription",
             ] {

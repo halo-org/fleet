@@ -112,7 +112,10 @@ where
         (&Method::POST, ["", "agents"]) => create_agent(fleet, &parts.headers, body).await,
         (&Method::GET, ["", "agents"]) => {
             let query: AgentsReadQuery = parse_query(parts.uri.query())?;
-            let page = fleet.agents(query.into()).await.map_err(ApiError::Fleet)?;
+            let query = query
+                .try_into()
+                .map_err(|error: &str| ApiError::BadRequest(error.into()))?;
+            let page = fleet.agents(query).await.map_err(ApiError::Fleet)?;
             Ok(read_response(
                 page.revision,
                 json_response(StatusCode::OK, &ApiAgentsPage::from(page)),

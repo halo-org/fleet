@@ -10,9 +10,10 @@ use fleet_core::{
     Tools as _, ToolsErrorKind,
 };
 use fleet_kit::{
-    AgentCollection as _, AgentsQuery, Blobs as _, Queries as _, Revision, RoleStore as _,
-    ToolCalls, ToolCallsState, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName,
-    WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers, WorkspaceWrite, Workspaces,
+    AgentCollection as _, AgentsFilter, AgentsQuery, Blobs as _, ChildFilter, Queries as _,
+    Revision, RoleStore as _, ToolCalls, ToolCallsState, Workspace, WorkspaceCommand,
+    WorkspaceContext, WorkspaceName, WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers,
+    WorkspaceWrite, Workspaces,
 };
 use fleet_store::Store;
 use fleet_wasm::{
@@ -335,7 +336,7 @@ async fn queued_child(store: &Store) -> AgentId {
         let changed = store.agent_scopes_changed();
         let page = store
             .agents(AgentsQuery {
-                parent: Some(1.into()),
+                filter: AgentsFilter::Children(1.into(), ChildFilter::All),
                 ..AgentsQuery::default()
             })
             .await

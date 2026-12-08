@@ -1,4 +1,4 @@
-//! Transactional summaries, inbox indexes, and resumable collection reads.
+//! Transactional summaries, inbox and child indexes, and resumable collection reads.
 
 #[cfg(feature = "queries")]
 use crate::{Store, Topic, records::Request};
@@ -10,9 +10,9 @@ use crate::{
 use fleet_core::AgentId;
 #[cfg(feature = "queries")]
 use fleet_kit::{
-    AgentCollection, AgentParent, AgentPosition, AgentSummary, AgentsPage, AgentsQuery,
-    AgentsUpdates, CollectionRevision, EventDirection, InboxAction, InboxFilter, InboxState,
-    Revision,
+    AgentCollection, AgentKind, AgentParent, AgentPosition, AgentSection, AgentSummary,
+    AgentsFilter, AgentsPage, AgentsQuery, AgentsUpdates, ChildFilter, ChildState,
+    CollectionRevision, EventDirection, InboxAction, InboxFilter, InboxState, Revision,
 };
 #[cfg(feature = "queries")]
 use redb::ReadableDatabase as _;
@@ -35,6 +35,10 @@ const BUSY: u8 = 1;
 const SNOOZED: u8 = 2;
 pub const SETTLED: u8 = 3;
 
+const IDLE: u8 = 0;
+const WORKING: u8 = 1;
+const ENDED: u8 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Summary {
     role: String,
@@ -46,7 +50,9 @@ struct Summary {
     pinned: Option<u64>,
     #[serde(default = "records::initial_metadata_revision")]
     metadata_version: u128,
-    inbox: u8,
+    // A root's inbox section or a child's state.
+    #[serde(rename = "inbox")]
+    section: u8,
     since: u64,
     until: Option<u64>,
     interrupt_pending: bool,
@@ -75,54 +81,84 @@ struct SummaryRecord {
 
 #[cfg(feature = "queries")]
 impl SummaryRecord {
-    fn summary(self) -> Option<AgentSummary> {
-        let value = self.value?;
-        let inbox = state(value.inbox);
-        Some(AgentSummary {
+    fn summary(self) -> Result<Option<AgentSummary>, StoreError> {
+        let Some(value) = self.value else {
+            return Ok(None);
+        };
+        let (kind, section) = match value.parent {
+            None => {
+                let inbox = inbox_state(value.section)?;
+                let kind = AgentKind::Root {
+                    inbox,
+                    until: value.until,
+                    pinned: value.pinned,
+                };
+                (kind, AgentSection::Inbox(inbox))
+            }
+            Some(parent) => {
+                let state = child_state(value.section)?;
+                let parent = AgentParent {
+                    agent: parent.agent.into(),
+                    call: parent.call.into(),
+                };
+                (
+                    AgentKind::Child { parent, state },
+                    AgentSection::Child(state),
+                )
+            }
+        };
+        Ok(Some(AgentSummary {
             id: self.id.into(),
             role: value.role.into(),
-            parent: value.parent.map(|parent| AgentParent {
-                agent: parent.agent.into(),
-                call: parent.call.into(),
-            }),
             title: value.title,
-            pinned: value.pinned,
             metadata_version: value.metadata_version.into(),
             version: CollectionRevision(self.version),
-            inbox,
+            kind,
             since: value.since,
-            until: value.until,
             interrupt_pending: value.interrupt_pending,
             stalled: value.stalled.map(Into::into),
             stalled_until: value.stalled_until.map(Into::into),
             stalled_descendants: value.stalled_descendants,
             position: AgentPosition {
-                inbox,
+                section,
                 order: value.order,
                 id: self.id.into(),
             },
-        })
+        }))
     }
 }
 
 #[cfg(feature = "queries")]
-const fn state(value: u8) -> InboxState {
+const fn inbox_state(value: u8) -> Result<InboxState, StoreError> {
     match value {
-        PENDING => InboxState::Pending,
-        BUSY => InboxState::Busy,
-        SNOOZED => InboxState::Snoozed,
-        SETTLED => InboxState::Settled,
-        _ => unreachable!(),
+        PENDING => Ok(InboxState::Pending),
+        BUSY => Ok(InboxState::Busy),
+        SNOOZED => Ok(InboxState::Snoozed),
+        SETTLED => Ok(InboxState::Settled),
+        _ => Err(StoreError::UnsupportedFormat),
     }
 }
 
 #[cfg(feature = "queries")]
-const fn state_key(value: InboxState) -> u8 {
+const fn child_state(value: u8) -> Result<ChildState, StoreError> {
     match value {
-        InboxState::Pending => PENDING,
-        InboxState::Busy => BUSY,
-        InboxState::Snoozed => SNOOZED,
-        InboxState::Settled => SETTLED,
+        IDLE => Ok(ChildState::Idle),
+        WORKING => Ok(ChildState::Working),
+        ENDED => Ok(ChildState::Ended),
+        _ => Err(StoreError::UnsupportedFormat),
+    }
+}
+
+#[cfg(feature = "queries")]
+const fn section_key(value: AgentSection) -> u8 {
+    match value {
+        AgentSection::Inbox(InboxState::Pending) => PENDING,
+        AgentSection::Inbox(InboxState::Busy) => BUSY,
+        AgentSection::Inbox(InboxState::Snoozed) => SNOOZED,
+        AgentSection::Inbox(InboxState::Settled) => SETTLED,
+        AgentSection::Child(ChildState::Idle) => IDLE,
+        AgentSection::Child(ChildState::Working) => WORKING,
+        AgentSection::Child(ChildState::Ended) => ENDED,
     }
 }
 
@@ -140,19 +176,19 @@ pub fn children<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records.prefix(&index_key(Some(parent)))
 }
 
-fn position_key(index: &[u8], inbox: u8, order: u128, id: u128) -> Vec<u8> {
+fn position_key(index: &[u8], section: u8, order: u128, id: u128) -> Vec<u8> {
     [
         index,
-        &[inbox],
+        &[section],
         order.to_be_bytes().as_slice(),
         id.to_be_bytes().as_slice(),
     ]
     .concat()
 }
 
-fn inbox_key(id: u128, value: &Summary) -> Vec<u8> {
+fn section_index_key(id: u128, value: &Summary) -> Vec<u8> {
     let index = index_key(value.parent.as_ref().map(|parent| parent.agent));
-    position_key(&index, value.inbox, value.order, id)
+    position_key(&index, value.section, value.order, id)
 }
 
 fn change_key(revision: u128, id: u128) -> Vec<u8> {
@@ -206,30 +242,40 @@ fn write_summary(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     id: u128,
     old: Option<&SummaryRecord>,
-    mut value: Summary,
+    value: Summary,
 ) -> Result<bool, StoreError> {
     if old.and_then(|row| row.value.as_ref()) == Some(&value) {
         return Ok(false);
     }
+    put_summary(records, id, old, value)?;
+    Ok(true)
+}
+
+fn put_summary(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    id: u128,
+    old: Option<&SummaryRecord>,
+    mut value: Summary,
+) -> Result<(), StoreError> {
     let version = revision(records)?
         .checked_add(1)
         .expect("collection revisions do not overflow");
     if old
         .and_then(|row| row.value.as_ref())
-        .is_none_or(|previous| previous.inbox != value.inbox || previous.until != value.until)
+        .is_none_or(|previous| previous.section != value.section || previous.until != value.until)
     {
         value.order = u128::from(value.until.unwrap_or(value.since));
     }
     if let Some(old) = old {
         records.remove(&change_key(old.version, id))?;
         if let Some(previous) = &old.value {
-            records.remove(&inbox_key(id, previous))?;
+            records.remove(&section_index_key(id, previous))?;
             if let Some(until) = previous.until {
                 records.remove(&snooze_key(until, id))?;
             }
         }
     }
-    let settled_root = |summary: &Summary| summary.inbox == SETTLED && summary.parent.is_none();
+    let settled_root = |summary: &Summary| summary.section == SETTLED && summary.parent.is_none();
     match old
         .and_then(|row| row.value.as_ref())
         .filter(|previous| settled_root(previous))
@@ -249,7 +295,7 @@ fn write_summary(
         )?,
         _ => {}
     }
-    records.put(&inbox_key(id, &value), &id)?;
+    records.put(&section_index_key(id, &value), &id)?;
     if let Some(until) = value.until {
         records.put(&snooze_key(until, id), &(id, version))?;
     }
@@ -262,8 +308,7 @@ fn write_summary(
         },
     )?;
     records.put(&change_key(version, id), &id)?;
-    records.put(&[META], &version)?;
-    Ok(true)
+    records.put(&[META], &version)
 }
 
 /// Replaces the summaries of deleted agents with deletions in one collection revision.
@@ -281,11 +326,11 @@ pub fn delete(
         if let Some(old) = records.get::<SummaryRecord>(&key)? {
             records.remove(&change_key(old.version, id))?;
             if let Some(previous) = &old.value {
-                records.remove(&inbox_key(id, previous))?;
+                records.remove(&section_index_key(id, previous))?;
                 if let Some(until) = previous.until {
                     records.remove(&snooze_key(until, id))?;
                 }
-                if previous.inbox == SETTLED && previous.parent.is_none() {
+                if previous.section == SETTLED && previous.parent.is_none() {
                     crate::release_records::cancel(
                         records,
                         crate::release_records::SETTLED,
@@ -347,14 +392,91 @@ pub fn index_releases(
     records.put(crate::release_records::INDEXED, &())
 }
 
+/// Restates the summaries of children stored with an inbox section as child states.
+///
+/// A child is live while it has a scope. Ended children keep their entry time as the best
+/// estimate of when they ended. Every child gets a new collection version, so clients replace
+/// summaries read in the previous format.
+pub fn restate_children(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    scopes: &impl ReadableTable<u128, &'static [u8]>,
+) -> Result<(), StoreError> {
+    let children = records
+        .prefix::<u128>(&[CHILDREN])?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in children {
+        let agent = records.agent(id)?;
+        let old = records
+            .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
+            .ok_or(StoreError::UnsupportedFormat)?;
+        let mut value = old.value.clone().ok_or(StoreError::UnsupportedFormat)?;
+        value.section = if scopes.get(id)?.is_none() {
+            ENDED
+        } else if agent.turn_active || agent.pending_messages != 0 {
+            WORKING
+        } else {
+            IDLE
+        };
+        value.until = None;
+        put_summary(records, id, Some(&old), value)?;
+    }
+    Ok(())
+}
+
 /// Called by both runtime writes and client writes before their transaction commits.
 pub fn sync_agent(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     agent: &AgentRecord,
     now: u64,
 ) -> Result<bool, StoreError> {
-    let id = agent.agent.id;
-    let old = records.get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?;
+    let (old, value) = summarize(records, agent, now)?;
+    write_summary(records, agent.agent.id, old.as_ref(), value)
+}
+
+/// Synchronizes a child whose scope has closed and ends it. Children never leave this state.
+///
+/// Only children have scopes, so a root agent's summary is rejected as an unsupported format.
+#[cfg(feature = "subagents")]
+pub fn end(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    agent: &AgentRecord,
+    now: u64,
+) -> Result<bool, StoreError> {
+    let (old, mut value) = summarize(records, agent, now)?;
+    if value.parent.is_none() {
+        return Err(StoreError::UnsupportedFormat);
+    }
+    if value.section != ENDED {
+        value.section = ENDED;
+        value.since = now;
+    }
+    write_summary(records, agent.agent.id, old.as_ref(), value)
+}
+
+fn summarize(
+    records: &Records<Table<'_, &'static [u8], &'static [u8]>>,
+    agent: &AgentRecord,
+    now: u64,
+) -> Result<(Option<SummaryRecord>, Summary), StoreError> {
+    let parent =
+        crate::metadata::agent_parent(&agent.agent.extensions).map(|(agent, call)| Parent {
+            agent,
+            call: call.to_owned(),
+        });
+    let old = records.get::<SummaryRecord>(&records::key(SUMMARY, agent.agent.id, &[]))?;
+    let previous = old
+        .as_ref()
+        .and_then(|row| row.value.as_ref())
+        .map(|value| value.section);
+    let busy = agent.turn_active || agent.pending_messages != 0;
+    let section = match (&parent, previous) {
+        (Some(_), Some(ENDED)) => ENDED,
+        (Some(_), _) if busy => WORKING,
+        (Some(_), _) => IDLE,
+        (None, _) if busy => BUSY,
+        (None, None | Some(BUSY)) => PENDING,
+        (None, Some(section)) => section,
+    };
     let mut value = old
         .as_ref()
         .and_then(|row| row.value.clone())
@@ -364,7 +486,7 @@ pub fn sync_agent(
             title: None,
             pinned: None,
             metadata_version: agent.metadata_revision,
-            inbox: PENDING,
+            section,
             since: now,
             until: None,
             interrupt_pending: agent.interrupt_intent,
@@ -373,24 +495,13 @@ pub fn sync_agent(
             stalled_descendants: 0,
             order: 0,
         });
-    let inbox = if agent.turn_active || agent.pending_messages != 0 {
-        BUSY
-    } else if value.inbox == BUSY {
-        PENDING
-    } else {
-        value.inbox
-    };
-    if inbox != value.inbox {
-        value.inbox = inbox;
+    if section != value.section {
+        value.section = section;
         value.since = now;
         value.until = None;
     }
     value.role.clone_from(&agent.agent.role.name);
-    value.parent =
-        crate::metadata::agent_parent(&agent.agent.extensions).map(|(agent, call)| Parent {
-            agent,
-            call: call.to_owned(),
-        });
+    value.parent = parent;
     value.title = crate::metadata::agent_title(&agent.agent.extensions).map(str::to_owned);
     value.pinned = crate::metadata::agent_pinned(&agent.agent.extensions);
     value.metadata_version = agent.metadata_revision;
@@ -398,7 +509,7 @@ pub fn sync_agent(
     value.stalled.clone_from(&agent.stalled);
     value.stalled_until = agent.stalled_until;
     value.stalled_descendants = agent.stalled_descendants;
-    write_summary(records, id, old.as_ref(), value)
+    Ok((old, value))
 }
 
 pub fn set_inbox(
@@ -410,6 +521,9 @@ pub fn set_inbox(
     now: u64,
 ) -> Result<(bool, bool), StoreError> {
     let mut agent = records.agent(id)?;
+    if crate::metadata::agent_parent(&agent.agent.extensions).is_some() {
+        return Err(StoreError::Conflict("child agents have no inbox"));
+    }
     let old = records
         .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
         .ok_or(StoreError::UnsupportedFormat)?;
@@ -430,8 +544,8 @@ pub fn set_inbox(
     let changed = inbox == SETTLED && crate::metadata::unpin(records, &mut agent)?;
     value.pinned = crate::metadata::agent_pinned(&agent.agent.extensions);
     value.metadata_version = agent.metadata_revision;
-    if value.inbox != inbox || value.until != until {
-        value.inbox = inbox;
+    if value.section != inbox || value.until != until {
+        value.section = inbox;
         value.until = until;
         value.since = now;
     }
@@ -445,7 +559,7 @@ pub fn settled<T: ReadableTable<&'static [u8], &'static [u8]>>(
     Ok(records
         .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
         .and_then(|row| row.value)
-        .is_some_and(|value| value.inbox == SETTLED))
+        .is_some_and(|value| value.section == SETTLED))
 }
 
 pub fn expire(
@@ -469,10 +583,10 @@ pub fn expire(
             continue;
         };
         if old.version == expected
-            && value.inbox == SNOOZED
+            && value.section == SNOOZED
             && value.until.is_some_and(|until| until <= now)
         {
-            value.inbox = PENDING;
+            value.section = PENDING;
             value.since = value.until.take().expect("snoozed agent has deadline");
             changed |= write_summary(records, id, Some(&old), value)?;
         }
@@ -490,30 +604,45 @@ impl AgentCollection for Store {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
                 let revision = CollectionRevision(validate_revision(&records, query.since)?);
-                let (low, high) = match query.inbox {
-                    InboxFilter::All => (PENDING, SETTLED + 1),
-                    InboxFilter::Unsettled => (PENDING, SETTLED),
-                    InboxFilter::State(state) => {
-                        (state_key(state), state_key(state).saturating_add(1))
+                let (parent, low, high) = match query.filter {
+                    AgentsFilter::Roots(InboxFilter::All) => (None, PENDING, SETTLED + 1),
+                    AgentsFilter::Roots(InboxFilter::Unsettled) => (None, PENDING, SETTLED),
+                    AgentsFilter::Roots(InboxFilter::State(state)) => {
+                        let key = section_key(AgentSection::Inbox(state));
+                        (None, key, key.saturating_add(1))
+                    }
+                    AgentsFilter::Children(parent, ChildFilter::All) => {
+                        (Some(parent.into()), IDLE, ENDED + 1)
+                    }
+                    AgentsFilter::Children(parent, ChildFilter::Live) => {
+                        (Some(parent.into()), IDLE, ENDED)
+                    }
+                    AgentsFilter::Children(parent, ChildFilter::State(state)) => {
+                        let key = section_key(AgentSection::Child(state));
+                        (Some(parent.into()), key, key.saturating_add(1))
                     }
                 };
                 let (lower, upper) = match query.direction {
                     EventDirection::Forward => (query.from, query.until),
                     EventDirection::Backward => (query.until, query.from),
                 };
-                let index = index_key(query.parent.map(Into::into));
+                let index = index_key(parent);
                 let mut start = [index.as_slice(), &[low]].concat();
                 let mut end = [index.as_slice(), &[high]].concat();
                 if let Some(lower) = lower {
-                    let mut key =
-                        position_key(&index, state_key(lower.inbox), lower.order, lower.id.into());
+                    let mut key = position_key(
+                        &index,
+                        section_key(lower.section),
+                        lower.order,
+                        lower.id.into(),
+                    );
                     key.push(0);
                     start = start.max(key);
                 }
                 if let Some(upper) = upper {
                     end = end.min(position_key(
                         &index,
-                        state_key(upper.inbox),
+                        section_key(upper.section),
                         upper.order,
                         upper.id.into(),
                     ));
@@ -534,7 +663,7 @@ impl AgentCollection for Store {
                         if query.since.is_some_and(|since| row.version <= since.0) {
                             continue;
                         }
-                        if let Some(summary) = row.summary() {
+                        if let Some(summary) = row.summary()? {
                             if agents.len() == query.limit.get() {
                                 next = agents.last().map(|row: &AgentSummary| row.position);
                                 break;
@@ -588,7 +717,7 @@ impl AgentCollection for Store {
                             break;
                         }
                         let id = row.id;
-                        if let Some(summary) = row.summary() {
+                        if let Some(summary) = row.summary()? {
                             update.agents.push(summary);
                         } else {
                             update.removed.push(id.into());
@@ -829,7 +958,7 @@ mod tests {
             assert_eq!(summary.version, 3);
             assert_eq!(value.title.as_deref(), Some("Title"));
             assert_eq!(value.metadata_version, 2);
-            assert_eq!(value.inbox, BUSY);
+            assert_eq!(value.section, BUSY);
         });
 
         std::fs::remove_file(path).unwrap();
@@ -847,7 +976,13 @@ mod tests {
                 store.create_agent("create", &agent(), None).await.unwrap();
                 let page = store.agents(AgentsQuery::default()).await.unwrap();
                 assert_eq!(page.agents.len(), 1);
-                assert_eq!(page.agents[0].inbox, InboxState::Pending);
+                assert_matches!(
+                    page.agents[0].kind,
+                    AgentKind::Root {
+                        inbox: InboxState::Pending,
+                        ..
+                    }
+                );
                 cursor = page.revision;
                 store
                     .worker()
@@ -869,13 +1004,254 @@ mod tests {
             }
             let store = Store::open(&path).unwrap();
             let update = store.agents_updates(cursor).await.unwrap();
-            assert_eq!(update.agents[0].inbox, InboxState::Pending);
+            assert_matches!(
+                update.agents[0].kind,
+                AgentKind::Root {
+                    inbox: InboxState::Pending,
+                    ..
+                }
+            );
             assert_eq!(update.agents[0].since, 1);
             assert_eq!(store.next_snooze().await.unwrap(), None);
             assert_eq!(
                 store.agents(AgentsQuery::default()).await.unwrap().agents,
                 update.agents
             );
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Creates agent 1 with the unresolved tool calls `open` and `closed`.
+    #[cfg(feature = "subagents")]
+    async fn caller(store: &Store) {
+        use fleet_core::{
+            ModelOutput, ModelProvenance, ModelResponse, ModelUsage, ToolCall, ToolKey,
+        };
+
+        let call = |id: &str| {
+            ModelOutput::ToolCall(ToolCall {
+                id: id.into(),
+                tool: ToolKey::Tool("drive".into()),
+                is_async: true,
+                input: JsonObject::new(),
+            })
+        };
+        let response = ModelResponse {
+            output: vec![call("open"), call("closed")],
+            usage: ModelUsage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            provenance: ModelProvenance {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+            },
+            continuation_token: None,
+        };
+        let message = Message {
+            id: 1.into(),
+            mode: MessageMode::Queue,
+            content: vec![],
+        };
+        store
+            .create_agent("root", &agent(), Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(1.into(), None, true).await.unwrap();
+        store
+            .append_model_response(1.into(), 0.into(), true, &response)
+            .await
+            .unwrap();
+    }
+
+    /// Creates children of agent 1 and stores them as format 7 did: ended, idle, busy, snoozed,
+    /// settled and pinned. Only the idle, busy and pinned children have open scopes. Also deletes
+    /// a child of another agent.
+    #[cfg(feature = "subagents")]
+    async fn format_7_children(store: &Store) -> Vec<AgentId> {
+        use fleet_core::{ToolOutput, ToolResult};
+        use fleet_kit::Agents as _;
+
+        caller(store).await;
+        let open = store.agent_access(1.into()).for_call("open".into());
+        let closed = store.agent_access(1.into()).for_call("closed".into());
+        let pinned = JsonObject::from_iter([("fleet.pinned".into(), 5.into())]);
+        let mut ids = Vec::new();
+        for (access, key, extensions) in [
+            (&closed, "ended", &JsonObject::new()),
+            (&open, "idle", &JsonObject::new()),
+            (&open, "busy", &JsonObject::new()),
+            (&closed, "snoozed", &JsonObject::new()),
+            (&closed, "settled", &JsonObject::new()),
+            (&open, "pinned", &pinned),
+        ] {
+            let id = access.create(key, &agent().role, extensions).await.unwrap();
+            ids.push(id);
+        }
+        open.send("start", ids[2], &[]).await.unwrap();
+        let result = ToolResult {
+            call_id: "closed".into(),
+            output: ToolOutput {
+                content: vec![],
+                structured_content: None,
+                is_error: false,
+            },
+        };
+        store.append_tool_result(1.into(), &result).await.unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+
+        let mut deleted = Agent {
+            id: 3.into(),
+            ..agent()
+        };
+        deleted.extensions.insert(
+            "fleet.parent".into(),
+            serde_json::json!({
+                "agent": "2",
+                "call": "call",
+            }),
+        );
+        let root = Agent {
+            id: 2.into(),
+            ..agent()
+        };
+        store.create_agent("other", &root, None).await.unwrap();
+        store.create_agent("deleted", &deleted, None).await.unwrap();
+        store.delete_agent(2.into()).await.unwrap();
+
+        let inboxes = [
+            (ids[0], PENDING, 30, None),
+            (ids[3], SNOOZED, 10, Some(50)),
+            (ids[4], SETTLED, 20, None),
+        ]
+        .map(|(id, inbox, since, until)| (u128::from(id), inbox, since, until));
+        store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_write()?;
+                {
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    for (id, inbox, since, until) in inboxes {
+                        let key = records::key(SUMMARY, id, &[]);
+                        let old = records.get::<SummaryRecord>(&key)?.unwrap();
+                        let mut value = old.value.clone().unwrap();
+                        value.section = inbox;
+                        value.since = since;
+                        value.until = until;
+                        write_summary(&mut records, id, Some(&old), value)?;
+                        let version = revision(&records)?;
+                        let value = serde_json::json!({
+                            "role": "test",
+                            "parent": {
+                                "agent": 1,
+                                "call": "closed",
+                            },
+                            "inbox": inbox,
+                            "since": since,
+                            "until": until,
+                            "interrupt_pending": false,
+                            "order": until.unwrap_or(since),
+                        });
+                        let record =
+                            format!(r#"{{"id":{id},"version":{version},"value":{value}}}"#);
+                        records.0.insert(key.as_slice(), record.as_bytes())?;
+                    }
+                    records.put(&[], &7_u32)?;
+                }
+                transaction.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        ids
+    }
+
+    #[cfg(feature = "subagents")]
+    #[test]
+    fn upgrading_from_format_7_restates_children_by_scope() {
+        let path =
+            std::env::temp_dir().join(format!("fleet-child-states-{}.redb", std::process::id()));
+        let children = |filter| AgentsQuery {
+            filter: AgentsFilter::Children(1.into(), filter),
+            ..AgentsQuery::default()
+        };
+        let state = |summary: &AgentSummary| {
+            let AgentKind::Child { state, .. } = summary.kind else {
+                panic!("agent is a root");
+            };
+            (summary.id, state)
+        };
+
+        futures_executor::block_on(async {
+            let (ids, cursor) = {
+                let store = Store::open(&path).unwrap();
+                let ids = format_7_children(&store).await;
+                let root = Agent {
+                    id: 4.into(),
+                    ..agent()
+                };
+                store.create_agent("snoozed", &root, None).await.unwrap();
+                let version = store.collection_revision().await.unwrap();
+                let snooze = InboxAction::Snooze(u64::MAX);
+                store
+                    .set_inbox("snooze", 4.into(), version, snooze)
+                    .await
+                    .unwrap();
+                (ids, store.collection_revision().await.unwrap())
+            };
+            let store = Store::open(&path).unwrap();
+            let snooze = store.next_snooze().await.unwrap();
+            let revision = store.collection_revision().await.unwrap();
+            let mut updated = Vec::new();
+            let mut after = cursor;
+            while after < revision {
+                let update = store.agents_updates(after).await.unwrap();
+                assert_eq!(update.removed, []);
+                updated.extend(update.agents.iter().map(|summary| summary.id));
+                after = update.revision;
+            }
+            let all = store.agents(children(ChildFilter::All)).await.unwrap();
+            let ended = store
+                .agents(children(ChildFilter::State(ChildState::Ended)))
+                .await
+                .unwrap();
+            store.expire_snoozes(u64::MAX - 1).await.unwrap();
+            let expired = store.collection_revision().await.unwrap();
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            let again = reopened.agents(children(ChildFilter::All)).await.unwrap();
+
+            let mut states = all.agents.iter().map(state).collect::<Vec<_>>();
+            states.sort_by_key(|(id, _)| ids.iter().position(|child| child == id));
+            assert_eq!(
+                states,
+                [
+                    (ids[0], ChildState::Ended),
+                    (ids[1], ChildState::Idle),
+                    (ids[2], ChildState::Working),
+                    (ids[3], ChildState::Ended),
+                    (ids[4], ChildState::Ended),
+                    (ids[5], ChildState::Idle),
+                ]
+            );
+            assert_eq!(
+                ended
+                    .agents
+                    .iter()
+                    .map(|summary| (summary.id, summary.since))
+                    .collect::<Vec<_>>(),
+                [(ids[3], 10), (ids[4], 20), (ids[0], 30)]
+            );
+            updated.sort_unstable();
+            let mut restated = ids.clone();
+            restated.sort_unstable();
+            assert_eq!(updated, restated);
+            assert_eq!(snooze, Some(u64::MAX));
+            assert_eq!(expired, revision);
+            assert_eq!(again, all);
+            assert_eq!(reopened.collection_revision().await.unwrap(), revision);
         });
         std::fs::remove_file(path).unwrap();
     }

@@ -64,6 +64,9 @@ pub fn set_pinned(
     now: u64,
 ) -> Result<(bool, bool), StoreError> {
     let mut agent: AgentRecord = records.agent(id)?;
+    if agent_parent(&agent.agent.extensions).is_some() {
+        return Err(StoreError::Conflict("child agents cannot be pinned"));
+    }
     if agent.metadata_revision != expected {
         return Err(StoreError::PreconditionFailed);
     }

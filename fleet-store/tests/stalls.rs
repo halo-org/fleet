@@ -9,7 +9,10 @@ use fleet_core::{
     ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
     Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
-use fleet_kit::{AgentCollection as _, Agents as _, AgentsQuery, Queries as _, QueryUpdate};
+use fleet_kit::{
+    AgentCollection as _, Agents as _, AgentsFilter, AgentsQuery, ChildFilter, InboxFilter,
+    Queries as _, QueryUpdate,
+};
 use fleet_store::{Store, StoreError};
 use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::json;
@@ -134,8 +137,13 @@ async fn stalls(store: &Store, ids: [AgentId; 3]) -> Vec<(Option<StallReason>, u
         let QueryUpdate::Changed(activity) = store.activity(id, None).await.unwrap().value else {
             panic!("activity is returned without a revision");
         };
+        let filter = index
+            .checked_sub(1)
+            .map_or(AgentsFilter::Roots(InboxFilter::All), |parent| {
+                AgentsFilter::Children(ids[parent], ChildFilter::All)
+            });
         let query = AgentsQuery {
-            parent: index.checked_sub(1).map(|parent| ids[parent]),
+            filter,
             ..AgentsQuery::default()
         };
         let page = store.agents(query).await.unwrap();
@@ -164,7 +172,7 @@ async fn deadline(store: &Store, [_, child, grandchild]: [AgentId; 3]) -> Option
         panic!("activity is returned without a revision");
     };
     let query = AgentsQuery {
-        parent: Some(child),
+        filter: AgentsFilter::Children(child, ChildFilter::All),
         ..AgentsQuery::default()
     };
     let summary = store.agents(query).await.unwrap().agents.remove(0);
