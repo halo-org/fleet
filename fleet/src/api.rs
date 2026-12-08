@@ -1,6 +1,7 @@
 use crate::api_types::{
-    AgentsReadQuery, ApiAgentsPage, PluginPreviewRequest, PluginRequest, ProviderPreviewRequest,
-    ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
+    AgentsReadQuery, ApiAgentsPage, ApiUsageTotal, PluginPreviewRequest, PluginRequest,
+    ProviderPreviewRequest, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
+    UsageReadQuery,
 };
 use crate::conventions::Name;
 use crate::roles::RoleRequest;
@@ -107,6 +108,7 @@ where
         }
         (&Method::DELETE, ["", "roles", name]) => delete_role(fleet, name, &parts.headers).await,
         (_, ["", "roles", _]) => Err(ApiError::MethodNotAllowed("GET, PUT, DELETE")),
+        (&Method::GET, ["", "usage"]) => usage(fleet, parse_query(parts.uri.query())?).await,
         (&Method::POST, ["", "agents"]) => create_agent(fleet, &parts.headers, body).await,
         (&Method::GET, ["", "agents"]) => {
             let query: AgentsReadQuery = parse_query(parts.uri.query())?;
@@ -199,7 +201,7 @@ where
         (_, ["", "agents", _]) => Err(ApiError::MethodNotAllowed("GET, DELETE")),
         (
             _,
-            ["", "plugins" | "providers" | "roles"]
+            ["", "plugins" | "providers" | "roles" | "usage"]
             | ["", "providers", _, "tools"]
             | [
                 "",
@@ -416,6 +418,21 @@ async fn delete_role(
         .await
         .map_err(ApiError::Fleet)?;
     Ok(empty_response(StatusCode::NO_CONTENT))
+}
+
+async fn usage(fleet: &Fleet, query: UsageReadQuery) -> Result<Response<ResponseBody>, ApiError> {
+    let totals = fleet
+        .usage(&query.into())
+        .await
+        .map_err(ApiError::Fleet)?
+        .into_iter()
+        .map(ApiUsageTotal::from)
+        .collect::<Vec<_>>();
+    let mut response = json_response(StatusCode::OK, &totals);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn agents_subscription(
@@ -1160,5 +1177,199 @@ impl From<ProvidersError> for ApiError {
                 Self::Providers(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleet_core::{
+        Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject,
+        MessageMode, ModelInput, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
+        RuntimeStore as _,
+    };
+    use fleet_store::Store;
+    use http_body_util::Empty;
+    use serde_json::{Value, json};
+
+    async fn get(fleet: &Fleet, path: &str) -> (StatusCode, Value) {
+        let request = Request::get(path).body(Empty::<Bytes>::new()).unwrap();
+        let response = handle(fleet.clone(), request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn respond(store: &Store) -> AgentId {
+        let agent = Agent {
+            id: 1.into(),
+            role: Configured {
+                name: "coder".into(),
+                config: JsonObject::new(),
+            },
+            extensions: JsonObject::new(),
+        };
+        let message = fleet_core::Message {
+            id: 1.into(),
+            mode: MessageMode::Queue,
+            content: vec![ContentBlock::Text("Hello".into())],
+        };
+        let response = ModelResponse {
+            output: vec![ModelOutput::Text("Done".into())],
+            usage: ModelUsage {
+                input: 10,
+                output: 2,
+                cache_read: 6,
+                cache_write: 1,
+            },
+            provenance: ModelProvenance {
+                provider_id: "openai".into(),
+                model_id: "gpt-5".into(),
+            },
+            continuation_token: None,
+        };
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), true, &response)
+            .await
+            .unwrap();
+        agent.id
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn usage_is_totalled_by_the_requested_groups() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+        let compaction = Compaction {
+            last_event: 2.into(),
+            input: vec![ModelInput::User(vec![ContentBlock::Text("Summary".into())])],
+            pending_tool_calls: vec![],
+            usage: ModelUsage {
+                input: 100,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            },
+        };
+
+        runtime().block_on(async {
+            let agent = respond(&store).await;
+            store
+                .append_compaction(agent, 2.into(), &compaction)
+                .await
+                .unwrap();
+
+            let (status, body) = get(
+                &fleet,
+                "/usage?from=0&until=18446744073709551615&group_by=model,role,kind",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body,
+                json!([
+                    {
+                        "model": null,
+                        "role": "coder",
+                        "kind": "compaction",
+                        "input": 100,
+                        "output": 5,
+                        "cache_read": 0,
+                        "cache_write": 0,
+                        "requests": 1,
+                    },
+                    {
+                        "model": {
+                            "provider_id": "openai",
+                            "model_id": "gpt-5",
+                        },
+                        "role": "coder",
+                        "kind": "model_response",
+                        "input": 10,
+                        "output": 2,
+                        "cache_read": 6,
+                        "cache_write": 1,
+                        "requests": 1,
+                    },
+                ])
+            );
+
+            let (status, body) = get(
+                &fleet,
+                "/usage?from=0&until=18446744073709551615&group_by=role",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body,
+                json!([
+                    {
+                        "role": "coder",
+                        "input": 110,
+                        "output": 7,
+                        "cache_read": 6,
+                        "cache_write": 1,
+                        "requests": 2,
+                    },
+                ])
+            );
+        });
+    }
+
+    #[test]
+    fn usage_intervals_start_at_hours_and_local_midnight() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+
+        runtime().block_on(async {
+            respond(&store).await;
+
+            let (status, body) = get(
+                &fleet,
+                "/usage?from=0&until=18446744073709551615&interval=hour",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let hour = body[0]["start"].as_u64().unwrap();
+            assert_eq!(hour % 3_600_000, 0);
+            assert_eq!(body[0]["requests"], 1);
+
+            let (status, body) = get(
+                &fleet,
+                "/usage?from=0&until=18446744073709551615&interval=day&utc_offset=330",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let day = body[0]["start"].as_u64().unwrap();
+            assert_eq!((day + 330 * 60_000) % 86_400_000, 0);
+            assert!((day..day + 86_400_000).contains(&hour));
+        });
+    }
+
+    #[test]
+    fn usage_rejects_invalid_requests() {
+        let fleet = Fleet::new(Store::memory().unwrap(), None);
+
+        runtime().block_on(async {
+            let (status, body) = get(&fleet, "/usage?from=0&until=1&group_by=agent").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["code"], "invalid_request");
+
+            let request = Request::post("/usage").body(Empty::<Bytes>::new()).unwrap();
+            let response = handle(fleet, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], "GET");
+        });
     }
 }

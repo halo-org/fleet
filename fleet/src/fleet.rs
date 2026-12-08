@@ -11,7 +11,8 @@ use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentMetadata, AgentUpdates, AgentsPage, AgentsQuery,
     AgentsUpdates, CollectionRevision, EventQuery, EventRecord, InboxAction, MessageRecord,
     Preview, Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _, RoleVersion,
-    StoredRole, ToolCallRecord, TurnEndEvent, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
+    StoredRole, ToolCallRecord, TurnEndEvent, UsageLedger as _, UsageQuery, UsageTotal,
+    WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::{
     Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease, WorkspaceReleaseState,
@@ -691,6 +692,15 @@ impl Fleet {
         self.state
             .store
             .agents(query)
+            .await
+            .map_err(FleetError::Query)
+    }
+
+    /// Returns token usage totals.
+    pub async fn usage(&self, query: &UsageQuery) -> Result<Vec<UsageTotal>, FleetError> {
+        self.state
+            .store
+            .usage(query)
             .await
             .map_err(FleetError::Query)
     }

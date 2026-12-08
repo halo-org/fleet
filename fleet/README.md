@@ -1368,14 +1368,14 @@ components against the updated WIT files before using this version.
 and returns 204. It takes no body or `Idempotency-Key`, and deleting an agent that does not
 exist also returns 204. A subagent is deleted with its root. Deleting one directly returns 403.
 
-One transaction removes the agents' records, events, messages, tool calls, stalls, notifications
-and scopes from `fleet.db`. Client idempotency receipts of requests about them are replaced by a
-SHA-256 fingerprint, so a retry still succeeds without effect and a reused key still conflicts.
-Receipts of requests their tool calls made are removed. The transaction also deletes the images
-only these agents hold. An agent holds an image that appears in its messages, events or
-compactions, or that a tool created for it. Images another agent also holds are kept, as are
-completed uploads never attached to an agent. Indexes keep image and receipt cleanup proportional
-to what the deleted agents hold rather than to the database.
+One transaction removes the agents' records, events, messages, tool calls, stalls, notifications and
+scopes from `fleet.db`, but keeps [token usage](#token-usage) totals. Client idempotency receipts of
+requests about them are replaced by a SHA-256 fingerprint, so a retry still succeeds without effect
+and a reused key still conflicts. Receipts of requests their tool calls made are removed. The
+transaction also deletes the images only these agents hold. An agent holds an image that appears in
+its messages, events or compactions, or that a tool created for it. Images another agent also holds
+are kept, as are completed uploads never attached to an agent. Indexes keep image and receipt
+cleanup proportional to what the deleted agents hold rather than to the database.
 
 In-flight model requests and tool calls, including async ones, are dropped. A dropped tool call
 may still have had external effects. The transaction replaces the agents' pending workspace
@@ -1500,3 +1500,80 @@ are removed.
 The VAPID key pair is generated on first start and kept in a credential store in the
 `notifications` directory beside `fleet.db`. Deleting it invalidates every subscription. Clients
 resubscribe when they see a new key.
+
+## Token usage
+
+Fleet totals the tokens that providers report for every model response and compaction it
+stores, by UTC hour, model, role and kind. `GET /usage` reads these totals:
+
+| Parameter | Value |
+| --- | --- |
+| `from` | Required. The inclusive start in Unix milliseconds. |
+| `until` | Required. The exclusive end in Unix milliseconds, no earlier than `from`. |
+| `group_by` | Optional. A comma-separated list of `model`, `role` and `kind`. Without it, each interval has one total. |
+| `interval` | Optional. `hour` or `day`. Without it, each group has one total for the whole range. |
+| `utc_offset` | Optional. The offset of local time from UTC in minutes, from -1080 to 1080, that `day` intervals start at. It defaults to 0. |
+
+For example, `GET /usage?from=1765170000000&until=1765342800000&group_by=model&interval=day&utc_offset=-300`
+reads two days in UTC-5 and returns
+
+```json
+[
+  {
+    "start": 1765170000000,
+    "model": null,
+    "input": 64000,
+    "output": 2100,
+    "cache_read": 0,
+    "cache_write": 0,
+    "requests": 1
+  },
+  {
+    "start": 1765170000000,
+    "model": {
+      "provider_id": "openai",
+      "model_id": "gpt-5"
+    },
+    "input": 182000,
+    "output": 9100,
+    "cache_read": 151000,
+    "cache_write": 0,
+    "requests": 41
+  },
+  {
+    "start": 1765256400000,
+    "model": {
+      "provider_id": "openai",
+      "model_id": "gpt-5"
+    },
+    "input": 97000,
+    "output": 4400,
+    "cache_read": 80000,
+    "cache_write": 0,
+    "requests": 23
+  }
+]
+```
+
+Totals are ordered by `start`, then by group, and intervals and groups without usage are
+omitted. `start` is present only with an interval. `model`, `role` and `kind` are present only
+when grouped by them. `model` is `{"provider_id":...,"model_id":...}`, or `null` when the model
+is unknown. `role` is the agent's role name when the tokens were used, and a subagent's tokens
+count under its own role. `kind` is `model_response` or `compaction`. `input` includes
+`cache_read` and `cache_write`, so the share of input read from cache is `cache_read / input`.
+`requests` counts stored responses and compactions. A provider may make several HTTP requests for
+one of them, such as when the OpenAI provider continues a response that reached its token limit.
+
+The range selects the UTC hours that start within it. A day's `start` is local midnight, and the
+day holds each hour that starts on it. With an offset that is not a whole number of hours, the
+day's first hour starts less than an hour after its `start`, such as 30 minutes for 330 in India.
+
+A compaction's model is the one named by the compacted context it returns, which bundled
+providers always include. Its tokens are totalled under an unknown model when its context names
+no single model.
+
+Totals are kept when their agents are [deleted](#deleting-agents) and are never pruned. Usage
+from before Fleet recorded it is not included, and neither are model calls that fail or are
+interrupted before their response is stored, so totals can be lower than what providers bill.
+When the OpenAI provider cannot use standalone compaction, its fallback reports no tokens, so
+that compaction counts with zero tokens. Totals count tokens, not cost.
