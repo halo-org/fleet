@@ -3,7 +3,7 @@ use crate::{
     Plugin, PluginEntry, PluginPreview, PluginSource, ProviderEntry, ProviderRequirements,
     ProviderStatus, RoleDefinition, plugins::ProviderCapabilities, roles,
 };
-use core::{num::NonZeroUsize, str::FromStr};
+use core::{fmt, num::NonZeroUsize, str::FromStr};
 use fleet_core::{
     Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, JsonValue,
     Message, MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
@@ -13,6 +13,7 @@ use fleet_core::{
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
     MessageRecord, Preview, PreviewContent, QueryUpdate, ToolCallRecord, TurnStatus,
+    UsageDimension, UsageInterval, UsageKind, UsageModel, UsageQuery, UsageTotal,
 };
 use fleet_kit::{Extension as _, StoredRole};
 use fleet_wasm::ToolList;
@@ -20,7 +21,7 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeOwned, value::MapDeserializer},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // === Configuration ===
 
@@ -1217,6 +1218,164 @@ pub enum ApiEventDirection {
     Backward,
 }
 
+// === Usage ===
+
+/// A query for token usage totals.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageReadQuery {
+    #[serde(deserialize_with = "deserialize_number")]
+    from: u64,
+    #[serde(deserialize_with = "deserialize_number")]
+    until: u64,
+    #[serde(default, deserialize_with = "deserialize_usage_dimensions")]
+    group_by: BTreeSet<UsageDimension>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    interval: Option<ApiUsageInterval>,
+    #[serde(default, deserialize_with = "deserialize_utc_offset")]
+    utc_offset: i16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApiUsageInterval {
+    Hour,
+    Day,
+}
+
+/// Token usage totals of a group in an interval.
+#[derive(Debug, Serialize)]
+pub struct ApiUsageTotal {
+    /// The start of the interval in Unix milliseconds, absent without an interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
+    /// The model, null when unknown and absent unless grouped by model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ApiUsageModel>,
+    /// The role name, absent unless grouped by role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The kind of model call, absent unless grouped by kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ApiUsageKind>,
+    /// The input tokens, including cache reads and writes.
+    pub input: u64,
+    /// The output tokens.
+    pub output: u64,
+    /// The tokens read from cache.
+    pub cache_read: u64,
+    /// The tokens written to cache.
+    pub cache_write: u64,
+    /// The number of model responses and compactions.
+    pub requests: u64,
+}
+
+/// The model of recorded usage, null when unknown.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ApiUsageModel {
+    /// The model that served the call.
+    Known(ApiModelProvenance),
+    /// A model that could not be determined.
+    Unknown,
+}
+
+/// The kind of model call.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiUsageKind {
+    /// A model response.
+    ModelResponse,
+    /// A compaction.
+    Compaction,
+}
+
+impl FromStr for UsageReadQuery {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let query = Self::deserialize(MapDeserializer::new(form_urlencoded::parse(
+            value.as_bytes(),
+        )))?;
+        if query.from > query.until {
+            return Err(serde::de::Error::custom("from must not be after until"));
+        }
+        Ok(query)
+    }
+}
+
+impl From<UsageReadQuery> for UsageQuery {
+    fn from(query: UsageReadQuery) -> Self {
+        Self {
+            from: query.from.into(),
+            until: query.until.into(),
+            group_by: query.group_by,
+            interval: query.interval.map(|interval| match interval {
+                ApiUsageInterval::Hour => UsageInterval::Hour,
+                ApiUsageInterval::Day => UsageInterval::Day {
+                    utc_offset: query.utc_offset,
+                },
+            }),
+        }
+    }
+}
+
+impl From<UsageTotal> for ApiUsageTotal {
+    fn from(total: UsageTotal) -> Self {
+        Self {
+            start: total.start.map(Into::into),
+            model: total.model.map(|model| match model {
+                UsageModel::Known(model) => ApiUsageModel::Known(model.into()),
+                UsageModel::Unknown => ApiUsageModel::Unknown,
+            }),
+            role: total.role.map(Into::into),
+            kind: total.kind.map(|kind| match kind {
+                UsageKind::ModelResponse => ApiUsageKind::ModelResponse,
+                UsageKind::Compaction => ApiUsageKind::Compaction,
+            }),
+            input: total.input,
+            output: total.output,
+            cache_read: total.cache_read,
+            cache_write: total.cache_write,
+            requests: total.requests,
+        }
+    }
+}
+
+fn deserialize_usage_dimensions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<UsageDimension>, D::Error> {
+    let mut dimensions = BTreeSet::new();
+    for name in String::deserialize(deserializer)?.split(',') {
+        let dimension = match name {
+            "model" => UsageDimension::Model,
+            "role" => UsageDimension::Role,
+            "kind" => UsageDimension::Kind,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "group_by must list model, role or kind",
+                ));
+            }
+        };
+        if !dimensions.insert(dimension) {
+            return Err(serde::de::Error::custom(
+                "group_by must not repeat a dimension",
+            ));
+        }
+    }
+    Ok(dimensions)
+}
+
+fn deserialize_utc_offset<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i16, D::Error> {
+    let offset = deserialize_number::<_, i16>(deserializer)?;
+    if !(-1080..=1080).contains(&offset) {
+        return Err(serde::de::Error::custom(
+            "utc_offset must be within 1080 minutes of UTC",
+        ));
+    }
+    Ok(offset)
+}
+
 // === Errors ===
 
 /// An API error response.
@@ -2045,6 +2204,14 @@ fn deserialize_some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_number<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
 fn deserialize_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsize, D::Error> {
     String::deserialize(deserializer)?
         .parse::<NonZeroUsize>()
@@ -2151,6 +2318,42 @@ mod tests {
             "limit=0",
         ] {
             assert!(query.parse::<EventsQuery>().is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn parse_usage_query_decodes_fields() {
+        let query = "from=1&until=2&group_by=role%2Cmodel&interval=day&utc_offset=-300"
+            .parse::<UsageReadQuery>()
+            .unwrap();
+
+        assert_eq!(
+            UsageQuery::from(query),
+            UsageQuery {
+                from: 1.into(),
+                until: 2.into(),
+                group_by: BTreeSet::from([UsageDimension::Model, UsageDimension::Role]),
+                interval: Some(UsageInterval::Day { utc_offset: -300 }),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_usage_query_rejects_invalid_fields() {
+        for query in [
+            "until=1",
+            "from=1",
+            "from=2&until=1",
+            "from=-1&until=1",
+            "from=0&until=1&group_by=",
+            "from=0&until=1&group_by=agent",
+            "from=0&until=1&group_by=role,role",
+            "from=0&until=1&interval=week",
+            "from=0&until=1&utc_offset=1081",
+            "from=0&until=1&utc_offset=1.5",
+            "from=0&until=1&unknown=1",
+        ] {
+            assert!(query.parse::<UsageReadQuery>().is_err(), "{query}");
         }
     }
 
