@@ -15,6 +15,7 @@ mod roles;
 mod tool_access;
 mod tool_calls;
 mod types;
+mod usage;
 mod workspace_access;
 mod workspaces;
 
@@ -43,6 +44,9 @@ pub use self::{
         AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
         MessageRecord, Preview, PreviewContent, QueryResponse, QueryUpdate, Revision,
         ToolCallRecord, TurnEndEvent, TurnStatus,
+    },
+    usage::{
+        UsageDimension, UsageInterval, UsageKind, UsageLedger, UsageModel, UsageQuery, UsageTotal,
     },
     workspace_access::{
         WorkspaceAccess, WorkspaceBinding, WorkspaceResolution, WorkspaceResolvers, WorkspaceSource,
