@@ -139,6 +139,34 @@ impl Guest for Sprites {
                                 ],
                             },
                         },
+                        "cpus": {
+                            "type": "integer",
+                            "title": "CPUs",
+                            "description": "vCPUs of a sprite this creates. Requires a Sprites 2 provider.",
+                            "minimum": 1,
+                            "maximum": 16,
+                        },
+                        "memory_gib": {
+                            "type": "integer",
+                            "title": "Memory",
+                            "description": "Memory in GiB of a sprite this creates. Requires a Sprites 2 provider.",
+                            "minimum": 1,
+                            "maximum": 32,
+                        },
+                        "disk_gib": {
+                            "type": "integer",
+                            "title": "Disk",
+                            "description": "Disk in GiB of a sprite this creates. Requires a Sprites 2 provider.",
+                            "minimum": 1,
+                            "maximum": 1024,
+                        },
+                        "idle_timeout_ms": {
+                            "type": "integer",
+                            "title": "Idle timeout",
+                            "description": "Milliseconds a sprite this creates stays running while idle. Requires a Sprites 2 provider.",
+                            "minimum": 10_000,
+                            "maximum": 86_400_000,
+                        },
                     },
                     "additionalProperties": false,
                 },
@@ -171,7 +199,7 @@ impl Guest for Sprites {
         };
         let env = env(&config).await?;
         if !exists {
-            sprite.create().await?;
+            sprite.create(config.settings()).await?;
         }
         if let Some(setup) = &config.setup {
             let args = vec!["-c".into(), SETUP.into(), "bash".into(), setup.clone()];
@@ -194,7 +222,7 @@ impl Guest for Sprites {
     }
 
     async fn release(context: WorkspaceContext) -> Result<(), WorkspacesError> {
-        let (config, sprite) = parse(&context)?;
+        let (config, sprite, _) = parse(&context)?;
         if config.sprite.is_none() {
             return sprite.delete().await;
         }
@@ -264,15 +292,13 @@ impl Guest for Sprites {
 }
 
 fn load(context: &WorkspaceContext) -> Result<(Config, Sprite), WorkspacesError> {
-    let (config, sprite) = parse(context)?;
-    let provider = ProviderConfig::load()
-        .map_err(|message| crate::error(WorkspacesErrorKind::Other, message))?;
+    let (config, sprite, provider) = parse(context)?;
     config.check(&provider)?;
     Ok((config, sprite))
 }
 
 /// Parses the workspace config without checking it against the provider config.
-fn parse(context: &WorkspaceContext) -> Result<(Config, Sprite), WorkspacesError> {
+fn parse(context: &WorkspaceContext) -> Result<(Config, Sprite, ProviderConfig), WorkspacesError> {
     if context.workspace.name != "default" {
         return Err(crate::error(
             WorkspacesErrorKind::NotFound,
@@ -280,8 +306,10 @@ fn parse(context: &WorkspaceContext) -> Result<(Config, Sprite), WorkspacesError
         ));
     }
     let config = Config::parse(&context.workspace.config)?;
-    let sprite = Sprite::new(config.sprite(&context.id));
-    Ok((config, sprite))
+    let provider = ProviderConfig::load()
+        .map_err(|message| crate::error(WorkspacesErrorKind::Other, message))?;
+    let sprite = Sprite::new(config.sprite(&context.id), provider.api_beta.clone());
+    Ok((config, sprite, provider))
 }
 
 /// Returns the configured environment with the current credentials of connections.

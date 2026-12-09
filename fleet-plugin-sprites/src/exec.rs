@@ -160,6 +160,26 @@ fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
     })
 }
 
+/// Runs a command through the wrapper with local bash and returns its output as Sprites would.
+#[cfg(test)]
+pub fn local(command: WorkspaceCommand, cwd: &str) -> Vec<u8> {
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+
+    let mut bash = Command::new("bash")
+        .args(["-c", SCRIPT, "bash"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = bash.stdin.take().unwrap();
+    stdin.write_all(&body(command, cwd).unwrap()).unwrap();
+    drop(stdin);
+    [&[1], bash.wait_with_output().unwrap().stdout.as_slice()].concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,11 +248,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn script_passes_env_unchanged() {
-        use std::{
-            io::Write as _,
-            process::{Command, Stdio},
-        };
-
         let mut command = command();
         command.program = "printenv".into();
         command.env = [
@@ -246,18 +261,8 @@ mod tests {
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .into();
         command.args = command.env.iter().map(|(name, _)| name.clone()).collect();
-        let mut bash = Command::new("bash")
-            .args(["-c", SCRIPT, "bash"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = bash.stdin.take().unwrap();
-        stdin.write_all(&body(command, "/").unwrap()).unwrap();
-        drop(stdin);
-        let response = [&[1], bash.wait_with_output().unwrap().stdout.as_slice()].concat();
 
-        let output = parse(&response).unwrap();
+        let output = parse(&local(command, "/")).unwrap();
 
         assert!(matches!(output.exit, WorkspaceExit::Code(0)));
         assert_eq!(

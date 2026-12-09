@@ -47,6 +47,29 @@ passed to workspaces through `env`. The name `sprites` is reserved.
 The plugin's [setup](../fleet/README.md#setup) schema describes this config. Its requirements
 are `https://api.sprites.dev` and credentials, and an invalid config is rejected.
 
+The optional `api_beta` field selects a beta API version, which every request sends in the
+`Sprites-Api-Beta` header. Without it, the plugin uses Sprites 1. For
+[Sprites 2](https://docs.fly.io/sprites/sprites-2/overview), create a second provider such as
+`PUT /providers/sprites2` with the same plugin:
+
+```json
+{
+  "plugin": "sprites",
+  "config": {
+    "api_beta": "2026-12-01"
+  },
+  "capabilities": {
+    "http": ["https://api.sprites.dev"],
+    "credentials": true
+  }
+}
+```
+
+Each provider has its own `sprites` connection, so sign this one in with a key from the Sprites 2
+organization. A role moves between them by changing its workspace provider, as in `sprites2:default`.
+Sprites in one organization are not visible to the other, so a workspace opened on the other
+provider starts on a new sprite.
+
 The workspace config accepts these optional fields:
 
 - `sprite` names a sprite shared by every workspace using it. It may contain
@@ -65,6 +88,13 @@ The workspace config accepts these optional fields:
   commands. Names must be shell variable names. Each value is a string or
   `{ "connection": "<name>" }`, which passes the current key of a connection
   declared in the provider config. Variables set by a command take precedence.
+- `cpus`, `memory_gib`, `disk_gib` and `idle_timeout_ms` configure a sprite
+  when a workspace creates it. They need a provider with `api_beta`, and are an
+  invalid configuration without it. `cpus` is from 1 to 16, `memory_gib` is
+  from 1 to 32, `disk_gib` is from 1 to 1024 and `idle_timeout_ms` is from
+  10000 to 86400000. Sprites uses its defaults for fields left out. They do not
+  change an existing sprite, so a shared `sprite` keeps the settings of the
+  workspace that created it.
 
 ```json
 {
@@ -127,7 +157,9 @@ provisions the workspace again.
 Relative file paths and command working directories start in
 `/home/sprite/worktrees/<id>` with `repos`, and in `/home/sprite` otherwise.
 File writes go to a temporary sibling that is then renamed over the destination.
-A failed rename may leave the temporary file behind.
+A failed rename may leave the temporary file behind. Sprites 2 has no endpoints
+to read or rename files, so with `api_beta` these run `head` and `mv` through exec as the
+sprite's default user. A read stops on the sprite one byte past its limit.
 
 Commands run through a bash wrapper that reads the command and its environment
 from standard input, so values are not part of request URLs or process arguments.
@@ -153,6 +185,9 @@ group. Exits caused by signals are reported as codes above 128.
 - Keys are visible to the plugin, and keys passed through `env` are visible to
   every command in the workspace. HTTP is limited to `api.sprites.dev`.
 - Bash's read-only variables such as `UID` cannot be set.
-- Sprites returns 404 for both a missing file and a missing sprite, so a missing
+- Sprites 1 returns 404 for both a missing file and a missing sprite, so a missing
   file costs an extra request.
+- With `api_beta`, reads and renames use exec sessions, of which Sprites 2 allows
+  32 per sprite, and time out after a minute. Command input, including the
+  command and its environment, is limited to 10 MiB.
 - Only API keys are supported.

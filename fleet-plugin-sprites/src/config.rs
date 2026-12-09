@@ -9,7 +9,7 @@ use crate::{
 };
 use percent_encoding::{AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The home directory on each sprite.
@@ -23,6 +23,9 @@ pub struct ProviderConfig {
     /// API key connections offered in addition to Sprites.
     #[serde(default)]
     pub connections: BTreeMap<String, ConnectionConfig>,
+    /// The beta API version sent in the `Sprites-Api-Beta` header.
+    #[serde(default)]
+    pub api_beta: Option<String>,
 }
 
 /// An API key connection declared in the provider config.
@@ -45,6 +48,14 @@ pub struct Config {
     pub repos: Option<Repos>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, Variable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gib: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<i64>,
 }
 
 /// The repositories checked out in a workspace.
@@ -88,6 +99,11 @@ impl ProviderConfig {
                 crate::sprites::CONNECTION,
             ));
         }
+        if let Some(version) = &config.api_beta
+            && (version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_graphic()))
+        {
+            return Err("invalid config: api_beta must be a version such as 2026-12-01".into());
+        }
         Ok(config)
     }
 }
@@ -122,6 +138,12 @@ fn schema() -> Value {
                     "required": ["title"],
                     "additionalProperties": false,
                 },
+            },
+            "api_beta": {
+                "type": "string",
+                "title": "Beta API",
+                "description": "Uses this Sprites beta API version, such as 2026-12-01 for Sprites 2.",
+                "pattern": "^[!-~]+$",
             },
         },
         "additionalProperties": false,
@@ -214,6 +236,40 @@ impl Config {
                 ));
             }
         }
+        let ranges = [
+            (
+                "cpus",
+                config.cpus.is_none_or(|cpus| (1..=16).contains(&cpus)),
+                "from 1 to 16",
+            ),
+            (
+                "memory_gib",
+                config
+                    .memory_gib
+                    .is_none_or(|memory| (1..=32).contains(&memory)),
+                "from 1 to 32",
+            ),
+            (
+                "disk_gib",
+                config
+                    .disk_gib
+                    .is_none_or(|disk| (1..=1024).contains(&disk)),
+                "from 1 to 1024",
+            ),
+            (
+                "idle_timeout_ms",
+                config
+                    .idle_timeout_ms
+                    .is_none_or(|timeout| (10_000..=86_400_000).contains(&timeout)),
+                "from 10000 to 86400000",
+            ),
+        ];
+        if let Some((name, _, range)) = ranges.into_iter().find(|(_, valid, _)| !valid) {
+            return Err(crate::error(
+                WorkspacesErrorKind::InvalidConfiguration,
+                format!("{name} must be {range}"),
+            ));
+        }
         Ok(config)
     }
 
@@ -229,7 +285,26 @@ impl Config {
                 ));
             }
         }
+        if provider.api_beta.is_none() && !self.settings().is_empty() {
+            return Err(crate::error(
+                WorkspacesErrorKind::InvalidConfiguration,
+                "cpus, memory_gib, disk_gib and idle_timeout_ms require api_beta in the provider config",
+            ));
+        }
         Ok(())
+    }
+
+    /// Returns the Sprites config applied when the sprite is created.
+    pub fn settings(&self) -> Map<String, Value> {
+        [
+            ("max_cpus", self.cpus.map(Value::from)),
+            ("max_ram_gb", self.memory_gib.map(Value::from)),
+            ("max_disk_gb", self.disk_gib.map(Value::from)),
+            ("idle_timeout_ms", self.idle_timeout_ms.map(Value::from)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+        .collect()
     }
 
     /// Returns the name of the sprite hosting a workspace ID.
@@ -312,6 +387,7 @@ mod tests {
     fn provider_config_declares_connections() {
         let config = ProviderConfig::parse("{}").unwrap();
         assert!(config.connections.is_empty());
+        assert_eq!(config.api_beta, None);
 
         let parameters = json!({
             "connections": {
@@ -371,6 +447,18 @@ mod tests {
     }
 
     #[test]
+    fn provider_config_selects_a_beta_api() {
+        let config = ProviderConfig::parse(r#"{"api_beta": "2026-12-01"}"#).unwrap();
+        assert_eq!(config.api_beta.as_deref(), Some("2026-12-01"));
+
+        for version in [r#""""#, r#""2026-12-01 ""#, r#""a\nb""#, "1"] {
+            let error =
+                ProviderConfig::parse(&format!(r#"{{"api_beta": {version}}}"#)).unwrap_err();
+            assert!(error.starts_with("invalid config:"), "{error}");
+        }
+    }
+
+    #[test]
     fn schema_describes_the_provider_config() {
         let schema = schema();
 
@@ -380,7 +468,8 @@ mod tests {
             connections["additionalProperties"]["required"],
             json!(["title"])
         );
-        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(schema["properties"]["api_beta"]["type"], "string");
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
     }
 
     #[test]
@@ -404,6 +493,10 @@ mod tests {
                 setup: None,
                 repos: None,
                 env: BTreeMap::new(),
+                cpus: None,
+                memory_gib: None,
+                disk_gib: None,
+                idle_timeout_ms: None,
             },
         );
 
@@ -552,6 +645,78 @@ mod tests {
                 WorkspacesErrorKind::InvalidConfiguration
             ));
         }
+    }
+
+    #[test]
+    fn settings_configure_new_sprites() {
+        let parameters = json!({
+            "cpus": 2,
+            "memory_gib": 4,
+            "disk_gib": 20,
+            "idle_timeout_ms": 600_000,
+        });
+        let config = Config::parse(&parameters.to_string()).unwrap();
+
+        let settings = serde_json::to_string_pretty(&config.settings()).unwrap();
+
+        assert_eq!(
+            settings,
+            r#"{
+  "idle_timeout_ms": 600000,
+  "max_cpus": 2,
+  "max_disk_gb": 20,
+  "max_ram_gb": 4
+}"#,
+        );
+        assert!(Config::parse("{}").unwrap().settings().is_empty());
+    }
+
+    #[test]
+    fn parse_rejects_settings_out_of_range() {
+        let cases = [
+            (json!({"cpus": -1}), "cpus must be from 1 to 16"),
+            (json!({"cpus": 17}), "cpus must be from 1 to 16"),
+            (json!({"memory_gib": 0}), "memory_gib must be from 1 to 32"),
+            (json!({"memory_gib": 33}), "memory_gib must be from 1 to 32"),
+            (json!({"disk_gib": 1025}), "disk_gib must be from 1 to 1024"),
+            (
+                json!({"idle_timeout_ms": 9999}),
+                "idle_timeout_ms must be from 10000 to 86400000",
+            ),
+        ];
+
+        for (parameters, message) in cases {
+            let error = Config::parse(&parameters.to_string()).unwrap_err();
+
+            assert!(matches!(
+                error.kind,
+                WorkspacesErrorKind::InvalidConfiguration
+            ));
+            assert_eq!(error.message, message);
+        }
+        Config::parse(
+            r#"{"cpus": 16, "memory_gib": 32, "disk_gib": 1, "idle_timeout_ms": 86400000}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn check_rejects_settings_without_a_beta_api() {
+        let stable = ProviderConfig::parse("{}").unwrap();
+        let beta = ProviderConfig::parse(r#"{"api_beta": "2026-12-01"}"#).unwrap();
+        let config = Config::parse(r#"{"cpus": 4}"#).unwrap();
+
+        config.check(&beta).unwrap();
+        let error = config.check(&stable).unwrap_err();
+
+        assert!(matches!(
+            error.kind,
+            WorkspacesErrorKind::InvalidConfiguration
+        ));
+        assert_eq!(
+            error.message,
+            "cpus, memory_gib, disk_gib and idle_timeout_ms require api_beta in the provider config",
+        );
     }
 
     #[test]
