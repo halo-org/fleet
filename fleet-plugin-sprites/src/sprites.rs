@@ -1,4 +1,7 @@
-use crate::{WorkspacesError, WorkspacesErrorKind, bindings, config::HOME};
+use crate::{
+    WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspacesError, WorkspacesErrorKind,
+    bindings, config::HOME,
+};
 use bindings::{
     fleet::providers::credentials,
     wasi::http::{
@@ -8,6 +11,7 @@ use bindings::{
 };
 use futures_util::future;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
+use serde_json::{Map, Value};
 use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 
 /// The connection holding the Sprites API key.
@@ -19,10 +23,14 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 const SECOND: u64 = 1_000_000_000;
+const FILE_TIMEOUT_MS: u64 = 60 * 1000;
+/// How file commands report `ENOENT` in the C locale.
+const MISSING: &str = ": No such file or directory";
 
 /// A sprite hosting workspaces.
 pub struct Sprite {
     name: String,
+    api_beta: Option<String>,
 }
 
 struct Request {
@@ -46,18 +54,22 @@ struct Response {
 }
 
 impl Sprite {
-    pub const fn new(name: String) -> Self {
-        Self { name }
+    /// Returns a sprite using the beta API version, if any.
+    pub const fn new(name: String, api_beta: Option<String>) -> Self {
+        Self { name, api_beta }
     }
 
-    /// Creates the sprite unless it already exists.
-    pub async fn create(&self) -> Result<(), WorkspacesError> {
-        let body = serde_json::json!({
-            "name": self.name,
-        });
-        let request = Request::new(Method::Post, "/v1/sprites".into())
-            .with_body("application/json", body.to_string().into_bytes());
-        let response = send(&request).await?;
+    /// Creates the sprite with the Sprites config unless it already exists.
+    pub async fn create(&self, config: Map<String, Value>) -> Result<(), WorkspacesError> {
+        let mut body = Map::from_iter([("name".to_owned(), Value::from(self.name.as_str()))]);
+        if !config.is_empty() {
+            body.insert("config".to_owned(), Value::Object(config));
+        }
+        let request = Request::new(Method::Post, "/v1/sprites".into()).with_body(
+            "application/json",
+            Value::Object(body).to_string().into_bytes(),
+        );
+        let response = self.send(&request).await?;
         if matches!(response.status, 200 | 201) {
             return Ok(());
         }
@@ -73,7 +85,9 @@ impl Sprite {
 
     /// Deletes the sprite unless it does not exist.
     pub async fn delete(&self) -> Result<(), WorkspacesError> {
-        let response = send(&Request::new(Method::Delete, self.path())).await?;
+        let response = self
+            .send(&Request::new(Method::Delete, self.path()))
+            .await?;
         match response.status {
             200 | 202 | 204 | 404 => Ok(()),
             _ => Err(response
@@ -83,18 +97,23 @@ impl Sprite {
     }
 
     pub async fn read(&self, path: &str, limit: u64) -> Result<Vec<u8>, WorkspacesError> {
+        if self.api_beta.is_some() {
+            let command = read_command(path, limit);
+            let bytes = self.file(&format!("read {path}"), path, command).await?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+                return Err(too_large(path));
+            }
+            return Ok(bytes);
+        }
         let query = query(&[("path", path), ("workingDir", HOME)]);
         let request = Request::new(Method::Get, format!("{}/fs/read?{query}", self.path()));
-        let response = send(&request).await?;
+        let response = self.send(&request).await?;
         match response.status {
             200 => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
                 let bytes = response.read(limit).await?;
                 if bytes.len() > limit {
-                    return Err(crate::error(
-                        WorkspacesErrorKind::FileTooLarge,
-                        format!("{path} exceeds the read limit"),
-                    ));
+                    return Err(too_large(path));
                 }
                 Ok(bytes)
             }
@@ -110,10 +129,15 @@ impl Sprite {
         create_parents: bool,
     ) -> Result<(), WorkspacesError> {
         let mkdir = if create_parents { "true" } else { "false" };
-        let query = query(&[("path", path), ("workingDir", HOME), ("mkdir", mkdir)]);
+        let parents = if self.api_beta.is_some() {
+            "mkdirParents"
+        } else {
+            "mkdir"
+        };
+        let query = query(&[("path", path), ("workingDir", HOME), (parents, mkdir)]);
         let request = Request::new(Method::Put, format!("{}/fs/write?{query}", self.path()))
             .with_body("application/octet-stream", content);
-        let response = send(&request).await?;
+        let response = self.send(&request).await?;
         match response.status {
             200 => Ok(()),
             404 => Err(self.missing(WorkspacesErrorKind::FileNotFound, path).await),
@@ -122,6 +146,12 @@ impl Sprite {
     }
 
     pub async fn rename(&self, source: &str, dest: &str) -> Result<(), WorkspacesError> {
+        if self.api_beta.is_some() {
+            let command = rename_command(source, dest);
+            self.file(&format!("rename {source}"), source, command)
+                .await?;
+            return Ok(());
+        }
         let body = serde_json::json!({
             "source": source,
             "dest": dest,
@@ -130,7 +160,7 @@ impl Sprite {
         });
         let request = Request::new(Method::Post, format!("{}/fs/rename", self.path()))
             .with_body("application/json", body.to_string().into_bytes());
-        let response = send(&request).await?;
+        let response = self.send(&request).await?;
         match response.status {
             200 => Ok(()),
             404 => Err(self
@@ -151,7 +181,7 @@ impl Sprite {
                 .saturating_add(60 * SECOND),
             between_bytes: 60 * SECOND,
         });
-        let response = send(&request).await?;
+        let response = self.send(&request).await?;
         match response.status {
             200 => response.read(usize::MAX).await,
             404 => Err(self.missing(WorkspacesErrorKind::Other, "command").await),
@@ -159,8 +189,55 @@ impl Sprite {
         }
     }
 
+    /// Runs a file command through exec and returns its standard output.
+    async fn file(
+        &self,
+        operation: &str,
+        path: &str,
+        command: WorkspaceCommand,
+    ) -> Result<Vec<u8>, WorkspacesError> {
+        let response = self
+            .exec(crate::exec::body(command, HOME)?, FILE_TIMEOUT_MS)
+            .await?;
+        self.output(operation, path, crate::exec::parse(&response)?)
+    }
+
+    /// Interprets the output of a file command.
+    fn output(
+        &self,
+        operation: &str,
+        path: &str,
+        output: WorkspaceOutput,
+    ) -> Result<Vec<u8>, WorkspacesError> {
+        let stderr = String::from_utf8_lossy(&output.stderr.head);
+        let stderr = stderr.trim();
+        let failure = match output.exit {
+            WorkspaceExit::Code(0)
+                if output.stdout.omitted == 0 && output.stdout.tail.is_empty() =>
+            {
+                return Ok(output.stdout.head);
+            }
+            WorkspaceExit::Code(0) => "returned incomplete output".to_owned(),
+            WorkspaceExit::Code(_) if stderr.ends_with(MISSING) => {
+                return Err(crate::error(
+                    WorkspacesErrorKind::FileNotFound,
+                    format!("{path} was not found on sprite {}", self.name),
+                ));
+            }
+            WorkspaceExit::Code(code) => format!("exited with code {code}"),
+            WorkspaceExit::Terminated => "was terminated".to_owned(),
+            WorkspaceExit::TimedOut => "timed out".to_owned(),
+        };
+        let message = if stderr.is_empty() {
+            format!("could not {operation}: {failure}")
+        } else {
+            format!("could not {operation}: {failure}: {stderr}")
+        };
+        Err(crate::error(WorkspacesErrorKind::Other, message))
+    }
+
     async fn exists(&self) -> Result<bool, WorkspacesError> {
-        let response = send(&Request::new(Method::Get, self.path())).await?;
+        let response = self.send(&Request::new(Method::Get, self.path())).await?;
         match response.status {
             200 => Ok(true),
             404 => Ok(false),
@@ -180,6 +257,11 @@ impl Sprite {
             ),
             Err(error) => error,
         }
+    }
+
+    /// Sends a request with the beta API version, if any.
+    async fn send(&self, request: &Request) -> Result<Response, WorkspacesError> {
+        send(request, self.api_beta.as_deref()).await
     }
 
     fn path(&self) -> String {
@@ -248,6 +330,40 @@ impl Response {
     }
 }
 
+/// Returns a file command reporting errors in the C locale.
+///
+/// Output is not limited, because the commands bound it.
+fn command(program: &str, args: &[&str]) -> WorkspaceCommand {
+    WorkspaceCommand {
+        id: "file".into(),
+        program: program.into(),
+        args: args.iter().map(|&arg| arg.to_owned()).collect(),
+        env: vec![("LC_ALL".into(), "C".into())],
+        cwd: None,
+        stdin: Vec::new(),
+        timeout_ms: FILE_TIMEOUT_MS,
+        output_limit: u64::MAX,
+    }
+}
+
+/// Returns a command reading a file up to one byte past the limit.
+fn read_command(path: &str, limit: u64) -> WorkspaceCommand {
+    let count = limit.saturating_add(1).min(i64::MAX.unsigned_abs());
+    command("head", &["-c", &count.to_string(), "--", path])
+}
+
+/// Returns a command renaming a file over its destination.
+fn rename_command(source: &str, dest: &str) -> WorkspaceCommand {
+    command("mv", &["-fT", "--", source, dest])
+}
+
+fn too_large(path: &str) -> WorkspacesError {
+    crate::error(
+        WorkspacesErrorKind::FileTooLarge,
+        format!("{path} exceeds the read limit"),
+    )
+}
+
 pub fn query(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
@@ -261,9 +377,9 @@ pub fn query(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-async fn send(request: &Request) -> Result<Response, WorkspacesError> {
+async fn send(request: &Request, api_beta: Option<&str>) -> Result<Response, WorkspacesError> {
     let key = key().await?;
-    let mut response = send_with(request, &key).await?;
+    let mut response = send_with(request, api_beta, &key).await?;
     if !rejected(response.status, response.challenge.as_deref()) {
         return Ok(response);
     }
@@ -272,7 +388,7 @@ async fn send(request: &Request) -> Result<Response, WorkspacesError> {
         .map_err(other)?
     {
         drop(response);
-        response = send_with(request, &self::key().await?).await?;
+        response = send_with(request, api_beta, &self::key().await?).await?;
     }
     if response.status == 401 {
         return Err(crate::error(
@@ -289,11 +405,18 @@ async fn key() -> Result<String, WorkspacesError> {
         .ok_or_else(|| crate::error(WorkspacesErrorKind::Other, "Sprites is not signed in"))
 }
 
-async fn send_with(request: &Request, key: &str) -> Result<Response, WorkspacesError> {
+async fn send_with(
+    request: &Request,
+    api_beta: Option<&str>,
+    key: &str,
+) -> Result<Response, WorkspacesError> {
     let mut headers = vec![(
         "authorization".to_owned(),
         format!("Bearer {key}").into_bytes(),
     )];
+    if let Some(version) = api_beta {
+        headers.push(("sprites-api-beta".to_owned(), version.as_bytes().to_vec()));
+    }
     if let Some(content_type) = request.content_type {
         headers.push(("content-type".to_owned(), content_type.as_bytes().to_vec()));
     }
@@ -404,6 +527,7 @@ fn other(message: String) -> WorkspacesError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CapturedOutput;
 
     #[test]
     fn query_encodes_reserved_characters() {
@@ -463,5 +587,111 @@ mod tests {
                 "{status} {challenge:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run(command: WorkspaceCommand) -> Result<Vec<u8>, WorkspacesError> {
+        let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
+        let response = crate::exec::local(command, "/");
+
+        sprite.output(
+            "access file",
+            "path",
+            crate::exec::parse(&response).unwrap(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_stops_after_the_limit() {
+        let directory = std::env::temp_dir().join(format!("fleet-read-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("a b");
+        std::fs::write(&file, b"\x00\x01\x02\x03\xff\n").unwrap();
+        let (directory, file) = (directory.to_str().unwrap(), file.to_str().unwrap());
+        let missing = format!("{directory}/missing");
+
+        let whole = run(read_command(file, u64::MAX)).unwrap();
+        let over = run(read_command(file, 3)).unwrap();
+        let missing = run(read_command(&missing, 6)).unwrap_err();
+        let unreadable = run(read_command(directory, 6)).unwrap_err();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert_eq!(whole, b"\x00\x01\x02\x03\xff\n");
+        assert_eq!(over, b"\x00\x01\x02\x03");
+        assert!(matches!(missing.kind, WorkspacesErrorKind::FileNotFound));
+        assert!(matches!(unreadable.kind, WorkspacesErrorKind::Other));
+        assert!(
+            unreadable.message.ends_with(": Is a directory"),
+            "{}",
+            unreadable.message
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_replaces_the_destination() {
+        let directory = std::env::temp_dir().join(format!("fleet-rename-{}", std::process::id()));
+        std::fs::create_dir_all(directory.join("directory")).unwrap();
+        std::fs::write(directory.join(".file.tmp"), b"new").unwrap();
+        std::fs::write(directory.join("file"), b"old").unwrap();
+        let path = |name| format!("{}/{name}", directory.to_str().unwrap());
+        let rename = |source, dest| rename_command(&path(source), &path(dest));
+
+        let renamed = run(rename(".file.tmp", "file")).unwrap();
+        let contents = std::fs::read(path("file")).unwrap();
+        let missing = run(rename(".file.tmp", "file")).unwrap_err();
+        let directory_error = run(rename("file", "directory")).unwrap_err();
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(renamed, b"");
+        assert_eq!(contents, b"new");
+        assert!(matches!(missing.kind, WorkspacesErrorKind::FileNotFound));
+        assert!(matches!(directory_error.kind, WorkspacesErrorKind::Other));
+    }
+
+    #[test]
+    fn output_reports_other_failures() {
+        let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
+        let output = |exit, stdout: &[u8], omitted, stderr: &[u8]| WorkspaceOutput {
+            exit,
+            stdout: CapturedOutput {
+                head: stdout.to_vec(),
+                omitted,
+                tail: Vec::new(),
+            },
+            stderr: CapturedOutput {
+                head: stderr.to_vec(),
+                omitted: 0,
+                tail: Vec::new(),
+            },
+        };
+        let denied = b"head: cannot open '/a/b' for reading: Permission denied\n";
+
+        let denied = sprite
+            .output(
+                "read /a/b",
+                "/a/b",
+                output(WorkspaceExit::Code(1), b"", 0, denied),
+            )
+            .unwrap_err();
+        let incomplete = sprite
+            .output(
+                "read /a/b",
+                "/a/b",
+                output(WorkspaceExit::Code(0), b"ab", 2, b""),
+            )
+            .unwrap_err();
+
+        assert!(matches!(denied.kind, WorkspacesErrorKind::Other));
+        assert_eq!(
+            denied.message,
+            "could not read /a/b: exited with code 1: head: cannot open '/a/b' for reading: Permission denied",
+        );
+        assert!(matches!(incomplete.kind, WorkspacesErrorKind::Other));
+        assert_eq!(
+            incomplete.message,
+            "could not read /a/b: returned incomplete output",
+        );
     }
 }
