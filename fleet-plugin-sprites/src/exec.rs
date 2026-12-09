@@ -9,17 +9,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 /// Exports variables with a builtin so their values stay out of process arguments. Unsetting them
 /// first keeps special shell variables from altering their values.
 /// Prints keepalive lines while the command runs so idle connections stay open.
+/// Sets the exit trap only after starting the background subshells. A helper receiving SIGTERM
+/// before bash resets its inherited traps could otherwise delete the output before the wrapper
+/// reads it.
 const SCRIPT: &str = r#"set -m
 IFS= read -r -d '' t; IFS= read -r -d '' l; IFS= read -r -d '' c
 IFS= read -r -d '' n; e=(); for ((i=0;i<n;i++)); do IFS= read -r -d '' v; e+=("$v"); done
 IFS= read -r -d '' n; a=(); for ((i=0;i<n;i++)); do IFS= read -r -d '' v; a+=("$v"); done
 cd -- "$c" || exit 1
 d=$(mktemp -d) || exit 1
-trap 'rm -rf -- "$d"' EXIT
 x() { unset -v -- a e "${@%%=*}"; [ "$#" = 0 ] || export -- "$@"; }
 (set -- "${a[@]}"; x "${e[@]}" 2>/dev/null || { echo 'could not set environment variables' >&2; exit 125; }; exec env -- "$@") <&0 >"$d/1" 2>"$d/2" & p=$!
 (sleep "$t"; : >"$d/t"; kill -KILL -- -"$p") >/dev/null 2>&1 & w=$!
 (while sleep 10; do echo .; done) & k=$!
+trap 'rm -rf -- "$d"' EXIT
 wait "$p"; s=$?
 kill -- -"$w" -"$k" 2>/dev/null; wait
 if [ -e "$d/t" ]; then echo timeout; else echo "exit $s"; fi
