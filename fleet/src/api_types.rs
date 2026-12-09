@@ -384,6 +384,8 @@ pub struct AgentsReadQuery {
     inbox: Option<ApiInboxFilter>,
     #[serde(default, deserialize_with = "deserialize_some")]
     state: Option<ApiChildFilter>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    stalled: Option<ApiStalled>,
     #[serde(default, deserialize_with = "deserialize_agent_position")]
     from: Option<fleet_kit::AgentPosition>,
     #[serde(default, deserialize_with = "deserialize_agent_position")]
@@ -432,6 +434,13 @@ enum ApiChildFilter {
     Ended,
 }
 
+/// Selects children that are stalled or have stalled descendants. Only `true` is accepted.
+#[derive(Debug, Deserialize)]
+enum ApiStalled {
+    #[serde(rename = "true")]
+    True,
+}
+
 impl FromStr for AgentsReadQuery {
     type Err = serde::de::value::Error;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -446,18 +455,33 @@ impl TryFrom<AgentsReadQuery> for fleet_kit::AgentsQuery {
 
     fn try_from(value: AgentsReadQuery) -> Result<Self, Self::Error> {
         use fleet_kit::{AgentSection, AgentsFilter};
-        let filter = match (value.parent, value.call, value.inbox, value.state) {
-            (Some(_), _, Some(_), _) => return Err("inbox cannot be combined with parent"),
-            (None, Some(_), _, _) => return Err("call requires parent"),
-            (None, _, _, Some(_)) => return Err("state requires parent"),
-            (None, None, inbox, None) => AgentsFilter::Roots(inbox.unwrap_or_default().into()),
-            (Some(parent), call, None, state) => AgentsFilter::Children(
+        let filter = match (
+            value.parent,
+            value.call,
+            value.inbox,
+            value.state,
+            value.stalled,
+        ) {
+            (Some(_), _, Some(_), _, _) => return Err("inbox cannot be combined with parent"),
+            (None, Some(_), _, _, _) => return Err("call requires parent"),
+            (None, _, _, Some(_), _) => return Err("state requires parent"),
+            (None, _, _, _, Some(_)) => return Err("stalled requires parent"),
+            (Some(_), Some(_), _, _, Some(_)) => {
+                return Err("stalled cannot be combined with call");
+            }
+            (None, None, inbox, None, None) => {
+                AgentsFilter::Roots(inbox.unwrap_or_default().into())
+            }
+            (Some(parent), call, None, state, None) => AgentsFilter::Children(
                 parent.into(),
                 call.map(Into::into),
                 state.unwrap_or_default().into(),
             ),
+            (Some(parent), None, None, state, Some(ApiStalled::True)) => {
+                AgentsFilter::StalledChildren(parent.into(), state.unwrap_or_default().into())
+            }
         };
-        let children = matches!(filter, AgentsFilter::Children(..));
+        let children = !matches!(filter, AgentsFilter::Roots(_));
         if [value.from, value.until]
             .into_iter()
             .flatten()

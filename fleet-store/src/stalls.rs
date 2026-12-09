@@ -100,12 +100,8 @@ pub fn resume_agents(
         }
         let agent = records.agent(id)?;
         if subtree && agent.stalled_descendants != 0 {
-            for child in crate::agents::children(records, id)?.collect::<Result<Vec<_>, _>>()? {
-                let child_record = records.agent(child)?;
-                if child_record.stalled.is_some() || child_record.stalled_descendants != 0 {
-                    pending.push(child);
-                }
-            }
+            let children = crate::agents::stalled_children(records, id)?;
+            pending.extend(children.collect::<Result<Vec<_>, _>>()?);
         }
         if agent.stalled.is_some() {
             resume(records, agent, crate::agents::now_millis(), &mut resumed)?;

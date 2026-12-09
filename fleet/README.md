@@ -1180,7 +1180,8 @@ returns 409. A child's summary looks like this:
 `call` narrows a scan to the children one tool call created, such as
 `?parent=1&call=call_1&state=live`. It combines with `state`, `direction`, `limit`,
 `from`, `until` and `since` as the scan of all children does, with the same order and
-positions. Using `call` without `parent` returns 400.
+positions. Using `call` without `parent` returns 400. `stalled=true` narrows a scan to the
+children on stalled branches, as described in [Stalled agents](#stalled-agents).
 
 `GET /agents/subscription` reports changes to root agents only, and
 `GET /agents/subscription?parent=1` reports changes to agent `1`'s children instead,
@@ -1412,6 +1413,14 @@ For example, `GET /agents/1/activity` returns
 }
 ```
 
+To find the stalled agents below agent `1`, follow `stalled_descendants` down with
+`GET /agents?parent=1&stalled=true`. It scans only those of agent `1`'s children that are
+stalled or have stalled descendants, without reading the others. It combines with `state`,
+`direction`, `limit`, `from`, `until` and `since` like other scans of children, with the same
+order and positions. `stalled` accepts only `true`. Using it without `parent` or with `call`
+returns 400. A child enters and leaves the scan in the transaction that changes its `stalled`
+or `stalled_descendants`.
+
 `POST /agents/1/resumes` with JSON `{}` and an `Idempotency-Key` resumes agent `1` and every
 stalled agent below it, returning 202. Fleet retries their outstanding work. Agents that
 aren't stalled are not woken, though their `stalled_descendants` counts update.
@@ -1463,11 +1472,12 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 9, which records detached tool calls, gives child agents a state and indexes and
-counts them by the call that created them. Fleet upgrades formats 5 through 8 to format 9 the
-first time it opens the database. In a format 5, 6 or 7 database, children whose scope has closed
-become `ended`, keeping the time they entered their previous section. Calls made before the
-upgrade are counted, and calls that created agents change, so subscriptions report their counts.
+uses format 10, which records detached tool calls, gives child agents a state, indexes and
+counts them by the call that created them and indexes those on stalled branches. Fleet upgrades
+formats 5 through 9 to format 10 the first time it opens the database. In a format 5, 6 or 7 database, children whose scope has closed
+become `ended`, keeping the time they entered their previous section. In a format 5 to 8
+database, calls made before the upgrade are counted, and calls that created agents change, so
+subscriptions report their counts. Indexing stalled branches changes no summaries or revisions.
 A format 5 database also gains indexes of the agents holding each blob and the request receipts
 of each agent. Older Fleet binaries cannot open it afterwards.
 

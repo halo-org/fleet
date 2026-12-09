@@ -116,6 +116,11 @@ pub enum AgentsFilter {
     Roots(InboxFilter),
     /// The children of this agent, created by this call if one is given, in these states.
     Children(AgentId, Option<ToolCallId>, ChildFilter),
+    /// The children of this agent that are stalled or have stalled descendants, in these states.
+    ///
+    /// Scans read only these children, in the order and with the positions of other scans of
+    /// the agent's children.
+    StalledChildren(AgentId, ChildFilter),
 }
 
 /// The agents a change stream covers.

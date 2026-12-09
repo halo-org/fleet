@@ -2864,6 +2864,78 @@ mod tests {
     }
 
     #[test]
+    fn collection_http_scans_stalled_children() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = async |fleet: &Fleet, path: &str| {
+            let response = crate::api::handle(fleet.clone(), request(path))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["agents"].clone()
+        };
+
+        runtime.block_on(async {
+            let fleet = idle_fleet().await;
+            let store = &fleet.state.store;
+            for id in [2_u128, 3] {
+                let child = Agent {
+                    id: id.into(),
+                    role: Configured {
+                        name: "role-0".into(),
+                        config: JsonObject::new(),
+                    },
+                    extensions: JsonObject::from_iter([(
+                        "fleet.parent".into(),
+                        json!({
+                            "agent": "1",
+                            "call": "call",
+                        }),
+                    )]),
+                };
+                store
+                    .create_agent(&id.to_string(), &child, None)
+                    .await
+                    .unwrap();
+            }
+            let state = store.agent_state(3.into()).await.unwrap().unwrap();
+            let reason = fleet_core::StallReason::RoleNotFound {
+                role: "role-0".into(),
+            };
+            store
+                .stall(
+                    3.into(),
+                    state.latest_event,
+                    state.stall_token,
+                    &reason,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let children = read(&fleet, "/agents?parent=1").await;
+            let stalled = read(&fleet, "/agents?parent=1&stalled=true").await;
+            let idle = read(&fleet, "/agents?parent=1&stalled=true&state=idle").await;
+            let working = read(&fleet, "/agents?parent=1&stalled=true&state=working").await;
+
+            assert_eq!(children[1]["id"], "3");
+            assert_eq!(
+                children[1]["stalled"],
+                json!({
+                    "kind": "role_not_found",
+                    "role": "role-0",
+                })
+            );
+            assert_eq!(stalled, json!([children[1]]));
+            assert_eq!(idle, stalled);
+            assert_eq!(working, json!([]));
+        });
+    }
+
+    #[test]
     fn tool_calls_and_event_pages_count_the_agents_calls_create() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2985,6 +3057,12 @@ mod tests {
                 "/agents?call=call_1&state=live",
                 "/agents?parent=1&call=call_1&call=call_2",
                 "/agents?parent=1&call=call_1&from=pending:1:2",
+                "/agents?stalled=true",
+                "/agents?parent=1&stalled=false",
+                "/agents?parent=1&stalled=1",
+                "/agents?parent=1&call=call_1&stalled=true",
+                "/agents?parent=1&inbox=pending&stalled=true",
+                "/agents?parent=1&stalled=true&from=pending:1:2",
                 "/agents?since=999",
                 "/agents/subscription",
                 "/agents/subscription?parent=1",

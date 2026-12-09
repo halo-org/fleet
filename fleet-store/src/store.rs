@@ -35,11 +35,11 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 8 databases are upgraded transactionally to format 9, which records detached
-    /// tool calls, gives child agents a state instead of an inbox section and indexes and counts
-    /// them by the call that created them. Format 5 databases also gain indexes of the agents
-    /// holding each blob and the request receipts of each agent. Older binaries cannot reopen an
-    /// upgraded database.
+    /// Format 5 to 9 databases are upgraded transactionally to format 10, which records detached
+    /// tool calls, gives child agents a state instead of an inbox section, indexes and counts
+    /// them by the call that created them and indexes those that are stalled or have stalled
+    /// descendants. Format 5 databases also gain indexes of the agents holding each blob and the
+    /// request receipts of each agent. Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -66,9 +66,9 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(9) => {}
-                None => records.put(&[], &9_u32)?,
-                Some(format @ 5..=8) => {
+                Some(10) => {}
+                None => records.put(&[], &10_u32)?,
+                Some(format @ 5..=9) => {
                     if format == 5 {
                         crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
@@ -77,8 +77,12 @@ impl Store {
                         let scopes = transaction.open_table(crate::scope_records::SCOPES)?;
                         crate::agents::restate_children(&mut records, &scopes)?;
                     }
-                    crate::agents::index_calls(&mut records)?;
-                    records.put(&[], &9_u32)?;
+                    if format <= 8 {
+                        crate::agents::index_calls(&mut records)?;
+                    } else {
+                        crate::agents::index_stalled(&mut records)?;
+                    }
+                    records.put(&[], &10_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
