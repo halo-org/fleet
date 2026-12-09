@@ -10,7 +10,7 @@ use fleet_core::AgentId;
 use redb::{ReadableTable, Table, WriteTransaction};
 use std::collections::BTreeSet;
 
-const AGENT_RECORDS: [u8; 13] = [
+const AGENT_RECORDS: [u8; 14] = [
     records::AGENT,
     records::EVENT,
     records::MESSAGE,
@@ -24,6 +24,7 @@ const AGENT_RECORDS: [u8; 13] = [
     records::RESOURCE_CHANGE,
     crate::notification_records::NOTIFICATION,
     crate::tool_access_records::TOOL_ACCESS,
+    crate::agents::SUBAGENTS,
 ];
 
 impl Store {

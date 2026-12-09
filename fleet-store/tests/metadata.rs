@@ -367,7 +367,7 @@ mod tests {
             assert_eq!(current_state, state);
             assert_eq!(current_preview, preview);
             assert_eq!(activity.value, QueryUpdate::Unchanged);
-            assert_eq!(events.value, []);
+            assert_eq!(events.value.events, []);
 
             store
                 .append_model_response(agent.id, 0.into(), true, &response)

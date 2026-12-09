@@ -3,18 +3,25 @@
 #![cfg(test)]
 #![cfg(feature = "subagents")]
 
-use core::{assert_matches, num::NonZeroUsize};
+use core::{
+    assert_matches,
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    time::Duration,
+};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
-    ToolOutput, ToolResult, TurnEnd,
+    ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use fleet_kit::{
-    AgentActivity, AgentCollection as _, AgentKind, AgentSummary, Agents as _, AgentsFilter,
-    AgentsQuery, ChildFilter, ChildState, EventDirection, EventQuery, MessageRecord, Queries as _,
-    QueryUpdate, TurnStatus,
+    AgentActivity, AgentCollection as _, AgentKind, AgentSummary, AgentUpdates, Agents as _,
+    AgentsFilter, AgentsQuery, ChildFilter, ChildState, EventDirection, EventQuery, MessageRecord,
+    Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
 };
 use fleet_store::{Store, StoreError, WorkspaceRelease};
+use futures_util::{FutureExt as _, StreamExt as _};
+use std::collections::BTreeMap;
 
 fn role() -> Configured<fleet_core::RoleName> {
     Configured {
@@ -97,7 +104,7 @@ async fn scan(store: &Store, mut query: AgentsQuery) -> Vec<AgentSummary> {
     query.limit = NonZeroUsize::MIN;
     let mut agents = Vec::new();
     loop {
-        let page = store.agents(query).await.unwrap();
+        let page = store.agents(query.clone()).await.unwrap();
         agents.extend(page.agents);
         let Some(next) = page.next else {
             return agents;
@@ -108,7 +115,7 @@ async fn scan(store: &Store, mut query: AgentsQuery) -> Vec<AgentSummary> {
 
 async fn summary(store: &Store, parent: AgentId, child: AgentId) -> AgentSummary {
     let query = AgentsQuery {
-        filter: AgentsFilter::Children(parent, ChildFilter::All),
+        filter: AgentsFilter::Children(parent, None, ChildFilter::All),
         ..AgentsQuery::default()
     };
     scan(store, query)
@@ -127,6 +134,17 @@ fn state(summary: &AgentSummary) -> ChildState {
 
 fn ids(summaries: &[AgentSummary]) -> Vec<AgentId> {
     summaries.iter().map(|summary| summary.id).collect()
+}
+
+/// Waits a bounded time for a subscription that is already registered.
+fn ready<T, E: core::fmt::Debug>(mut future: Pin<&mut impl Future<Output = Result<T, E>>>) -> T {
+    for _ in 0..500 {
+        if let Some(result) = future.as_mut().now_or_never() {
+            return result.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("subscription was not notified");
 }
 
 async fn answer(store: &Store, id: AgentId, output: Vec<ModelOutput>) {
@@ -330,7 +348,7 @@ async fn children_in_each_state(store: &Store) -> Vec<AgentSummary> {
 
 fn children(filter: ChildFilter, direction: EventDirection) -> AgentsQuery {
     AgentsQuery {
-        filter: AgentsFilter::Children(1.into(), filter),
+        filter: AgentsFilter::Children(1.into(), None, filter),
         direction,
         ..AgentsQuery::default()
     }
@@ -421,6 +439,181 @@ fn child_positions_are_exclusive_bounds_after_children_move() {
             after_move
                 .iter()
                 .all(|summary| state(summary) == ChildState::Working)
+        );
+    });
+}
+
+fn call_children(call: &str, filter: ChildFilter, direction: EventDirection) -> AgentsQuery {
+    AgentsQuery {
+        filter: AgentsFilter::Children(1.into(), Some(call.into()), filter),
+        direction,
+        ..AgentsQuery::default()
+    }
+}
+
+#[test]
+fn call_scans_page_through_only_that_calls_children() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let all = children_in_each_state(&store).await;
+        let (other, drive) = all.split_at(3);
+        let filters = [
+            ("other", ChildFilter::All, other),
+            ("other", ChildFilter::Live, other),
+            ("other", ChildFilter::State(ChildState::Idle), &other[..2]),
+            (
+                "other",
+                ChildFilter::State(ChildState::Working),
+                &other[2..],
+            ),
+            ("other", ChildFilter::State(ChildState::Ended), &[]),
+            ("drive", ChildFilter::All, drive),
+            ("drive", ChildFilter::Live, &[]),
+            ("drive", ChildFilter::State(ChildState::Ended), drive),
+            ("unknown", ChildFilter::All, &[]),
+        ];
+        let mut scans = Vec::new();
+        for (call, filter, expected) in filters {
+            let forward = scan(&store, call_children(call, filter, EventDirection::Forward)).await;
+            let backward = scan(
+                &store,
+                call_children(call, filter, EventDirection::Backward),
+            )
+            .await;
+            scans.push((expected, forward, backward));
+        }
+        let bounded = scan(
+            &store,
+            AgentsQuery {
+                from: Some(all[0].position),
+                until: Some(all[4].position),
+                ..call_children("other", ChildFilter::All, EventDirection::Forward)
+            },
+        )
+        .await;
+        let bounded_backward = scan(
+            &store,
+            AgentsQuery {
+                from: Some(all[3].position),
+                until: Some(all[0].position),
+                ..call_children("other", ChildFilter::All, EventDirection::Backward)
+            },
+        )
+        .await;
+        let revision = store.collection_revision().await.unwrap();
+        let version = all[3].metadata_version;
+        store
+            .set_title("title", all[3].id, version, Some("Done"))
+            .await
+            .unwrap();
+        store
+            .agent_access(1.into())
+            .for_call("other".into())
+            .send("resume", all[1].id, &[])
+            .await
+            .unwrap();
+        let mut changed = Vec::new();
+        for call in ["other", "drive"] {
+            let query = AgentsQuery {
+                since: Some(revision),
+                ..call_children(call, ChildFilter::All, EventDirection::Forward)
+            };
+            changed.push(ids(&scan(&store, query).await));
+        }
+
+        for (expected, forward, backward) in scans {
+            assert_eq!(forward, expected);
+            assert!(backward.iter().rev().eq(expected));
+        }
+        assert_eq!(ids(&bounded), ids(&all[1..3]));
+        assert_eq!(ids(&bounded_backward), [all[2].id, all[1].id]);
+        assert_eq!(changed, [[all[1].id], [all[3].id]]);
+    });
+}
+
+#[test]
+fn calls_count_the_agents_they_create_without_waking_the_caller() {
+    let pending = |id: &str, subagents| ToolCallRecord::Pending {
+        id: id.into(),
+        tool: ToolKey::Tool("drive".into()),
+        is_async: true,
+        interrupt_pending: false,
+        subagents,
+    };
+
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let drive = store.agent_access(1.into()).for_call("drive".into());
+        let other = store.agent_access(1.into()).for_call("other".into());
+        let mut wakes = pin!(store.wakes());
+        while wakes.next().await.unwrap().unwrap() != Wake::Idle {}
+        let before = store.tool_calls(1.into(), None).await.unwrap().revision;
+        let mut updated = pin!(store.updates(1.into(), before));
+        assert!(updated.as_mut().now_or_never().is_none());
+
+        let child = drive
+            .create("first", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let created = ready(updated);
+        drive.send("start", child, &[]).await.unwrap();
+        let wake = wakes.next().await.unwrap().unwrap();
+        drive
+            .create("first", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        other
+            .create("first", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        answer(&store, child, vec![call("nested")]).await;
+        store
+            .agent_access(child)
+            .for_call("nested".into())
+            .create("grandchild", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let calls = store.tool_calls(1.into(), None).await.unwrap();
+        let nested = store.tool_calls(child, None).await.unwrap();
+        drive
+            .create("second", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+        let resolved = store
+            .tool_calls(1.into(), Some(calls.revision))
+            .await
+            .unwrap();
+        let events = fleet_kit::Queries::events(&store, 1.into(), EventQuery::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            created,
+            AgentUpdates {
+                revision: (u128::from(before) + 1).into(),
+                tool_calls: vec![pending("drive", 1)],
+                ..AgentUpdates::default()
+            }
+        );
+        assert_eq!(wake, Wake::Reconcile(child));
+        assert_eq!(calls.value, [pending("drive", 1), pending("other", 1)]);
+        assert_eq!(nested.value, [pending("nested", 1)]);
+        assert_eq!(
+            resolved.value,
+            [ToolCallRecord::Resolved {
+                id: "drive".into(),
+                subagents: 2,
+            }]
+        );
+        assert_eq!(
+            events.value.subagents,
+            BTreeMap::from([("drive".into(), 2), ("other".into(), 1)])
         );
     });
 }

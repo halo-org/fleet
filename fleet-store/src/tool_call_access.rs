@@ -198,7 +198,7 @@ impl ToolCallAccess {
                             "the driving call cannot be interrupted",
                         ));
                     }
-                    let (agent, _, ancestors) =
+                    let (agent, _, ancestors, _) =
                         crate::store::apply_agent_request(&mut records, &request)?;
                     let summary_changed = crate::agents::sync_agent(
                         &mut records,

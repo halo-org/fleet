@@ -246,7 +246,7 @@ fn pages_are_scans_and_a_removed_boundary_still_works() {
             limit: NonZeroUsize::new(2).unwrap(),
             ..AgentsQuery::default()
         };
-        let first = store.agents(query).await.unwrap();
+        let first = store.agents(query.clone()).await.unwrap();
         assert_eq!(
             first
                 .agents
@@ -268,7 +268,7 @@ fn pages_are_scans_and_a_removed_boundary_still_works() {
         let second = store
             .agents(AgentsQuery {
                 from: Some(boundary),
-                ..query
+                ..query.clone()
             })
             .await
             .unwrap();
@@ -283,7 +283,7 @@ fn pages_are_scans_and_a_removed_boundary_still_works() {
         let last = store
             .agents(AgentsQuery {
                 from: second.next,
-                ..query
+                ..query.clone()
             })
             .await
             .unwrap();
@@ -298,7 +298,7 @@ fn pages_are_scans_and_a_removed_boundary_still_works() {
         let bounded = store
             .agents(AgentsQuery {
                 until: Some(boundary),
-                ..query
+                ..query.clone()
             })
             .await
             .unwrap();
@@ -307,7 +307,7 @@ fn pages_are_scans_and_a_removed_boundary_still_works() {
         let empty = store
             .agents(AgentsQuery {
                 since: Some(second.revision),
-                ..query
+                ..query.clone()
             })
             .await
             .unwrap();
@@ -651,7 +651,7 @@ fn children_are_scanned_by_parent_without_an_inbox() {
         let roots = store.agents(AgentsQuery::default()).await.unwrap();
         let children = store
             .agents(AgentsQuery {
-                filter: AgentsFilter::Children(1.into(), ChildFilter::All),
+                filter: AgentsFilter::Children(1.into(), None, ChildFilter::All),
                 ..AgentsQuery::default()
             })
             .await

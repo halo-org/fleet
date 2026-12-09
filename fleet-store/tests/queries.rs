@@ -368,6 +368,7 @@ fn tool_calls_report_only_detaches_that_unblock_calls() {
                 tool: ToolKey::Tool("shell".into()),
                 is_async: true,
                 interrupt_pending: false,
+                subagents: 0,
             }]
         );
         assert_eq!(repeated.revision, changed.revision);
@@ -383,6 +384,7 @@ fn updates_report_pending_interrupts() {
         tool: ToolKey::Tool("shell".into()),
         is_async,
         interrupt_pending,
+        subagents: 0,
     };
     let activity = |interrupt_pending, interrupt_includes_async_tool_calls| {
         QueryUpdate::Changed(AgentActivity {
@@ -467,10 +469,10 @@ fn updates_report_pending_interrupts() {
         );
         assert_eq!(
             updates.tool_calls,
-            [
-                ToolCallRecord::Resolved("async".into()),
-                ToolCallRecord::Resolved("sync".into()),
-            ]
+            ["async", "sync"].map(|id| ToolCallRecord::Resolved {
+                id: id.into(),
+                subagents: 0,
+            })
         );
         assert_eq!(updates.events.len(), 3);
         let superseded = store.updates(agent.id, start).await.unwrap();

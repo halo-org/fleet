@@ -2,14 +2,15 @@ use crate::{
     Store, StoreError, Topic, data,
     records::{self, AgentRecord, Change, Records},
 };
-use fleet_core::{AgentId, MessageId};
+use fleet_core::{AgentId, MessageId, ToolCallId};
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
-    MessageRecord, Preview, PreviewContent, Queries, QueriesErrorKind, QueryResponse, QueryUpdate,
-    Revision, ToolCallRecord, TurnEndEvent, TurnStatus,
+    EventsPage, MessageRecord, Preview, PreviewContent, Queries, QueriesErrorKind, QueryResponse,
+    QueryUpdate, Revision, ToolCallRecord, TurnEndEvent, TurnStatus,
 };
 use futures_util::{Stream, stream};
 use redb::{ReadOnlyTable, ReadableDatabase as _};
+use std::collections::BTreeMap;
 
 type ReadRecords = Records<ReadOnlyTable<&'static [u8], &'static [u8]>>;
 
@@ -126,10 +127,10 @@ impl Queries for Store {
                     .collect::<Result<Vec<_>, StoreError>>()?
             };
             calls.sort_by(|a, b| a.call.id.cmp(&b.call.id));
-            Ok(calls
+            calls
                 .into_iter()
-                .map(|record| tool_call(&agent, record))
-                .collect())
+                .map(|record| tool_call(records, &agent, record))
+                .collect()
         })
         .await
     }
@@ -183,7 +184,7 @@ impl Queries for Store {
         &self,
         agent_id: AgentId,
         query: EventQuery,
-    ) -> Result<QueryResponse<Vec<EventRecord>>, StoreError> {
+    ) -> Result<QueryResponse<EventsPage>, StoreError> {
         self.query(agent_id, query.since, move |records, agent| {
             let (lower, upper) = match query.direction {
                 EventDirection::Forward => (query.from, query.until),
@@ -192,7 +193,7 @@ impl Queries for Store {
             let prefix = records::key(records::EVENT, agent.agent.id, &[]);
             let start = if let Some(lower) = lower {
                 let Some(next) = u128::from(lower).checked_add(1) else {
-                    return Ok(Vec::new());
+                    return Ok(EventsPage::default());
                 };
                 records::key(records::EVENT, agent.agent.id, &next.to_be_bytes())
             } else {
@@ -209,7 +210,7 @@ impl Queries for Store {
                 },
             );
             if start >= end {
-                return Ok(Vec::new());
+                return Ok(EventsPage::default());
             }
             let events = records
                 .range::<records::EventRecord>(&start, &end)?
@@ -219,15 +220,22 @@ impl Queries for Store {
                             .since
                             .is_none_or(|since| record.revision > since.into()) =>
                     {
-                        Some(Ok(EventRecord::Settled(record.event.into())))
+                        Some(Ok(record.event))
                     }
                     Ok(_) => None,
                     Err(error) => Some(Err(error)),
                 });
-            match query.direction {
-                EventDirection::Forward => events.take(query.limit.get()).collect(),
+            let events: Vec<_> = match query.direction {
+                EventDirection::Forward => events.take(query.limit.get()).collect::<Result<_, _>>(),
                 EventDirection::Backward => events.rev().take(query.limit.get()).collect(),
-            }
+            }?;
+            Ok(EventsPage {
+                subagents: subagents(records, agent.agent.id, &events)?,
+                events: events
+                    .into_iter()
+                    .map(|event| EventRecord::Settled(event.into()))
+                    .collect(),
+            })
         })
         .await
     }
@@ -279,11 +287,12 @@ impl Queries for Store {
                                     .expect("indexed message exists"),
                             ),
                             records::TOOL_CALL => updates.tool_calls.push(tool_call(
+                                records,
                                 &agent,
                                 records
                                     .get::<records::ToolCallRecord>(&key)?
                                     .expect("indexed tool call exists"),
-                            )),
+                            )?),
                             records::EVENT => updates.events.push(EventRecord::Settled(
                                 records
                                     .get::<records::EventRecord>(&key)?
@@ -393,6 +402,28 @@ fn changes_since(
     records.range(&start, &end)?.collect()
 }
 
+fn subagents(
+    records: &ReadRecords,
+    agent_id: u128,
+    events: &[data::Event],
+) -> Result<BTreeMap<ToolCallId, u64>, StoreError> {
+    let mut subagents = BTreeMap::new();
+    for event in events {
+        let data::EventPayload::ModelResponse(response) = &event.payload else {
+            continue;
+        };
+        for output in &response.output {
+            if let data::ModelOutput::ToolCall(call) = output {
+                let count = crate::agents::subagents(records, agent_id, &call.id)?;
+                if count != 0 {
+                    subagents.insert(call.id.clone().into(), count);
+                }
+            }
+        }
+    }
+    Ok(subagents)
+}
+
 fn activity(agent: &AgentRecord) -> AgentActivity {
     let activity = agent.activity();
     AgentActivity {
@@ -409,17 +440,26 @@ fn activity(agent: &AgentRecord) -> AgentActivity {
     }
 }
 
-fn tool_call(agent: &AgentRecord, record: records::ToolCallRecord) -> ToolCallRecord {
-    if record.resolved_at.is_some() {
-        ToolCallRecord::Resolved(record.call.id.into())
+fn tool_call(
+    records: &ReadRecords,
+    agent: &AgentRecord,
+    record: records::ToolCallRecord,
+) -> Result<ToolCallRecord, StoreError> {
+    let subagents = crate::agents::subagents(records, agent.agent.id, &record.call.id)?;
+    Ok(if record.resolved_at.is_some() {
+        ToolCallRecord::Resolved {
+            id: record.call.id.into(),
+            subagents,
+        }
     } else {
         ToolCallRecord::Pending {
             interrupt_pending: agent.tool_call_interrupt_intents.contains(&record.call.id),
             is_async: record.is_async(),
+            subagents,
             id: record.call.id.into(),
             tool: data::tool_key(record.call.toolkit, record.call.tool),
         }
-    }
+    })
 }
 
 impl From<records::MessageRecord> for MessageRecord {

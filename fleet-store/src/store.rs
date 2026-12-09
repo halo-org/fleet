@@ -35,10 +35,11 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 7 databases are upgraded transactionally to format 8, which records detached
-    /// tool calls and gives child agents a state instead of an inbox section. Format 5 databases
-    /// also gain indexes of the agents holding each blob and the request receipts of each agent.
-    /// Older binaries cannot reopen an upgraded database.
+    /// Format 5 to 8 databases are upgraded transactionally to format 9, which records detached
+    /// tool calls, gives child agents a state instead of an inbox section and indexes and counts
+    /// them by the call that created them. Format 5 databases also gain indexes of the agents
+    /// holding each blob and the request receipts of each agent. Older binaries cannot reopen an
+    /// upgraded database.
     ///
     /// # Errors
     ///
@@ -65,16 +66,19 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(8) => {}
-                None => records.put(&[], &8_u32)?,
-                Some(format @ 5..=7) => {
+                Some(9) => {}
+                None => records.put(&[], &9_u32)?,
+                Some(format @ 5..=8) => {
                     if format == 5 {
                         crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
                     }
-                    let scopes = transaction.open_table(crate::scope_records::SCOPES)?;
-                    crate::agents::restate_children(&mut records, &scopes)?;
-                    records.put(&[], &8_u32)?;
+                    if format <= 7 {
+                        let scopes = transaction.open_table(crate::scope_records::SCOPES)?;
+                        crate::agents::restate_children(&mut records, &scopes)?;
+                    }
+                    crate::agents::index_calls(&mut records)?;
+                    records.put(&[], &9_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -156,7 +160,8 @@ impl Store {
                     {
                         return Err(StoreError::AgentDenied);
                     }
-                    let (agent, wake, ancestors) = apply_agent_request(&mut records, &request)?;
+                    let (agent, wake, ancestors, caller) =
+                        apply_agent_request(&mut records, &request)?;
                     let id = agent.agent.id;
                     let summary_changed = crate::agents::sync_agent(
                         &mut records,
@@ -168,16 +173,19 @@ impl Store {
                         id,
                         agent.interrupt_intent,
                         wake,
-                        (summary_changed, ancestors),
+                        (summary_changed, ancestors, caller),
                     )
                 };
                 transaction.commit()?;
-                let (summary_changed, ancestors) = summary_changed;
+                let (summary_changed, ancestors, caller) = summary_changed;
                 if summary_changed {
                     worker.listeners.notify(Topic::Agents);
                     worker.listeners.notify(Topic::Snoozes);
                 }
                 worker.notify_changed(&ancestors);
+                if let Some(caller) = caller {
+                    worker.listeners.notify(Topic::Agent(caller));
+                }
                 worker.listeners.notify(Topic::Agent(agent_id));
                 worker.listeners.notify(Topic::AgentScopes);
                 if interrupt {
@@ -278,10 +286,12 @@ fn apply_resume_request(
     crate::stalls::resume_agents(records, id, subtree).map(Some)
 }
 
+/// Applies a request to its agent. Returns the agent, whether to wake it, the ancestors whose
+/// stalled descendant counts changed and the caller whose call created it.
 pub fn apply_agent_request(
     records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
     request: &Request,
-) -> Result<(AgentRecord, bool, Vec<u128>), StoreError> {
+) -> Result<(AgentRecord, bool, Vec<u128>, Option<u128>), StoreError> {
     let (mut agent, message, interrupt, include_async_tool_calls, create) = match request {
         Request::CreateAgent(agent, message) => {
             if records
@@ -327,7 +337,8 @@ pub fn apply_agent_request(
             false,
         ),
         Request::InterruptToolCalls(id, call_ids) => {
-            return interrupt_tool_calls(records, *id, call_ids);
+            let (agent, wake, ancestors) = interrupt_tool_calls(records, *id, call_ids)?;
+            return Ok((agent, wake, ancestors, None));
         }
         Request::ResumeAgent(..)
         | Request::ResumeSubtree(..)
@@ -373,7 +384,12 @@ pub fn apply_agent_request(
         records.update_activity(&mut agent, &activity)?;
     }
     records.save_agent(&agent)?;
-    Ok((agent, interrupt || message.is_some(), ancestors))
+    let caller = if create {
+        crate::agents::count_child(records, &agent)?
+    } else {
+        None
+    };
+    Ok((agent, interrupt || message.is_some(), ancestors, caller))
 }
 
 fn interrupt_tool_calls(

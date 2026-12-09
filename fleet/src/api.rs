@@ -762,10 +762,11 @@ async fn events(
         .events(agent_id, query.into())
         .await
         .map_err(ApiError::Fleet)?;
-    let events = response
-        .value
+    let page = response.value;
+    let events = page
+        .events
         .into_iter()
-        .map(ApiEvent::from)
+        .map(|record| ApiEvent::in_page(record, &page.subagents))
         .collect::<Vec<_>>();
     Ok(read_response(
         response.revision,

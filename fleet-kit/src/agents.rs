@@ -110,12 +110,12 @@ pub enum ChildFilter {
 }
 
 /// The agents to scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentsFilter {
     /// Agents without a parent, in these inbox sections.
     Roots(InboxFilter),
-    /// The children of this agent, in these states.
-    Children(AgentId, ChildFilter),
+    /// The children of this agent, created by this call if one is given, in these states.
+    Children(AgentId, Option<ToolCallId>, ChildFilter),
 }
 
 /// A section of a scan: an inbox section for root agents or a state for children.
@@ -197,7 +197,7 @@ pub struct AgentSummary {
 /// Bounds are exclusive. `since` filters current summaries by version; it does
 /// not report agents which left the scanned sections. Use collection updates
 /// for those transitions. A page's revision covers only its scanned range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentsQuery {
     /// The agents and sections to scan.
     pub filter: AgentsFilter,

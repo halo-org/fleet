@@ -1,13 +1,14 @@
-//! Transactional summaries, inbox and child indexes, and resumable collection reads.
+//! Transactional summaries, inbox and child indexes, subagent counts, and resumable collection
+//! reads.
 
 #[cfg(feature = "queries")]
 use crate::{Store, Topic, records::Request};
 use crate::{
     StoreError, data,
-    records::{self, AgentRecord, Records},
+    records::{self, AgentRecord, Records, ToolCallRecord},
 };
 #[cfg(feature = "queries")]
-use fleet_core::AgentId;
+use fleet_core::{AgentId, ToolCallId};
 #[cfg(feature = "queries")]
 use fleet_kit::{
     AgentCollection, AgentKind, AgentParent, AgentPosition, AgentSection, AgentSummary,
@@ -19,7 +20,7 @@ use redb::ReadableDatabase as _;
 use redb::{ReadableTable, Table};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -29,6 +30,9 @@ const INBOX: u8 = 15;
 const CHANGE: u8 = 16;
 const SNOOZE: u8 = 17;
 const CHILDREN: u8 = 20;
+const CALL_CHILDREN: u8 = 28;
+/// The number of agents a tool call has created, keyed by the caller and call.
+pub const SUBAGENTS: u8 = 29;
 
 pub const PENDING: u8 = 0;
 const BUSY: u8 = 1;
@@ -169,6 +173,25 @@ fn index_key(parent: Option<u128>) -> Vec<u8> {
     )
 }
 
+fn call_index_key(parent: u128, call: &str) -> Vec<u8> {
+    let length = u64::try_from(call.len()).expect("call ID lengths fit u64");
+    [
+        &[CALL_CHILDREN],
+        parent.to_be_bytes().as_slice(),
+        length.to_be_bytes().as_slice(),
+        call.as_bytes(),
+    ]
+    .concat()
+}
+
+#[cfg(feature = "queries")]
+fn children_index_key(parent: AgentId, call: Option<&ToolCallId>) -> Vec<u8> {
+    call.map_or_else(
+        || index_key(Some(parent.into())),
+        |call| call_index_key(parent.into(), call.as_ref()),
+    )
+}
+
 pub fn children<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     parent: u128,
@@ -186,9 +209,20 @@ fn position_key(index: &[u8], section: u8, order: u128, id: u128) -> Vec<u8> {
     .concat()
 }
 
-fn section_index_key(id: u128, value: &Summary) -> Vec<u8> {
-    let index = index_key(value.parent.as_ref().map(|parent| parent.agent));
-    position_key(&index, value.section, value.order, id)
+fn section_index_keys(id: u128, value: &Summary) -> Vec<Vec<u8>> {
+    let indexes = value.parent.as_ref().map_or_else(
+        || vec![index_key(None)],
+        |parent| {
+            vec![
+                index_key(Some(parent.agent)),
+                call_index_key(parent.agent, &parent.call),
+            ]
+        },
+    );
+    indexes
+        .iter()
+        .map(|index| position_key(index, value.section, value.order, id))
+        .collect()
 }
 
 fn change_key(revision: u128, id: u128) -> Vec<u8> {
@@ -269,7 +303,9 @@ fn put_summary(
     if let Some(old) = old {
         records.remove(&change_key(old.version, id))?;
         if let Some(previous) = &old.value {
-            records.remove(&section_index_key(id, previous))?;
+            for key in section_index_keys(id, previous) {
+                records.remove(&key)?;
+            }
             if let Some(until) = previous.until {
                 records.remove(&snooze_key(until, id))?;
             }
@@ -295,7 +331,9 @@ fn put_summary(
         )?,
         _ => {}
     }
-    records.put(&section_index_key(id, &value), &id)?;
+    for key in section_index_keys(id, &value) {
+        records.put(&key, &id)?;
+    }
     if let Some(until) = value.until {
         records.put(&snooze_key(until, id), &(id, version))?;
     }
@@ -326,7 +364,9 @@ pub fn delete(
         if let Some(old) = records.get::<SummaryRecord>(&key)? {
             records.remove(&change_key(old.version, id))?;
             if let Some(previous) = &old.value {
-                records.remove(&section_index_key(id, previous))?;
+                for key in section_index_keys(id, previous) {
+                    records.remove(&key)?;
+                }
                 if let Some(until) = previous.until {
                     records.remove(&snooze_key(until, id))?;
                 }
@@ -421,6 +461,93 @@ pub fn restate_children(
         put_summary(records, id, Some(&old), value)?;
     }
     Ok(())
+}
+
+/// Indexes children by the call that created them and counts the agents each call has created.
+///
+/// Calls that have created agents change, so clients replace calls read in the previous format.
+pub fn index_calls(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+) -> Result<(), StoreError> {
+    let children = records
+        .prefix::<u128>(&[CHILDREN])?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut counts = BTreeMap::<_, u64>::new();
+    for id in children {
+        let value = records
+            .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
+            .and_then(|row| row.value)
+            .ok_or(StoreError::UnsupportedFormat)?;
+        for key in section_index_keys(id, &value) {
+            records.put(&key, &id)?;
+        }
+        let parent = value.parent.ok_or(StoreError::UnsupportedFormat)?;
+        let count = counts.entry((parent.agent, parent.call)).or_default();
+        *count = count
+            .checked_add(1)
+            .expect("subagent counts do not overflow");
+    }
+    for ((parent, call), count) in counts {
+        records.put(&records::key(SUBAGENTS, parent, call.as_bytes()), &count)?;
+        update_call(records, parent, &call)?;
+    }
+    Ok(())
+}
+
+/// Counts a new agent toward the call that created it. Returns the caller if the call changed.
+///
+/// An existing call changes in a new revision of the caller. Nothing else about the caller
+/// changes.
+pub fn count_child(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    agent: &AgentRecord,
+) -> Result<Option<u128>, StoreError> {
+    let Some((parent, call)) = crate::metadata::agent_parent(&agent.agent.extensions) else {
+        return Ok(None);
+    };
+    let count = subagents(records, parent, call)?
+        .checked_add(1)
+        .expect("subagent counts do not overflow");
+    records.put(&records::key(SUBAGENTS, parent, call.as_bytes()), &count)?;
+    Ok(update_call(records, parent, call)?.then_some(parent))
+}
+
+/// Returns how many agents the call has created.
+pub fn subagents<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    parent: u128,
+    call: &str,
+) -> Result<u64, StoreError> {
+    Ok(records
+        .get(&records::key(SUBAGENTS, parent, call.as_bytes()))?
+        .unwrap_or(0))
+}
+
+fn update_call(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    parent: u128,
+    call: &str,
+) -> Result<bool, StoreError> {
+    let key = records::key(records::TOOL_CALL, parent, call.as_bytes());
+    let Some(mut record) = records.get::<ToolCallRecord>(&key)? else {
+        return Ok(false);
+    };
+    let mut agent = records.agent(parent)?;
+    agent.revision = agent
+        .revision
+        .checked_add(1)
+        .expect("revisions do not overflow");
+    records.change(
+        parent,
+        records::TOOL_CALL,
+        call.as_bytes(),
+        Some(record.revision),
+        agent.revision,
+    )?;
+    record.revision = agent.revision;
+    records.put(&key, &record)?;
+    records.save_agent(&agent)?;
+    Ok(true)
 }
 
 /// Called by both runtime writes and client writes before their transaction commits.
@@ -604,29 +731,33 @@ impl AgentCollection for Store {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
                 let revision = CollectionRevision(validate_revision(&records, query.since)?);
-                let (parent, low, high) = match query.filter {
-                    AgentsFilter::Roots(InboxFilter::All) => (None, PENDING, SETTLED + 1),
-                    AgentsFilter::Roots(InboxFilter::Unsettled) => (None, PENDING, SETTLED),
+                let (index, low, high) = match query.filter {
+                    AgentsFilter::Roots(InboxFilter::All) => {
+                        (index_key(None), PENDING, SETTLED + 1)
+                    }
+                    AgentsFilter::Roots(InboxFilter::Unsettled) => {
+                        (index_key(None), PENDING, SETTLED)
+                    }
                     AgentsFilter::Roots(InboxFilter::State(state)) => {
                         let key = section_key(AgentSection::Inbox(state));
-                        (None, key, key.saturating_add(1))
+                        (index_key(None), key, key.saturating_add(1))
                     }
-                    AgentsFilter::Children(parent, ChildFilter::All) => {
-                        (Some(parent.into()), IDLE, ENDED + 1)
+                    AgentsFilter::Children(parent, call, ChildFilter::All) => {
+                        (children_index_key(parent, call.as_ref()), IDLE, ENDED + 1)
                     }
-                    AgentsFilter::Children(parent, ChildFilter::Live) => {
-                        (Some(parent.into()), IDLE, ENDED)
+                    AgentsFilter::Children(parent, call, ChildFilter::Live) => {
+                        (children_index_key(parent, call.as_ref()), IDLE, ENDED)
                     }
-                    AgentsFilter::Children(parent, ChildFilter::State(state)) => {
+                    AgentsFilter::Children(parent, call, ChildFilter::State(state)) => {
                         let key = section_key(AgentSection::Child(state));
-                        (Some(parent.into()), key, key.saturating_add(1))
+                        let index = children_index_key(parent, call.as_ref());
+                        (index, key, key.saturating_add(1))
                     }
                 };
                 let (lower, upper) = match query.direction {
                     EventDirection::Forward => (query.from, query.until),
                     EventDirection::Backward => (query.until, query.from),
                 };
-                let index = index_key(parent);
                 let mut start = [index.as_slice(), &[low]].concat();
                 let mut end = [index.as_slice(), &[high]].concat();
                 if let Some(lower) = lower {
@@ -1174,7 +1305,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("fleet-child-states-{}.redb", std::process::id()));
         let children = |filter| AgentsQuery {
-            filter: AgentsFilter::Children(1.into(), filter),
+            filter: AgentsFilter::Children(1.into(), None, filter),
             ..AgentsQuery::default()
         };
         let state = |summary: &AgentSummary| {
@@ -1252,6 +1383,103 @@ mod tests {
             assert_eq!(expired, revision);
             assert_eq!(again, all);
             assert_eq!(reopened.collection_revision().await.unwrap(), revision);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "subagents")]
+    #[test]
+    fn upgrading_from_format_8_indexes_and_counts_children_by_call() {
+        use fleet_core::{ToolKey, ToolOutput, ToolResult};
+        use fleet_kit::{Agents as _, EventQuery, Queries};
+
+        let path =
+            std::env::temp_dir().join(format!("fleet-call-children-{}.redb", std::process::id()));
+        let result = ToolResult {
+            call_id: "closed".into(),
+            output: ToolOutput {
+                content: vec![],
+                structured_content: None,
+                is_error: false,
+            },
+        };
+
+        futures_executor::block_on(async {
+            let (ids, before) = {
+                let store = Store::open(&path).unwrap();
+                caller(&store).await;
+                let open = store.agent_access(1.into()).for_call("open".into());
+                let closed = store.agent_access(1.into()).for_call("closed".into());
+                let mut ids = Vec::new();
+                let role = agent().role;
+                for (access, key) in [(&open, "first"), (&open, "second"), (&closed, "third")] {
+                    let id = access.create(key, &role, &JsonObject::new()).await.unwrap();
+                    ids.push(id);
+                }
+                store.append_tool_result(1.into(), &result).await.unwrap();
+                store
+                    .worker()
+                    .call(|worker| {
+                        let transaction = worker.database.begin_write()?;
+                        {
+                            let mut records = Records(transaction.open_table(records::RECORDS)?);
+                            let added = [CALL_CHILDREN].as_slice()..[SUBAGENTS + 1].as_slice();
+                            records.0.retain_in(added, |_, _| false)?;
+                            records.put(&[], &8_u32)?;
+                        }
+                        transaction.commit()?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                (
+                    ids,
+                    store.tool_calls(1.into(), None).await.unwrap().revision,
+                )
+            };
+            let store = Store::open(&path).unwrap();
+            let changed = store.tool_calls(1.into(), Some(before)).await.unwrap();
+            let events = Queries::events(&store, 1.into(), EventQuery::default())
+                .await
+                .unwrap();
+            let query = AgentsQuery {
+                filter: AgentsFilter::Children(1.into(), Some("open".into()), ChildFilter::All),
+                ..AgentsQuery::default()
+            };
+            let open = store.agents(query).await.unwrap();
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            let again = reopened.tool_calls(1.into(), Some(before)).await.unwrap();
+
+            assert_eq!(
+                changed.value,
+                [
+                    fleet_kit::ToolCallRecord::Resolved {
+                        id: "closed".into(),
+                        subagents: 1,
+                    },
+                    fleet_kit::ToolCallRecord::Pending {
+                        id: "open".into(),
+                        tool: ToolKey::Tool("drive".into()),
+                        is_async: true,
+                        interrupt_pending: false,
+                        subagents: 2,
+                    },
+                ]
+            );
+            assert_eq!(
+                events.value.subagents,
+                BTreeMap::from([("closed".into(), 1), ("open".into(), 2)])
+            );
+            let mut open = open.agents.iter().map(|agent| agent.id).collect::<Vec<_>>();
+            open.sort_unstable();
+            let mut expected = ids[..2].to_vec();
+            expected.sort_unstable();
+            assert_eq!(open, expected);
+            assert_eq!(
+                (again.revision, again.value),
+                (changed.revision, changed.value)
+            );
         });
         std::fs::remove_file(path).unwrap();
     }

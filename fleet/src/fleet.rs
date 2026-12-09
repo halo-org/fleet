@@ -9,10 +9,10 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentMetadata, AgentUpdates, AgentsPage, AgentsQuery,
-    AgentsUpdates, CollectionRevision, EventQuery, EventRecord, InboxAction, MessageRecord,
-    Preview, Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _, RoleVersion,
-    StoredRole, ToolCallRecord, TurnEndEvent, UsageLedger as _, UsageQuery, UsageTotal,
-    WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
+    AgentsUpdates, CollectionRevision, EventQuery, EventsPage, InboxAction, MessageRecord, Preview,
+    Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _, RoleVersion, StoredRole,
+    ToolCallRecord, TurnEndEvent, UsageLedger as _, UsageQuery, UsageTotal, WorkspaceResolvers,
+    Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::{
     Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease, WorkspaceReleaseState,
@@ -896,7 +896,7 @@ impl Fleet {
         &self,
         agent_id: AgentId,
         query: EventQuery,
-    ) -> Result<QueryResponse<Vec<EventRecord>>, FleetError> {
+    ) -> Result<QueryResponse<EventsPage>, FleetError> {
         self.state
             .store
             .events(agent_id, query)
@@ -2779,6 +2779,105 @@ mod tests {
     }
 
     #[test]
+    fn tool_calls_and_event_pages_count_the_agents_calls_create() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = async |fleet: &Fleet, path: &str| {
+            let response = crate::api::handle(fleet.clone(), request(path))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let revision = response.headers()["read-revision"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (revision, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let pending = |id: &str| {
+            json!({
+                "status": "pending",
+                "id": id,
+                "tool": "shell",
+                "is_async": true,
+                "interrupt_pending": false,
+            })
+        };
+        let mut created = pending("call_1");
+        created["subagents"] = json!(1);
+
+        runtime.block_on(async {
+            let fleet = fleet().await;
+            let store = &fleet.state.store;
+            store.consume_messages(1.into(), None, true).await.unwrap();
+            let mut response = model_response("Delegating");
+            response.output.extend(
+                [tool_call("call_1", true), tool_call("call_2", true)].map(ModelOutput::ToolCall),
+            );
+            store
+                .append_model_response(1.into(), 0.into(), true, &response)
+                .await
+                .unwrap();
+            let (revision, _) = read(&fleet, "/agents/1/tool-calls").await;
+            let mut subscription = request("/agents/1/subscription");
+            subscription
+                .headers_mut()
+                .insert("last-event-id", revision.parse().unwrap());
+            let mut updates = crate::api::handle(fleet.clone(), subscription)
+                .await
+                .unwrap()
+                .into_body();
+            assert!(futures_util::FutureExt::now_or_never(updates.frame()).is_none());
+
+            let role = Configured {
+                name: "child".into(),
+                config: JsonObject::new(),
+            };
+            let access = store.agent_access(1.into()).for_call("call_1".into());
+            let child = fleet_kit::Agents::create(&access, "child", &role, &JsonObject::new())
+                .await
+                .unwrap();
+            let frame = next_frame(&mut updates).await;
+            let (calls_revision, calls) = read(&fleet, "/agents/1/tool-calls").await;
+            let (events_revision, events) = read(&fleet, "/agents/1/events").await;
+            let (_, scoped) = read(&fleet, "/agents?parent=1&call=call_1&state=idle").await;
+            let (_, other) = read(&fleet, "/agents?parent=1&call=call_2").await;
+
+            let next = (revision.parse::<u128>().unwrap() + 1).to_string();
+            let update = frame
+                .strip_prefix(&format!("id: {next}\nevent: update\ndata: "))
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(update).unwrap(),
+                json!({
+                    "tool_calls": [created],
+                })
+            );
+            assert_eq!((calls_revision, events_revision), (next.clone(), next));
+            assert_eq!(calls, json!([created, pending("call_2")]));
+            assert_eq!(
+                events[1],
+                json!({
+                    "status": "settled",
+                    "cursor": "1",
+                    "payload": crate::api_types::ApiEventPayload::from(fleet_core::EventPayload::ModelResponse(
+                        response,
+                    )),
+                    "subagents": {
+                        "call_1": 1,
+                    },
+                })
+            );
+            assert_eq!(events[0].get("subagents"), None);
+            assert_eq!(scoped["agents"][0]["id"], child.to_string());
+            assert_eq!(scoped["agents"].as_array().unwrap().len(), 1);
+            assert_eq!(other["agents"], json!([]));
+        });
+    }
+
+    #[test]
     fn collection_rejects_ambiguous_resume_and_invalid_scans() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2797,6 +2896,10 @@ mod tests {
                 "/agents?from=busy:1:2:3",
                 "/agents?from=ended:1:2",
                 "/agents?parent=1&until=pending:1:2",
+                "/agents?call=call_1",
+                "/agents?call=call_1&state=live",
+                "/agents?parent=1&call=call_1&call=call_2",
+                "/agents?parent=1&call=call_1&from=pending:1:2",
                 "/agents?since=999",
                 "/agents/subscription",
             ] {
@@ -3244,7 +3347,10 @@ mod tests {
             let updates = fleet.updates(1.into(), 3.into()).await.unwrap();
             assert_eq!(
                 updates.tool_calls,
-                vec![ToolCallRecord::Resolved("a".into())]
+                vec![ToolCallRecord::Resolved {
+                    id: "a".into(),
+                    subagents: 0,
+                }]
             );
             assert_eq!(updates.activity, QueryUpdate::Unchanged);
             assert_eq!(updates.events.len(), 1);

@@ -1,5 +1,5 @@
 use crate::{
-    AgentActivity, AgentMetadata, AgentUpdates, EventQuery, EventRecord, MessageRecord, Preview,
+    AgentActivity, AgentMetadata, AgentUpdates, EventQuery, EventsPage, MessageRecord, Preview,
     QueryResponse, QueryUpdate, Revision, ToolCallRecord, TurnEndEvent,
 };
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
@@ -86,7 +86,8 @@ pub trait Queries {
 
     /// Returns the agent's pending tool calls.
     ///
-    /// When `since` is provided, returns changed tool call records, including resolved calls.
+    /// When `since` is provided, returns changed tool call records, including resolved calls. A
+    /// call also changes when it creates an agent.
     ///
     /// # Errors
     ///
@@ -130,6 +131,7 @@ pub trait Queries {
     /// [`Forward`](crate::EventDirection::Forward) or the newest for
     /// [`Backward`](crate::EventDirection::Backward). When `until` is `None`, there is no stopping
     /// cursor. The returned revision covers only the scanned range, including gaps between records.
+    /// The page counts the agents created by the tool calls in it at the same revision.
     ///
     /// # Errors
     ///
@@ -145,7 +147,7 @@ pub trait Queries {
         &self,
         agent_id: AgentId,
         query: EventQuery,
-    ) -> impl Future<Output = Result<QueryResponse<Vec<EventRecord>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<QueryResponse<EventsPage>, Self::Error>> + Send;
 
     /// Waits for changes after the given revision.
     ///
@@ -261,7 +263,7 @@ macro_rules! impl_queries_for_pointer {
                 &self,
                 agent_id: AgentId,
                 query: EventQuery,
-            ) -> impl Future<Output = Result<QueryResponse<Vec<EventRecord>>, Self::Error>> + Send {
+            ) -> impl Future<Output = Result<QueryResponse<EventsPage>, Self::Error>> + Send {
                 (**self).events(agent_id, query)
             }
 

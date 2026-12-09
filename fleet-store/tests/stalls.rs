@@ -140,7 +140,7 @@ async fn stalls(store: &Store, ids: [AgentId; 3]) -> Vec<(Option<StallReason>, u
         let filter = index
             .checked_sub(1)
             .map_or(AgentsFilter::Roots(InboxFilter::All), |parent| {
-                AgentsFilter::Children(ids[parent], ChildFilter::All)
+                AgentsFilter::Children(ids[parent], None, ChildFilter::All)
             });
         let query = AgentsQuery {
             filter,
@@ -172,7 +172,7 @@ async fn deadline(store: &Store, [_, child, grandchild]: [AgentId; 3]) -> Option
         panic!("activity is returned without a revision");
     };
     let query = AgentsQuery {
-        filter: AgentsFilter::Children(child, ChildFilter::All),
+        filter: AgentsFilter::Children(child, None, ChildFilter::All),
         ..AgentsQuery::default()
     };
     let summary = store.agents(query).await.unwrap().agents.remove(0);

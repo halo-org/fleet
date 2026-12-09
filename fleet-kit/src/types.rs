@@ -125,9 +125,16 @@ pub enum ToolCallRecord {
         ///
         /// Interrupts of the agent are reported by its [`AgentActivity`].
         interrupt_pending: bool,
+        /// How many agents the call has created.
+        subagents: u64,
     },
     /// A tool call with a committed result.
-    Resolved(ToolCallId),
+    Resolved {
+        /// The tool call ID.
+        id: ToolCallId,
+        /// How many agents the call has created.
+        subagents: u64,
+    },
 }
 
 // === Previews ===
@@ -198,6 +205,17 @@ pub enum EventRecord {
     Settled(Event),
     /// An event that was deleted.
     Deleted(EventCursor),
+}
+
+/// A page of events.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EventsPage {
+    /// The events in the requested direction.
+    pub events: Vec<EventRecord>,
+    /// How many agents each tool call requested by a model response in the page has created.
+    ///
+    /// Calls that have created none are left out.
+    pub subagents: BTreeMap<ToolCallId, u64>,
 }
 
 /// A query for an event history page.
