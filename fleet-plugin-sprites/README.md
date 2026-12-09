@@ -157,9 +157,11 @@ provisions the workspace again.
 Relative file paths and command working directories start in
 `/home/sprite/worktrees/<id>` with `repos`, and in `/home/sprite` otherwise.
 File writes go to a temporary sibling that is then renamed over the destination.
-A failed rename may leave the temporary file behind. Sprites 2 has no endpoints
-to read or rename files, so with `api_beta` these run `head` and `mv` through exec as the
-sprite's default user. A read stops on the sprite one byte past its limit.
+A failed write or rename may leave the temporary file behind. Sprites 2 has no endpoints
+to read or rename files, and its write endpoint makes files and directories owned by root, so with
+`api_beta` these run `head`, `cat` and `mv` through exec as the sprite's default user. Written
+files and created parent directories get that user's ownership and default permissions. A read
+stops on the sprite one byte past its limit.
 
 Commands run through a bash wrapper that reads the command and its environment
 from standard input, so values are not part of request URLs or process arguments.
@@ -187,7 +189,8 @@ group. Exits caused by signals are reported as codes above 128.
 - Bash's read-only variables such as `UID` cannot be set.
 - Sprites 1 returns 404 for both a missing file and a missing sprite, so a missing
   file costs an extra request.
-- With `api_beta`, reads and renames use exec sessions, of which Sprites 2 allows
-  32 per sprite, and time out after a minute. Command input, including the
-  command and its environment, is limited to 10 MiB.
+- With `api_beta`, reads, writes and renames use exec sessions, of which Sprites 2
+  allows 32 per sprite, and time out after a minute. Command input, including the
+  command and its environment, is limited to 10 MiB, so a write fails when its
+  content is near that size.
 - Only API keys are supported.
