@@ -1207,6 +1207,78 @@ recorded by earlier versions of Fleet do not name a parent, and only the root
 subscription reports them, so bootstrap a parent's subscription with a new scan
 rather than children read from an earlier version.
 
+Each tool call reports how many agents it has created as `subagents`. Only a pending
+call can create agents, and deleting agents deletes whole trees from their root, so a
+call's count only grows while it is pending and is final once it has a result. Creating
+an agent advances the caller's revision and changes the creating call, so
+`GET /agents/1/tool-calls` and `GET /agents/1/subscription` report the new count at that
+revision. Resolving the call reports its final count the same way:
+
+```json
+{
+  "status": "pending",
+  "id": "call_1",
+  "tool": "delegate",
+  "is_async": true,
+  "interrupt_pending": false,
+  "subagents": 3
+}
+```
+
+`GET /agents/1/events` pages report the counts of the calls each model response made
+in `subagents`, read at the page's `Read-Revision`:
+
+```json
+{
+  "status": "settled",
+  "cursor": "7",
+  "payload": {
+    "type": "model_response",
+    "output": [
+      {
+        "type": "tool_call",
+        "id": "call_1",
+        "tool": "delegate",
+        "is_async": true,
+        "input": {}
+      }
+    ],
+    "usage": {
+      "input": 1200,
+      "output": 40,
+      "cache_read": 0,
+      "cache_write": 0
+    },
+    "provenance": {
+      "provider_id": "openai",
+      "model_id": "gpt-5"
+    },
+    "continuation_token": null
+  },
+  "subagents": {
+    "call_1": 3
+  }
+}
+```
+
+Counts of zero are left out. A tool call without `subagents` and a call missing from
+its event's `subagents` have created no agents, and an event whose calls have created
+none has no `subagents`. Events in subscription updates never have it, and
+counts reach the subscription through tool call updates. To combine the sources, keep for each call
+the count read at the highest revision: the `Read-Revision` of a tool calls read or
+an events page, or the `id` of the subscription update that changed the call. As when
+bootstrapping, start the subscription no later than the reads it updates.
+
+Creating an agent writes the count, the caller's revision and its call in the same
+transaction. This wakes the caller's subscriptions and the tool calls waiting on its
+tool call state, which see a new revision, but not the caller's execution. The caller's
+activity, turns, scopes and summary do not change.
+
+Subagent execution and workspace resolution live above core, using kit contracts,
+the store's scope reconciler and `fleet-workspaces`. Plugins select workspace
+sources; the host loads current role instances and enforces its approved provider
+list.
+
 ## Detached tool calls
 
 A tool can let a call continue in the background. It first gives an output for the model,
