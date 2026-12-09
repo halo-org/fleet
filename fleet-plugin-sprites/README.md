@@ -193,4 +193,9 @@ group. Exits caused by signals are reported as codes above 128.
   allows 32 per sprite, and time out after a minute. Command input, including the
   command and its environment, is limited to 10 MiB, so a write fails when its
   content is near that size.
+- With `api_beta`, Sprites limits each exec to 10 minutes, so a command, including each setup
+  and repository step, times out after at most 9 minutes 50 seconds. The 10 seconds left let
+  the wrapper report the timeout with the command's output. If Sprites ends a command before the
+  wrapper reports it, the command is reported as timed out without output. Longer work must run in the background and be polled.
+  Background processes do not keep a sprite awake.
 - Only API keys are supported.
