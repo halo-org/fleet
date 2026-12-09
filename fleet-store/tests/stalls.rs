@@ -3,15 +3,15 @@
 #![cfg(test)]
 #![cfg(feature = "subagents")]
 
-use core::{assert_matches, pin::Pin, pin::pin, time::Duration};
+use core::{assert_matches, num::NonZeroUsize, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore as _, Configured, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
     Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
 use fleet_kit::{
-    AgentCollection as _, Agents as _, AgentsFilter, AgentsQuery, AgentsScope, ChildFilter,
-    InboxFilter, Queries as _, QueryUpdate,
+    AgentCollection as _, AgentKind, AgentSummary, Agents as _, AgentsFilter, AgentsQuery,
+    AgentsScope, ChildFilter, ChildState, EventDirection, InboxFilter, Queries as _, QueryUpdate,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -131,6 +131,8 @@ async fn create(store: &Store, parent: AgentId) -> AgentId {
 }
 
 /// Returns each agent's stall reason and stalled descendant count from its activity and summary.
+///
+/// Children are scanned among their parent's stalled children exactly when either is set.
 async fn stalls(store: &Store, ids: [AgentId; 3]) -> Vec<(Option<StallReason>, u64)> {
     let mut stalls = Vec::new();
     for (index, id) in ids.into_iter().enumerate() {
@@ -156,9 +158,23 @@ async fn stalls(store: &Store, ids: [AgentId; 3]) -> Vec<(Option<StallReason>, u
             (&summary.stalled, summary.stalled_descendants),
             (&activity.stalled, activity.stalled_descendants)
         );
+        if let Some(parent) = index.checked_sub(1) {
+            let stalled = store.agents(stalled_children(ids[parent])).await.unwrap();
+            assert_eq!(
+                stalled.agents.contains(&summary),
+                summary.stalled.is_some() || summary.stalled_descendants != 0
+            );
+        }
         stalls.push((activity.stalled, activity.stalled_descendants));
     }
     stalls
+}
+
+fn stalled_children(parent: AgentId) -> AgentsQuery {
+    AgentsQuery {
+        filter: AgentsFilter::StalledChildren(parent, ChildFilter::All),
+        ..AgentsQuery::default()
+    }
 }
 
 fn no_stalls() -> Vec<(Option<StallReason>, u64)> {
@@ -687,5 +703,99 @@ fn deleting_a_stalled_tree_interrupts_it_and_rejects_runtime_writes() {
         };
         let error = store.append_tool_result(ids[0], &result).await.unwrap_err();
         assert_matches!(error, StoreError::AgentNotFound);
+    });
+}
+
+#[test]
+fn stalled_children_are_scanned_alone_in_order_and_by_state() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let [root, child, _] = chain(&store).await;
+        let access = store.agent_access(root).for_call("drive".into());
+        let mut others = Vec::new();
+        for (create, send) in [("a", "send-a"), ("b", "send-b"), ("c", "send-c")] {
+            let id = access
+                .create(create, &role(), &JsonObject::new())
+                .await
+                .unwrap();
+            access.send(send, id, &[]).await.unwrap();
+            store.consume_messages(id, None, true).await.unwrap();
+            others.push(id);
+        }
+        stall(&store, others[0], &reason()).await.unwrap();
+        stall(&store, others[2], &reason()).await.unwrap();
+        store.resume_agent("resume", others[2]).await.unwrap();
+        let scan = async |filter: AgentsFilter, direction| {
+            let mut agents = Vec::new();
+            let mut from = None;
+            loop {
+                let query = AgentsQuery {
+                    filter: filter.clone(),
+                    from,
+                    direction,
+                    limit: NonZeroUsize::MIN,
+                    ..AgentsQuery::default()
+                };
+                let page = store.agents(query).await.unwrap();
+                agents.extend(page.agents);
+                match page.next {
+                    Some(next) => from = Some(next),
+                    None => break agents,
+                }
+            }
+        };
+        let compare = async || {
+            let mut matches = Vec::new();
+            for filter in [
+                ChildFilter::All,
+                ChildFilter::Live,
+                ChildFilter::State(ChildState::Idle),
+                ChildFilter::State(ChildState::Working),
+                ChildFilter::State(ChildState::Ended),
+            ] {
+                for direction in [EventDirection::Forward, EventDirection::Backward] {
+                    let stalled = AgentsFilter::StalledChildren(root, filter);
+                    let mut children =
+                        scan(AgentsFilter::Children(root, None, filter), direction).await;
+                    children
+                        .retain(|agent| agent.stalled.is_some() || agent.stalled_descendants != 0);
+                    matches.push(scan(stalled, direction).await == children);
+                }
+            }
+            assert_eq!(matches, [true; 10]);
+            let state = |summary: &AgentSummary| {
+                let AgentKind::Child { state, .. } = summary.kind else {
+                    panic!("agent is a root");
+                };
+                (summary.id, state)
+            };
+            let stalled = scan(
+                AgentsFilter::StalledChildren(root, ChildFilter::All),
+                EventDirection::Forward,
+            )
+            .await;
+            let until = AgentsQuery {
+                until: Some(stalled[1].position),
+                ..stalled_children(root)
+            };
+            assert_eq!(store.agents(until).await.unwrap().agents, stalled[..1]);
+            stalled.iter().map(state).collect::<Vec<_>>()
+        };
+
+        let before = compare().await;
+        access.send("send", child, &[]).await.unwrap();
+        let after = compare().await;
+
+        assert_eq!(
+            before,
+            [(child, ChildState::Idle), (others[0], ChildState::Working)]
+        );
+        assert_eq!(
+            after,
+            [
+                (others[0], ChildState::Working),
+                (child, ChildState::Working)
+            ]
+        );
     });
 }

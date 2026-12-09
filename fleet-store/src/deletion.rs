@@ -167,8 +167,8 @@ mod tests {
     use crate::{blob_records, role_records};
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
-        ToolKey,
+        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
+        ToolCall, ToolKey,
     };
     use fleet_kit::{AgentCollection as _, Agents as _, AgentsQuery, Blobs as _};
     use redb::{ReadableDatabase as _, TableHandle as _};
@@ -307,6 +307,20 @@ mod tests {
             store
                 .agent_blobs(grandchild)
                 .put(3.into(), "image/png", IMAGE)
+                .await
+                .unwrap();
+            let state = store.agent_state(grandchild).await.unwrap().unwrap();
+            let reason = StallReason::RoleNotFound {
+                role: "role".into(),
+            };
+            store
+                .stall(
+                    grandchild,
+                    state.latest_event,
+                    state.stall_token,
+                    &reason,
+                    None,
+                )
                 .await
                 .unwrap();
             let root = store.agents(AgentsQuery::default()).await.unwrap().agents;

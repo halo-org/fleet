@@ -35,6 +35,7 @@ const CHILDREN: u8 = 20;
 const CALL_CHILDREN: u8 = 28;
 /// The number of agents a tool call has created, keyed by the caller and call.
 pub const SUBAGENTS: u8 = 29;
+const STALLED_CHILDREN: u8 = 30;
 
 pub const PENDING: u8 = 0;
 const BUSY: u8 = 1;
@@ -199,6 +200,18 @@ const fn section_key(value: AgentSection) -> u8 {
     }
 }
 
+#[cfg(feature = "queries")]
+const fn child_sections(filter: ChildFilter) -> (u8, u8) {
+    match filter {
+        ChildFilter::All => (IDLE, ENDED + 1),
+        ChildFilter::Live => (IDLE, ENDED),
+        ChildFilter::State(state) => {
+            let key = section_key(AgentSection::Child(state));
+            (key, key.saturating_add(1))
+        }
+    }
+}
+
 fn index_key(parent: Option<u128>) -> Vec<u8> {
     parent.map_or_else(
         || vec![INBOX],
@@ -225,11 +238,24 @@ fn children_index_key(parent: AgentId, call: Option<&ToolCallId>) -> Vec<u8> {
     )
 }
 
+fn stalled_index_key(parent: u128) -> Vec<u8> {
+    [&[STALLED_CHILDREN], parent.to_be_bytes().as_slice()].concat()
+}
+
 pub fn children<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     parent: u128,
 ) -> Result<impl Iterator<Item = Result<u128, StoreError>> + '_, StoreError> {
     records.prefix(&index_key(Some(parent)))
+}
+
+/// Returns the children that are stalled or have stalled descendants, in the order of
+/// [`children`].
+pub fn stalled_children<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    parent: u128,
+) -> Result<impl Iterator<Item = Result<u128, StoreError>> + '_, StoreError> {
+    records.prefix(&stalled_index_key(parent))
 }
 
 fn position_key(index: &[u8], section: u8, order: u128, id: u128) -> Vec<u8> {
@@ -246,10 +272,14 @@ fn section_index_keys(id: u128, value: &Summary) -> Vec<Vec<u8>> {
     let indexes = value.parent.as_ref().map_or_else(
         || vec![index_key(None)],
         |parent| {
-            vec![
+            let mut indexes = vec![
                 index_key(Some(parent.agent)),
                 call_index_key(parent.agent, &parent.call),
-            ]
+            ];
+            if value.stalled.is_some() || value.stalled_descendants != 0 {
+                indexes.push(stalled_index_key(parent.agent));
+            }
+            indexes
         },
     );
     indexes
@@ -565,7 +595,8 @@ pub fn restate_children(
 
 /// Indexes children by the call that created them and counts the agents each call has created.
 ///
-/// Calls that have created agents change, so clients replace calls read in the previous format.
+/// Every child's index entries are written, including those [`index_stalled`] writes. Calls that
+/// have created agents change, so clients replace calls read in the previous format.
 pub fn index_calls(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
 ) -> Result<(), StoreError> {
@@ -590,6 +621,27 @@ pub fn index_calls(
     for ((parent, call), count) in counts {
         records.put(&records::key(SUBAGENTS, parent, call.as_bytes()), &count)?;
         update_call(records, parent, &call)?;
+    }
+    Ok(())
+}
+
+/// Indexes the children that are stalled or have stalled descendants.
+///
+/// Every child's other index entries are written again unchanged. Summaries don't change.
+pub fn index_stalled(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+) -> Result<(), StoreError> {
+    let children = records
+        .prefix::<u128>(&[CHILDREN])?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in children {
+        let value = records
+            .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
+            .and_then(|row| row.value)
+            .ok_or(StoreError::UnsupportedFormat)?;
+        for key in section_index_keys(id, &value) {
+            records.put(&key, &id)?;
+        }
     }
     Ok(())
 }
@@ -842,16 +894,13 @@ impl AgentCollection for Store {
                         let key = section_key(AgentSection::Inbox(state));
                         (index_key(None), key, key.saturating_add(1))
                     }
-                    AgentsFilter::Children(parent, call, ChildFilter::All) => {
-                        (children_index_key(parent, call.as_ref()), IDLE, ENDED + 1)
+                    AgentsFilter::Children(parent, call, filter) => {
+                        let (low, high) = child_sections(filter);
+                        (children_index_key(parent, call.as_ref()), low, high)
                     }
-                    AgentsFilter::Children(parent, call, ChildFilter::Live) => {
-                        (children_index_key(parent, call.as_ref()), IDLE, ENDED)
-                    }
-                    AgentsFilter::Children(parent, call, ChildFilter::State(state)) => {
-                        let key = section_key(AgentSection::Child(state));
-                        let index = children_index_key(parent, call.as_ref());
-                        (index, key, key.saturating_add(1))
+                    AgentsFilter::StalledChildren(parent, filter) => {
+                        let (low, high) = child_sections(filter);
+                        (stalled_index_key(parent.into()), low, high)
                     }
                 };
                 let (lower, upper) = match query.direction {
@@ -1561,6 +1610,90 @@ mod tests {
                 (again.revision, again.value),
                 (changed.revision, changed.value)
             );
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "subagents")]
+    #[test]
+    fn upgrading_from_format_9_indexes_stalled_children() {
+        use fleet_core::StallReason;
+        use fleet_kit::{Agents as _, Queries as _};
+
+        let path = std::env::temp_dir().join(format!(
+            "fleet-stalled-children-{}.redb",
+            std::process::id()
+        ));
+        let query = || AgentsQuery {
+            filter: AgentsFilter::StalledChildren(1.into(), ChildFilter::All),
+            ..AgentsQuery::default()
+        };
+        let reason = StallReason::RoleNotFound {
+            role: "test".into(),
+        };
+
+        futures_executor::block_on(async {
+            let (stalled, before, revision, calls) = {
+                let store = Store::open(&path).unwrap();
+                caller(&store).await;
+                let open = store.agent_access(1.into()).for_call("open".into());
+                let role = agent().role;
+                let stalled = open
+                    .create("stalled", &role, &JsonObject::new())
+                    .await
+                    .unwrap();
+                open.create("idle", &role, &JsonObject::new())
+                    .await
+                    .unwrap();
+                let state = store.agent_state(stalled).await.unwrap().unwrap();
+                store
+                    .stall(
+                        stalled,
+                        state.latest_event,
+                        state.stall_token,
+                        &reason,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .worker()
+                    .call(|worker| {
+                        let transaction = worker.database.begin_write()?;
+                        {
+                            let mut records = Records(transaction.open_table(records::RECORDS)?);
+                            let added =
+                                [STALLED_CHILDREN].as_slice()..[STALLED_CHILDREN + 1].as_slice();
+                            records.0.retain_in(added, |_, _| false)?;
+                            records.put(&[], &9_u32)?;
+                        }
+                        transaction.commit()?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                let before = store.agents(query()).await.unwrap();
+                let revision = store.collection_revision().await.unwrap();
+                let calls = store.tool_calls(1.into(), None).await.unwrap().revision;
+                (stalled, before, revision, calls)
+            };
+            let store = Store::open(&path).unwrap();
+            let upgraded = store.agents(query()).await.unwrap();
+            let upgraded_calls = store.tool_calls(1.into(), None).await.unwrap().revision;
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            let again = reopened.agents(query()).await.unwrap();
+
+            assert_eq!(before.agents, []);
+            assert_eq!((upgraded.revision, upgraded_calls), (revision, calls));
+            let ids = upgraded
+                .agents
+                .iter()
+                .map(|agent| agent.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [stalled]);
+            assert_eq!(upgraded.agents[0].stalled, Some(reason));
+            assert_eq!(again, upgraded);
         });
         std::fs::remove_file(path).unwrap();
     }
