@@ -336,7 +336,7 @@ async fn queued_child(store: &Store) -> AgentId {
         let changed = store.agent_scopes_changed();
         let page = store
             .agents(AgentsQuery {
-                filter: AgentsFilter::Children(1.into(), ChildFilter::All),
+                filter: AgentsFilter::Children(1.into(), None, ChildFilter::All),
                 ..AgentsQuery::default()
             })
             .await

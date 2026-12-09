@@ -8,7 +8,7 @@ use fleet_core::{
     Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, JsonValue,
     Message, MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
     ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, Role, RoleParameterTarget,
-    StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    StallReason, ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
@@ -379,6 +379,8 @@ pub struct AgentsReadQuery {
     #[serde(default, deserialize_with = "deserialize_optional_id")]
     parent: Option<u128>,
     #[serde(default, deserialize_with = "deserialize_some")]
+    call: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     inbox: Option<ApiInboxFilter>,
     #[serde(default, deserialize_with = "deserialize_some")]
     state: Option<ApiChildFilter>,
@@ -434,13 +436,16 @@ impl TryFrom<AgentsReadQuery> for fleet_kit::AgentsQuery {
 
     fn try_from(value: AgentsReadQuery) -> Result<Self, Self::Error> {
         use fleet_kit::{AgentSection, AgentsFilter};
-        let filter = match (value.parent, value.inbox, value.state) {
-            (Some(_), Some(_), _) => return Err("inbox cannot be combined with parent"),
-            (None, _, Some(_)) => return Err("state requires parent"),
-            (None, inbox, None) => AgentsFilter::Roots(inbox.unwrap_or_default().into()),
-            (Some(parent), None, state) => {
-                AgentsFilter::Children(parent.into(), state.unwrap_or_default().into())
-            }
+        let filter = match (value.parent, value.call, value.inbox, value.state) {
+            (Some(_), _, Some(_), _) => return Err("inbox cannot be combined with parent"),
+            (None, Some(_), _, _) => return Err("call requires parent"),
+            (None, _, _, Some(_)) => return Err("state requires parent"),
+            (None, None, inbox, None) => AgentsFilter::Roots(inbox.unwrap_or_default().into()),
+            (Some(parent), call, None, state) => AgentsFilter::Children(
+                parent.into(),
+                call.map(Into::into),
+                state.unwrap_or_default().into(),
+            ),
         };
         let children = matches!(filter, AgentsFilter::Children(..));
         if [value.from, value.until]
@@ -1099,11 +1104,17 @@ pub enum ApiToolCallRecord {
         is_async: bool,
         /// Whether an interrupt is pending for this tool call alone.
         interrupt_pending: bool,
+        /// How many agents the call has created, absent when none.
+        #[serde(skip_serializing_if = "is_zero")]
+        subagents: u64,
     },
     /// A tool call with a committed result.
     Resolved {
         /// The tool call ID.
         id: String,
+        /// How many agents the call has created, absent when none.
+        #[serde(skip_serializing_if = "is_zero")]
+        subagents: u64,
     },
 }
 
@@ -1256,6 +1267,11 @@ pub enum ApiEvent {
         cursor: u128,
         /// The event payload.
         payload: ApiEventPayload,
+        /// How many agents each tool call of a model response has created, in event pages.
+        ///
+        /// Calls that have created none are left out, and so is an empty map.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        subagents: BTreeMap<String, u64>,
     },
     /// An event that was deleted.
     Deleted {
@@ -1862,6 +1878,7 @@ impl From<ToolCallRecord> for ApiToolCallRecord {
                 tool,
                 is_async,
                 interrupt_pending,
+                subagents,
             } => {
                 let (toolkit, tool) = split_tool_key(&tool);
                 Self::Pending {
@@ -1870,9 +1887,13 @@ impl From<ToolCallRecord> for ApiToolCallRecord {
                     tool: tool.into(),
                     is_async,
                     interrupt_pending,
+                    subagents,
                 }
             }
-            ToolCallRecord::Resolved(id) => Self::Resolved { id: id.into() },
+            ToolCallRecord::Resolved { id, subagents } => Self::Resolved {
+                id: id.into(),
+                subagents,
+            },
         }
     }
 }
@@ -1988,12 +2009,40 @@ impl From<TurnEnd> for ApiTurnEnd {
     }
 }
 
+impl ApiEvent {
+    /// Converts an event of a page, with the page's counts for the tool calls it requested.
+    pub fn in_page(record: EventRecord, subagents: &BTreeMap<ToolCallId, u64>) -> Self {
+        let EventRecord::Settled(Event { cursor, payload }) = record else {
+            return record.into();
+        };
+        let subagents = match &payload {
+            EventPayload::ModelResponse(response) => response
+                .output
+                .iter()
+                .filter_map(|output| match output {
+                    ModelOutput::ToolCall(call) => subagents
+                        .get(&call.id)
+                        .map(|&count| (call.id.as_ref().to_owned(), count)),
+                    _ => None,
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        };
+        Self::Settled {
+            cursor: cursor.into(),
+            payload: payload.into(),
+            subagents,
+        }
+    }
+}
+
 impl From<Event> for ApiEvent {
     fn from(event: Event) -> Self {
         let Event { cursor, payload } = event;
         Self::Settled {
             cursor: cursor.into(),
             payload: payload.into(),
+            subagents: BTreeMap::new(),
         }
     }
 }
@@ -2255,6 +2304,14 @@ impl From<EventRecord> for ApiEvent {
 }
 
 // === Serialization ===
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes fields by reference"
+)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 fn serialize_id<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(id)

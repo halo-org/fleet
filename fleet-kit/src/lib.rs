@@ -42,7 +42,7 @@ pub use self::{
     },
     types::{
         AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
-        MessageRecord, Preview, PreviewContent, QueryResponse, QueryUpdate, Revision,
+        EventsPage, MessageRecord, Preview, PreviewContent, QueryResponse, QueryUpdate, Revision,
         ToolCallRecord, TurnEndEvent, TurnStatus,
     },
     usage::{

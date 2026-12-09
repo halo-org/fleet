@@ -1178,6 +1178,78 @@ summary looks like this:
 }
 ```
 
+`call` narrows a scan to the children one tool call created, such as
+`?parent=1&call=call_1&state=live`. It combines with `state`, `direction`, `limit`,
+`from`, `until` and `since` as the scan of all children does, with the same order and
+positions. Using `call` without `parent` returns 400.
+
+Each tool call reports how many agents it has created as `subagents`. Only a pending
+call can create agents, and deleting agents deletes whole trees from their root, so a
+call's count only grows while it is pending and is final once it has a result. Creating
+an agent advances the caller's revision and changes the creating call, so
+`GET /agents/1/tool-calls` and agent `1`'s subscription report the new count at that
+revision. Resolving the call reports its final count the same way:
+
+```json
+{
+  "status": "pending",
+  "id": "call_1",
+  "tool": "delegate",
+  "is_async": true,
+  "interrupt_pending": false,
+  "subagents": 3
+}
+```
+
+`GET /agents/1/events` pages report the counts of the calls each model response made
+in `subagents`, read at the page's `Read-Revision`:
+
+```json
+{
+  "status": "settled",
+  "cursor": "7",
+  "payload": {
+    "type": "model_response",
+    "output": [
+      {
+        "type": "tool_call",
+        "id": "call_1",
+        "tool": "delegate",
+        "is_async": true,
+        "input": {}
+      }
+    ],
+    "usage": {
+      "input": 1200,
+      "output": 40,
+      "cache_read": 0,
+      "cache_write": 0
+    },
+    "provenance": {
+      "provider_id": "openai",
+      "model_id": "gpt-5"
+    },
+    "continuation_token": null
+  },
+  "subagents": {
+    "call_1": 3
+  }
+}
+```
+
+Counts of zero are left out. A tool call without `subagents` and a call missing from
+its event's `subagents` have created no agents, and an event whose calls have created
+none has no `subagents`. Events in subscription updates never have it, and
+counts reach the subscription through tool call updates. To combine the sources, keep for each call
+the count read at the highest revision: the `Read-Revision` of a tool calls read or
+an events page, or the `id` of the subscription update that changed the call. As when
+bootstrapping, start the subscription no later than the reads it updates.
+
+Creating an agent writes the count, the caller's revision and its call in the same
+transaction. This wakes the caller's subscriptions and the tool calls waiting on its
+tool call state, which see a new revision, but not the caller's execution. The caller's
+activity, turns, scopes and summary do not change.
+
 Subagent execution and workspace resolution live above core, using kit contracts,
 the store's scope reconciler and `fleet-workspaces`. Plugins select workspace
 sources; the host loads current role instances and enforces its approved provider
@@ -1439,11 +1511,13 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 8, which records detached tool calls and gives child agents a state. Fleet upgrades
-a format 5, 6 or 7 database the first time it opens it. Children whose scope has closed become
-`ended`, keeping the time they entered their previous section. A format 5 database also gains
-indexes of the agents holding each blob and the request receipts of each agent. Older Fleet
-binaries cannot open it afterwards.
+uses format 9, which records detached tool calls, gives child agents a state and indexes and
+counts them by the call that created them. Fleet upgrades formats 5 through 8 to format 9 the
+first time it opens the database. In a format 5, 6 or 7 database, children whose scope has closed
+become `ended`, keeping the time they entered their previous section. Calls made before the
+upgrade are counted, and calls that created agents change, so subscriptions report their counts.
+A format 5 database also gains indexes of the agents holding each blob and the request receipts
+of each agent. Older Fleet binaries cannot open it afterwards.
 
 Image uploads accept PNG, JPEG, GIF, and WebP, up to 10 MiB per image. The server validates the
 actual format and decodes with resource limits (8,192 pixels per edge and 32 million pixels).

@@ -234,7 +234,7 @@ impl AgentAccess {
                             }
                         }
                     }
-                    let (agent, wake, ancestors) =
+                    let (agent, wake, ancestors, caller) =
                         crate::store::apply_agent_request(&mut records, &request)?;
                     crate::agents::sync_agent(&mut records, &agent, crate::agents::now_millis())?;
                     scopes.insert(
@@ -247,14 +247,17 @@ impl AgentAccess {
                         .as_slice(),
                     )?;
                     receipts.insert(key.as_str(), serde_json::to_vec(&request)?.as_slice())?;
-                    (wake, ancestors)
+                    (wake, ancestors, caller)
                 };
                 transaction.commit()?;
-                let (wake, ancestors) = wake;
+                let (wake, ancestors, caller) = wake;
                 worker.listeners.notify(Topic::Agent(id));
                 worker.listeners.notify(Topic::Agents);
                 worker.listeners.notify(Topic::AgentScopes);
                 worker.notify_changed(&ancestors);
+                if let Some(caller) = caller {
+                    worker.listeners.notify(Topic::Agent(caller));
+                }
                 if wake {
                     worker.notify_wake(id, false);
                 }
@@ -290,6 +293,7 @@ impl Agents for AgentAccess {
             .events(agent, query)
             .await?
             .value
+            .events
             .into_iter()
             .filter_map(|record| match record {
                 EventRecord::Settled(event) => Some(event),

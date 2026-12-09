@@ -38,7 +38,8 @@ and interrupts remaining work, including nested agent calls. The conversation
 remains readable. Scope state and operation receipts survive restarts. Children
 do not appear in the root inbox or notifications, but remain available in
 collection updates and `?parent=` scans, which report whether each child is
-working, idle or ended.
+working, idle or ended. Scans can be narrowed with `&call=` to the children of
+one call, and each call reports how many agents it has created.
 
 The host capability also supports keyed creation and queued sends within a
 single driving call. An orchestration plugin can send several messages and keep
