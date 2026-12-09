@@ -6,7 +6,7 @@
 use crate::{ApiAgentUpdates, ApiPreview, ApiPreviewKind, ApiPreviewSelection, Fleet, FleetError};
 use core::{fmt::Write as _, pin::pin, time::Duration};
 use fleet_core::AgentId;
-use fleet_kit::{AgentUpdates, Preview, PreviewContent, Revision};
+use fleet_kit::{AgentUpdates, AgentsScope, Preview, PreviewContent, Revision};
 use fleet_store::StoreError;
 use futures_util::{
     Stream, StreamExt as _,
@@ -22,23 +22,32 @@ struct PreviewStream {
     selected_block: Option<u32>,
 }
 
-/// Streams collection changes from a read or previously applied SSE revision.
+/// Streams collection changes in a scope from a read or previously applied SSE revision.
+///
+/// An update without changes advances the revision past changes outside the scope.
 pub fn agents(
     fleet: Fleet,
+    scope: AgentsScope,
     after: fleet_kit::CollectionRevision,
 ) -> impl Stream<Item = Result<Frame<Bytes>, FleetError>> + Send {
-    let updates = stream::try_unfold((fleet.clone(), after), async move |(fleet, after)| {
-        let updates = fleet.agents_updates(after).await?;
-        let revision = updates.revision;
-        let mut buffer = String::new();
-        writeln!(buffer, "id: {revision}").expect("can write to string");
-        json_event(
-            &mut buffer,
-            "update",
-            &crate::api_types::ApiAgentsUpdates::from(updates),
-        );
-        Ok(Some((Frame::data(Bytes::from(buffer)), (fleet, revision))))
-    });
+    let updates = stream::try_unfold(
+        (fleet.clone(), scope, after),
+        async move |(fleet, scope, after)| {
+            let updates = fleet.agents_updates(scope.clone(), after).await?;
+            let revision = updates.revision;
+            let mut buffer = String::new();
+            writeln!(buffer, "id: {revision}").expect("can write to string");
+            json_event(
+                &mut buffer,
+                "update",
+                &crate::api_types::ApiAgentsUpdates::from(updates),
+            );
+            Ok(Some((
+                Frame::data(Bytes::from(buffer)),
+                (fleet, scope, revision),
+            )))
+        },
+    );
     keep_alive(fleet, updates)
 }
 

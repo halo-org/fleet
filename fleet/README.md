@@ -1154,8 +1154,7 @@ then working then ended, and then by when they entered it, so
 Paging works as for root agents, and positions name the state, such as
 `ended:1765195200000:42`. Combining `inbox` with `parent`, or using `state` or a
 child's position without `parent`, returns 400. Setting a child's inbox or pin
-returns 409. Collection updates include children, including when they end. A child's
-summary looks like this:
+returns 409. A child's summary looks like this:
 
 ```json
 {
@@ -1183,77 +1182,29 @@ summary looks like this:
 `from`, `until` and `since` as the scan of all children does, with the same order and
 positions. Using `call` without `parent` returns 400.
 
-Each tool call reports how many agents it has created as `subagents`. Only a pending
-call can create agents, and deleting agents deletes whole trees from their root, so a
-call's count only grows while it is pending and is final once it has a result. Creating
-an agent advances the caller's revision and changes the creating call, so
-`GET /agents/1/tool-calls` and agent `1`'s subscription report the new count at that
-revision. Resolving the call reports its final count the same way:
+`GET /agents/subscription` reports changes to root agents only, and
+`GET /agents/subscription?parent=1` reports changes to agent `1`'s children instead,
+including when they end. `&call=call_1` narrows it to the children one call created.
+Start each from the `Read-Revision` of a scan of the same agents, such as
+`GET /agents?parent=1`, the lowest one if the scan took several pages, or from the `id`
+of an update it sent, in `Last-Event-ID`. Each update groups the changes at one
+revision; merge summaries by `version`. Using `call` without `parent`, or any other
+parameter, returns 400. Subscribe to a parent's children only while showing them, so
+children working below a root reach only the clients that show them.
 
-```json
-{
-  "status": "pending",
-  "id": "call_1",
-  "tool": "delegate",
-  "is_async": true,
-  "interrupt_pending": false,
-  "subagents": 3
-}
-```
+A subscription sends nothing for changes to other agents. Once it has passed over at
+least 256 of them since its last update, it sends an update without changes,
+`data: {}`, at the end of a revision. Its `id` is a revision up to which the
+subscription has nothing more to send. Save it like any other `id`, so a resumed
+subscription need not read those changes again. This costs one small update per 256
+or more changes to other agents.
 
-`GET /agents/1/events` pages report the counts of the calls each model response made
-in `subagents`, read at the page's `Read-Revision`:
-
-```json
-{
-  "status": "settled",
-  "cursor": "7",
-  "payload": {
-    "type": "model_response",
-    "output": [
-      {
-        "type": "tool_call",
-        "id": "call_1",
-        "tool": "delegate",
-        "is_async": true,
-        "input": {}
-      }
-    ],
-    "usage": {
-      "input": 1200,
-      "output": 40,
-      "cache_read": 0,
-      "cache_write": 0
-    },
-    "provenance": {
-      "provider_id": "openai",
-      "model_id": "gpt-5"
-    },
-    "continuation_token": null
-  },
-  "subagents": {
-    "call_1": 3
-  }
-}
-```
-
-Counts of zero are left out. A tool call without `subagents` and a call missing from
-its event's `subagents` have created no agents, and an event whose calls have created
-none has no `subagents`. Events in subscription updates never have it, and
-counts reach the subscription through tool call updates. To combine the sources, keep for each call
-the count read at the highest revision: the `Read-Revision` of a tool calls read or
-an events page, or the `id` of the subscription update that changed the call. As when
-bootstrapping, start the subscription no later than the reads it updates.
-
-Creating an agent writes the count, the caller's revision and its call in the same
-transaction. This wakes the caller's subscriptions and the tool calls waiting on its
-tool call state, which see a new revision, but not the caller's execution. The caller's
-activity, turns, scopes and summary do not change.
-
-Subagent execution and workspace resolution live above core, using kit contracts,
-the store's scope reconciler and `fleet-workspaces`. Plugins select workspace
-sources; the host loads current role instances and enforces its approved provider
-list.
+Deleting a root agent reports it in `removed` of the root subscription, and each
+deleted child in `removed` of its parent's subscriptions, all at one revision. A
+client holding the roots and one parent's children thus drops both. Deletions
+recorded by earlier versions of Fleet do not name a parent, and only the root
+subscription reports them, so bootstrap a parent's subscription with a new scan
+rather than children read from an earlier version.
 
 ## Detached tool calls
 
@@ -1498,7 +1449,8 @@ workspace does nothing. Agents that use a parent's workspace or a shared `id` re
 Releasing a subagent's environment that was already released when its scope closed succeeds
 without effect.
 
-Collection reads omit deleted agents, and the collection subscription reports them in `removed`.
+Collection reads omit deleted agents, and collection subscriptions report them in `removed`: roots
+in the root subscription and children in their parent's.
 Fleet keeps each agent's ID and the collection revision of its deletion, so a resumed subscription
 cannot restore the agent. Creating an agent with that ID returns 409. Agent and preview
 subscriptions end, and reads of a deleted agent return 404.

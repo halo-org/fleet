@@ -4,8 +4,8 @@
 //! read revisions. Merge summaries by their version; keep deletion versions while
 //! older reads can still arrive. A later page never advances the subscription's
 //! applied revision. Persist applied state and the subscription revision together.
-//! Scans have no effect on the change stream, which always covers all agents,
-//! including agents created by tool calls.
+//! Scans have no effect on change streams. A stream covers either root agents or
+//! the children of one agent, so bootstrap it with scans of the same agents.
 
 use alloc::{string::String, vec::Vec};
 use core::{fmt, num::NonZeroUsize};
@@ -116,6 +116,15 @@ pub enum AgentsFilter {
     Roots(InboxFilter),
     /// The children of this agent, created by this call if one is given, in these states.
     Children(AgentId, Option<ToolCallId>, ChildFilter),
+}
+
+/// The agents a change stream covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentsScope {
+    /// Agents without a parent.
+    Roots,
+    /// The children of this agent, created by this call if one is given.
+    Children(AgentId, Option<ToolCallId>),
 }
 
 /// A section of a scan: an inbox section for root agents or a state for children.
@@ -237,18 +246,19 @@ pub struct AgentsPage {
     pub next: Option<AgentPosition>,
 }
 
-/// A complete group of collection changes at one revision.
+/// A complete group of collection changes in one scope at one revision.
 ///
 /// Superseded versions may be omitted. Upsert summaries by ID; removals are
 /// idempotent. Apply the group before saving its revision. Parallel bootstrap
 /// reads resume from their minimum read revision and merge by summary version.
+/// An empty group only advances the revision past changes outside the scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentsUpdates {
-    /// Revision of all changes in this group.
+    /// Revision of all changes in this group, or up to which an empty group skipped changes.
     pub revision: CollectionRevision,
     /// Current changed summaries.
     pub agents: Vec<AgentSummary>,
-    /// Deleted agent IDs, at this group's revision.
+    /// Deleted agent IDs, at this group's revision, in the scope they belonged to.
     pub removed: Vec<AgentId>,
 }
 
@@ -274,10 +284,15 @@ pub trait AgentCollection {
         query: AgentsQuery,
     ) -> impl Future<Output = Result<AgentsPage, Self::Error>> + Send;
 
-    /// Waits for the next complete current-version group after `after`.
-    /// Cancellation does not consume changes. Revision zero never expires.
+    /// Waits for the next complete current-version group in `scope` after `after`.
+    ///
+    /// After many changes outside the scope, providers return an empty group instead. Its
+    /// revision has nothing more to report in the scope, so a stream resumed from it need not
+    /// read those changes again. Cancellation does not consume changes. Revision zero never
+    /// expires.
     fn agents_updates(
         &self,
+        scope: AgentsScope,
         after: CollectionRevision,
     ) -> impl Future<Output = Result<AgentsUpdates, Self::Error>> + Send;
 

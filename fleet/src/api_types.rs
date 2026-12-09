@@ -372,7 +372,7 @@ pub struct EventsQuery {
 
 // === Agents ===
 
-/// A stateless collection scan. The SSE endpoint accepts none of these options.
+/// A stateless collection scan.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsReadQuery {
@@ -397,6 +397,16 @@ pub struct AgentsReadQuery {
     limit: NonZeroUsize,
     #[serde(default, deserialize_with = "deserialize_optional_id")]
     since: Option<u128>,
+}
+
+/// The agents a collection subscription covers: roots, or one agent's children.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsSubscriptionQuery {
+    #[serde(default, deserialize_with = "deserialize_optional_id")]
+    parent: Option<u128>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    call: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -463,6 +473,27 @@ impl TryFrom<AgentsReadQuery> for fleet_kit::AgentsQuery {
             limit: value.limit,
             since: value.since.map(fleet_kit::CollectionRevision),
         })
+    }
+}
+
+impl FromStr for AgentsSubscriptionQuery {
+    type Err = serde::de::value::Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(MapDeserializer::new(form_urlencoded::parse(
+            value.as_bytes(),
+        )))
+    }
+}
+
+impl TryFrom<AgentsSubscriptionQuery> for fleet_kit::AgentsScope {
+    type Error = &'static str;
+
+    fn try_from(value: AgentsSubscriptionQuery) -> Result<Self, Self::Error> {
+        match (value.parent, value.call) {
+            (None, Some(_)) => Err("call requires parent"),
+            (None, None) => Ok(Self::Roots),
+            (Some(parent), call) => Ok(Self::Children(parent.into(), call.map(Into::into))),
+        }
     }
 }
 

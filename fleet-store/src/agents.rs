@@ -8,11 +8,13 @@ use crate::{
     records::{self, AgentRecord, Records, ToolCallRecord},
 };
 #[cfg(feature = "queries")]
+use core::ops::ControlFlow;
+#[cfg(feature = "queries")]
 use fleet_core::{AgentId, ToolCallId};
 #[cfg(feature = "queries")]
 use fleet_kit::{
     AgentCollection, AgentKind, AgentParent, AgentPosition, AgentSection, AgentSummary,
-    AgentsFilter, AgentsPage, AgentsQuery, AgentsUpdates, ChildFilter, ChildState,
+    AgentsFilter, AgentsPage, AgentsQuery, AgentsScope, AgentsUpdates, ChildFilter, ChildState,
     CollectionRevision, EventDirection, InboxAction, InboxFilter, InboxState, Revision,
 };
 #[cfg(feature = "queries")]
@@ -81,6 +83,9 @@ struct SummaryRecord {
     version: u128,
     // A deletion is retained here and in CHANGE, so resumes cannot resurrect it.
     value: Option<Summary>,
+    // A deleted child's parent, so its parent's change stream reports the deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deleted_parent: Option<Parent>,
 }
 
 #[cfg(feature = "queries")]
@@ -130,6 +135,34 @@ impl SummaryRecord {
             },
         }))
     }
+
+    // Deletions recorded without a parent are reported as roots.
+    fn in_scope(&self, scope: &AgentsScope) -> bool {
+        let parent = self
+            .value
+            .as_ref()
+            .map_or(self.deleted_parent.as_ref(), |value| value.parent.as_ref());
+        match (scope, parent) {
+            (AgentsScope::Roots, parent) => parent.is_none(),
+            (AgentsScope::Children(agent, call), Some(parent)) => {
+                parent.agent == u128::from(*agent)
+                    && call
+                        .as_ref()
+                        .is_none_or(|call| call.as_ref() == parent.call)
+            }
+            (AgentsScope::Children(..), None) => false,
+        }
+    }
+}
+
+/// The progress of an update stream through changes outside its scope.
+#[cfg(feature = "queries")]
+#[derive(Debug, Clone, Copy)]
+struct Skipped {
+    /// Every change through this revision is outside the scope.
+    through: u128,
+    /// How many changes were skipped since the stream's revision.
+    changes: usize,
 }
 
 #[cfg(feature = "queries")]
@@ -270,6 +303,68 @@ fn validate_revision<T: ReadableTable<&'static [u8], &'static [u8]>>(
     Ok(current)
 }
 
+/// How many changes outside its scope an update stream skips before returning an empty group.
+///
+/// The group ends at a revision, so all changes of the last revision are read first.
+#[cfg(feature = "queries")]
+const SKIPPED_CHANGES: usize = 256;
+
+/// Reads the first group in scope after the skipped changes. Returns an empty group at a
+/// revision boundary once enough changes were skipped, and the progress at the last change.
+#[cfg(feature = "queries")]
+fn updates<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    scope: &AgentsScope,
+    mut skipped: Skipped,
+    current: u128,
+) -> Result<ControlFlow<AgentsUpdates, Skipped>, StoreError> {
+    let empty = |revision| AgentsUpdates {
+        revision: CollectionRevision(revision),
+        agents: Vec::new(),
+        removed: Vec::new(),
+    };
+    let Some(next) = skipped.through.checked_add(1) else {
+        return Ok(ControlFlow::Continue(skipped));
+    };
+    let start = [&[CHANGE], next.to_be_bytes().as_slice()].concat();
+    let mut update = None;
+    let mut revision = skipped.through;
+    for id in records.range::<u128>(&start, &[CHANGE + 1])? {
+        let row = records
+            .get::<SummaryRecord>(&records::key(SUMMARY, id?, &[]))?
+            .ok_or(StoreError::UnsupportedFormat)?;
+        if row.version != revision {
+            if update.is_some() {
+                break;
+            }
+            skipped.through = revision;
+            if skipped.changes >= SKIPPED_CHANGES {
+                return Ok(ControlFlow::Break(empty(revision)));
+            }
+            revision = row.version;
+        }
+        if !row.in_scope(scope) {
+            skipped.changes = skipped.changes.saturating_add(1);
+            continue;
+        }
+        let id = row.id;
+        let update = update.get_or_insert_with(|| empty(revision));
+        if let Some(summary) = row.summary()? {
+            update.agents.push(summary);
+        } else {
+            update.removed.push(id.into());
+        }
+    }
+    if let Some(update) = update {
+        return Ok(ControlFlow::Break(update));
+    }
+    skipped.through = current;
+    if skipped.changes >= SKIPPED_CHANGES {
+        return Ok(ControlFlow::Break(empty(current)));
+    }
+    Ok(ControlFlow::Continue(skipped))
+}
+
 // Change entries reference only current versions, just like per-agent resource changes.
 // Their cardinality is bounded by the number of agents, not the number of events.
 fn write_summary(
@@ -343,6 +438,7 @@ fn put_summary(
             id,
             version,
             value: Some(value),
+            deleted_parent: None,
         },
     )?;
     records.put(&change_key(version, id), &id)?;
@@ -351,7 +447,8 @@ fn put_summary(
 
 /// Replaces the summaries of deleted agents with deletions in one collection revision.
 ///
-/// Settled root agents' releases are cancelled.
+/// Deleted children keep their parent for its change stream. Settled root agents' releases are
+/// cancelled.
 pub fn delete(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     ids: &BTreeSet<u128>,
@@ -361,7 +458,8 @@ pub fn delete(
         .expect("collection revisions do not overflow");
     for &id in ids {
         let key = records::key(SUMMARY, id, &[]);
-        if let Some(old) = records.get::<SummaryRecord>(&key)? {
+        let old = records.get::<SummaryRecord>(&key)?;
+        if let Some(old) = &old {
             records.remove(&change_key(old.version, id))?;
             if let Some(previous) = &old.value {
                 for key in section_index_keys(id, previous) {
@@ -386,6 +484,8 @@ pub fn delete(
                 id,
                 version,
                 value: None,
+                deleted_parent: old
+                    .and_then(|old| old.value.map_or(old.deleted_parent, |value| value.parent)),
             },
         )?;
         records.put(&change_key(version, id), &id)?;
@@ -812,53 +912,30 @@ impl AgentCollection for Store {
             .await
     }
 
-    async fn agents_updates(&self, after: CollectionRevision) -> Result<AgentsUpdates, StoreError> {
+    async fn agents_updates(
+        &self,
+        scope: AgentsScope,
+        after: CollectionRevision,
+    ) -> Result<AgentsUpdates, StoreError> {
+        let mut skipped = Skipped {
+            through: after.0,
+            changes: 0,
+        };
         loop {
             let notified = self.listeners().listen(Topic::Agents);
-            let update = self
+            let scope = scope.clone();
+            let flow = self
                 .worker()
                 .call(move |worker| {
                     let transaction = worker.database.begin_read()?;
                     let records = Records(transaction.open_table(records::RECORDS)?);
-                    validate_revision(&records, Some(after))?;
-                    let Some(next) = after.0.checked_add(1) else {
-                        return Ok(None);
-                    };
-                    let start = [&[CHANGE], next.to_be_bytes().as_slice()].concat();
-                    let mut rows = records.range::<u128>(&start, &[CHANGE + 1])?;
-                    let Some(id) = rows.next().transpose()? else {
-                        return Ok(None);
-                    };
-                    let first = records
-                        .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
-                        .ok_or(StoreError::UnsupportedFormat)?;
-                    let version = first.version;
-                    let mut update = AgentsUpdates {
-                        revision: CollectionRevision(version),
-                        agents: Vec::new(),
-                        removed: Vec::new(),
-                    };
-                    for row in core::iter::once(Ok(first)).chain(rows.map(|id| {
-                        records
-                            .get::<SummaryRecord>(&records::key(SUMMARY, id?, &[]))?
-                            .ok_or(StoreError::UnsupportedFormat)
-                    })) {
-                        let row = row?;
-                        if row.version != version {
-                            break;
-                        }
-                        let id = row.id;
-                        if let Some(summary) = row.summary()? {
-                            update.agents.push(summary);
-                        } else {
-                            update.removed.push(id.into());
-                        }
-                    }
-                    Ok(Some(update))
+                    let current = validate_revision(&records, Some(after))?;
+                    updates(&records, &scope, skipped, current)
                 })
                 .await?;
-            if let Some(update) = update {
-                return Ok(update);
+            match flow {
+                ControlFlow::Break(update) => return Ok(update),
+                ControlFlow::Continue(next) => skipped = next,
             }
             notified.await;
         }
@@ -1134,7 +1211,10 @@ mod tests {
                     .unwrap();
             }
             let store = Store::open(&path).unwrap();
-            let update = store.agents_updates(cursor).await.unwrap();
+            let update = store
+                .agents_updates(AgentsScope::Roots, cursor)
+                .await
+                .unwrap();
             assert_matches!(
                 update.agents[0].kind,
                 AgentKind::Root {
@@ -1338,7 +1418,8 @@ mod tests {
             let mut updated = Vec::new();
             let mut after = cursor;
             while after < revision {
-                let update = store.agents_updates(after).await.unwrap();
+                let scope = AgentsScope::Children(1.into(), None);
+                let update = store.agents_updates(scope, after).await.unwrap();
                 assert_eq!(update.removed, []);
                 updated.extend(update.agents.iter().map(|summary| summary.id));
                 after = update.revision;
@@ -1486,6 +1567,52 @@ mod tests {
 
     #[cfg(feature = "queries")]
     #[test]
+    fn deletions_recorded_without_a_parent_are_reported_as_roots() {
+        let mut child = Agent {
+            id: 2.into(),
+            ..agent()
+        };
+        child.extensions.insert(
+            "fleet.parent".into(),
+            serde_json::json!({
+                "agent": "1",
+                "call": "call",
+            }),
+        );
+
+        futures_executor::block_on(async {
+            let store = Store::memory().unwrap();
+            store.create_agent("root", &agent(), None).await.unwrap();
+            store.create_agent("child", &child, None).await.unwrap();
+            let before = store.collection_revision().await.unwrap();
+            store.delete_agent(1.into()).await.unwrap();
+            store
+                .worker()
+                .call(|worker| {
+                    let transaction = worker.database.begin_write()?;
+                    {
+                        let mut records = Records(transaction.open_table(records::RECORDS)?);
+                        let key = records::key(SUMMARY, 2, &[]);
+                        let mut row = records.get::<SummaryRecord>(&key)?.unwrap();
+                        row.deleted_parent = None;
+                        records.put(&key, &row)?;
+                    }
+                    transaction.commit()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let update = store
+                .agents_updates(AgentsScope::Roots, before)
+                .await
+                .unwrap();
+            assert_eq!(update.removed, [1.into(), 2.into()]);
+        });
+    }
+
+    #[cfg(feature = "queries")]
+    #[test]
     fn deletion_tombstones_are_repeatable_and_absent_from_scans() {
         futures_executor::block_on(async {
             let store = Store::memory().unwrap();
@@ -1493,11 +1620,17 @@ mod tests {
             let delayed_page = store.agents(AgentsQuery::default()).await.unwrap();
             store.delete_agent(1.into()).await.unwrap();
             store.delete_agent(1.into()).await.unwrap();
-            let deleted = store.agents_updates(delayed_page.revision).await.unwrap();
+            let deleted = store
+                .agents_updates(AgentsScope::Roots, delayed_page.revision)
+                .await
+                .unwrap();
             assert_eq!(deleted.removed, vec![1.into()]);
             assert!(deleted.revision > delayed_page.agents[0].version);
             assert_eq!(
-                store.agents_updates(delayed_page.revision).await.unwrap(),
+                store
+                    .agents_updates(AgentsScope::Roots, delayed_page.revision)
+                    .await
+                    .unwrap(),
                 deleted
             );
             assert_eq!(

@@ -16,8 +16,8 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentKind, AgentSummary, AgentUpdates, Agents as _,
-    AgentsFilter, AgentsQuery, ChildFilter, ChildState, EventDirection, EventQuery, MessageRecord,
-    Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
+    AgentsFilter, AgentsQuery, AgentsScope, ChildFilter, ChildState, EventDirection, EventQuery,
+    MessageRecord, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
 };
 use fleet_store::{Store, StoreError, WorkspaceRelease};
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -243,7 +243,8 @@ fn children_work_until_their_scope_ends() {
             .unwrap();
         let before = store.collection_revision().await.unwrap();
         store.reconcile_agent_scopes().await.unwrap();
-        let update = store.agents_updates(before).await.unwrap();
+        let scope = AgentsScope::Children(1.into(), None);
+        let update = store.agents_updates(scope, before).await.unwrap();
         store
             .interrupt_agent("interrupt", child, true, None)
             .await
