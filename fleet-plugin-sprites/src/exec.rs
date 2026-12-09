@@ -103,17 +103,33 @@ pub fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Parses the wrapper's output.
+///
+/// Reports a command as timed out without output when Sprites ends its exec first.
 pub fn parse(response: &[u8]) -> Result<WorkspaceOutput, WorkspacesError> {
     let (stdout, stderr) = demultiplex(response);
-    output(&stdout).ok_or_else(|| {
-        crate::error(
-            WorkspacesErrorKind::Other,
-            format!(
-                "Sprites command wrapper failed: {}",
-                String::from_utf8_lossy(&stderr).trim(),
-            ),
-        )
-    })
+    if let Some(output) = output(&stdout) {
+        return Ok(output);
+    }
+    if stderr.trim_ascii() == b"exec_timeout" {
+        let empty = || CapturedOutput {
+            head: Vec::new(),
+            omitted: 0,
+            tail: Vec::new(),
+        };
+        return Ok(WorkspaceOutput {
+            exit: WorkspaceExit::TimedOut,
+            stdout: empty(),
+            stderr: empty(),
+        });
+    }
+    Err(crate::error(
+        WorkspacesErrorKind::Other,
+        format!(
+            "Sprites command wrapper failed: {}",
+            String::from_utf8_lossy(&stderr).trim(),
+        ),
+    ))
 }
 
 fn demultiplex(response: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -294,6 +310,22 @@ mod tests {
 
         assert!(matches!(output.exit, WorkspaceExit::TimedOut));
         assert_eq!(output.stdout.head, b"");
+    }
+
+    #[test]
+    fn parse_reports_exec_timeouts_as_timeouts() {
+        let responses: [&[u8]; 2] = [
+            b"\x02exec_timeout\x03\x01",
+            b"\x01.\n.\n\x02exec_timeout\x03\x01",
+        ];
+
+        for response in responses {
+            let output = parse(response).unwrap();
+
+            assert!(matches!(output.exit, WorkspaceExit::TimedOut));
+            assert_eq!(output.stdout.head, b"");
+            assert_eq!(output.stderr.head, b"");
+        }
     }
 
     #[test]

@@ -24,6 +24,10 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 const SECOND: u64 = 1_000_000_000;
 const FILE_TIMEOUT_MS: u64 = 60 * 1000;
+/// The longest exec Sprites 2 allows.
+const EXEC_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+/// The time the wrapper has to report a timed out command before Sprites 2 ends its exec.
+const REPORT_MS: u64 = 10 * 1000;
 /// The largest exec request body Sprites 2 accepts.
 const EXEC_LIMIT: usize = 10 * 1024 * 1024;
 /// How file commands report `ENOENT` in the C locale.
@@ -172,18 +176,52 @@ impl Sprite {
         }
     }
 
-    /// Runs the command wrapper and returns its multiplexed output.
-    pub async fn exec(&self, input: Vec<u8>, timeout_ms: u64) -> Result<Vec<u8>, WorkspacesError> {
-        let path = format!("{}/exec?{}", self.path(), crate::exec::query());
-        let mut request =
-            Request::new(Method::Post, path).with_body("application/octet-stream", input);
-        request.timeouts = Some(Timeouts {
-            first_byte: timeout_ms
+    /// Runs a command through the wrapper and returns its multiplexed output.
+    pub async fn exec(
+        &self,
+        command: WorkspaceCommand,
+        cwd: &str,
+    ) -> Result<Vec<u8>, WorkspacesError> {
+        self.send_exec(&self.exec_request(command, cwd)?).await
+    }
+
+    /// Returns the request running a command through the wrapper.
+    ///
+    /// Sprites 2 ends an exec after its `timeout_ms`, so this lowers the command's timeout to
+    /// leave the wrapper time to report it.
+    fn exec_request(
+        &self,
+        mut command: WorkspaceCommand,
+        cwd: &str,
+    ) -> Result<Request, WorkspacesError> {
+        let parameter = if self.api_beta.is_some() {
+            command.timeout_ms = command
+                .timeout_ms
+                .min(EXEC_TIMEOUT_MS.saturating_sub(REPORT_MS));
+            format!(
+                "&timeout_ms={}",
+                command.timeout_ms.saturating_add(REPORT_MS)
+            )
+        } else {
+            String::new()
+        };
+        let path = format!("{}/exec?{}{parameter}", self.path(), crate::exec::query());
+        let timeouts = Timeouts {
+            first_byte: command
+                .timeout_ms
                 .saturating_mul(1_000_000)
                 .saturating_add(60 * SECOND),
             between_bytes: 60 * SECOND,
-        });
-        let response = self.send(&request).await?;
+        };
+        let body = crate::exec::body(command, cwd)?;
+        let mut request =
+            Request::new(Method::Post, path).with_body("application/octet-stream", body);
+        request.timeouts = Some(timeouts);
+        Ok(request)
+    }
+
+    async fn send_exec(&self, request: &Request) -> Result<Vec<u8>, WorkspacesError> {
+        let response = self.send(request).await?;
         match response.status {
             200 => response.read(usize::MAX).await,
             404 => Err(self.missing(WorkspacesErrorKind::Other, "command").await),
@@ -199,15 +237,15 @@ impl Sprite {
         mut command: WorkspaceCommand,
     ) -> Result<Vec<u8>, WorkspacesError> {
         let stdin = core::mem::take(&mut command.stdin);
-        let mut body = crate::exec::body(command, HOME)?;
-        if body.len().saturating_add(stdin.len()) > EXEC_LIMIT {
+        let mut request = self.exec_request(command, HOME)?;
+        if request.body.len().saturating_add(stdin.len()) > EXEC_LIMIT {
             return Err(crate::error(
                 WorkspacesErrorKind::Other,
                 format!("could not {operation}: the request exceeds the 10 MiB exec limit"),
             ));
         }
-        body.extend(stdin);
-        let response = self.exec(body, FILE_TIMEOUT_MS).await?;
+        request.body.extend(stdin);
+        let response = self.send_exec(&request).await?;
         self.output(operation, path, crate::exec::parse(&response)?)
     }
 
@@ -550,6 +588,7 @@ fn other(message: String) -> WorkspacesError {
 mod tests {
     use super::*;
     use crate::CapturedOutput;
+    use core::time::Duration;
     use futures_util::FutureExt as _;
 
     #[test]
@@ -608,6 +647,53 @@ mod tests {
                 rejected(status, challenge),
                 expected,
                 "{status} {challenge:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_requests_keep_sprites_1_timeouts() {
+        let sprite = Sprite::new("dev".into(), None);
+        let command = WorkspaceCommand {
+            timeout_ms: 1_800_000,
+            ..command("true", &[])
+        };
+
+        let request = sprite.exec_request(command, HOME).unwrap();
+
+        let query = crate::exec::query();
+        assert_eq!(request.path, format!("/v1/sprites/dev/exec?{query}"));
+        assert!(request.body.starts_with(b"1800.000\0"));
+        assert_eq!(request.timeouts.unwrap().first_byte, 1860 * SECOND);
+    }
+
+    #[test]
+    fn exec_requests_leave_the_wrapper_time_to_report_with_api_beta() {
+        let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
+        let cases: [(_, _, &[u8], _); 4] = [
+            (1500, "&timeout_ms=11500", b"1.500\0", 61_500),
+            (590_000, "&timeout_ms=600000", b"590.000\0", 650_000),
+            (590_001, "&timeout_ms=600000", b"590.000\0", 650_000),
+            (1_800_000, "&timeout_ms=600000", b"590.000\0", 650_000),
+        ];
+
+        for (timeout_ms, parameter, timeout, first_byte_ms) in cases {
+            let command = WorkspaceCommand {
+                timeout_ms,
+                ..command("true", &[])
+            };
+
+            let request = sprite.exec_request(command, HOME).unwrap();
+
+            let query = crate::exec::query();
+            assert_eq!(
+                request.path,
+                format!("/v1/sprites/dev/exec?{query}{parameter}"),
+            );
+            assert!(request.body.starts_with(timeout), "{timeout_ms}");
+            assert_eq!(
+                Duration::from_nanos(request.timeouts.unwrap().first_byte),
+                Duration::from_millis(first_byte_ms),
             );
         }
     }

@@ -405,9 +405,5 @@ async fn run(
 ) -> Result<WorkspaceOutput, WorkspacesError> {
     command.env.splice(0..0, env.iter().cloned());
     let cwd = crate::config::path(directory, command.cwd.as_deref().unwrap_or(""))?;
-    let timeout_ms = command.timeout_ms;
-    let response = sprite
-        .exec(crate::exec::body(command, &cwd)?, timeout_ms)
-        .await?;
-    crate::exec::parse(&response)
+    crate::exec::parse(&sprite.exec(command, &cwd).await?)
 }
