@@ -2,7 +2,7 @@
 
 #![cfg(feature = "queries")]
 
-use core::{assert_matches, num::NonZeroUsize};
+use core::{assert_matches, num::NonZeroUsize, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
     ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RuntimeStore as _,
@@ -10,11 +10,11 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentCollection as _, AgentKind, AgentParent, AgentSection, AgentSummary, AgentsFilter,
-    AgentsQuery, ChildFilter, ChildState, CollectionRevision, EventDirection, Extension as _,
-    InboxAction, InboxFilter, InboxState, Queries, QueryUpdate,
+    AgentsQuery, AgentsScope, AgentsUpdates, ChildFilter, ChildState, CollectionRevision,
+    EventDirection, Extension as _, InboxAction, InboxFilter, InboxState, Queries, QueryUpdate,
 };
 use fleet_store::{Store, StoreError, WorkspaceRelease, WorkspaceReleaseState};
-use futures_util::future;
+use futures_util::{FutureExt as _, future};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn agent(id: u128) -> Agent {
@@ -96,6 +96,13 @@ fn pinned_at(summary: &AgentSummary) -> Option<u64> {
     pinned
 }
 
+async fn root_updates(store: &Store, after: CollectionRevision) -> AgentsUpdates {
+    store
+        .agents_updates(AgentsScope::Roots, after)
+        .await
+        .expect("root updates can be read")
+}
+
 async fn summary(store: &Store, id: u128) -> AgentSummary {
     store
         .agents(AgentsQuery::default())
@@ -142,10 +149,7 @@ fn raced_scans_resume_from_the_minimum_and_coalesce_superseded_versions() {
             .await
             .unwrap();
         assert_eq!(settled.agents, []);
-        let update = store
-            .agents_updates(unsettled.revision.min(settled.revision))
-            .await
-            .unwrap();
+        let update = root_updates(&store, unsettled.revision.min(settled.revision)).await;
         assert_eq!(inbox(&update.agents[0]), InboxState::Busy);
 
         store.consume_messages(1.into(), None, true).await.unwrap();
@@ -163,14 +167,11 @@ fn raced_scans_resume_from_the_minimum_and_coalesce_superseded_versions() {
             .await
             .unwrap();
         let later = store.agents(AgentsQuery::default()).await.unwrap();
-        let catchup = store.agents_updates(update.revision).await.unwrap();
+        let catchup = root_updates(&store, update.revision).await;
         assert_eq!(catchup.agents, later.agents);
         assert_eq!(catchup.revision, later.revision);
         assert_eq!(inbox(&catchup.agents[0]), InboxState::Settled);
-        assert_eq!(
-            store.agents_updates(update.revision).await.unwrap(),
-            catchup
-        );
+        assert_eq!(root_updates(&store, update.revision).await, catchup);
     });
 }
 
@@ -203,7 +204,7 @@ fn messages_reopen_settled_agents_before_consumption() {
             assert!(busy.version > settled.version);
             assert_eq!(state.latest_event, None);
 
-            let update = store.agents_updates(settled.version).await.unwrap();
+            let update = root_updates(&store, settled.version).await;
             assert_eq!(update.agents, vec![busy.clone()]);
 
             let error = store
@@ -423,7 +424,7 @@ fn snoozes_are_idle_only_version_checked_and_cancelled_by_activity() {
         store.expire_snoozes(deadline - 1).await.unwrap();
         assert_eq!(store.collection_revision().await.unwrap(), before_expiry);
         store.expire_snoozes(deadline + 1000).await.unwrap();
-        let expired = store.agents_updates(before_expiry).await.unwrap();
+        let expired = root_updates(&store, before_expiry).await;
         assert_eq!(inbox(&expired.agents[0]), InboxState::Pending);
         assert_eq!(expired.agents[0].since, deadline);
         assert_eq!(store.next_snooze().await.unwrap(), None);
@@ -656,7 +657,8 @@ fn children_are_scanned_by_parent_without_an_inbox() {
             })
             .await
             .unwrap();
-        let update = store.agents_updates(before).await.unwrap();
+        let scope = AgentsScope::Children(1.into(), None);
+        let update = store.agents_updates(scope, before).await.unwrap();
         let summary = children.agents[0].clone();
         let inbox = store
             .set_inbox("settle", 2.into(), summary.version, InboxAction::Settle)
@@ -731,14 +733,14 @@ fn internal_and_preview_writes_do_not_republish_summaries() {
             .await
             .unwrap();
         assert_eq!(store.collection_revision().await.unwrap(), busy);
-        let (update, ()) = future::join(store.agents_updates(busy), async {
+        let (update, ()) = future::join(root_updates(&store, busy), async {
             store
                 .append_model_response(1.into(), 1.into(), true, &response())
                 .await
                 .unwrap();
         })
         .await;
-        assert_eq!(inbox(&update.unwrap().agents[0]), InboxState::Pending);
+        assert_eq!(inbox(&update.agents[0]), InboxState::Pending);
     });
 }
 
@@ -761,7 +763,7 @@ fn collection_resume_and_deadlines_survive_reopening() {
             let store = Store::open(&path).unwrap();
             assert_eq!(store.next_snooze().await.unwrap(), Some(deadline));
             assert_eq!(
-                inbox(&store.agents_updates(cursor).await.unwrap().agents[0]),
+                inbox(&root_updates(&store, cursor).await.agents[0]),
                 InboxState::Snoozed
             );
             store.expire_snoozes(deadline).await.unwrap();
@@ -769,7 +771,7 @@ fn collection_resume_and_deadlines_survive_reopening() {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(
-            inbox(&store.agents_updates(cursor).await.unwrap().agents[0]),
+            inbox(&root_updates(&store, cursor).await.agents[0]),
             InboxState::Settled
         );
         assert_eq!(
@@ -778,4 +780,296 @@ fn collection_resume_and_deadlines_survive_reopening() {
         );
     });
     std::fs::remove_file(path).unwrap();
+}
+
+fn child(id: u128, parent: u128, call: &str) -> Agent {
+    let mut child = agent(id);
+    AgentParent {
+        agent: parent.into(),
+        call: call.into(),
+    }
+    .insert(&mut child.extensions)
+    .expect("parent can be recorded");
+    child
+}
+
+async fn create(store: &Store, agents: &[Agent]) {
+    for agent in agents {
+        let key = agent.id.to_string();
+        store
+            .create_agent(&key, agent, None)
+            .await
+            .expect("agent can be created");
+    }
+}
+
+fn scope_query(scope: &AgentsScope) -> AgentsQuery {
+    let filter = match scope.clone() {
+        AgentsScope::Roots => AgentsFilter::Roots(InboxFilter::All),
+        AgentsScope::Children(parent, call) => {
+            AgentsFilter::Children(parent, call, ChildFilter::All)
+        }
+    };
+    AgentsQuery {
+        filter,
+        ..AgentsQuery::default()
+    }
+}
+
+#[test]
+fn scoped_updates_resume_pages_of_the_same_scope() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        create(
+            &store,
+            &[
+                agent(1),
+                agent(9),
+                child(2, 1, "a"),
+                child(3, 1, "b"),
+                child(4, 2, "a"),
+            ],
+        )
+        .await;
+        let scopes = [
+            AgentsScope::Roots,
+            AgentsScope::Children(1.into(), None),
+            AgentsScope::Children(1.into(), Some("a".into())),
+        ];
+        let mut pages = Vec::new();
+        for scope in &scopes {
+            pages.push(store.agents(scope_query(scope)).await.unwrap());
+        }
+
+        create(
+            &store,
+            &[
+                child(5, 1, "a"),
+                agent(7),
+                child(6, 1, "b"),
+                child(8, 2, "a"),
+            ],
+        )
+        .await;
+        store
+            .send_message("send", 9.into(), &message(1))
+            .await
+            .unwrap();
+        for id in [2, 4] {
+            let key = format!("title-{id}");
+            store
+                .set_title(&key, id.into(), 1.into(), Some("Title"))
+                .await
+                .unwrap();
+        }
+
+        let mut merged = Vec::new();
+        let mut updated = Vec::new();
+        for (scope, page) in scopes.iter().zip(pages) {
+            let target = store.agents(scope_query(scope)).await.unwrap();
+            let last = target
+                .agents
+                .iter()
+                .map(|agent| agent.version)
+                .max()
+                .unwrap();
+            let mut agents = page.agents;
+            let mut ids = Vec::new();
+            let mut after = page.revision;
+            while after < last {
+                let update = store.agents_updates(scope.clone(), after).await.unwrap();
+                assert_eq!(update.removed, []);
+                for summary in update.agents {
+                    ids.push(summary.id);
+                    agents.retain(|agent| agent.id != summary.id);
+                    agents.push(summary);
+                }
+                after = update.revision;
+            }
+            agents.sort_by_key(|agent| agent.position);
+            merged.push(agents == target.agents);
+            updated.push(ids);
+        }
+
+        assert_eq!(merged, [true; 3]);
+        assert_eq!(
+            updated,
+            [
+                vec![7.into(), 9.into()],
+                vec![5.into(), 6.into(), 2.into()],
+                vec![5.into(), 2.into()],
+            ]
+        );
+    });
+}
+
+#[test]
+fn scoped_updates_report_deletions_in_the_scope_of_each_agent() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        create(
+            &store,
+            &[
+                agent(1),
+                agent(9),
+                child(2, 1, "a"),
+                child(3, 1, "b"),
+                child(4, 2, "a"),
+            ],
+        )
+        .await;
+        let before = store.collection_revision().await.unwrap();
+        store.delete_agent(1.into()).await.unwrap();
+
+        let mut removed = Vec::new();
+        for scope in [
+            AgentsScope::Roots,
+            AgentsScope::Children(1.into(), None),
+            AgentsScope::Children(1.into(), Some("a".into())),
+            AgentsScope::Children(2.into(), None),
+        ] {
+            let update = store.agents_updates(scope, before).await.unwrap();
+            assert_eq!(update.agents, []);
+            removed.push((update.revision, update.removed));
+        }
+
+        let revision = store.collection_revision().await.unwrap();
+        assert_eq!(
+            removed,
+            [
+                (revision, vec![1.into()]),
+                (revision, vec![2.into(), 3.into()]),
+                (revision, vec![2.into()]),
+                (revision, vec![4.into()]),
+            ]
+        );
+    });
+}
+
+/// Polls a call until it has read the store and waits for changes.
+fn wait<T: core::fmt::Debug>(mut future: Pin<&mut impl Future<Output = T>>) {
+    for _ in 0..10 {
+        assert_matches!(future.as_mut().now_or_never(), None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits a bounded time for a call that is already notified.
+fn ready<T>(mut future: Pin<&mut impl Future<Output = Result<T, StoreError>>>) -> T {
+    for _ in 0..500 {
+        if let Some(result) = future.as_mut().now_or_never() {
+            return result.expect("updates can be read");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("updates were not returned");
+}
+
+#[test]
+fn scoped_updates_skip_unrelated_changes_with_bounded_empty_groups() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        create(&store, &[agent(1), agent(2), child(3, 1, "a")]).await;
+        let before = store.collection_revision().await.unwrap();
+        let others = (10..610).map(|id| child(id, 2, "a")).collect::<Vec<_>>();
+        create(&store, &others).await;
+        create(&store, &[agent(4), child(5, 1, "a")]).await;
+
+        let mut streams = Vec::new();
+        for scope in [AgentsScope::Roots, AgentsScope::Children(1.into(), None)] {
+            let mut groups = Vec::new();
+            let mut after = before;
+            while groups.len() < 3 {
+                let update = store.agents_updates(scope.clone(), after).await.unwrap();
+                let ids = update
+                    .agents
+                    .iter()
+                    .map(|agent| agent.id)
+                    .collect::<Vec<_>>();
+                groups.push((update.revision.0 - before.0, ids, update.removed));
+                after = update.revision;
+            }
+            let resumed = store.agents_updates(scope, before).await.unwrap();
+            assert_eq!(resumed.revision.0 - before.0, groups[0].0);
+            streams.push(groups);
+        }
+
+        assert_eq!(
+            streams,
+            [
+                vec![
+                    (256, vec![], vec![]),
+                    (512, vec![], vec![]),
+                    (601, vec![4.into()], vec![])
+                ],
+                vec![
+                    (256, vec![], vec![]),
+                    (512, vec![], vec![]),
+                    (602, vec![5.into()], vec![])
+                ],
+            ]
+        );
+    });
+}
+
+#[test]
+fn scoped_updates_count_changes_skipped_while_waiting() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        create(&store, &[agent(1), agent(2)]).await;
+        let before = store.collection_revision().await.unwrap();
+        let others = (10..265).map(|id| child(id, 2, "a")).collect::<Vec<_>>();
+        create(&store, &others).await;
+        let mut updates = pin!(store.agents_updates(AgentsScope::Children(1.into(), None), before));
+        wait(updates.as_mut());
+        store
+            .set_title("title", 10.into(), 1.into(), Some("Title"))
+            .await
+            .unwrap();
+
+        let update = ready(updates);
+        assert_eq!(update.revision, store.collection_revision().await.unwrap());
+        assert_eq!((update.agents, update.removed), (vec![], vec![]));
+    });
+}
+
+#[test]
+fn scoped_updates_report_deletions_after_many_unrelated_ones() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let others = (10..310).map(|id| child(id, 1, "a"));
+        let agents = [agent(1), child(2, 1, "a"), child(999, 2, "a")];
+        create(
+            &store,
+            &agents.into_iter().chain(others).collect::<Vec<_>>(),
+        )
+        .await;
+        let before = store.collection_revision().await.unwrap();
+        store.delete_agent(1.into()).await.unwrap();
+
+        let update = store
+            .agents_updates(AgentsScope::Children(2.into(), None), before)
+            .await
+            .unwrap();
+        assert_eq!(update.revision, store.collection_revision().await.unwrap());
+        assert_eq!((update.agents, update.removed), (vec![], vec![999.into()]));
+    });
+}
+
+#[test]
+fn cancelled_scoped_updates_do_not_consume_changes() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        create(&store, &[agent(1), agent(2)]).await;
+        let before = store.collection_revision().await.unwrap();
+        let scope = AgentsScope::Children(1.into(), None);
+        {
+            let mut pending = pin!(store.agents_updates(scope.clone(), before));
+            wait(pending.as_mut());
+        }
+        create(&store, &[child(3, 2, "a"), child(4, 1, "a")]).await;
+
+        let update = store.agents_updates(scope, before).await.unwrap();
+        assert_eq!(update.agents[0].id, 4.into());
+    });
 }

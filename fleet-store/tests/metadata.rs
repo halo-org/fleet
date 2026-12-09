@@ -11,8 +11,8 @@ mod tests {
         RuntimeStore as _,
     };
     use fleet_kit::{
-        AgentCollection as _, AgentKind, AgentMetadata, AgentsQuery, EventQuery, InboxAction,
-        InboxState, Queries, QueryUpdate,
+        AgentCollection as _, AgentKind, AgentMetadata, AgentsQuery, AgentsScope, EventQuery,
+        InboxAction, InboxState, Queries, QueryUpdate,
     };
     use fleet_store::{Store, StoreError};
     use futures_util::{StreamExt as _, future};
@@ -253,7 +253,7 @@ mod tests {
             let revision = store.collection_revision().await.unwrap();
             let updates = future::join(
                 store.updates(agent.id, 1.into()),
-                store.agents_updates(revision),
+                store.agents_updates(AgentsScope::Roots, revision),
             );
             let edit = store.set_title("rename", agent.id, 1.into(), Some("Title"));
 

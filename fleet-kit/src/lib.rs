@@ -23,7 +23,7 @@ pub use self::{
     agent_access::{Agents, AgentsErrorKind},
     agents::{
         AgentCollection, AgentKind, AgentParent, AgentPosition, AgentSection, AgentSummary,
-        AgentsFilter, AgentsPage, AgentsQuery, AgentsUpdates, ChildFilter, ChildState,
+        AgentsFilter, AgentsPage, AgentsQuery, AgentsScope, AgentsUpdates, ChildFilter, ChildState,
         CollectionRevision, InboxAction, InboxFilter, InboxState, agent_pinned, agent_title,
     },
     authentication::{

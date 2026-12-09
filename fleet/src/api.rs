@@ -1,7 +1,7 @@
 use crate::api_types::{
-    AgentsReadQuery, ApiAgentsPage, ApiUsageTotal, PluginPreviewRequest, PluginRequest,
-    ProviderPreviewRequest, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
-    UsageReadQuery,
+    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiUsageTotal, PluginPreviewRequest,
+    PluginRequest, ProviderPreviewRequest, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest,
+    SetTitleRequest, UsageReadQuery,
 };
 use crate::conventions::Name;
 use crate::roles::RoleRequest;
@@ -122,12 +122,11 @@ where
             ))
         }
         (&Method::GET, ["", "agents", "subscription"]) => {
-            if parts.uri.query().is_some_and(|query| !query.is_empty()) {
-                return Err(ApiError::BadRequest(
-                    "Subscription does not accept query parameters".into(),
-                ));
-            }
-            agents_subscription(fleet, &parts.headers).await
+            let query: AgentsSubscriptionQuery = parse_query(parts.uri.query())?;
+            let scope = query
+                .try_into()
+                .map_err(|error: &str| ApiError::BadRequest(error.into()))?;
+            agents_subscription(fleet, scope, &parts.headers).await
         }
         (_, ["", "agents", "subscription"]) => Err(ApiError::MethodNotAllowed("GET")),
         (&Method::PUT, ["", "agents", agent_id, "title"]) => {
@@ -440,6 +439,7 @@ async fn usage(fleet: &Fleet, query: UsageReadQuery) -> Result<Response<Response
 
 async fn agents_subscription(
     fleet: &Fleet,
+    scope: fleet_kit::AgentsScope,
     headers: &HeaderMap,
 ) -> Result<Response<ResponseBody>, ApiError> {
     let mut values = headers.get_all("last-event-id").iter();
@@ -460,6 +460,7 @@ async fn agents_subscription(
     }
     Ok(subscription_response(crate::subscription::agents(
         fleet.clone(),
+        scope,
         after,
     )))
 }

@@ -9,10 +9,10 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentMetadata, AgentUpdates, AgentsPage, AgentsQuery,
-    AgentsUpdates, CollectionRevision, EventQuery, EventsPage, InboxAction, MessageRecord, Preview,
-    Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _, RoleVersion, StoredRole,
-    ToolCallRecord, TurnEndEvent, UsageLedger as _, UsageQuery, UsageTotal, WorkspaceResolvers,
-    Workspaces, WorkspacesErrorKind,
+    AgentsScope, AgentsUpdates, CollectionRevision, EventQuery, EventsPage, InboxAction,
+    MessageRecord, Preview, Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _,
+    RoleVersion, StoredRole, ToolCallRecord, TurnEndEvent, UsageLedger as _, UsageQuery,
+    UsageTotal, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::{
     Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease, WorkspaceReleaseState,
@@ -714,14 +714,15 @@ impl Fleet {
             .map_err(FleetError::Query)
     }
 
-    /// Waits for one complete group of changed agent summaries.
+    /// Waits for one complete group of changed agent summaries in a scope.
     pub async fn agents_updates(
         &self,
+        scope: AgentsScope,
         after: CollectionRevision,
     ) -> Result<AgentsUpdates, FleetError> {
         self.state
             .store
-            .agents_updates(after)
+            .agents_updates(scope, after)
             .await
             .map_err(FleetError::Query)
     }
@@ -2779,6 +2780,90 @@ mod tests {
     }
 
     #[test]
+    fn collection_subscriptions_cover_roots_or_one_agents_children() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let child = |id: u128, call: &str| Agent {
+            id: id.into(),
+            role: Configured {
+                name: "role-0".into(),
+                config: JsonObject::new(),
+            },
+            extensions: JsonObject::from_iter([(
+                "fleet.parent".into(),
+                json!({
+                    "agent": "1",
+                    "call": call,
+                }),
+            )]),
+        };
+        let update = |frame: &str| {
+            let (id, data) = frame
+                .strip_prefix("id: ")
+                .unwrap()
+                .split_once("\nevent: update\ndata: ")
+                .unwrap();
+            (id.to_owned(), serde_json::from_str::<Value>(data).unwrap())
+        };
+
+        runtime.block_on(async {
+            let fleet = idle_fleet().await;
+            let revision = fleet.collection_revision().await.unwrap().to_string();
+            let subscribe = async |path: &str| {
+                let mut subscription = request(path);
+                subscription
+                    .headers_mut()
+                    .insert("last-event-id", revision.parse().unwrap());
+                let response = crate::api::handle(fleet.clone(), subscription)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                response.into_body()
+            };
+            let mut roots = subscribe("/agents/subscription").await;
+            let mut parent = subscribe("/agents/subscription?parent=1").await;
+            let mut call = subscribe("/agents/subscription?parent=1&call=call_2").await;
+
+            let store = &fleet.state.store;
+            for (id, call) in [(2, "call_1"), (3, "call_2")] {
+                store
+                    .create_agent(&id.to_string(), &child(id, call), None)
+                    .await
+                    .unwrap();
+            }
+            let rename = title_request("rename", "1", &json!({"title": "Root"}));
+            let response = crate::api::handle(fleet.clone(), rename).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let response = crate::api::handle(fleet.clone(), request("/agents?parent=1"))
+                .await
+                .unwrap();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let children = serde_json::from_slice::<Value>(&bytes).unwrap()["agents"].clone();
+            let roots = update(&next_frame(&mut roots).await);
+            let parent = [
+                update(&next_frame(&mut parent).await),
+                update(&next_frame(&mut parent).await),
+            ];
+            let call = update(&next_frame(&mut call).await);
+
+            let next = |offset: u128| (revision.parse::<u128>().unwrap() + offset).to_string();
+            assert_eq!(roots.0, next(3));
+            assert_eq!(roots.1["agents"][0]["title"], "Root");
+            assert_eq!(roots.1["agents"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                parent,
+                [
+                    (next(1), json!({"agents": [children[0]]})),
+                    (next(2), json!({"agents": [children[1]]})),
+                ]
+            );
+            assert_eq!(call, (next(2), json!({"agents": [children[1]]})));
+        });
+    }
+
+    #[test]
     fn tool_calls_and_event_pages_count_the_agents_calls_create() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2902,6 +2987,7 @@ mod tests {
                 "/agents?parent=1&call=call_1&from=pending:1:2",
                 "/agents?since=999",
                 "/agents/subscription",
+                "/agents/subscription?parent=1",
             ] {
                 assert_eq!(
                     crate::api::handle(fleet.clone(), request(path))
@@ -2914,6 +3000,11 @@ mod tests {
             }
             for (path, cursor) in [
                 ("/agents/subscription?inbox=settled", "1"),
+                ("/agents/subscription?call=call_1", "1"),
+                ("/agents/subscription?parent=1&state=live", "1"),
+                ("/agents/subscription?parent=1&parent=2", "1"),
+                ("/agents/subscription?parent=bad", "1"),
+                ("/agents/subscription?parent=1", "999"),
                 ("/agents/subscription", "999"),
                 ("/agents/subscription", "bad"),
             ] {

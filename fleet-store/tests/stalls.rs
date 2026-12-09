@@ -10,8 +10,8 @@ use fleet_core::{
     Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
 use fleet_kit::{
-    AgentCollection as _, Agents as _, AgentsFilter, AgentsQuery, ChildFilter, InboxFilter,
-    Queries as _, QueryUpdate,
+    AgentCollection as _, Agents as _, AgentsFilter, AgentsQuery, AgentsScope, ChildFilter,
+    InboxFilter, Queries as _, QueryUpdate,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -447,7 +447,7 @@ fn ancestors_receive_their_stalled_descendant_counts_live() {
         let root = store.activity(ids[0], None).await.unwrap().revision;
         let collection = store.collection_revision().await.unwrap();
         let mut updates = pin!(store.updates(ids[0], root));
-        let mut agents = pin!(store.agents_updates(collection));
+        let mut agents = pin!(store.agents_updates(AgentsScope::Roots, collection));
         assert!(updates.as_mut().now_or_never().is_none());
         assert!(agents.as_mut().now_or_never().is_none());
 
@@ -463,7 +463,10 @@ fn ancestors_receive_their_stalled_descendant_counts_live() {
             if let Some(summary) = agents.agents.iter().find(|agent| agent.id == ids[0]) {
                 break summary.clone();
             }
-            agents = store.agents_updates(agents.revision).await.unwrap();
+            agents = store
+                .agents_updates(AgentsScope::Roots, agents.revision)
+                .await
+                .unwrap();
         };
         assert_eq!(summary.stalled_descendants, 1);
     });
