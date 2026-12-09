@@ -24,6 +24,8 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 const SECOND: u64 = 1_000_000_000;
 const FILE_TIMEOUT_MS: u64 = 60 * 1000;
+/// The largest exec request body Sprites 2 accepts.
+const EXEC_LIMIT: usize = 10 * 1024 * 1024;
 /// How file commands report `ENOENT` in the C locale.
 const MISSING: &str = ": No such file or directory";
 
@@ -128,13 +130,13 @@ impl Sprite {
         content: Vec<u8>,
         create_parents: bool,
     ) -> Result<(), WorkspacesError> {
+        if self.api_beta.is_some() {
+            let command = write_command(path, content, create_parents);
+            self.file(&format!("write {path}"), path, command).await?;
+            return Ok(());
+        }
         let mkdir = if create_parents { "true" } else { "false" };
-        let parents = if self.api_beta.is_some() {
-            "mkdirParents"
-        } else {
-            "mkdir"
-        };
-        let query = query(&[("path", path), ("workingDir", HOME), (parents, mkdir)]);
+        let query = query(&[("path", path), ("workingDir", HOME), ("mkdir", mkdir)]);
         let request = Request::new(Method::Put, format!("{}/fs/write?{query}", self.path()))
             .with_body("application/octet-stream", content);
         let response = self.send(&request).await?;
@@ -194,11 +196,18 @@ impl Sprite {
         &self,
         operation: &str,
         path: &str,
-        command: WorkspaceCommand,
+        mut command: WorkspaceCommand,
     ) -> Result<Vec<u8>, WorkspacesError> {
-        let response = self
-            .exec(crate::exec::body(command, HOME)?, FILE_TIMEOUT_MS)
-            .await?;
+        let stdin = core::mem::take(&mut command.stdin);
+        let mut body = crate::exec::body(command, HOME)?;
+        if body.len().saturating_add(stdin.len()) > EXEC_LIMIT {
+            return Err(crate::error(
+                WorkspacesErrorKind::Other,
+                format!("could not {operation}: the request exceeds the 10 MiB exec limit"),
+            ));
+        }
+        body.extend(stdin);
+        let response = self.exec(body, FILE_TIMEOUT_MS).await?;
         self.output(operation, path, crate::exec::parse(&response)?)
     }
 
@@ -350,6 +359,19 @@ fn command(program: &str, args: &[&str]) -> WorkspaceCommand {
 fn read_command(path: &str, limit: u64) -> WorkspaceCommand {
     let count = limit.saturating_add(1).min(i64::MAX.unsigned_abs());
     command("head", &["-c", &count.to_string(), "--", path])
+}
+
+/// Returns a command writing content to a file, creating missing parents if asked.
+fn write_command(path: &str, content: Vec<u8>, create_parents: bool) -> WorkspaceCommand {
+    let script = if create_parents {
+        r#"mkdir -p -- "${1%/*}/" && cat >"$1""#
+    } else {
+        r#"cat >"$1""#
+    };
+    WorkspaceCommand {
+        stdin: content,
+        ..command("bash", &["-c", script, "bash", path])
+    }
 }
 
 /// Returns a command renaming a file over its destination.
@@ -528,6 +550,7 @@ fn other(message: String) -> WorkspacesError {
 mod tests {
     use super::*;
     use crate::CapturedOutput;
+    use futures_util::FutureExt as _;
 
     #[test]
     fn query_encodes_reserved_characters() {
@@ -648,6 +671,58 @@ mod tests {
         assert_eq!(contents, b"new");
         assert!(matches!(missing.kind, WorkspacesErrorKind::FileNotFound));
         assert!(matches!(directory_error.kind, WorkspacesErrorKind::Other));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_creates_files_like_the_user() {
+        let directory = std::env::temp_dir().join(format!("fleet-write-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("expected"), b"").unwrap();
+        std::fs::write(directory.join("file"), b"old").unwrap();
+        let path = |name| format!("{}/{name}", directory.to_str().unwrap());
+        let write = |name, create_parents| {
+            run(write_command(
+                &path(name),
+                b"\x00\x01\n\xff".to_vec(),
+                create_parents,
+            ))
+        };
+        let permissions = |name| std::fs::metadata(path(name)).unwrap().permissions();
+
+        let created = write("a/b/file", true).unwrap();
+        let missing = write("c/file", false).unwrap_err();
+        write(".file.tmp", false).unwrap();
+        run(rename_command(&path(".file.tmp"), &path("file"))).unwrap();
+        let contents = std::fs::read(path("a/b/file")).unwrap();
+        let replaced = std::fs::read(path("file")).unwrap();
+        let (mode, expected) = (permissions("a/b/file"), permissions("expected"));
+        let parent = std::fs::exists(path("c")).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(created, b"");
+        assert_eq!(contents, b"\x00\x01\n\xff");
+        assert_eq!(replaced, b"\x00\x01\n\xff");
+        assert_eq!(mode, expected);
+        assert!(matches!(missing.kind, WorkspacesErrorKind::FileNotFound));
+        assert!(!parent);
+    }
+
+    #[test]
+    fn write_rejects_requests_over_the_exec_limit() {
+        let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
+
+        let error = sprite
+            .write("/a", vec![0; EXEC_LIMIT], true)
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+
+        assert!(matches!(error.kind, WorkspacesErrorKind::Other));
+        assert_eq!(
+            error.message,
+            "could not write /a: the request exceeds the 10 MiB exec limit",
+        );
     }
 
     #[test]
