@@ -194,8 +194,8 @@ pub struct ModelTool {
 /// Input to a model.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ModelInput {
-    /// Content sent by the user.
-    User(Vec<ContentBlock>),
+    /// Content of a message to the agent.
+    User(MessageOrigin, Vec<ContentBlock>),
     /// Content of the previous model responses.
     Assistant(ModelProvenance, Vec<ModelOutput>),
     /// Output of a tool call that continues in the background.
@@ -591,6 +591,8 @@ pub struct BlobId(u128);
 pub struct Message {
     /// The unique identifier of this message.
     pub id: MessageId,
+    /// Where this message came from.
+    pub origin: MessageOrigin,
     /// The message mode.
     pub mode: MessageMode,
     /// The message content.
@@ -600,6 +602,15 @@ pub struct Message {
 /// The ID of a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MessageId(u128);
+
+/// Where a message came from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MessageOrigin {
+    /// A client of the store, such as an app a person uses.
+    Client,
+    /// A tool call of the receiving agent.
+    ToolCall(ToolCallId),
+}
 
 /// The mode of a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -772,7 +783,7 @@ pub struct EventCursor(u128);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EventPayload {
     /// Input sent to the agent.
-    Input(MessageId, Vec<ContentBlock>),
+    Input(MessageId, MessageOrigin, Vec<ContentBlock>),
     /// Response from the agent.
     ModelResponse(ModelResponse),
     /// A tool call that continues in the background.

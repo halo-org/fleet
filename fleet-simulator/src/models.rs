@@ -717,7 +717,7 @@ fn generate_output(
     let tool_rounds_since_user = history
         .iter()
         .rev()
-        .take_while(|input| !matches!(input, ModelInput::User(_)))
+        .take_while(|input| !matches!(input, ModelInput::User(..)))
         .filter(|input| match input {
             ModelInput::Assistant(_, output) => output
                 .iter()
@@ -853,7 +853,7 @@ fn generate_tool_input(rng: &mut Rng, config: &ModelsSimulatorConfig) -> JsonObj
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleet_core::{Configured, ContentBlock, ToolOutput, ToolResult};
+    use fleet_core::{Configured, ContentBlock, MessageOrigin, ToolOutput, ToolResult};
     use futures_util::FutureExt as _;
     use std::collections::BTreeSet;
 
@@ -962,9 +962,10 @@ mod tests {
         let mut simulator = simulator(&scheduler);
         simulator.config.generate_save_continuation = Probability::ALWAYS;
         simulator.config.generate_tool_call_limit = (2..=2).into();
-        let input = [ModelInput::User(vec![ContentBlock::Text(
-            "history".repeat(100),
-        )])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("history".repeat(100))],
+        )];
         let first = chunks(&simulator, &input);
         let response = completed(&first);
         let calls = calls(response);
@@ -1327,7 +1328,10 @@ mod tests {
         let mut simulator = simulator(&scheduler);
         simulator.config.output_content.text_length_log2 = (6..=6).into();
         let context = context();
-        let input = [ModelInput::User(vec![ContentBlock::Text("history".into())])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("history".into())],
+        )];
         let rng = simulator.state.lock().unwrap().rng.clone();
         let compacted = simulator
             .compact(&context, None, &input, Some("Keep pending work."))
@@ -1400,9 +1404,10 @@ mod tests {
             .get_mut(&"model-0".into())
             .unwrap()
             .context_window = u32::try_from(MIN_CONTEXT_WINDOW).unwrap();
-        let input = [ModelInput::User(vec![ContentBlock::Text(
-            "x".repeat(MIN_CONTEXT_WINDOW),
-        )])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("x".repeat(MIN_CONTEXT_WINDOW))],
+        )];
 
         let too_long = chunks(&simulator, &input);
 

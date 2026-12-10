@@ -73,8 +73,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Compaction, ContentBlock, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
-        ToolOutput, ToolResult, TurnEnd,
+        Compaction, ContentBlock, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse,
+        ModelUsage, ToolOutput, ToolResult, TurnEnd,
     };
     use alloc::vec;
     use core::{cell::Cell, fmt, task::Poll};
@@ -90,7 +90,11 @@ mod tests {
     fn input(cursor: u128) -> Event {
         Event {
             cursor: cursor.into(),
-            payload: EventPayload::Input(cursor.into(), vec![ContentBlock::Text("input".into())]),
+            payload: EventPayload::Input(
+                cursor.into(),
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("input".into())],
+            ),
         }
     }
 

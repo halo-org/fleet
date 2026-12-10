@@ -3,8 +3,8 @@
 use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
-    ErrorHandler, EventPayload, JsonObject, Message, MessageMode, ModelName, ModelOutput,
-    ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName, RoleParameter,
+    ErrorHandler, EventPayload, JsonObject, Message, MessageMode, MessageOrigin, ModelName,
+    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName, RoleParameter,
     RoleParameterTarget, RoleTool, RoleToolkit, RuntimeStore as _, StallReason, Timestamp, Tool,
     ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName, ToolOutput,
     Toolkit, ToolkitName, Tools, TurnEnd,
@@ -30,6 +30,7 @@ fn agent(role: RoleName) -> Agent {
 fn message(id: u128, mode: MessageMode) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode,
         content: vec![ContentBlock::Text("Hello".into())],
     }
@@ -81,7 +82,7 @@ fn run_processes_a_message() {
 
         for event in &snapshot.events {
             match &event.payload {
-                EventPayload::Input(id, content) => inputs.push((id, content)),
+                EventPayload::Input(id, origin, content) => inputs.push((id, origin, content)),
                 EventPayload::ModelResponse(response) => {
                     last_response = Some(response);
 
@@ -106,7 +107,7 @@ fn run_processes_a_message() {
         }
 
         let last_response = last_response.unwrap();
-        assert_eq!(inputs, [(&message.id, &message.content)]);
+        assert_eq!(inputs, [(&message.id, &message.origin, &message.content)]);
         assert_matches!(&snapshot.events[0].payload, EventPayload::Input(..));
         assert!(
             last_response
@@ -164,7 +165,7 @@ fn run_finishes_steering_turn_before_queued_message() {
             .events
             .iter()
             .filter_map(|event| match &event.payload {
-                EventPayload::Input(id, _) => Some((*id, first_turn_finished)),
+                EventPayload::Input(id, ..) => Some((*id, first_turn_finished)),
                 EventPayload::TurnEnd(_) => {
                     first_turn_finished = true;
                     None
@@ -259,7 +260,7 @@ fn run_defers_compaction_after_an_interrupt_until_a_message_arrives() {
         );
         assert_eq!(
             snapshot.events[5].payload,
-            EventPayload::Input(next_message.id, next_message.content)
+            EventPayload::Input(next_message.id, next_message.origin, next_message.content)
         );
         assert_eq!(snapshot.pending_messages, []);
     }
