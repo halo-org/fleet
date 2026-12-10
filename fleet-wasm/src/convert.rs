@@ -7,7 +7,7 @@ use fleet_core::{
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
     ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
     ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall,
-    ToolContext, ToolDetach, ToolKey, ToolOutput, ToolResult,
+    ToolContext, ToolDetach, ToolKey, ToolOutput, ToolResult, ToolSuspension,
 };
 use fleet_kit::{
     CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
@@ -468,6 +468,15 @@ impl TryFrom<tools::ToolDetach> for ToolDetach {
             output: value.output.try_into()?,
             resume: value.resume,
         })
+    }
+}
+
+impl From<tools::ToolSuspension> for ToolSuspension {
+    fn from(value: tools::ToolSuspension) -> Self {
+        Self {
+            until: value.until.into(),
+            resume: value.resume,
+        }
     }
 }
 

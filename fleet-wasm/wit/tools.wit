@@ -75,6 +75,18 @@ interface tools {
         resume: option<string>,
     }
 
+    /// A tool call that waits until a time.
+    ///
+    /// Once the time has passed, the host executes the call again. That execution is not a retry.
+    record tool-suspension {
+        /// When the host executes the call again, in Unix milliseconds.
+        until: u64,
+        /// A value passed back to the tool when the call is executed again, retried or interrupted.
+        ///
+        /// It replaces any value saved earlier.
+        resume: option<string>,
+    }
+
     /// An event of a tool call's execution.
     variant tool-event {
         /// The call continues in the background.
@@ -82,6 +94,11 @@ interface tools {
         /// Only the first detach of a call counts. A call that binds task handles binds them
         /// before it detaches.
         detached(tool-detach),
+        /// The call waits until a time, which ends this execution without resolving it.
+        ///
+        /// Only a call that the host executes for an agent can suspend. A call made through tool
+        /// access fails instead.
+        suspended(tool-suspension),
         /// The output of the call, which ends its execution.
         output(tool-output),
     }
@@ -97,13 +114,14 @@ interface tools {
     ///
     /// The context names one tool, also when a model called it through a toolkit.
     ///
-    /// is-retry indicates whether this call may have been attempted before.
-    /// An earlier attempt may still be running or may already have completed. Resume is the value
-    /// saved when an earlier attempt detached the call.
+    /// is-retry indicates whether this execution of the call may have been attempted before.
+    /// An earlier attempt may still be running or may already have completed. The execution after
+    /// a suspension is not a retry. Resume is the value saved when an earlier execution detached or
+    /// suspended the call.
     ///
-    /// A successful stream emits exactly one output as its final item. Before it, detached lets
-    /// the call continue in the background. Ending without an output means an incomplete
-    /// execution. An error ends the stream.
+    /// A successful stream emits exactly one output or suspended as its final item. Before it,
+    /// detached lets the call continue in the background. Ending without either means an
+    /// incomplete execution. An error ends the stream.
     /// Tool outputs with is-error set are successful results and should not be retried.
     execute: async func(
         context: tool-context,
@@ -115,7 +133,8 @@ interface tools {
     /// Returns the output for an interrupted tool call.
     ///
     /// The host has stopped executing the call. The tool may clean up work that continues
-    /// elsewhere, such as the work identified by resume, the value saved when the call detached.
+    /// elsewhere, such as the work identified by resume, the value saved when the call detached or
+    /// suspended.
     /// This may be called more than once for a call.
     interrupted-output: async func(
         context: tool-context,

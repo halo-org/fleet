@@ -9,7 +9,7 @@
 use core::{pin::pin, time::Duration};
 use fleet_core::{
     Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, Tool, ToolContext,
-    ToolDetach, ToolEvent, ToolOutput, Tools, ToolsErrorKind,
+    ToolDetach, ToolEvent, ToolOutput, ToolSuspension, Tools, ToolsErrorKind,
 };
 use fleet_wasm::{Wasm, WasmCapabilities, WasmComponent, WasmError, WasmProvider, WasmRegistry};
 use futures_util::{FutureExt as _, Stream, StreamExt as _, future};
@@ -185,6 +185,7 @@ async fn tool_output(
         match events.next().await.expect("tools end with an output")? {
             ToolEvent::Output(output) => return Ok(output),
             ToolEvent::Detached(_) => {}
+            ToolEvent::Suspended(suspension) => panic!("unexpected suspension: {suspension:?}"),
         }
     }
 }
@@ -566,6 +567,39 @@ fn executions_stream_detaches_and_interruptions_receive_resume_values() {
         assert_eq!(
             interrupted.content,
             [ContentBlock::Text("Stopped task call.".into())]
+        );
+    });
+}
+
+#[test]
+fn executions_end_with_suspensions_and_resume_after_them() {
+    run(async |wasm, component| {
+        let registry = registry([(
+            "test",
+            provider(wasm, component, json!({ "tools": ["suspend"] })),
+        )]);
+        let context = context(tool("test:suspend"));
+        let input = config(&json!({ "until": 1_000 }));
+
+        let suspended = registry
+            .execute(&context, false, None, &input)
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .await;
+        let woken = tool_output(registry.execute(&context, false, Some("wake call"), &input))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            suspended,
+            [ToolEvent::Suspended(ToolSuspension {
+                until: 1_000.into(),
+                resume: Some("wake call".into()),
+            })]
+        );
+        assert_eq!(
+            woken.content,
+            [ContentBlock::Text("Woke from wake call.".into())]
         );
     });
 }

@@ -1335,6 +1335,33 @@ Its output has the shape of a tool result's. Compactions include the output as
 pending with `"is_async": true`. Tool providers must be rebuilt against the updated WIT files,
 since `execute` now streams the events of a call.
 
+## Suspended tool calls
+
+A tool can end an execution of a call by suspending it until a time in Unix milliseconds, with an
+optional resume value. The call stays unresolved but nothing runs for it, so the tool's plugin
+instance can be dropped. Fleet keeps only the time and the resume value. Once the time passes,
+Fleet executes the call again and passes the resume value. That execution is not a retry, so
+`is-retry` is false, but a retry of it, such as after a restart, sets it. Each suspension
+replaces the resume value, including one saved by a detach. Intervals, schedules and time zones
+are up to the tool, which can read the time through `wasi:clocks/system-clock`.
+
+Suspending adds no event, so the model does not see it, and is independent of detaching. A
+blocking call that suspends keeps the turn waiting, as one that is still running does. A detached
+or async call that suspends does not delay the turn. Interrupts treat a suspended call as any
+other unresolved call, and its interrupted output receives the resume value. Subagents and other
+resources of the call remain, since the call is unresolved. Tool call queries report it as
+pending.
+
+A time that has passed, also while Fleet was stopped, wakes the call once as soon as possible.
+Waking or interrupting a suspended detached or async call does not cancel a model request or
+compaction in progress, so the request and its retries can delay the call's next execution or
+interrupted output. Interrupting the agent cancels the request instead, and blocking calls are not
+delayed this way, since a turn makes no model requests while one waits. The calls of a stalled
+agent do not wake until its stall clears. While a call waits for a time, Fleet does not shut down
+when idle. Only calls Fleet executes for an agent can suspend. A call made through tool access
+that suspends fails. Tool providers must be rebuilt against the updated WIT files, since a call's
+events now include `suspended`.
+
 ## Tool calls
 
 Approve `"tool_calls": true` in a provider's capabilities and import
@@ -1418,8 +1445,8 @@ stored. A call that fails stores no output: the caller gets the error with its r
 calling the key again retries the tool. A caller can fail its own call with that error, and when
 Fleet retries it, replay its calls to continue. Cancelling a call stops the tool. Calls with the
 same key run one at a time, and reusing a key with another tool or input conflicts. Calls ignore a
-tool's `is_async`, a call that detaches runs on until its output, and outputs are limited as for
-other tool calls.
+tool's `is_async`, a call that detaches runs on until its output, a call that suspends fails with
+recovery `never`, and outputs are limited as for other tool calls.
 
 `state` and `checkpoint` let a caller bound its replay. `checkpoint` replaces the caller's opaque
 state and forgets the calls with the given keys in one transaction. A running call cannot be

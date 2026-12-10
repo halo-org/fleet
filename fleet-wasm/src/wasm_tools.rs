@@ -198,6 +198,7 @@ impl WasmTools {
                             .await?,
                         resume: detach.resume,
                     })),
+                    ToolEvent::Suspended(suspension) => Ok(ToolEvent::Suspended(suspension)),
                     ToolEvent::Output(output) => Ok(ToolEvent::Output(
                         tools
                             .validate_output(&context, limit_output(output))
@@ -357,9 +358,15 @@ impl StreamConsumer<WasmState> for EventConsumer {
                     tools::ToolEvent::Detached(detach) => {
                         detach.try_into().map(ToolEvent::Detached)
                     }
+                    tools::ToolEvent::Suspended(suspension) => {
+                        Ok(ToolEvent::Suspended(suspension.into()))
+                    }
                     tools::ToolEvent::Output(output) => output.try_into().map(ToolEvent::Output),
                 });
-            let finished = matches!(&event, Ok(ToolEvent::Output(_)) | Err(_));
+            let finished = matches!(
+                &event,
+                Ok(ToolEvent::Suspended(_) | ToolEvent::Output(_)) | Err(_)
+            );
             if Pin::new(&mut this.sender).start_send(event).is_err() || finished {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             }

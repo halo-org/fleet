@@ -368,6 +368,7 @@ async fn tool_output(
         match events.next().await.expect("tools end with an output")? {
             ToolEvent::Output(output) => return Ok(output),
             ToolEvent::Detached(_) => {}
+            ToolEvent::Suspended(suspension) => panic!("unexpected suspension: {suspension:?}"),
         }
     }
 }
