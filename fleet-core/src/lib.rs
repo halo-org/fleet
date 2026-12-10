@@ -48,6 +48,6 @@ pub use self::{
         PromptResponse, Role, RoleCompaction, RoleName, RoleParameter, RoleParameterName,
         RoleParameterTarget, RoleTool, RoleToolkit, StallReason, StallToken, Timestamp, Tool,
         ToolAlias, ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName,
-        ToolOutput, ToolResult, Toolkit, ToolkitAlias, ToolkitName, TurnEnd, Wake,
+        ToolOutput, ToolResult, ToolSuspension, Toolkit, ToolkitAlias, ToolkitName, TurnEnd, Wake,
     },
 };

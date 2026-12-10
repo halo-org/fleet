@@ -9,8 +9,8 @@ use crate::{
     ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelRequest, ModelResponse,
     ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance, Roles, RuntimeError,
     RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, Stall, StallToken,
-    Tool, ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolResult, Tools,
-    ToolsErrorKind, Wake,
+    Tool, ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolResult,
+    ToolSuspension, Tools, ToolsErrorKind, Wake,
 };
 use alloc::{
     boxed::Box,
@@ -87,6 +87,7 @@ enum ReconcileAction {
     },
     StartToolCalls {
         stall_token: StallToken,
+        tool_calls: Vec<ToolCallId>,
     },
     Continue,
     Wait,
@@ -107,6 +108,11 @@ struct AgentRole {
 enum Outcome<T> {
     Completed(T),
     Obsolete,
+}
+
+enum ToolCallEnd {
+    Result(ToolResult),
+    Unresolved(ToolCallId),
 }
 
 struct ToolCallFailure {
@@ -283,7 +289,7 @@ where
         let mut tool_call_futures = FuturesUnordered::new();
 
         loop {
-            let mut tool_outcomes = Vec::<Result<Outcome<ToolResult>, ToolCallFailure>>::new();
+            let mut tool_outcomes = Vec::<Result<Outcome<ToolCallEnd>, ToolCallFailure>>::new();
             let mut received_check = false;
 
             let action = {
@@ -361,9 +367,14 @@ where
 
                     state.cursor = Some(cursor);
                 }
-                ReconcileAction::StartToolCalls { stall_token } if !step_is_stale => {
-                    for task in state.tool_calls.values_mut() {
-                        if let Some(registration) = task.registration.take() {
+                ReconcileAction::StartToolCalls {
+                    stall_token,
+                    tool_calls,
+                } if !step_is_stale => {
+                    for tool_call_id in tool_calls {
+                        if let Some(task) = state.tool_calls.get_mut(&tool_call_id)
+                            && let Some(registration) = task.registration.take()
+                        {
                             task.stall_token = Some(stall_token);
                             task.stall = None;
                             tool_call_futures.push(self.execute_interruptible_tool_call(
@@ -380,7 +391,7 @@ where
                     match receiver.take_signal() {
                         Some(Signal::Check | Signal::Recheck) => {}
                         Some(Signal::Stop) => return None,
-                        None => return state.cursor,
+                        None => return state.cursor.filter(|_| state.tool_calls.is_empty()),
                     }
                 }
                 ReconcileAction::Stall
@@ -457,13 +468,12 @@ where
             return self.stall(agent_id, &agent, stall).await;
         }
 
-        if state
-            .tool_calls
-            .values()
-            .any(|task| task.registration.is_some())
-        {
+        let tool_calls = state.startable_tool_calls(&agent);
+
+        if !tool_calls.is_empty() {
             return ReconcileAction::StartToolCalls {
                 stall_token: agent.stall_token,
+                tool_calls,
             };
         }
 
@@ -588,6 +598,7 @@ where
             if task.registration.is_some() {
                 return ReconcileAction::StartToolCalls {
                     stall_token: agent.stall_token,
+                    tool_calls: state.startable_tool_calls(agent),
                 };
             }
 
@@ -768,7 +779,7 @@ where
         agent_id: AgentId,
         tool_call: ToolCall,
         registration: AbortRegistration,
-    ) -> Result<Outcome<ToolResult>, ToolCallFailure> {
+    ) -> Result<Outcome<ToolCallEnd>, ToolCallFailure> {
         let call_id = tool_call.id.clone();
         let execution = Abortable::new(
             self.execute_tool_call(agent_id, tool_call.clone()),
@@ -787,7 +798,7 @@ where
         &self,
         agent_id: AgentId,
         tool_call: ToolCall,
-    ) -> Result<Outcome<ToolResult>, Stall> {
+    ) -> Result<Outcome<ToolCallEnd>, Stall> {
         retry_or_stall!(self, agent_id, async {
             let Outcome::Completed(agent_role) = self.agent_role(agent_id).await? else {
                 return Ok(Outcome::Obsolete);
@@ -819,8 +830,21 @@ where
                                 first_detach = Some(detach);
                             }
                         }
+                        Some(Ok(ToolEvent::Suspended(suspension))) => {
+                            self.suspend_tool_call(agent_id, &tool_call.id, &suspension)
+                                .await;
+
+                            return Ok(Outcome::Completed(ToolCallEnd::Unresolved(
+                                tool_call.id.clone(),
+                            )));
+                        }
                         Some(Ok(ToolEvent::Output(output))) => break output,
                         Some(Err(error)) if error.kind() == ToolsErrorKind::UnsafeToRetry => {
+                            let Outcome::Completed((_, resume)) =
+                                self.prepare_tool_call(agent_id, &tool_call.id).await
+                            else {
+                                return Ok(Outcome::Obsolete);
+                            };
                             let resume = resume.as_deref().or_else(|| {
                                 first_detach
                                     .as_ref()
@@ -865,10 +889,10 @@ where
                     })?
             };
 
-            Ok(Outcome::Completed(ToolResult {
+            Ok(Outcome::Completed(ToolCallEnd::Result(ToolResult {
                 call_id: tool_call.id.clone(),
                 output,
-            }))
+            })))
         })
         .await
     }
@@ -877,7 +901,7 @@ where
         &self,
         agent_id: AgentId,
         tool_call: ToolCall,
-    ) -> Result<Outcome<ToolResult>, Stall> {
+    ) -> Result<Outcome<ToolCallEnd>, Stall> {
         retry_or_stall!(self, agent_id, async {
             let Outcome::Completed(agent_role) = self.agent_role(agent_id).await? else {
                 return Ok(Outcome::Obsolete);
@@ -911,10 +935,10 @@ where
                     })?
             };
 
-            Ok(Outcome::Completed(ToolResult {
+            Ok(Outcome::Completed(ToolCallEnd::Result(ToolResult {
                 call_id: tool_call.id.clone(),
                 output,
-            }))
+            })))
         })
         .await
     }
@@ -944,6 +968,28 @@ where
             match self.store.detach_tool_call(agent_id, call_id, detach).await {
                 Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),
                 result => result.map_err(|source| OperationError::DetachToolCall {
+                    call_id: call_id.clone(),
+                    source,
+                }),
+            }
+        })
+        .await;
+    }
+
+    async fn suspend_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        suspension: &ToolSuspension,
+    ) {
+        self.retry(agent_id, async || {
+            match self
+                .store
+                .suspend_tool_call(agent_id, call_id, suspension)
+                .await
+            {
+                Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),
+                result => result.map_err(|source| OperationError::SuspendToolCall {
                     call_id: call_id.clone(),
                     source,
                 }),
@@ -1482,28 +1528,44 @@ impl ReconcileState {
         &'a self,
         agent: &'a AgentState,
     ) -> impl Iterator<Item = &'a ToolCallTask> {
-        self.tool_calls.values().filter(|task| {
-            agent.tool_call_interrupt_intents.contains(&task.call.id)
-                || (agent.interrupt_intent && !task.call.is_async)
-        })
+        self.tool_calls
+            .values()
+            .filter(|task| task.is_interrupted(agent))
     }
 
-    fn record_tool_outcome(&mut self, tool_outcome: Result<Outcome<ToolResult>, ToolCallFailure>) {
+    fn startable_tool_calls(&self, agent: &AgentState) -> Vec<ToolCallId> {
+        self.tool_calls
+            .values()
+            .filter(|task| {
+                task.registration.is_some()
+                    && (!agent.suspended_tool_calls.contains(&task.call.id)
+                        || task.is_interrupted(agent))
+            })
+            .map(|task| task.call.id.clone())
+            .collect()
+    }
+
+    fn record_tool_outcome(&mut self, tool_outcome: Result<Outcome<ToolCallEnd>, ToolCallFailure>) {
         match tool_outcome {
-            Ok(Outcome::Completed(result)) if self.tool_calls.contains_key(&result.call_id) => {
+            Ok(Outcome::Completed(ToolCallEnd::Result(result)))
+                if self.tool_calls.contains_key(&result.call_id) =>
+            {
                 self.tool_results
                     .entry(result.call_id.clone())
                     .or_insert(result);
             }
+            Ok(Outcome::Completed(ToolCallEnd::Unresolved(call_id))) => {
+                if let Some(task) = self.tool_calls.get_mut(&call_id) {
+                    task.reset();
+                }
+            }
             Err(failure) => {
                 if let Some(task) = self.tool_calls.get_mut(&failure.call_id) {
-                    let (abort_handle, registration) = AbortHandle::new_pair();
-                    task.abort_handle = abort_handle;
-                    task.registration = Some(registration);
+                    task.reset();
                     task.stall = Some(failure.stall);
                 }
             }
-            Ok(Outcome::Completed(_) | Outcome::Obsolete) => {}
+            Ok(Outcome::Completed(ToolCallEnd::Result(_)) | Outcome::Obsolete) => {}
         }
     }
 }
@@ -1519,6 +1581,17 @@ impl ToolCallTask {
             stall_token: None,
             stall: None,
         }
+    }
+
+    fn reset(&mut self) {
+        let (abort_handle, registration) = AbortHandle::new_pair();
+        self.abort_handle = abort_handle;
+        self.registration = Some(registration);
+    }
+
+    fn is_interrupted(&self, agent: &AgentState) -> bool {
+        agent.tool_call_interrupt_intents.contains(&self.call.id)
+            || (agent.interrupt_intent && !self.call.is_async)
     }
 
     fn stall(&self, agent: &AgentState) -> Option<&Stall> {

@@ -40,6 +40,8 @@ pub struct AgentState {
     pub interrupt_intent: bool,
     /// The unresolved tool calls that should be interrupted.
     pub tool_call_interrupt_intents: BTreeSet<ToolCallId>,
+    /// The unresolved tool calls that are suspended until a time that has not passed.
+    pub suspended_tool_calls: BTreeSet<ToolCallId>,
     /// Whether the agent has pending messages.
     pub has_pending_messages: bool,
     /// Whether the agent is stalled.
@@ -465,6 +467,8 @@ pub enum ToolEvent {
     ///
     /// Only the first detach of a call counts.
     Detached(ToolDetach),
+    /// The call waits until a time, which ends this execution without resolving it.
+    Suspended(ToolSuspension),
     /// The output of the call, which ends its execution.
     Output(ToolOutput),
 }
@@ -481,6 +485,19 @@ pub struct ToolDetach {
     /// A value passed back to the tool when the call is retried or interrupted.
     ///
     /// This is opaque to core.
+    pub resume: Option<String>,
+}
+
+/// A tool call that waits until a time.
+///
+/// Once the time has passed, the call is executed again. That execution is not a retry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ToolSuspension {
+    /// When the call is executed again.
+    pub until: Timestamp,
+    /// A value passed back to the tool when the call is executed again, retried or interrupted.
+    ///
+    /// It replaces any value saved earlier. This is opaque to core.
     pub resume: Option<String>,
 }
 

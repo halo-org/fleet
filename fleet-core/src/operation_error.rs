@@ -26,6 +26,10 @@ pub enum OperationError<S, R, M, T> {
         call_id: ToolCallId,
         source: S,
     },
+    SuspendToolCall {
+        call_id: ToolCallId,
+        source: S,
+    },
     AppendToolResult {
         call_id: ToolCallId,
         source: S,
@@ -243,6 +247,7 @@ where
             | Self::SettleInterrupt(_)
             | Self::PrepareToolCall { .. }
             | Self::DetachToolCall { .. }
+            | Self::SuspendToolCall { .. }
             | Self::AppendToolResult { .. }
             | Self::AppendModelResponse { .. }
             | Self::AppendCompaction { .. }
@@ -288,6 +293,9 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
             }
             Self::DetachToolCall { call_id, source: _ } => {
                 write!(f, r#"could not detach tool call "{call_id}""#)
+            }
+            Self::SuspendToolCall { call_id, source: _ } => {
+                write!(f, r#"could not suspend tool call "{call_id}""#)
             }
             Self::AppendToolResult { call_id, source: _ } => {
                 write!(f, r#"could not append result for tool call "{call_id}""#)
@@ -452,6 +460,7 @@ where
             | Self::SettleInterrupt(source)
             | Self::PrepareToolCall { source, .. }
             | Self::DetachToolCall { source, .. }
+            | Self::SuspendToolCall { source, .. }
             | Self::AppendToolResult { source, .. }
             | Self::AppendModelResponse { source, .. }
             | Self::AppendCompaction { source, .. }

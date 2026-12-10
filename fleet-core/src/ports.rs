@@ -3,7 +3,7 @@ use crate::{
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
     ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
     StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolDetach,
-    ToolEvent, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
+    ToolEvent, ToolName, ToolOutput, ToolResult, ToolSuspension, Toolkit, ToolkitName, Wake,
 };
 use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
@@ -144,14 +144,16 @@ pub trait Tools {
 
     /// Streams the execution of a tool.
     ///
-    /// `is_retry` indicates whether this tool call may have been attempted before. An earlier
-    /// attempt may still be running or may already have completed. `resume` is the value saved
-    /// when an earlier attempt detached the call. Like `is_retry`, it belongs to the call, so it
-    /// reaches whichever tool the call's key resolves to.
+    /// `is_retry` indicates whether this execution of the call may have been attempted before. An
+    /// earlier attempt may still be running or may already have completed. The execution after a
+    /// suspension is not a retry. `resume` is the value saved when an earlier execution detached
+    /// or suspended the call. Like `is_retry`, it belongs to the call, so it reaches whichever
+    /// tool the call's key resolves to.
     ///
-    /// A successful stream emits exactly one [`Output`](ToolEvent::Output) as its final item.
-    /// Before it, a [`Detached`](ToolEvent::Detached) lets the call continue in the background.
-    /// Ending without an output means an incomplete execution.
+    /// A successful stream emits exactly one [`Output`](ToolEvent::Output) or
+    /// [`Suspended`](ToolEvent::Suspended) as its final item. Before it, a
+    /// [`Detached`](ToolEvent::Detached) lets the call continue in the background. Ending without
+    /// either means an incomplete execution.
     ///
     /// # Errors
     ///
@@ -176,7 +178,7 @@ pub trait Tools {
     ///
     /// The runtime has stopped executing the call. The tool may clean up work that continues
     /// elsewhere, such as the work identified by `resume`, the value saved when the call
-    /// detached. This may be called more than once for a call.
+    /// detached or suspended. This may be called more than once for a call.
     ///
     /// # Errors
     ///
@@ -307,10 +309,11 @@ pub trait RuntimeStore {
     /// once. There is outstanding work when there are unprocessed events, pending messages,
     /// unresolved tool calls, or an interrupt intent for the agent.
     ///
-    /// New activity is caused by mutations made by the corresponding [`ClientStore`] and by detach
-    /// events appended by [`detach_tool_call`](Self::detach_tool_call). Other mutations made by the
-    /// runtime do not trigger new wakes. A stalled agent has no outstanding work, so it is only woken
-    /// by the client mutations that clear the stall, by its deadline passing, or by a detach, which
+    /// New activity is caused by mutations made by the corresponding [`ClientStore`], by detach
+    /// events appended by [`detach_tool_call`](Self::detach_tool_call) and by the time of a
+    /// [suspended](Self::suspend_tool_call) tool call passing. Other mutations made by the runtime
+    /// do not trigger new wakes. A stalled agent has no outstanding work, so it is only woken by
+    /// the client mutations that clear the stall, by its deadline passing, or by a detach, which
     /// does not clear the stall.
     ///
     /// # Partitioning
@@ -540,9 +543,10 @@ pub trait RuntimeStore {
 
     /// Prepares a tool call.
     ///
-    /// Returns whether the same tool call has previously been prepared and the resume value of its
-    /// detach. The first preparation for a given agent ID and call ID pair returns `false`, and any
-    /// subsequent preparations return `true`.
+    /// Returns whether the same tool call has previously been prepared and its resume value. The
+    /// first preparation for a given agent ID and call ID pair, and the first after each
+    /// suspension, returns `false`. Other preparations return `true`. The resume value is the one
+    /// saved by the call's latest suspension or by its first detach, whichever came later.
     ///
     /// A previous preparation does not guarantee that execution actually began.
     ///
@@ -582,6 +586,29 @@ pub trait RuntimeStore {
         agent_id: AgentId,
         call_id: &ToolCallId,
         detach: &ToolDetach,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Records that a tool call waits until a time.
+    ///
+    /// Saves the resume value, and the next preparation of the call returns `false`. The call is
+    /// one of the agent's [`suspended_tool_calls`](AgentState::suspended_tool_calls) until its time
+    /// passes. Then the agent is woken, unless it is stalled, also when the time has already passed.
+    /// Suspending does not change the event log. Suspending a call that is already suspended
+    /// replaces its time and resume value.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors with the following error kinds:
+    ///
+    /// - [`Conflict`](RuntimeStoreErrorKind::Conflict) when:
+    ///   - there is no agent with the provided ID.
+    ///   - there is no unresolved tool call with the provided ID.
+    /// - [`Other`](RuntimeStoreErrorKind::Other) when there are any other provider specific errors.
+    fn suspend_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        suspension: &ToolSuspension,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends a tool result to the agent's event log.
@@ -1062,6 +1089,15 @@ macro_rules! impl_runtime_store_for_pointer {
                 detach: &ToolDetach,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
                 (**self).detach_tool_call(agent_id, call_id, detach)
+            }
+
+            fn suspend_tool_call(
+                &self,
+                agent_id: AgentId,
+                call_id: &ToolCallId,
+                suspension: &ToolSuspension,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                (**self).suspend_tool_call(agent_id, call_id, suspension)
             }
 
             fn append_tool_result(
