@@ -466,7 +466,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         payload: data::EventPayload,
     ) -> Result<u128, StoreError> {
         let ids = match &payload {
-            data::EventPayload::Input(_, content) => {
+            data::EventPayload::Input(_, content, _) => {
                 crate::blob_records::validate(self, crate::blob_records::content_ids(content))?
             }
             data::EventPayload::ToolCallDetached(_, data::ToolDetach { output, .. })
@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_10() {
+    fn opening_marks_format_6_databases_as_format_11() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -656,7 +656,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(10)));
+        assert_eq!(formats, (Some(6), Some(11)));
     }
 
     #[test]
@@ -673,7 +673,7 @@ mod tests {
             is_error: false,
         };
         let payloads = vec![
-            data::EventPayload::Input(1, Vec::new()),
+            data::EventPayload::Input(1, Vec::new(), data::MessageOrigin::Client),
             data::EventPayload::ModelResponse(data::ModelResponse {
                 output: Vec::new(),
                 usage: usage.clone(),

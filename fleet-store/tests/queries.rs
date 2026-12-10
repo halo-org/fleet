@@ -5,8 +5,8 @@
 use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
-    MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage,
-    RuntimeStore as _, ToolCall, ToolDetach, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk,
+    ModelUsage, RuntimeStore as _, ToolCall, ToolDetach, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
@@ -28,6 +28,7 @@ fn agent() -> Agent {
 fn message(id: u128) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![ContentBlock::Text("Hello".into())],
     }

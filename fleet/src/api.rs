@@ -1190,8 +1190,8 @@ mod tests {
     use super::*;
     use fleet_core::{
         Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject,
-        MessageMode, ModelInput, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
-        RuntimeStore as _,
+        MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance, ModelResponse,
+        ModelUsage, RuntimeStore as _,
     };
     use fleet_store::Store;
     use http_body_util::Empty;
@@ -1216,6 +1216,7 @@ mod tests {
         };
         let message = fleet_core::Message {
             id: 1.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: vec![ContentBlock::Text("Hello".into())],
         };
@@ -1258,7 +1259,10 @@ mod tests {
         let fleet = Fleet::new(store.clone(), None);
         let compaction = Compaction {
             last_event: 2.into(),
-            input: vec![ModelInput::User(vec![ContentBlock::Text("Summary".into())])],
+            input: vec![ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("Summary".into())],
+            )],
             pending_tool_calls: vec![],
             usage: ModelUsage {
                 input: 100,

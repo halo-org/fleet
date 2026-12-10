@@ -250,8 +250,9 @@ mod tests {
     use core::{assert_matches, pin::pin};
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleTool, RoleToolkit, Tool,
-        ToolContext, ToolEvent, ToolOutput, Toolkit, ToolkitName, ToolsErrorKind,
+        MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleTool,
+        RoleToolkit, Tool, ToolContext, ToolEvent, ToolOutput, Toolkit, ToolkitName,
+        ToolsErrorKind,
     };
     use fleet_kit::{RoleStore as _, TaskStatus};
     use futures_util::{
@@ -389,6 +390,7 @@ mod tests {
         };
         let message = Message {
             id: 1.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: vec![ContentBlock::Text("Hello".into())],
         };
@@ -467,6 +469,7 @@ mod tests {
             let task_handles = ["first".into(), "second".into(), "third".into()];
             let message = Message {
                 id: 2.into(),
+                origin: MessageOrigin::Client,
                 mode: MessageMode::Steer,
                 content: vec![ContentBlock::Text("Hello".into())],
             };

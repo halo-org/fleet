@@ -6,8 +6,8 @@
 use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
-    MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
-    ToolCall, ToolCallId, ToolDetach, ToolKey, ToolOutput, ToolResult,
+    MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
+    RuntimeStore as _, ToolCall, ToolCallId, ToolDetach, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{MessageCounts, PendingToolCall, TaskStatus};
 use fleet_store::{Store, StoreError};
@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 fn message(id: u128, mode: MessageMode) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode,
         content: vec![ContentBlock::Text("Hello".into())],
     }

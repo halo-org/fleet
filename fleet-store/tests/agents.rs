@@ -5,8 +5,8 @@
 use core::{assert_matches, num::NonZeroUsize, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-    ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RuntimeStore as _,
-    ToolCall, ToolKey, ToolOutput, ToolResult,
+    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage,
+    RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
     AgentCollection as _, AgentKind, AgentParent, AgentSection, AgentSummary, AgentsFilter,
@@ -31,6 +31,7 @@ fn agent(id: u128) -> Agent {
 fn message(id: u128) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Steer,
         content: vec![ContentBlock::Text("hello".into())],
     }

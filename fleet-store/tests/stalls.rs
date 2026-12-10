@@ -6,8 +6,8 @@
 use core::{assert_matches, num::NonZeroUsize, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore as _, Configured, JsonObject, Message, MessageMode,
-    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
-    Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
+    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
+    StallReason, Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
 use fleet_kit::{
     AgentCollection as _, AgentKind, AgentSummary, Agents as _, AgentsFilter, AgentsQuery,
@@ -33,6 +33,7 @@ fn reason() -> StallReason {
 fn message(id: u128) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![],
     }

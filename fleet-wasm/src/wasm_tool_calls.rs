@@ -232,8 +232,9 @@ mod tests {
     use crate::{WasmCapabilities, WasmEnvironment};
     use core::assert_matches;
     use fleet_core::{
-        Agent, ClientStore as _, Configured, JsonObject, Message, MessageMode, ModelOutput,
-        ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
+        Agent, ClientStore as _, Configured, JsonObject, Message, MessageMode, MessageOrigin,
+        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
+        ToolKey,
     };
     use fleet_kit::{MessageCounts, PendingToolCall};
     use std::collections::BTreeMap;
@@ -277,6 +278,7 @@ mod tests {
         };
         let message = Message {
             id: 1.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: Vec::new(),
         };

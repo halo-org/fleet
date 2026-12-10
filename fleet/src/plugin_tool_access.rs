@@ -577,9 +577,10 @@ mod tests {
     use core::future::pending;
     use core::pin::pin;
     use fleet_core::{
-        ClientStore as _, Configured, ContentBlock, Error as _, Message, MessageMode, ModelOutput,
-        ModelProvenance, ModelResponse, ModelUsage, RoleParameter, RoleParameterTarget, RoleTool,
-        RoleToolkit, Tool, ToolCall, ToolDetach, ToolName, ToolResult, Toolkit, ToolkitName,
+        ClientStore as _, Configured, ContentBlock, Error as _, Message, MessageMode,
+        MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleParameter,
+        RoleParameterTarget, RoleTool, RoleToolkit, Tool, ToolCall, ToolDetach, ToolName,
+        ToolResult, Toolkit, ToolkitName,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::{
@@ -835,6 +836,7 @@ mod tests {
         };
         let message = Message {
             id: 1.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: vec![ContentBlock::Text("Hello".into())],
         };

@@ -105,6 +105,7 @@ fn compaction_model(input: &[data::ModelInput]) -> Option<&data::ModelProvenance
     let mut models = input.iter().filter_map(|input| match input {
         data::ModelInput::Compaction(model, _) => Some(model),
         data::ModelInput::User(_)
+        | data::ModelInput::UserFromToolCall(..)
         | data::ModelInput::Assistant(..)
         | data::ModelInput::ToolCallDetached(_)
         | data::ModelInput::ToolResult(_) => None,

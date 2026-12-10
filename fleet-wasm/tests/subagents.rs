@@ -5,9 +5,9 @@
 use core::{convert::Infallible, future::ready, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _,
-    JsonObject, Message, MessageMode, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
-    Role, RuntimeStore as _, ToolCall, ToolContext, ToolEvent, ToolKey, ToolOutput, ToolResult,
-    Tools as _, ToolsErrorKind,
+    JsonObject, Message, MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse,
+    ModelUsage, Role, RuntimeStore as _, ToolCall, ToolContext, ToolEvent, ToolKey, ToolOutput,
+    ToolResult, Tools as _, ToolsErrorKind,
 };
 use fleet_kit::{
     AgentCollection as _, AgentsFilter, AgentsQuery, Blobs as _, ChildFilter, Queries as _,
@@ -318,6 +318,7 @@ async fn start(store: &Store) {
             },
             Some(&Message {
                 id: 1.into(),
+                origin: MessageOrigin::Client,
                 mode: MessageMode::Queue,
                 content: vec![],
             }),
@@ -602,6 +603,7 @@ fn delegation_forwards_and_returns_images() {
                         1.into(),
                         &Message {
                             id: 2.into(),
+                            origin: MessageOrigin::Client,
                             mode: MessageMode::Queue,
                             content: vec![ContentBlock::Image(1.into())],
                         },

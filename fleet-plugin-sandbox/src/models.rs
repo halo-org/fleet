@@ -294,7 +294,7 @@ fn usage(input: &[ModelInput], output: usize) -> ModelUsage {
     let input = input
         .iter()
         .map(|input| match input {
-            ModelInput::User(content) => blocks(content),
+            ModelInput::User((_, content)) => blocks(content),
             ModelInput::Assistant((_, output)) => size(output),
             ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result) => {
                 blocks(&result.output.content)

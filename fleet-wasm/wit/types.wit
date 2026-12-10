@@ -63,8 +63,8 @@ interface types {
 
     /// Input to a model.
     variant model-input {
-        /// Content sent by the user.
-        user(list<content-block>),
+        /// Content of a message to the agent.
+        user(tuple<message-origin, list<content-block>>),
         /// Content of previous model responses.
         assistant(tuple<model-provenance, list<model-output>>),
         /// Output of a tool call that continues in the background.
@@ -348,6 +348,16 @@ interface types {
         text(string),
         /// Image content stored as an immutable blob.
         image(blob-id),
+    }
+
+    // === Messages ===
+
+    /// Where a message came from.
+    variant message-origin {
+        /// A client, such as an app a person uses.
+        client,
+        /// A tool call of the receiving agent.
+        tool-call(tool-call-id),
     }
 
     // === Errors ===

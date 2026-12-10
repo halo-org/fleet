@@ -3,9 +3,9 @@
 use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload, JsonObject,
-    Message, MessageMode, ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning,
-    ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolDetach, ToolKey, ToolOutput,
-    ToolResult, TurnEnd, Wake,
+    Message, MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance,
+    ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
+    ToolDetach, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -26,6 +26,7 @@ fn agent() -> Agent {
 fn message(id: u128, mode: MessageMode) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode,
         content: vec![ContentBlock::Text("Hello".into())],
     }
@@ -129,7 +130,7 @@ fn open_preserves_records_and_idempotency() {
         assert_eq!(events[1].payload, EventPayload::ModelResponse(response));
         assert_eq!(
             events[2].payload,
-            EventPayload::Input(message.id, message.content)
+            EventPayload::Input(message.id, message.origin, message.content)
         );
 
         let error = store
@@ -143,6 +144,58 @@ fn open_preserves_records_and_idempotency() {
         assert_eq!(wake, Wake::Reconcile(agent.id));
         let wake = wakes.next().await.unwrap().unwrap();
         assert_eq!(wake, Wake::Idle);
+    });
+
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn open_preserves_message_origins() {
+    let path =
+        std::env::temp_dir().join(format!("fleet-store-origins-{}.redb", std::process::id()));
+    let agent = agent();
+    let origin = MessageOrigin::ToolCall("monitor".into());
+    let message = Message {
+        origin: origin.clone(),
+        ..message(1, MessageMode::Queue)
+    };
+    let compaction = Compaction {
+        last_event: 0.into(),
+        input: vec![ModelInput::User(origin.clone(), message.content.clone())],
+        pending_tool_calls: vec![],
+        usage: response(vec![]).usage,
+    };
+
+    futures_executor::block_on(async {
+        {
+            let store = Store::open(&path).unwrap();
+            store.create_agent("create", &agent, None).await.unwrap();
+            store
+                .send_message("send", agent.id, &message)
+                .await
+                .unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            store.consume_messages(agent.id, None, true).await.unwrap();
+            store.park(agent.id, Some(0.into())).await.unwrap();
+            store
+                .append_compaction(agent.id, 0.into(), &compaction)
+                .await
+                .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let events = store
+            .events(agent.id, 1.into(), None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            events[1].payload,
+            EventPayload::Input(message.id, origin, message.content)
+        );
+        assert_eq!(events[0].payload, EventPayload::Compaction(compaction));
     });
 
     std::fs::remove_file(path).unwrap();
@@ -285,10 +338,10 @@ fn consume_messages_prioritizes_steering_and_preserves_queue_order() {
         assert_eq!(
             inputs,
             vec![
-                EventPayload::Input(queued_b.id, queued_b.content),
-                EventPayload::Input(queued_a.id, queued_a.content),
-                EventPayload::Input(steering_b.id, steering_b.content),
-                EventPayload::Input(steering_a.id, steering_a.content),
+                EventPayload::Input(queued_b.id, queued_b.origin, queued_b.content),
+                EventPayload::Input(queued_a.id, queued_a.origin, queued_a.content),
+                EventPayload::Input(steering_b.id, steering_b.origin, steering_b.content),
+                EventPayload::Input(steering_a.id, steering_a.origin, steering_a.content),
             ]
         );
     });
@@ -788,6 +841,7 @@ fn wakes_deliver_interrupts_before_idle() {
                 agent.id,
                 &Message {
                     id: 2.into(),
+                    origin: MessageOrigin::Client,
                     ..message
                 },
             )

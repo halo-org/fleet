@@ -1129,7 +1129,7 @@ mod tests {
     use super::*;
     use core::assert_matches;
     use fleet_core::{
-        Compaction, Configured, ContentBlock, JsonObject, MessageMode, ModelOutput,
+        Compaction, Configured, ContentBlock, JsonObject, MessageMode, MessageOrigin, ModelOutput,
         ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RoleTool,
         RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
     };
@@ -1275,6 +1275,7 @@ mod tests {
         };
         let message = Message {
             id: 2.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Steer,
             content: vec![ContentBlock::Text("Hello".into())],
         };
@@ -1829,6 +1830,7 @@ mod tests {
                     1.into(),
                     Message {
                         id: 3.into(),
+                        origin: MessageOrigin::Client,
                         mode: MessageMode::Steer,
                         content: vec![ContentBlock::Text("Continue".into())],
                     },
@@ -2134,6 +2136,7 @@ mod tests {
                     "message" => {
                         let message = Message {
                             id: 3.into(),
+                            origin: MessageOrigin::Client,
                             mode: MessageMode::Steer,
                             content: vec![ContentBlock::Text("Hello".into())],
                         };
@@ -2387,6 +2390,7 @@ mod tests {
             };
             let message = Message {
                 id: 1.into(),
+                origin: MessageOrigin::Client,
                 mode: MessageMode::Queue,
                 content: vec![ContentBlock::Text("Hello".into())],
             };
@@ -3223,6 +3227,7 @@ mod tests {
             let store = &fleet.state.store;
             let message = Message {
                 id: 3.into(),
+                origin: MessageOrigin::Client,
                 mode: MessageMode::Steer,
                 content: vec![ContentBlock::Text("More".into())],
             };

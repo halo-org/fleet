@@ -5,8 +5,8 @@
 use core::assert_matches;
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
-    MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance, ModelResponse,
-    ModelUsage, RuntimeStore as _,
+    MessageMode, MessageOrigin, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
+    ModelResponse, ModelUsage, RuntimeStore as _,
 };
 use fleet_kit::{UsageDimension, UsageKind, UsageLedger as _, UsageModel, UsageQuery, UsageTotal};
 use fleet_store::{Store, StoreError};
@@ -67,6 +67,7 @@ async fn start(store: &Store, id: u128, role: &str) -> AgentId {
     };
     let message = Message {
         id: 1.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![ContentBlock::Text("Hello".into())],
     };
@@ -188,7 +189,10 @@ fn compactions_are_totalled_under_their_compacted_model() {
             .append_compaction(agent, 2.into(), &compaction(2, vec![compacted("small")]))
             .await
             .unwrap();
-        let summary = ModelInput::User(vec![ContentBlock::Text("Summary".into())]);
+        let summary = ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("Summary".into())],
+        );
         store
             .append_compaction(agent, 3.into(), &compaction(3, vec![summary]))
             .await
@@ -260,7 +264,7 @@ fn rejected_appends_record_no_usage() {
             .append_model_response(agent, 0.into(), false, &response("large", 10))
             .await
             .unwrap_err();
-        let image = ModelInput::User(vec![ContentBlock::Image(1.into())]);
+        let image = ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Image(1.into())]);
         let missing = store
             .append_compaction(
                 agent,

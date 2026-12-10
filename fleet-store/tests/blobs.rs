@@ -5,7 +5,7 @@
 use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, Configured, ContentBlock, EventPayload, JsonObject, Message,
-    MessageMode, RuntimeStore as _,
+    MessageMode, MessageOrigin, RuntimeStore as _,
 };
 use fleet_kit::{Blobs as _, ImageDimensions};
 use fleet_store::{Store, StoreError};
@@ -27,6 +27,7 @@ fn agent(id: u128) -> Agent {
 fn message(blob: u128) -> Message {
     Message {
         id: 1.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![
             ContentBlock::Text("Describe this".into()),
@@ -233,7 +234,7 @@ fn messages_validate_references_and_grant_agent_access() {
             .unwrap();
         assert_eq!(
             events[0].payload,
-            EventPayload::Input(message.id, message.content)
+            EventPayload::Input(message.id, message.origin, message.content)
         );
     });
 }

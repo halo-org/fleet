@@ -1,6 +1,6 @@
 use crate::bindings::fleet::providers::types;
 use fleet_core::{
-    AgentId, BlobId, Configured, ContentBlock, JsonObject, Model, ModelCompaction,
+    AgentId, BlobId, Configured, ContentBlock, JsonObject, MessageOrigin, Model, ModelCompaction,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
     ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
     ModelTool, ModelUsage, ToolCall, ToolKey, ToolOutput, ToolResult,
@@ -125,6 +125,24 @@ impl From<ContentBlock> for types::ContentBlock {
     }
 }
 
+impl From<types::MessageOrigin> for MessageOrigin {
+    fn from(value: types::MessageOrigin) -> Self {
+        match value {
+            types::MessageOrigin::Client => Self::Client,
+            types::MessageOrigin::ToolCall(call_id) => Self::ToolCall(call_id.into()),
+        }
+    }
+}
+
+impl From<MessageOrigin> for types::MessageOrigin {
+    fn from(value: MessageOrigin) -> Self {
+        match value {
+            MessageOrigin::Client => Self::Client,
+            MessageOrigin::ToolCall(call_id) => Self::ToolCall(call_id.into()),
+        }
+    }
+}
+
 impl From<types::ToolKey> for ToolKey {
     fn from(value: types::ToolKey) -> Self {
         match value {
@@ -210,8 +228,8 @@ impl TryFrom<types::ModelInput> for ModelInput {
 
     fn try_from(value: types::ModelInput) -> Result<Self, Self::Error> {
         Ok(match value {
-            types::ModelInput::User(content) => {
-                Self::User(content.into_iter().map(Into::into).collect())
+            types::ModelInput::User((origin, content)) => {
+                Self::User(origin.into(), content.into_iter().map(Into::into).collect())
             }
             types::ModelInput::Assistant((source, output)) => Self::Assistant(
                 source.into(),
@@ -234,7 +252,9 @@ impl TryFrom<types::ModelInput> for ModelInput {
 impl From<ModelInput> for types::ModelInput {
     fn from(value: ModelInput) -> Self {
         match value {
-            ModelInput::User(content) => Self::User(content.into_iter().map(Into::into).collect()),
+            ModelInput::User(origin, content) => {
+                Self::User((origin.into(), content.into_iter().map(Into::into).collect()))
+            }
             ModelInput::Assistant(source, output) => {
                 Self::Assistant((source.into(), output.into_iter().map(Into::into).collect()))
             }

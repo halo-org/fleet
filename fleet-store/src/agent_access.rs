@@ -5,7 +5,7 @@ use crate::{
 };
 use fleet_core::{
     Agent, AgentId, Configured, ContentBlock, Event, JsonObject, Message, MessageId, MessageMode,
-    RoleName, ToolCallId,
+    MessageOrigin, RoleName, ToolCallId,
 };
 use fleet_kit::{
     AgentParent, Agents, AgentsErrorKind, EventQuery, EventRecord, Extension as _, Queries as _,
@@ -345,6 +345,7 @@ impl Agents for AgentAccess {
         let id = identity(&key, b'm');
         let message = Message {
             id: id.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: content.to_vec(),
         };

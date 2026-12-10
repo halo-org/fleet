@@ -6,8 +6,8 @@
 use core::assert_matches;
 use fleet_core::{
     Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
-    ToolOutput, ToolResult,
+    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
+    ToolCall, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_store::{Store, StoreError, ToolAccessReceipt, ToolAccessScope};
 
@@ -41,6 +41,7 @@ async fn agent(store: &Store) {
     };
     let message = Message {
         id: 1.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![ContentBlock::Text("Hello".into())],
     };

@@ -338,10 +338,11 @@ mod tests {
     use bytes::Bytes;
     use core::{assert_matches, convert::Infallible, fmt::Write as _, future::Future};
     use fleet_core::{
-        Configured, ContentBlock, Error as _, JsonObject, Model, ModelCompaction, ModelContext,
-        ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelProviderToolCall,
-        ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models as _,
-        ModelsErrorKind, Recovery, Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult,
+        Configured, ContentBlock, Error as _, JsonObject, MessageOrigin, Model, ModelCompaction,
+        ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelProvenance,
+        ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk, ModelTool,
+        ModelUsage, Models as _, ModelsErrorKind, Recovery, Timestamp, ToolCall, ToolKey,
+        ToolOutput, ToolResult,
     };
     use futures_util::{StreamExt as _, TryStreamExt as _, stream};
     use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
@@ -648,7 +649,10 @@ mod tests {
                     input: JsonObject::new(),
                 })],
             ),
-            ModelInput::User(vec![ContentBlock::Text("Any news?".into())]),
+            ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("Any news?".into())],
+            ),
             ModelInput::ToolResult(ToolResult {
                 call_id: "call-build".into(),
                 output: ToolOutput {
@@ -776,6 +780,39 @@ mod tests {
     }
 
     #[test]
+    fn request_wraps_messages_from_tool_calls() {
+        let models = models(TestHttp::default());
+        let context = context();
+        let input = [ModelInput::User(
+            MessageOrigin::ToolCall("call-monitor".into()),
+            vec![ContentBlock::Text("The build failed.".into())],
+        )];
+
+        let (request, _) = models.request(&context, None, &input).unwrap();
+        assert_eq!(
+            Value::from(request.input),
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "<tool_message call_id=\"call-monitor\">",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": "The build failed.",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": "</tool_message>",
+                    },
+                ],
+            }])
+        );
+    }
+
+    #[test]
     fn generate_rejects_unsupported_provider_tools() {
         let models = models(TestHttp::default());
         let mut context = context();
@@ -803,7 +840,10 @@ mod tests {
         ]);
         let models = models(http.clone());
         let context = context();
-        let input = [ModelInput::User(vec![ContentBlock::Text("Help.".into())])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("Help.".into())],
+        )];
 
         let chunks = futures_executor::block_on(
             models
@@ -1774,9 +1814,10 @@ mod tests {
         ]);
         let models = models(http.clone());
         let context = context();
-        let input = [ModelInput::User(vec![ContentBlock::Text(
-            "Remember this.".into(),
-        )])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("Remember this.".into())],
+        )];
 
         let compaction = futures_executor::block_on(models.compact(
             &context,
@@ -1847,9 +1888,10 @@ mod tests {
             input_schema: JsonObject::new(),
             is_async: false,
         });
-        let input = [ModelInput::User(vec![ContentBlock::Text(
-            "Run the tests.".into(),
-        )])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("Run the tests.".into())],
+        )];
 
         let compacted = futures_executor::block_on(models.compact(
             &context,
@@ -2139,7 +2181,10 @@ mod tests {
         let blobs = fleet_store::Store::memory().unwrap();
         let models = models(http.clone()).with_blobs(blobs.clone());
         let context = context();
-        let input = [ModelInput::User(vec![ContentBlock::Image(1.into())])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Image(1.into())],
+        )];
 
         futures_executor::block_on(async {
             blobs.put(1.into(), "image/png", image).await.unwrap();
@@ -2171,7 +2216,10 @@ mod tests {
         let http = TestHttp::default();
         let models = models(http.clone()).with_blobs(fleet_store::Store::memory().unwrap());
         let context = context();
-        let input = [ModelInput::User(vec![ContentBlock::Image(1.into())])];
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Image(1.into())],
+        )];
 
         let error = futures_executor::block_on(
             models

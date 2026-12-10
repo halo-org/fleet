@@ -12,6 +12,9 @@ pub struct Agent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: u128,
+    /// Absent for a client, as in earlier records.
+    #[serde(default, skip_serializing_if = "is_client")]
+    pub origin: MessageOrigin,
     pub mode: MessageMode,
     pub content: Vec<ContentBlock>,
 }
@@ -20,6 +23,13 @@ pub struct Message {
 pub enum ContentBlock {
     Text(String),
     Image(u128),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageOrigin {
+    #[default]
+    Client,
+    ToolCall(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +46,12 @@ pub struct Event {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventPayload {
-    Input(u128, Vec<ContentBlock>),
+    /// The origin is last and absent for a client, as in earlier records.
+    Input(
+        u128,
+        Vec<ContentBlock>,
+        #[serde(default, skip_serializing_if = "is_client")] MessageOrigin,
+    ),
     ModelResponse(ModelResponse),
     ToolCallDetached(String, ToolDetach),
     ToolResult(ToolResult),
@@ -99,7 +114,10 @@ pub struct Compaction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelInput {
+    /// Input from a client, as in earlier records.
     User(Vec<ContentBlock>),
+    /// Input from a tool call.
+    UserFromToolCall(String, Vec<ContentBlock>),
     Assistant(ModelProvenance, Vec<ModelOutput>),
     ToolCallDetached(ToolResult),
     ToolResult(ToolResult),
@@ -284,6 +302,7 @@ impl From<fleet_core::Message> for Message {
     fn from(value: fleet_core::Message) -> Self {
         Self {
             id: value.id.into(),
+            origin: value.origin.into(),
             mode: value.mode.into(),
             content: value.content.into_iter().map(Into::into).collect(),
         }
@@ -294,6 +313,7 @@ impl From<Message> for fleet_core::Message {
     fn from(value: Message) -> Self {
         Self {
             id: value.id.into(),
+            origin: value.origin.into(),
             mode: value.mode.into(),
             content: value.content.into_iter().map(Into::into).collect(),
         }
@@ -314,6 +334,24 @@ impl From<ContentBlock> for fleet_core::ContentBlock {
         match value {
             ContentBlock::Text(value_0) => Self::Text(value_0),
             ContentBlock::Image(id) => Self::Image(id.into()),
+        }
+    }
+}
+
+impl From<fleet_core::MessageOrigin> for MessageOrigin {
+    fn from(value: fleet_core::MessageOrigin) -> Self {
+        match value {
+            fleet_core::MessageOrigin::Client => Self::Client,
+            fleet_core::MessageOrigin::ToolCall(value_0) => Self::ToolCall(value_0.into()),
+        }
+    }
+}
+
+impl From<MessageOrigin> for fleet_core::MessageOrigin {
+    fn from(value: MessageOrigin) -> Self {
+        match value {
+            MessageOrigin::Client => Self::Client,
+            MessageOrigin::ToolCall(value_0) => Self::ToolCall(value_0.into()),
         }
     }
 }
@@ -357,9 +395,10 @@ impl From<Event> for fleet_core::Event {
 impl From<fleet_core::EventPayload> for EventPayload {
     fn from(value: fleet_core::EventPayload) -> Self {
         match value {
-            fleet_core::EventPayload::Input(value_0, value_1) => Self::Input(
+            fleet_core::EventPayload::Input(value_0, value_1, value_2) => Self::Input(
                 value_0.into(),
-                value_1.into_iter().map(Into::into).collect(),
+                value_2.into_iter().map(Into::into).collect(),
+                value_1.into(),
             ),
             fleet_core::EventPayload::ModelResponse(value_0) => Self::ModelResponse(value_0.into()),
             fleet_core::EventPayload::ToolCallDetached(value_0, value_1) => {
@@ -375,8 +414,9 @@ impl From<fleet_core::EventPayload> for EventPayload {
 impl From<EventPayload> for fleet_core::EventPayload {
     fn from(value: EventPayload) -> Self {
         match value {
-            EventPayload::Input(value_0, value_1) => Self::Input(
+            EventPayload::Input(value_0, value_1, value_2) => Self::Input(
                 value_0.into(),
+                value_2.into(),
                 value_1.into_iter().map(Into::into).collect(),
             ),
             EventPayload::ModelResponse(value_0) => Self::ModelResponse(value_0.into()),
@@ -551,8 +591,14 @@ impl From<Compaction> for fleet_core::Compaction {
 impl From<fleet_core::ModelInput> for ModelInput {
     fn from(value: fleet_core::ModelInput) -> Self {
         match value {
-            fleet_core::ModelInput::User(value_0) => {
-                Self::User(value_0.into_iter().map(Into::into).collect())
+            fleet_core::ModelInput::User(fleet_core::MessageOrigin::Client, value_1) => {
+                Self::User(value_1.into_iter().map(Into::into).collect())
+            }
+            fleet_core::ModelInput::User(fleet_core::MessageOrigin::ToolCall(value_0), value_1) => {
+                Self::UserFromToolCall(
+                    value_0.into(),
+                    value_1.into_iter().map(Into::into).collect(),
+                )
             }
             fleet_core::ModelInput::Assistant(value_0, value_1) => Self::Assistant(
                 value_0.into(),
@@ -572,7 +618,14 @@ impl From<fleet_core::ModelInput> for ModelInput {
 impl From<ModelInput> for fleet_core::ModelInput {
     fn from(value: ModelInput) -> Self {
         match value {
-            ModelInput::User(value_0) => Self::User(value_0.into_iter().map(Into::into).collect()),
+            ModelInput::User(value_0) => Self::User(
+                fleet_core::MessageOrigin::Client,
+                value_0.into_iter().map(Into::into).collect(),
+            ),
+            ModelInput::UserFromToolCall(value_0, value_1) => Self::User(
+                fleet_core::MessageOrigin::ToolCall(value_0.into()),
+                value_1.into_iter().map(Into::into).collect(),
+            ),
             ModelInput::Assistant(value_0, value_1) => Self::Assistant(
                 value_0.into(),
                 value_1.into_iter().map(Into::into).collect(),
@@ -1006,6 +1059,10 @@ const fn is_present_null(value: &Option<JsonValue>) -> bool {
     matches!(value, Some(JsonValue::Null))
 }
 
+const fn is_client(origin: &MessageOrigin) -> bool {
+    matches!(origin, MessageOrigin::Client)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,6 +1163,64 @@ mod tests {
                     serde_json::from_str::<StallReason>(stored_reason).unwrap()
                 ),
                 reason,
+            );
+        }
+    }
+
+    #[test]
+    fn messages_store_an_origin_only_for_tool_calls() {
+        let cases = [
+            (
+                fleet_core::MessageOrigin::Client,
+                r#"{"id":1,"mode":"Queue","content":[]}"#,
+                r#"{"Input":[1,[]]}"#,
+                r#"{"User":[]}"#,
+            ),
+            (
+                fleet_core::MessageOrigin::ToolCall("call".into()),
+                r#"{"id":1,"origin":{"ToolCall":"call"},"mode":"Queue","content":[]}"#,
+                r#"{"Input":[1,[],{"ToolCall":"call"}]}"#,
+                r#"{"UserFromToolCall":["call",[]]}"#,
+            ),
+        ];
+
+        for (origin, stored_message, stored_event, stored_input) in cases {
+            let message = fleet_core::Message {
+                id: 1.into(),
+                origin: origin.clone(),
+                mode: fleet_core::MessageMode::Queue,
+                content: Vec::new(),
+            };
+            let event = fleet_core::EventPayload::Input(1.into(), origin.clone(), Vec::new());
+            let input = fleet_core::ModelInput::User(origin, Vec::new());
+
+            assert_eq!(
+                serde_json::to_string(&Message::from(message.clone())).unwrap(),
+                stored_message,
+            );
+            assert_eq!(
+                fleet_core::Message::from(serde_json::from_str::<Message>(stored_message).unwrap()),
+                message,
+            );
+            assert_eq!(
+                serde_json::to_string(&EventPayload::from(event.clone())).unwrap(),
+                stored_event,
+            );
+            assert_eq!(
+                fleet_core::EventPayload::from(
+                    serde_json::from_str::<EventPayload>(stored_event).unwrap()
+                ),
+                event,
+            );
+            assert_eq!(
+                serde_json::to_string(&ModelInput::from(input.clone())).unwrap(),
+                stored_input,
+            );
+            assert_eq!(
+                fleet_core::ModelInput::from(
+                    serde_json::from_str::<ModelInput>(stored_input).unwrap()
+                ),
+                input,
             );
         }
     }
