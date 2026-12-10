@@ -12,6 +12,10 @@
 //! once `Store::next_stall_deadline` passes, rereading it after `Store::stall_deadline_changed`.
 //! Opening the store resumes agents whose deadlines have already passed.
 //!
+//! Suspended tool calls are maintained with all feature sets. Hosts must run
+//! `Store::wake_tool_calls` once `Store::next_tool_call_wake` passes, rereading it after
+//! `Store::tool_call_wake_changed`. Opening the store wakes calls whose times have already passed.
+//!
 //! The `queries` feature enables the `fleet-kit` query and collection interfaces,
 //! including title/inbox mutations and the store's snooze-management methods.
 //! Persisted records, idempotency receipts, and index maintenance are shared by
@@ -74,6 +78,7 @@ mod skills;
 mod stalls;
 mod store;
 mod store_error;
+mod suspensions;
 #[cfg(feature = "tool-access")]
 mod tool_access;
 mod tool_access_records;

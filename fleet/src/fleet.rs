@@ -296,12 +296,21 @@ impl Fleet {
                 )
                 .await;
 
-                // Stall deadlines keep Fleet up so agents retry on time. Only the runtime sets them.
+                // Stall deadlines and tool call wakes keep Fleet up so agents retry and tool calls
+                // wake on time. Only the runtime sets them.
                 match state.store.next_stall_deadline().await {
                     Ok(None) => {}
                     Ok(Some(_)) => continue,
                     Err(error) => {
                         eprintln!("Could not read stall deadlines: {}", ErrorChain(&error));
+                        continue;
+                    }
+                }
+                match state.store.next_tool_call_wake().await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => continue,
+                    Err(error) => {
+                        eprintln!("Could not read tool call wakes: {}", ErrorChain(&error));
                         continue;
                     }
                 }
@@ -361,6 +370,7 @@ impl Fleet {
         loop {
             let snoozes_changed = self.state.store.snooze_changed();
             let stalls_changed = self.state.store.stall_deadline_changed();
+            let wakes_changed = self.state.store.tool_call_wake_changed();
             // Pending snoozes allow idle shutdown since opening the store expires them.
             let deadline = match self.next_deadline().await {
                 Ok(deadline) => deadline,
@@ -398,7 +408,11 @@ impl Fleet {
             let wait = async {
                 let snoozes_changed = pin!(snoozes_changed);
                 let stalls_changed = pin!(stalls_changed);
-                let changed = future::select(snoozes_changed, stalls_changed);
+                let wakes_changed = pin!(wakes_changed);
+                let changed = future::select(
+                    future::select(snoozes_changed, stalls_changed),
+                    wakes_changed,
+                );
                 match deadline {
                     Some(deadline) => {
                         // Recheck wall time periodically in case the system clock moves.
@@ -421,17 +435,19 @@ impl Fleet {
         }
     }
 
-    /// Reads the next snooze or stall deadline in Unix milliseconds.
+    /// Reads the next snooze, stall deadline or tool call wake in Unix milliseconds.
     async fn next_deadline(&self) -> Result<Option<u64>, StoreError> {
         let snooze = self.state.store.next_snooze().await?;
         let stall = self.state.store.next_stall_deadline().await?;
-        Ok(snooze.into_iter().chain(stall).min())
+        let wake = self.state.store.next_tool_call_wake().await?;
+        Ok(snooze.into_iter().chain(stall).chain(wake).min())
     }
 
-    /// Expires the snoozes and stall deadlines at or before `now`.
+    /// Expires the snoozes, stall deadlines and tool call wakes at or before `now`.
     async fn expire_deadlines(&self, now: u64) -> Result<(), StoreError> {
         self.state.store.expire_snoozes(now).await?;
-        self.state.store.expire_stalls(now).await
+        self.state.store.expire_stalls(now).await?;
+        self.state.store.wake_tool_calls(now).await
     }
 
     async fn run_workspace_releases(
@@ -1131,7 +1147,8 @@ mod tests {
     use fleet_core::{
         Compaction, Configured, ContentBlock, JsonObject, MessageMode, MessageOrigin, ModelOutput,
         ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RoleTool,
-        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
+        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, ToolSuspension,
+        Wake,
     };
     use fleet_wasm::WasmRegistry;
     use http_body_util::{BodyExt as _, Full};
@@ -2112,6 +2129,46 @@ mod tests {
             assert!(crate::fleet::now() >= until);
             let state = fleet.state.store.agent_state(1.into()).await.unwrap();
             assert!(!state.unwrap().is_stalled);
+        });
+    }
+
+    #[test]
+    fn tool_call_wakes_keep_fleet_running_until_they_pass() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = fleet().await.state.store.clone();
+            let response = ModelResponse {
+                output: vec![ModelOutput::ToolCall(tool_call("call", true))],
+                ..model_response("")
+            };
+            store.consume_messages(1.into(), None, true).await.unwrap();
+            store
+                .append_model_response(1.into(), 0.into(), true, &response)
+                .await
+                .unwrap();
+            let until = crate::fleet::now() + 100;
+            let suspension = ToolSuspension {
+                until: until.into(),
+                resume: None,
+            };
+            store
+                .suspend_tool_call(1.into(), &"call".into(), &suspension)
+                .await
+                .unwrap();
+            let fleet = Fleet::new(store, Some(Duration::from_millis(10)));
+
+            let registry = WasmRegistry::new();
+            let run = fleet.run(&registry, &registry, &registry);
+            tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .unwrap();
+
+            assert!(crate::fleet::now() >= until);
+            let state = fleet.state.store.agent_state(1.into()).await.unwrap();
+            assert_eq!(state.unwrap().suspended_tool_calls, BTreeSet::new());
         });
     }
 

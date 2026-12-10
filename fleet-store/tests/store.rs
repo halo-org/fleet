@@ -4,11 +4,12 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload, JsonObject,
     Message, MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance,
-    ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
-    ToolDetach, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
+    ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, RuntimeStore as _,
+    StallReason, ToolCall, ToolDetach, ToolKey, ToolOutput, ToolResult, ToolSuspension, TurnEnd,
+    Wake,
 };
 use fleet_store::{Store, StoreError};
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -55,6 +56,13 @@ fn tool_call(id: &str, is_async: bool) -> ToolCall {
         tool: ToolKey::Tool("shell".into()),
         is_async,
         input: JsonObject::new(),
+    }
+}
+
+fn suspension(until: u64, resume: Option<&str>) -> ToolSuspension {
+    ToolSuspension {
+        until: until.into(),
+        resume: resume.map(Into::into),
     }
 }
 
@@ -649,6 +657,278 @@ fn detach_tool_call_wakes_agents_unless_calls_are_interrupted() {
             EventPayload::ToolCallDetached("sync".into(), detach)
         );
     });
+}
+
+#[test]
+fn suspend_tool_call_replaces_resume_values_and_restarts_preparation() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let message = message(1, MessageMode::Steer);
+    let calls = response(vec![
+        ModelOutput::ToolCall(tool_call("sync", false)),
+        ModelOutput::ToolCall(tool_call("async", true)),
+    ]);
+    let detach = |resume: &str| ToolDetach {
+        output: tool_result("sync").output,
+        resume: Some(resume.into()),
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), false, &calls)
+            .await
+            .unwrap();
+        let prepare = async |call_id: &str| {
+            store
+                .prepare_tool_call(agent.id, &call_id.into())
+                .await
+                .unwrap()
+        };
+        prepare("sync").await;
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach("task"))
+            .await
+            .unwrap();
+        store
+            .suspend_tool_call(
+                agent.id,
+                &"sync".into(),
+                &suspension(u64::MAX, Some("first")),
+            )
+            .await
+            .unwrap();
+        let suspended = store.agent_state(agent.id).await.unwrap().unwrap();
+        store.wake_tool_calls(u64::MAX).await.unwrap();
+        let woken = [prepare("sync").await, prepare("sync").await];
+        store
+            .suspend_tool_call(agent.id, &"sync".into(), &suspension(1, None))
+            .await
+            .unwrap();
+        store
+            .detach_tool_call(agent.id, &"sync".into(), &detach("again"))
+            .await
+            .unwrap();
+        let passed = store.agent_state(agent.id).await.unwrap().unwrap();
+        let replaced = prepare("sync").await;
+        store
+            .suspend_tool_call(agent.id, &"async".into(), &suspension(1, Some("wait")))
+            .await
+            .unwrap();
+        store
+            .detach_tool_call(agent.id, &"async".into(), &detach("async task"))
+            .await
+            .unwrap();
+        let detached = prepare("async").await;
+        store
+            .append_tool_result(agent.id, &tool_result("sync"))
+            .await
+            .unwrap();
+        let resolved = store
+            .suspend_tool_call(agent.id, &"sync".into(), &suspension(1, None))
+            .await
+            .unwrap_err();
+        let events = store
+            .events(agent.id, 3.into(), None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            suspended.suspended_tool_calls,
+            BTreeSet::from(["sync".into()])
+        );
+        assert_eq!(
+            woken,
+            [(false, Some("first".into())), (true, Some("first".into()))]
+        );
+        assert_eq!(passed.suspended_tool_calls, BTreeSet::new());
+        assert_eq!(replaced, (false, None));
+        assert_eq!(detached, (false, Some("async task".into())));
+        assert_matches!(resolved, StoreError::Conflict(_));
+        assert_eq!(events.len(), 4);
+    });
+}
+
+#[test]
+fn suspended_tool_calls_wake_at_their_time_unless_stalled() {
+    const LATER: u64 = 4_000_000_000_000;
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let message = message(1, MessageMode::Steer);
+    let calls = response(vec![ModelOutput::ToolCall(tool_call("call", false))]);
+    let reason = StallReason::RoleNotFound {
+        role: "assistant".into(),
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), false, &calls)
+            .await
+            .unwrap();
+        let mut wakes = pin!(store.wakes());
+        let mut drain = async || {
+            let mut woken = Vec::new();
+            loop {
+                match wakes.next().await.unwrap().unwrap() {
+                    Wake::Idle => return woken,
+                    wake => woken.push(wake),
+                }
+            }
+        };
+        drain().await;
+        store
+            .suspend_tool_call(agent.id, &"call".into(), &suspension(1, None))
+            .await
+            .unwrap();
+        let passed = drain().await;
+        let changed = store.tool_call_wake_changed();
+        store
+            .suspend_tool_call(agent.id, &"call".into(), &suspension(LATER, None))
+            .await
+            .unwrap();
+        let next = store.next_tool_call_wake().await.unwrap();
+        store.wake_tool_calls(LATER - 1).await.unwrap();
+        let early = store.agent_state(agent.id).await.unwrap().unwrap();
+        store.wake_tool_calls(LATER).await.unwrap();
+        let woken = drain().await;
+        let state = store.agent_state(agent.id).await.unwrap().unwrap();
+
+        store
+            .suspend_tool_call(agent.id, &"call".into(), &suspension(LATER, None))
+            .await
+            .unwrap();
+        store
+            .stall(
+                agent.id,
+                state.latest_event,
+                state.stall_token,
+                &reason,
+                None,
+            )
+            .await
+            .unwrap();
+        store.wake_tool_calls(LATER).await.unwrap();
+        let other = Agent {
+            id: 1.into(),
+            ..agent.clone()
+        };
+        store
+            .create_agent("other", &other, Some(&message))
+            .await
+            .unwrap();
+        let held = drain().await;
+        let stalled = store.agent_state(agent.id).await.unwrap().unwrap();
+        store.resume_agent("resume", agent.id).await.unwrap();
+        let released = drain().await;
+
+        store
+            .suspend_tool_call(agent.id, &"call".into(), &suspension(LATER, None))
+            .await
+            .unwrap();
+        store
+            .append_tool_result(agent.id, &tool_result("call"))
+            .await
+            .unwrap();
+        let resolved = store.next_tool_call_wake().await.unwrap();
+
+        assert_eq!(passed, [Wake::Reconcile(agent.id)]);
+        assert_eq!(changed.now_or_never(), Some(()));
+        assert_eq!(next, Some(LATER));
+        assert_eq!(early.suspended_tool_calls, BTreeSet::from(["call".into()]));
+        assert_eq!(woken, [Wake::Reconcile(agent.id)]);
+        assert_eq!(state.suspended_tool_calls, BTreeSet::new());
+        assert_eq!(held, [Wake::Reconcile(other.id)]);
+        assert_eq!(stalled.suspended_tool_calls, BTreeSet::new());
+        assert_eq!(released, [Wake::Reconcile(agent.id)]);
+        assert_eq!(resolved, None);
+    });
+}
+
+#[test]
+fn deleting_agents_removes_their_tool_call_wakes() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let calls = response(vec![ModelOutput::ToolCall(tool_call("call", true))]);
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1, MessageMode::Steer)))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), true, &calls)
+            .await
+            .unwrap();
+        store
+            .suspend_tool_call(agent.id, &"call".into(), &suspension(u64::MAX, None))
+            .await
+            .unwrap();
+        store.delete_agent(agent.id).await.unwrap();
+
+        assert_eq!(store.next_tool_call_wake().await.unwrap(), None);
+    });
+}
+
+#[test]
+fn passed_tool_call_wakes_wake_calls_after_reopening() {
+    let path = std::env::temp_dir().join(format!("fleet-wakes-{}.redb", std::process::id()));
+    let agent = agent();
+    let calls = response(vec![ModelOutput::ToolCall(tool_call("call", false))]);
+
+    futures_executor::block_on(async {
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .create_agent("create", &agent, Some(&message(1, MessageMode::Steer)))
+                .await
+                .unwrap();
+            store.consume_messages(agent.id, None, true).await.unwrap();
+            store
+                .append_model_response(agent.id, 0.into(), false, &calls)
+                .await
+                .unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let until = u64::try_from(now.as_millis()).unwrap() + 50;
+            store
+                .suspend_tool_call(agent.id, &"call".into(), &suspension(until, Some("wake")))
+                .await
+                .unwrap();
+            assert_eq!(store.next_tool_call_wake().await.unwrap(), Some(until));
+            std::thread::sleep(core::time::Duration::from_millis(100));
+        }
+        let store = Store::open(&path).unwrap();
+        let wakes = store
+            .wakes()
+            .take_while(|wake| core::future::ready(!matches!(wake, Ok(Wake::Idle))))
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .await;
+        let state = store.agent_state(agent.id).await.unwrap().unwrap();
+        let prepared = store
+            .prepare_tool_call(agent.id, &"call".into())
+            .await
+            .unwrap();
+
+        assert_eq!(wakes, [Wake::Reconcile(agent.id)]);
+        assert_eq!(state.suspended_tool_calls, BTreeSet::new());
+        assert_eq!(store.next_tool_call_wake().await.unwrap(), None);
+        assert_eq!(prepared, (false, Some("wake".into())));
+    });
+
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

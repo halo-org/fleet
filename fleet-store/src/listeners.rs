@@ -12,6 +12,7 @@ pub enum Topic {
     Agents,
     Snoozes,
     StallDeadlines,
+    ToolCallWakes,
     WorkspaceReleases,
     AgentScopes,
     Wakes,
