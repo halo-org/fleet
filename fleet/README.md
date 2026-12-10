@@ -1567,10 +1567,10 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 11, which records detached tool calls, gives child agents a state, indexes and
-counts them by the call that created them, indexes those on stalled branches and records where
-messages came from. Fleet upgrades formats 5 through 10 to format 11 the first time it opens the
-database. Messages from before the upgrade came from clients. In a format 5, 6 or 7 database, children whose scope has closed
+uses format 12, which records detached and suspended tool calls, gives child agents a state,
+indexes and counts them by the call that created them, indexes those on stalled branches and
+records where messages came from. Fleet upgrades formats 5 through 11 to format 12 the first time
+it opens the database. Messages from before the upgrade came from clients. In a format 5, 6 or 7 database, children whose scope has closed
 become `ended`, keeping the time they entered their previous section. In a format 5 to 8
 database, calls made before the upgrade are counted, and calls that created agents change, so
 subscriptions report their counts. Indexing stalled branches changes no summaries or revisions.

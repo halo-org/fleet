@@ -34,6 +34,9 @@ pub struct AgentRecord {
     pub interrupt_includes_async_tool_calls: bool,
     #[serde(default)]
     pub tool_call_interrupt_intents: BTreeSet<String>,
+    /// The tool calls waiting for a wake time, absent in earlier records.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suspended_tool_calls: BTreeSet<String>,
     pub revision: u128,
     #[serde(default = "initial_metadata_revision")]
     pub metadata_revision: u128,
@@ -117,6 +120,9 @@ pub struct ToolCallRecord {
     /// The task handles bound to the call.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub task_handles: BTreeSet<String>,
+    /// The call's latest suspension, absent in earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<ToolCallSuspension>,
 }
 
 /// A tool call's first detach.
@@ -124,6 +130,14 @@ pub struct ToolCallRecord {
 pub struct ToolCallDetach {
     /// The cursor of its event, absent for an async call.
     pub event: Option<u128>,
+    pub resume: Option<String>,
+}
+
+/// A tool call's latest suspension.
+#[derive(Serialize, Deserialize)]
+pub struct ToolCallSuspension {
+    pub until: u64,
+    /// The resume value, replaced by a first detach after the suspension.
     pub resume: Option<String>,
 }
 
@@ -560,6 +574,23 @@ impl AgentRecord {
 }
 
 impl ToolCallRecord {
+    /// Records the call's first detach.
+    pub fn detach(&mut self, event: Option<u128>, resume: Option<String>) {
+        if let Some(suspension) = &mut self.suspension {
+            suspension.resume.clone_from(&resume);
+        }
+        self.detach = Some(ToolCallDetach { event, resume });
+    }
+
+    /// Returns the value saved by the call's latest suspension or first detach.
+    pub fn resume(&self) -> Option<&str> {
+        match (&self.suspension, &self.detach) {
+            (Some(suspension), _) => suspension.resume.as_deref(),
+            (None, Some(detach)) => detach.resume.as_deref(),
+            (None, None) => None,
+        }
+    }
+
     /// Returns whether the agent can continue before the call completes.
     pub const fn is_async(&self) -> bool {
         self.call.is_async || self.detach.is_some()
@@ -633,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_11() {
+    fn opening_marks_format_6_databases_as_format_12() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -656,7 +687,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(11)));
+        assert_eq!(formats, (Some(6), Some(12)));
     }
 
     #[test]

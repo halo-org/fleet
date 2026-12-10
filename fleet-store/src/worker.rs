@@ -244,6 +244,7 @@ pub fn append_tool_result(
         agent.revision,
     )?;
     call.revision = agent.revision;
+    crate::suspensions::remove(records, agent, &mut call)?;
     records.put(&key, &call)?;
     agent.tool_call_interrupt_intents.remove(&call_id);
     crate::tool_access_records::remove(records, agent.agent.id, &call_id)?;

@@ -5,7 +5,7 @@ use crate::{
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message,
     ModelResponse, ModelResponseChunk, RuntimeStore, StallReason, StallToken, Timestamp,
-    ToolCallId, ToolDetach, ToolResult, Wake,
+    ToolCallId, ToolDetach, ToolResult, ToolSuspension, Wake,
 };
 use futures_util::{Stream, stream};
 use redb::ReadableDatabase as _;
@@ -35,12 +35,12 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 10 databases are upgraded transactionally to format 11, which records detached
-    /// tool calls, gives child agents a state instead of an inbox section, indexes and counts
-    /// them by the call that created them, indexes those that are stalled or have stalled
-    /// descendants and records where messages came from. Earlier messages came from clients.
-    /// Format 5 databases also gain indexes of the agents holding each blob and the request
-    /// receipts of each agent. Older binaries cannot reopen an upgraded database.
+    /// Format 5 to 11 databases are upgraded transactionally to format 12, which records detached
+    /// and suspended tool calls, gives child agents a state instead of an inbox section, indexes
+    /// and counts them by the call that created them, indexes those that are stalled or have
+    /// stalled descendants and records where messages came from. Earlier messages came from
+    /// clients. Format 5 databases also gain indexes of the agents holding each blob and the
+    /// request receipts of each agent. Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -67,9 +67,9 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(11) => {}
-                None => records.put(&[], &11_u32)?,
-                Some(format @ 5..=10) => {
+                Some(12) => {}
+                None => records.put(&[], &12_u32)?,
+                Some(format @ 5..=11) => {
                     if format == 5 {
                         crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
@@ -83,12 +83,13 @@ impl Store {
                     } else if format == 9 {
                         crate::agents::index_stalled(&mut records)?;
                     }
-                    records.put(&[], &11_u32)?;
+                    records.put(&[], &12_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
             crate::agents::expire(&mut records, crate::agents::now_millis())?;
             crate::stalls::expire(&mut records, crate::agents::now_millis())?;
+            crate::suspensions::wake(&mut records, crate::agents::now_millis())?;
             crate::agents::index_releases(&mut records)?;
         }
         transaction.open_table(crate::blob_records::BYTES)?;
@@ -315,6 +316,7 @@ pub fn apply_agent_request(
                 interrupt_intent: false,
                 interrupt_includes_async_tool_calls: false,
                 tool_call_interrupt_intents: BTreeSet::new(),
+                suspended_tool_calls: BTreeSet::new(),
                 revision: 1,
                 metadata_revision: records::initial_metadata_revision(),
                 activity_revision: 1,
@@ -445,10 +447,7 @@ fn detach_synchronous_tool_call(
     let resume = detach.resume.clone();
     let event =
         records.append_event(agent, data::EventPayload::ToolCallDetached(call_id, detach))?;
-    record.detach = Some(records::ToolCallDetach {
-        event: Some(event),
-        resume,
-    });
+    record.detach(Some(event), resume);
     records.change(
         agent.agent.id,
         records::TOOL_CALL,
@@ -591,6 +590,12 @@ impl RuntimeStore for Store {
                     interrupt_intent: agent.interrupt_intent,
                     tool_call_interrupt_intents: tool_call_interrupt_intents(&records, &agent)?
                         .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                    suspended_tool_calls: agent
+                        .suspended_tool_calls
+                        .iter()
+                        .cloned()
                         .map(Into::into)
                         .collect(),
                     has_pending_messages: agent.pending_messages != 0,
@@ -1006,6 +1011,7 @@ impl RuntimeStore for Store {
                                 consumed_messages: agent.consumed_messages,
                                 detach: None,
                                 task_handles: BTreeSet::new(),
+                                suspension: None,
                             },
                         )?;
                         records.put(
@@ -1135,8 +1141,7 @@ impl RuntimeStore for Store {
                     }
                     let prepared = core::mem::replace(&mut record.prepared, true);
                     records.put(&key, &record)?;
-                    let resume = record.detach.and_then(|detach| detach.resume);
-                    Ok((prepared, resume))
+                    Ok((prepared, record.resume().map(Into::into)))
                 })
             })
             .await
@@ -1173,10 +1178,7 @@ impl RuntimeStore for Store {
                         return Err(StoreError::Conflict("tool call is interrupted"));
                     }
                     if record.call.is_async {
-                        record.detach = Some(records::ToolCallDetach {
-                            event: None,
-                            resume: detach.resume.clone(),
-                        });
+                        record.detach(None, detach.resume.clone());
                         records.put(&key, &record)?;
                         None
                     } else {
@@ -1192,6 +1194,49 @@ impl RuntimeStore for Store {
                     detach_synchronous_tool_call(records, agent, record, call_id, detach)
                 })?;
                 worker.notify_wake(agent_id.into(), false);
+                Ok(())
+            })
+            .await
+    }
+
+    async fn suspend_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        suspension: &ToolSuspension,
+    ) -> Result<(), StoreError> {
+        let call_id = String::from(call_id.clone());
+        let until = u64::from(suspension.until);
+        let resume = suspension.resume.clone();
+        self.worker()
+            .call(move |worker| {
+                let (waits, wake) = worker.mutate(agent_id.into(), |records, agent| {
+                    let key = records::key(records::TOOL_CALL, agent.agent.id, call_id.as_bytes());
+                    let mut record = records
+                        .get::<ToolCallRecord>(&key)?
+                        .ok_or(StoreError::Conflict("tool call does not exist"))?;
+                    if record.resolved_at.is_some() {
+                        return Err(StoreError::Conflict("tool call is already resolved"));
+                    }
+                    let waits = crate::suspensions::suspend(
+                        records,
+                        agent,
+                        &mut record,
+                        until,
+                        resume,
+                        crate::agents::now_millis(),
+                    )?;
+                    records.put(&key, &record)?;
+                    let wake =
+                        (!waits && agent.stalled.is_none()).then_some(agent.interrupt_intent);
+                    Ok((waits, wake))
+                })?;
+                if waits {
+                    worker.listeners.notify(Topic::ToolCallWakes);
+                }
+                if let Some(interrupt) = wake {
+                    worker.notify_wake(agent_id.into(), interrupt);
+                }
                 Ok(())
             })
             .await
