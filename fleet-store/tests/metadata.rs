@@ -7,7 +7,7 @@ mod tests {
     use core::assert_matches;
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-        ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage,
+        MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage,
         RuntimeStore as _,
     };
     use fleet_kit::{
@@ -32,6 +32,7 @@ mod tests {
     fn message() -> Message {
         Message {
             id: 1.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Steer,
             content: vec![ContentBlock::Text("Hello".into())],
         }

@@ -6,7 +6,7 @@ use crate::{
 use core::{fmt, num::NonZeroUsize, str::FromStr};
 use fleet_core::{
     Agent, Compaction, Configured, ContentBlock, Event, EventPayload, JsonObject, JsonValue,
-    Message, MessageMode, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
+    Message, MessageMode, MessageOrigin, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
     ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, Role, RoleParameterTarget,
     StallReason, ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
@@ -1027,8 +1027,10 @@ pub enum ApiPreviewKind<'a> {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiModelInput {
-    /// Content sent by the user.
+    /// Content of a message to the agent.
     User {
+        /// Where the message came from.
+        origin: ApiMessageOrigin,
         /// The content blocks.
         content: Vec<ApiContentBlock>,
     },
@@ -1271,6 +1273,19 @@ pub struct ApiMessage {
     pub content: Vec<ApiContentBlock>,
 }
 
+/// Where a message came from.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApiMessageOrigin {
+    /// A client.
+    Client,
+    /// A tool call of the receiving agent.
+    ToolCall {
+        /// The tool call ID.
+        call_id: String,
+    },
+}
+
 /// How a message should be delivered.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1345,6 +1360,8 @@ pub enum ApiEventPayload {
         /// The message ID.
         #[serde(serialize_with = "serialize_id")]
         message_id: u128,
+        /// Where the message came from.
+        origin: ApiMessageOrigin,
         /// The content blocks.
         content: Vec<ApiContentBlock>,
     },
@@ -1802,7 +1819,8 @@ impl FromStr for EventsQuery {
 impl From<ModelInput> for ApiModelInput {
     fn from(input: ModelInput) -> Self {
         match input {
-            ModelInput::User(content) => Self::User {
+            ModelInput::User(origin, content) => Self::User {
+                origin: origin.into(),
                 content: content.into_iter().map(Into::into).collect(),
             },
             ModelInput::Assistant(provenance, output) => Self::Assistant {
@@ -2022,8 +2040,20 @@ impl From<ApiMessage> for Message {
 
         Self {
             id: id.into(),
+            origin: MessageOrigin::Client,
             mode: mode.into(),
             content: content.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<MessageOrigin> for ApiMessageOrigin {
+    fn from(origin: MessageOrigin) -> Self {
+        match origin {
+            MessageOrigin::Client => Self::Client,
+            MessageOrigin::ToolCall(call_id) => Self::ToolCall {
+                call_id: call_id.into(),
+            },
         }
     }
 }
@@ -2105,8 +2135,9 @@ impl From<Event> for ApiEvent {
 impl From<EventPayload> for ApiEventPayload {
     fn from(payload: EventPayload) -> Self {
         match payload {
-            EventPayload::Input(message_id, content) => Self::Input {
+            EventPayload::Input(message_id, origin, content) => Self::Input {
                 message_id: message_id.into(),
+                origin: origin.into(),
                 content: content.into_iter().map(Into::into).collect(),
             },
             EventPayload::ModelResponse(response) => Self::ModelResponse(response.into()),
@@ -2454,6 +2485,7 @@ mod tests {
         assert_eq!(agent.role.config["language"], "english");
         assert!(agent.extensions.is_empty());
         assert_eq!(message.id, 2.into());
+        assert_eq!(message.origin, MessageOrigin::Client);
         assert_eq!(message.mode, MessageMode::Steer);
         assert_eq!(message.content, vec![ContentBlock::Text("Hello".into())]);
     }
@@ -2650,6 +2682,76 @@ mod tests {
     }
 
     #[test]
+    fn serialize_input_reports_its_origin() {
+        let input = |origin| {
+            serde_json::to_value(ApiEventPayload::from(EventPayload::Input(
+                1.into(),
+                origin,
+                vec![ContentBlock::Text("Hello".into())],
+            )))
+            .unwrap()
+        };
+
+        assert_eq!(
+            input(MessageOrigin::Client),
+            json!({
+                "type": "input",
+                "message_id": "1",
+                "origin": {
+                    "type": "client",
+                },
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Hello",
+                    },
+                ],
+            })
+        );
+        assert_eq!(
+            input(MessageOrigin::ToolCall("call_1".into()))["origin"],
+            json!({
+                "type": "tool_call",
+                "call_id": "call_1",
+            })
+        );
+    }
+
+    #[test]
+    fn serialize_user_model_input_reports_its_origin() {
+        let input = |origin| {
+            serde_json::to_value(ApiModelInput::from(ModelInput::User(
+                origin,
+                vec![ContentBlock::Text("Hello".into())],
+            )))
+            .unwrap()
+        };
+
+        assert_eq!(
+            input(MessageOrigin::Client),
+            json!({
+                "type": "user",
+                "origin": {
+                    "type": "client",
+                },
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Hello",
+                    },
+                ],
+            })
+        );
+        assert_eq!(
+            input(MessageOrigin::ToolCall("call_1".into()))["origin"],
+            json!({
+                "type": "tool_call",
+                "call_id": "call_1",
+            })
+        );
+    }
+
+    #[test]
     fn serialize_tool_calls_name_a_toolkit_only_for_toolkit_tools() {
         let call = |tool| {
             serde_json::to_value(ApiToolCall::from(ToolCall {
@@ -2762,7 +2864,10 @@ mod tests {
             payload: EventPayload::Compaction(Compaction {
                 last_event: 19.into(),
                 input: vec![
-                    ModelInput::User(vec![ContentBlock::Text("request".into())]),
+                    ModelInput::User(
+                        MessageOrigin::Client,
+                        vec![ContentBlock::Text("request".into())],
+                    ),
                     ModelInput::Assistant(
                         provenance.clone(),
                         vec![ModelOutput::Text("response".into())],

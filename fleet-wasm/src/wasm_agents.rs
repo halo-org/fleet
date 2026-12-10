@@ -284,8 +284,9 @@ impl From<Event> for agents::Event {
         Self {
             cursor: value.cursor.into(),
             payload: match value.payload {
-                EventPayload::Input(id, content) => agents::EventPayload::Input((
+                EventPayload::Input(id, origin, content) => agents::EventPayload::Input((
                     id.into(),
+                    (&origin).into(),
                     content.iter().map(Into::into).collect(),
                 )),
                 EventPayload::ModelResponse(response) => {

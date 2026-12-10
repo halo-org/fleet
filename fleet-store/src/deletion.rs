@@ -167,8 +167,8 @@ mod tests {
     use crate::{blob_records, role_records};
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-        ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, StallReason,
-        ToolCall, ToolKey,
+        MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
+        StallReason, ToolCall, ToolKey,
     };
     use fleet_kit::{AgentCollection as _, Agents as _, AgentsQuery, Blobs as _};
     use redb::{ReadableDatabase as _, TableHandle as _};
@@ -194,6 +194,7 @@ mod tests {
     fn message(images: &[u128]) -> Message {
         Message {
             id: 1.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: images
                 .iter()

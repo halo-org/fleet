@@ -4,7 +4,7 @@
 
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
+    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
 };
 use fleet_store::Store;
 
@@ -22,6 +22,7 @@ fn agent() -> Agent {
 fn message(id: u128) -> Message {
     Message {
         id: id.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![ContentBlock::Text("Hello".into())],
     }

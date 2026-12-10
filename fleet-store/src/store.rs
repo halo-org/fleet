@@ -35,11 +35,12 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 9 databases are upgraded transactionally to format 10, which records detached
+    /// Format 5 to 10 databases are upgraded transactionally to format 11, which records detached
     /// tool calls, gives child agents a state instead of an inbox section, indexes and counts
-    /// them by the call that created them and indexes those that are stalled or have stalled
-    /// descendants. Format 5 databases also gain indexes of the agents holding each blob and the
-    /// request receipts of each agent. Older binaries cannot reopen an upgraded database.
+    /// them by the call that created them, indexes those that are stalled or have stalled
+    /// descendants and records where messages came from. Earlier messages came from clients.
+    /// Format 5 databases also gain indexes of the agents holding each blob and the request
+    /// receipts of each agent. Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -66,9 +67,9 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(10) => {}
-                None => records.put(&[], &10_u32)?,
-                Some(format @ 5..=9) => {
+                Some(11) => {}
+                None => records.put(&[], &11_u32)?,
+                Some(format @ 5..=10) => {
                     if format == 5 {
                         crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
@@ -79,10 +80,10 @@ impl Store {
                     }
                     if format <= 8 {
                         crate::agents::index_calls(&mut records)?;
-                    } else {
+                    } else if format == 9 {
                         crate::agents::index_stalled(&mut records)?;
                     }
-                    records.put(&[], &10_u32)?;
+                    records.put(&[], &11_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -880,8 +881,10 @@ impl RuntimeStore for Store {
                         *consumed = consumed
                             .checked_add(1)
                             .expect("message count does not overflow");
-                        let cursor = records
-                            .append_event(agent, data::EventPayload::Input(id, message.content))?;
+                        let cursor = records.append_event(
+                            agent,
+                            data::EventPayload::Input(id, message.content, message.origin),
+                        )?;
                         records.change(
                             agent.agent.id,
                             records::MESSAGE,

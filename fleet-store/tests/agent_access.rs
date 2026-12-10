@@ -11,8 +11,8 @@ use core::{
 };
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
-    ToolOutput, ToolResult, TurnEnd, Wake,
+    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
+    ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentKind, AgentSummary, AgentUpdates, Agents as _,
@@ -75,6 +75,7 @@ async fn root(store: &Store) {
     };
     let message = Message {
         id: 1.into(),
+        origin: MessageOrigin::Client,
         mode: MessageMode::Queue,
         content: vec![],
     };
@@ -806,6 +807,7 @@ fn metadata_and_history_have_separate_authority() {
         assert_matches!(error, StoreError::AgentDenied);
         let message = Message {
             id: 2.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: vec![],
         };
@@ -946,6 +948,7 @@ fn queued_images_require_the_callers_grant() {
                 1.into(),
                 &Message {
                     id: 2.into(),
+                    origin: MessageOrigin::Client,
                     mode: MessageMode::Queue,
                     content: content.to_vec(),
                 },

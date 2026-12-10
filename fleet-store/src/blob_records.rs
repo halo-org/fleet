@@ -43,7 +43,9 @@ pub fn validate_input<T: ReadableTable<&'static [u8], &'static [u8]>>(
     let mut ids = Vec::new();
     for item in input {
         match item {
-            data::ModelInput::User(content) => ids.extend(validate(records, content_ids(content))?),
+            data::ModelInput::User(content) | data::ModelInput::UserFromToolCall(_, content) => {
+                ids.extend(validate(records, content_ids(content))?);
+            }
             data::ModelInput::ToolCallDetached(result) | data::ModelInput::ToolResult(result) => {
                 ids.extend(validate(records, content_ids(&result.output.content))?);
             }

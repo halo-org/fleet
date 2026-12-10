@@ -122,7 +122,7 @@ pub fn position(input: &[ModelInput]) -> Option<Position> {
     let mut responses = 0_usize;
     for input in input.iter().rev() {
         match input {
-            ModelInput::User(content) => {
+            ModelInput::User((_, content)) => {
                 return Some(Position {
                     script: text(content),
                     responses,
@@ -175,10 +175,13 @@ fn select(text: &str, responses: usize) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ModelCompaction, ModelOutput, ModelProvenance};
+    use crate::{
+        ModelCompaction, ModelOutput, ModelProvenance,
+        bindings::fleet::providers::types::MessageOrigin,
+    };
 
     fn user(text: &str) -> ModelInput {
-        ModelInput::User(vec![ContentBlock::Text(text.into())])
+        ModelInput::User((MessageOrigin::Client, vec![ContentBlock::Text(text.into())]))
     }
 
     fn provenance() -> ModelProvenance {

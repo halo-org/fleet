@@ -1,8 +1,8 @@
 /// Agent access scoped to a caller and its driving tool call.
 interface agents {
     use types.{
-        json-object, agent-id, configured, content-block, model-input, model-response,
-        model-usage, tool-call, tool-result,
+        json-object, agent-id, configured, content-block, message-origin, model-input,
+        model-response, model-usage, tool-call, tool-result,
     };
 
     /// The ID of a message.
@@ -64,7 +64,7 @@ interface agents {
     /// An agent event payload.
     variant event-payload {
         /// Input sent to the agent.
-        input(tuple<message-id, list<content-block>>),
+        input(tuple<message-id, message-origin, list<content-block>>),
         /// Response from the agent.
         model-response(model-response),
         /// Output of a tool call that continues in the background.

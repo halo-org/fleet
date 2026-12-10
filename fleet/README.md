@@ -1279,6 +1279,29 @@ the store's scope reconciler and `fleet-workspaces`. Plugins select workspace
 sources; the host loads current role instances and enforces its approved provider
 list.
 
+## Message origins
+
+Each message records where it came from. Messages sent over HTTP, and those a tool call queues
+for a child agent through the agents capability, come from a client. A message can also come
+from one of the agent's own tool calls, though no tool sends one yet. Fleet stores its content
+as it was sent, and the model provider decides how to show the model where it came from.
+
+The payload of an input event reports the origin:
+
+```json
+{
+  "type": "input",
+  "message_id": "1",
+  "origin": { "type": "client" },
+  "content": [{ "type": "text", "text": "Hello" }]
+}
+```
+
+A message from a tool call has the origin `{ "type": "tool_call", "call_id": "call_1" }`.
+The `user` input of a compaction reports `origin` in the same form.
+Plugins see the origin in model input and in the events the agents capability reads, so they
+must be rebuilt against the updated WIT files.
+
 ## Detached tool calls
 
 A tool can let a call continue in the background. It first gives an output for the model,
@@ -1544,9 +1567,10 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 10, which records detached tool calls, gives child agents a state, indexes and
-counts them by the call that created them and indexes those on stalled branches. Fleet upgrades
-formats 5 through 9 to format 10 the first time it opens the database. In a format 5, 6 or 7 database, children whose scope has closed
+uses format 11, which records detached tool calls, gives child agents a state, indexes and
+counts them by the call that created them, indexes those on stalled branches and records where
+messages came from. Fleet upgrades formats 5 through 10 to format 11 the first time it opens the
+database. Messages from before the upgrade came from clients. In a format 5, 6 or 7 database, children whose scope has closed
 become `ended`, keeping the time they entered their previous section. In a format 5 to 8
 database, calls made before the upgrade are counted, and calls that created agents change, so
 subscriptions report their counts. Indexing stalled branches changes no summaries or revisions.

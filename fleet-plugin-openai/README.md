@@ -91,7 +91,8 @@ toolkits involved, then resume the agent.
 Async tools are marked as async functions. When a call that is not async continues
 in the background, the output it gave then becomes the function's output, and its
 later result follows as a user message wrapped in
-`<tool_result call_id="...">` and `</tool_result>`.
+`<tool_result call_id="...">` and `</tool_result>`. A message from one of the agent's
+tool calls is likewise wrapped in `<tool_message call_id="...">` and `</tool_message>`.
 
 If a ChatGPT plan's usage limit gives a later reset time, it stalls the agent until
 then. Otherwise, a request answered with HTTP 429 or 503 and a `Retry-After` header
