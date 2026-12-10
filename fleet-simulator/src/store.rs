@@ -1120,7 +1120,11 @@ impl State {
         let consumed = !messages.is_empty();
 
         for message in messages {
-            agent.append_event(EventPayload::Input(message.id, message.content));
+            agent.append_event(EventPayload::Input(
+                message.id,
+                message.origin,
+                message.content,
+            ));
         }
 
         Ok(consumed)
@@ -1882,8 +1886,8 @@ mod tests {
         task::Context,
     };
     use fleet_core::{
-        Configured, ContentBlock, Error as _, JsonObject, ModelCompaction, ModelInput,
-        ModelProvenance, ModelUsage, ToolCall, ToolKey, ToolOutput,
+        Configured, ContentBlock, Error as _, JsonObject, MessageOrigin, ModelCompaction,
+        ModelInput, ModelProvenance, ModelUsage, ToolCall, ToolKey, ToolOutput,
     };
     use futures_util::{
         FutureExt as _,
@@ -1924,6 +1928,7 @@ mod tests {
     fn message(id: u128) -> Message {
         Message {
             id: id.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Steer,
             content: Vec::new(),
         }
@@ -1981,7 +1986,10 @@ mod tests {
         Compaction {
             last_event: last_event.into(),
             input: vec![
-                ModelInput::User(vec![ContentBlock::Text("retained input".into())]),
+                ModelInput::User(
+                    MessageOrigin::Client,
+                    vec![ContentBlock::Text("retained input".into())],
+                ),
                 ModelInput::Compaction(
                     response.provenance.clone(),
                     ModelCompaction {
@@ -2054,6 +2062,7 @@ mod tests {
 
         let queued = Message {
             id: 3.into(),
+            origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
             content: vec![ContentBlock::Text("queued".into())],
         };
@@ -2099,7 +2108,7 @@ mod tests {
                 events: vec![
                     Event {
                         cursor: 0.into(),
-                        payload: EventPayload::Input(0.into(), Vec::new()),
+                        payload: EventPayload::Input(0.into(), MessageOrigin::Client, Vec::new()),
                     },
                     Event {
                         cursor: 1.into(),
@@ -2125,7 +2134,7 @@ mod tests {
                 events: vec![
                     Event {
                         cursor: 0.into(),
-                        payload: EventPayload::Input(9.into(), Vec::new()),
+                        payload: EventPayload::Input(9.into(), MessageOrigin::Client, Vec::new()),
                     },
                     Event {
                         cursor: 1.into(),
@@ -2664,6 +2673,7 @@ mod tests {
         ] {
             let message = Message {
                 id: id.into(),
+                origin: MessageOrigin::Client,
                 mode,
                 content: vec![ContentBlock::Text(id.to_string())],
             };
@@ -2714,6 +2724,7 @@ mod tests {
             [1, 3, 0, 2]
                 .map(|id: u128| EventPayload::Input(
                     id.into(),
+                    MessageOrigin::Client,
                     vec![ContentBlock::Text(id.to_string())]
                 ))
                 .iter()

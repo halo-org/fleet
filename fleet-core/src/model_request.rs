@@ -140,8 +140,8 @@ where
             }
 
             match &event.payload {
-                EventPayload::Input(_, content) => {
-                    input_buffer.push(ModelInput::User(content.clone()));
+                EventPayload::Input(_, origin, content) => {
+                    input_buffer.push(ModelInput::User(origin.clone(), content.clone()));
                 }
                 EventPayload::ModelResponse(response) => {
                     for output in &response.output {
@@ -272,9 +272,9 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Compaction, Configured, ContentBlock, JsonObject, ModelCompaction, ModelProvenance,
-        ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolDetach, ToolKey,
-        ToolOutput, TurnEnd,
+        Compaction, Configured, ContentBlock, JsonObject, MessageOrigin, ModelCompaction,
+        ModelProvenance, ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolDetach,
+        ToolKey, ToolOutput, TurnEnd,
     };
     use alloc::vec;
     use core::fmt;
@@ -310,7 +310,11 @@ mod tests {
     fn input(cursor: u128, text: &str) -> Event {
         Event {
             cursor: cursor.into(),
-            payload: EventPayload::Input(cursor.into(), vec![ContentBlock::Text(text.into())]),
+            payload: EventPayload::Input(
+                cursor.into(),
+                MessageOrigin::Client,
+                vec![ContentBlock::Text(text.into())],
+            ),
         }
     }
 
@@ -384,10 +388,23 @@ mod tests {
             cursor: 2.into(),
             payload: EventPayload::TurnEnd(TurnEnd::Completed),
         };
-        let event_c = input(3, "second");
+        let event_c = Event {
+            cursor: 3.into(),
+            payload: EventPayload::Input(
+                3.into(),
+                MessageOrigin::ToolCall("call".into()),
+                vec![ContentBlock::Text("second".into())],
+            ),
+        };
         let expected = [
-            ModelInput::User(vec![ContentBlock::Text("first".into())]),
-            ModelInput::User(vec![ContentBlock::Text("second".into())]),
+            ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("first".into())],
+            ),
+            ModelInput::User(
+                MessageOrigin::ToolCall("call".into()),
+                vec![ContentBlock::Text("second".into())],
+            ),
         ];
 
         let events = [event_c, event_b, event_a].map(Ok::<_, fmt::Error>);
@@ -444,9 +461,10 @@ mod tests {
             token: "latest".into(),
             provenance: provenance(),
         };
-        let expected = [ModelInput::User(vec![ContentBlock::Text(
-            "follow-up".into(),
-        )])];
+        let expected = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("follow-up".into())],
+        )];
 
         let events = [event_c, event_b, event_a].map(Ok::<_, fmt::Error>);
         let stream = stream::iter(events);
@@ -469,7 +487,10 @@ mod tests {
         let event_c = input(3, "follow-up");
         let expected = [
             compacted_input("summary"),
-            ModelInput::User(vec![ContentBlock::Text("follow-up".into())]),
+            ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("follow-up".into())],
+            ),
         ];
 
         let events = [event_c, event_b, event_a].map(Ok::<_, fmt::Error>);
@@ -583,7 +604,10 @@ mod tests {
         let event_a = input(1, "request");
         let event_b = model_response(2, "continuation");
         let expected = [
-            ModelInput::User(vec![ContentBlock::Text("request".into())]),
+            ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("request".into())],
+            ),
             ModelInput::Assistant(provenance(), vec![]),
         ];
 
@@ -613,7 +637,10 @@ mod tests {
         let event_b = model_response(2, "continuation");
         let event_c = compaction(3, 2, "summary");
         let expected = [
-            ModelInput::User(vec![ContentBlock::Text("original input".into())]),
+            ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("original input".into())],
+            ),
             ModelInput::Assistant(provenance(), vec![]),
         ];
 
