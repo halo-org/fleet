@@ -1263,6 +1263,64 @@ fn detached_tool_calls_outlast_their_turn_until_they_are_interrupted() {
 }
 
 #[test]
+fn suspended_tool_calls_run_again_once_their_time_passes() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["suspend"] },
+            "capabilities": { "workers": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "suspend": { "name": "fixture:suspend" } },
+        });
+        let (status, _) = put(fleet, "/roles/sleeper", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let now = || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            u64::try_from(now.as_millis()).unwrap()
+        };
+        let until = now() + 1_000;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "suspend", "input": { "until": until } }] },
+                { "text": "Done." },
+            ],
+        });
+
+        let end = start(fleet, "sleeper", &script).await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert!(now() >= until);
+        let events = events(fleet, "1").await;
+        let types = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            types,
+            [
+                "input",
+                "model_response",
+                "tool_result",
+                "model_response",
+                "turn_end"
+            ]
+        );
+        let call_id = events[1]["output"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            events[2]["output"]["content"][0]["text"],
+            format!("Woke from wake {call_id}.")
+        );
+        assert_eq!(reply(fleet).await, "Done.");
+    });
+}
+
+#[test]
 fn agents_created_in_nested_calls_belong_to_the_driving_call() {
     run_config(fixture_config(), async |fleet, providers| {
         let provider = json!({
@@ -4983,6 +5041,7 @@ async fn output(
         match events.next().await.expect("tools end with an output")? {
             ToolEvent::Output(output) => return Ok(output),
             ToolEvent::Detached(_) => {}
+            ToolEvent::Suspended(suspension) => panic!("unexpected suspension: {suspension:?}"),
         }
     }
 }

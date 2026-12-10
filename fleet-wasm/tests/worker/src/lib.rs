@@ -23,8 +23,8 @@ mod component {
             prompts,
             setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
             tools::{
-                self, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, Toolkit, ToolsError,
-                ToolsErrorKind,
+                self, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, ToolSuspension, Toolkit,
+                ToolsError, ToolsErrorKind,
             },
             worker,
         },
@@ -269,6 +269,20 @@ mod component {
         }
     }
 
+    /// Suspends until the input's `until` with a resume value, or returns the resume value.
+    fn suspend(context: &ToolContext, resume: Option<String>, input: &str) -> ToolEvent {
+        let input: Value = serde_json::from_str(input).unwrap_or_default();
+        resume.map_or_else(
+            || {
+                ToolEvent::Suspended(ToolSuspension {
+                    until: input["until"].as_u64().unwrap_or_default(),
+                    resume: Some(format!("wake {}", context.call_id)),
+                })
+            },
+            |resume| ToolEvent::Output(text(format!("Woke from {resume}."))),
+        )
+    }
+
     /// Creates an image whose ID is derived from the call ID and returns it.
     async fn image(context: &ToolContext) -> Result<ToolOutput, ToolsError> {
         let low = context
@@ -345,7 +359,7 @@ mod component {
         async fn execute(
             context: ToolContext,
             _is_retry: bool,
-            _resume: Option<String>,
+            resume: Option<String>,
             input: String,
         ) -> StreamReader<Result<ToolEvent, ToolsError>> {
             let (mut writer, reader) = bindings::wit_stream::new();
@@ -367,6 +381,11 @@ mod component {
                         return;
                     }
                     "image" => image(&context).await,
+                    "suspend" => {
+                        let event = suspend(&context, resume, &input);
+                        drop(writer.write_one(Ok(event)).await);
+                        return;
+                    }
                     _ => Ok(output(context, "executed")),
                 };
                 drop(writer.write_one(output.map(ToolEvent::Output)).await);

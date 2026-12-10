@@ -118,6 +118,8 @@ pub enum PluginToolAccessError<E> {
     },
     /// The tool ended its execution without an output.
     IncompleteOutput(ToolKey),
+    /// The tool suspended the call, which only a driving call can do.
+    Suspended(ToolKey),
     /// A call to forget is running.
     CallRunning(String),
 }
@@ -328,6 +330,9 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
         let output = loop {
             match events.next().await {
                 Some(Ok(ToolEvent::Detached(_))) => {}
+                Some(Ok(ToolEvent::Suspended(_))) => {
+                    return Err(PluginToolAccessError::Suspended(tool.clone()));
+                }
                 Some(Ok(ToolEvent::Output(output))) => break output,
                 Some(Err(error))
                     if fleet_core::Error::<ToolsErrorKind>::kind(&error)
@@ -512,6 +517,13 @@ impl<E> fmt::Display for PluginToolAccessError<E> {
             Self::IncompleteOutput(tool) => {
                 write!(f, "tool {} ended without an output", describe(tool))
             }
+            Self::Suspended(tool) => {
+                write!(
+                    f,
+                    "tool {} suspended, which calls through tool access cannot do",
+                    describe(tool)
+                )
+            }
             Self::CallRunning(key) => write!(f, "call {key} cannot be forgotten while it runs"),
         }
     }
@@ -530,6 +542,7 @@ impl<E: Error + 'static> Error for PluginToolAccessError<E> {
             | Self::Unlisted { .. }
             | Self::ToolsUnavailable
             | Self::IncompleteOutput(_)
+            | Self::Suspended(_)
             | Self::CallRunning(_) => None,
         }
     }
@@ -550,7 +563,8 @@ impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAcces
             | Self::LoadTools { .. }
             | Self::ExecuteTool { .. }
             | Self::ProduceInterruptedOutput { .. }
-            | Self::IncompleteOutput(_) => ToolAccessErrorKind::Other,
+            | Self::IncompleteOutput(_)
+            | Self::Suspended(_) => ToolAccessErrorKind::Other,
         }
     }
 
@@ -559,7 +573,8 @@ impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAcces
             Self::RoleNotFound(_)
             | Self::InvalidParameters { .. }
             | Self::ToolNotFound(_)
-            | Self::Unlisted { .. } => Recovery::Never,
+            | Self::Unlisted { .. }
+            | Self::Suspended(_) => Recovery::Never,
             Self::LoadTools { source, .. }
             | Self::ExecuteTool { source, .. }
             | Self::ProduceInterruptedOutput { source, .. } => source.recovery(),
@@ -580,7 +595,7 @@ mod tests {
         ClientStore as _, Configured, ContentBlock, Error as _, Message, MessageMode,
         MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleParameter,
         RoleParameterTarget, RoleTool, RoleToolkit, Tool, ToolCall, ToolDetach, ToolName,
-        ToolResult, Toolkit, ToolkitName,
+        ToolResult, ToolSuspension, Toolkit, ToolkitName,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::{
@@ -592,8 +607,8 @@ mod tests {
 
     /// Tools that behave as their names say and record their executions.
     ///
-    /// Every tool detaches before its output. `echo` returns its input's `text` and `flaky` fails
-    /// its first execution until a time.
+    /// Every tool detaches before its output, or suspends instead when its input has `until`.
+    /// `echo` returns its input's `text` and `flaky` fails its first execution until a time.
     /// `unsafe` never completes a first attempt and is unsafe to retry. `gate` waits to be notified.
     /// `nested` calls `echo` through tool access and adds its scope and state as structured content.
     #[derive(Default)]
@@ -640,10 +655,22 @@ mod tests {
                 output: text("detached"),
                 resume: None,
             };
-            stream::iter([Ok(ToolEvent::Detached(detach))]).chain(
-                stream::once(self.output(context, is_retry, input))
-                    .map(|output| output.map(ToolEvent::Output)),
-            )
+            let suspension = input
+                .get("until")
+                .and_then(serde_json::Value::as_u64)
+                .map(|until| ToolSuspension {
+                    until: until.into(),
+                    resume: None,
+                });
+            stream::iter([Ok(ToolEvent::Detached(detach))]).chain(stream::once(async move {
+                match suspension {
+                    Some(suspension) => Ok(ToolEvent::Suspended(suspension)),
+                    None => self
+                        .output(context, is_retry, input)
+                        .await
+                        .map(ToolEvent::Output),
+                }
+            }))
         }
 
         fn interrupted_output(
@@ -1005,6 +1032,27 @@ mod tests {
                     ("script:unsafe".into(), b.clone(), false),
                     ("script:unsafe".into(), b, true),
                 ]
+            );
+        });
+    }
+
+    #[test]
+    fn calls_that_suspend_fail() {
+        run(async || {
+            let script = Arc::default();
+            let (_, access) = access(&script, 1024).await;
+            let until = JsonObject::from_iter([("until".into(), 1_000.into())]);
+
+            let error = access
+                .call("a", &ToolKey::Tool("echo".into()), &until)
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.kind(), ToolAccessErrorKind::Other);
+            assert_eq!(error.recovery(), Recovery::Never);
+            assert_eq!(
+                error.to_string(),
+                "tool echo suspended, which calls through tool access cannot do"
             );
         });
     }
