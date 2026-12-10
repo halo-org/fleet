@@ -8,7 +8,7 @@ use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, ClientStoreErrorKind, Compaction, Event, EventCursor,
     EventPayload, Message, MessageId, MessageMode, ModelOutput, ModelResponse, ModelResponseChunk,
     RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp, ToolCallId,
-    ToolDetach, ToolResult, TurnEnd, Wake,
+    ToolDetach, ToolResult, ToolSuspension, TurnEnd, Wake,
 };
 use futures_util::{Stream, StreamExt as _, future, stream};
 use std::{
@@ -76,11 +76,14 @@ pub struct ToolCallSnapshot {
     pub is_async: bool,
     /// Whether the call has detached.
     pub is_detached: bool,
-    /// The resume value saved when the call detached.
+    /// The resume value saved when the call detached or suspended.
     pub resume: Option<String>,
+    /// When the call is executed again, if it is suspended until a time that has not passed.
+    pub suspended_until: Option<Timestamp>,
 }
 
 struct State {
+    now: Timestamp,
     idempotency_keys: BTreeMap<String, ClientRequest>,
     agents: BTreeMap<AgentId, AgentRecord>,
     partitions: BTreeMap<PartitionId, PartitionState>,
@@ -189,6 +192,7 @@ struct StoreSimulatorConfig {
     append_compaction: WrapConfig,
     prepare_tool_call: WrapConfig,
     detach_tool_call: WrapConfig,
+    suspend_tool_call: WrapConfig,
     append_tool_result: WrapConfig,
     create_agent: WrapConfig,
     interrupt_agent: WrapConfig,
@@ -211,6 +215,7 @@ impl<'sim> StoreSimulator<'sim> {
             scheduler,
             config,
             state: Mutex::new(State {
+                now: 0.into(),
                 idempotency_keys: BTreeMap::new(),
                 agents: BTreeMap::new(),
                 partitions: BTreeMap::new(),
@@ -315,6 +320,38 @@ impl<'sim> StoreSimulator<'sim> {
                 (*id, snapshot)
             })
             .collect()
+    }
+
+    /// Advances the time of suspended tool calls to `now` and wakes the calls whose time has passed.
+    ///
+    /// Stall deadlines do not pass. Stalled agents are not woken until their stall is cleared.
+    pub fn wake_tool_calls(&self, now: Timestamp) {
+        self.mutate(|state| {
+            state.now = state.now.max(now);
+            let mut wakes = Vec::new();
+
+            for agent in state.agents.values_mut() {
+                let mut is_woken = false;
+
+                for call in agent.unresolved_tool_calls.values_mut() {
+                    if call.suspended_until.is_some_and(|until| until <= now) {
+                        call.suspended_until = None;
+                        is_woken = true;
+                    }
+                }
+
+                if is_woken
+                    && let Some(owner) = agent.wake_owner
+                    && let Some(wake) = agent.initial_wake()
+                {
+                    wakes.push((owner, wake));
+                }
+            }
+
+            for (owner, wake) in wakes {
+                state.enqueue_wake(owner, wake);
+            }
+        });
     }
 
     /// Moves one randomly selected agent to another wake partition.
@@ -696,6 +733,25 @@ impl RuntimeStore for StorePartition<'_, '_> {
                 async {
                     self.store
                         .mutate(|state| state.detach_tool_call(agent_id, call_id, detach))
+                },
+            )
+            .await
+    }
+
+    async fn suspend_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        suspension: &ToolSuspension,
+    ) -> Result<(), Self::Error> {
+        self.store
+            .scheduler
+            .wrap(
+                &self.store.config.suspend_tool_call,
+                StoreSimulatorError::random,
+                async {
+                    self.store
+                        .mutate(|state| state.suspend_tool_call(agent_id, call_id, suspension))
                 },
             )
             .await
@@ -1233,6 +1289,7 @@ impl State {
                         is_async: call.is_async,
                         is_detached: false,
                         resume: None,
+                        suspended_until: None,
                     },
                 );
             }
@@ -1397,6 +1454,40 @@ impl State {
             if let Some(owner) = agent.wake_owner {
                 self.enqueue_wake(owner, Wake::Reconcile(agent_id));
             }
+        }
+
+        Ok(())
+    }
+
+    fn suspend_tool_call(
+        &mut self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        suspension: &ToolSuspension,
+    ) -> Result<(), RuntimeError> {
+        let agent = self
+            .agents
+            .get_mut(&agent_id)
+            .ok_or_else(|| RuntimeError::conflict("agent does not exist"))?;
+
+        if !agent.tool_call_ids.contains(call_id) {
+            return Err(RuntimeError::conflict("tool call does not exist"));
+        }
+
+        let call = agent
+            .unresolved_tool_calls
+            .get_mut(call_id)
+            .ok_or_else(|| RuntimeError::conflict("tool call is already resolved"))?;
+
+        call.has_been_prepared = false;
+        call.resume.clone_from(&suspension.resume);
+        call.suspended_until = (suspension.until > self.now).then_some(suspension.until);
+
+        if call.suspended_until.is_none()
+            && let Some(owner) = agent.wake_owner
+            && let Some(wake) = agent.initial_wake()
+        {
+            self.enqueue_wake(owner, wake);
         }
 
         Ok(())
@@ -1603,6 +1694,12 @@ impl AgentRecord {
             parked_at: self.parked_at,
             interrupt_intent: self.interrupt_intent,
             tool_call_interrupt_intents: self.tool_call_interrupt_intents(),
+            suspended_tool_calls: self
+                .unresolved_tool_calls
+                .iter()
+                .filter(|(_, call)| call.suspended_until.is_some())
+                .map(|(id, _)| id.clone())
+                .collect(),
             has_pending_messages: !self.pending_messages.is_empty(),
             is_stalled: self.stalled.is_some(),
             stall_token: self.stall_token.into(),
@@ -1873,6 +1970,7 @@ impl StoreSimulatorConfig {
             stall: WrapConfig::generate(rng),
             resume_agent: WrapConfig::generate(rng),
             detach_tool_call: WrapConfig::generate(rng),
+            suspend_tool_call: WrapConfig::generate(rng),
         }
     }
 }
@@ -2058,6 +2156,7 @@ mod tests {
             is_async,
             is_detached: false,
             resume: None,
+            suspended_until: None,
         };
 
         let queued = Message {
@@ -2598,6 +2697,7 @@ mod tests {
                 is_async: true,
                 is_detached: true,
                 resume: Some("task".into()),
+                suspended_until: None,
             }
         );
     }

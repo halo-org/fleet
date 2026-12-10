@@ -355,7 +355,9 @@ impl State {
 }
 
 impl ToolsSimulatorError {
-    const fn unsafe_to_retry(message: &'static str) -> Self {
+    /// Creates an error that makes retrying the tool call unsafe.
+    #[must_use]
+    pub const fn unsafe_to_retry(message: &'static str) -> Self {
         Self {
             inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::UnsafeToRetry, message),
         }
@@ -533,6 +535,7 @@ mod tests {
                 {
                     ToolEvent::Output(output) => return Ok(output),
                     ToolEvent::Detached(_) => {}
+                    ToolEvent::Suspended(_) => unreachable!("simulated tools do not suspend"),
                 }
             }
         }

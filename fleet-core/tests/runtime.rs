@@ -3,11 +3,11 @@
 use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
-    ErrorHandler, EventPayload, JsonObject, Message, MessageMode, MessageOrigin, ModelName,
-    ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName, RoleParameter,
-    RoleParameterTarget, RoleTool, RoleToolkit, RuntimeStore as _, StallReason, Timestamp, Tool,
-    ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName, ToolOutput,
-    Toolkit, ToolkitName, Tools, TurnEnd,
+    ErrorHandler, EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin,
+    ModelName, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName,
+    RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit, RuntimeStore as _, StallReason,
+    Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName,
+    ToolOutput, ToolSuspension, Toolkit, ToolkitName, Tools, TurnEnd,
 };
 use fleet_simulator::{PartitionId, Scheduler, Simulator, ToolsSimulatorError};
 use futures_util::{Stream, StreamExt as _, future::join, stream};
@@ -742,7 +742,7 @@ fn run_finishes_async_tool_calls_while_the_model_is_stalled() {
         let call = ToolCallId::from("call");
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(id) => *id == call && !is_stalled(&simulator, &agent),
-            Hold::Detach(_) => false,
+            Hold::Detach(_) | Hold::Idle => false,
             Hold::Error => log.executions.is_empty(),
         });
 
@@ -811,7 +811,7 @@ fn run_keeps_tool_results_that_complete_while_stalling() {
         simulator.models.set_error(&model, Some(Recovery::Never));
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(_) => !log.has_errors,
-            Hold::Detach(_) => false,
+            Hold::Detach(_) | Hold::Idle => false,
             Hold::Error => log.completions.is_empty(),
         });
 
@@ -863,7 +863,7 @@ fn run_finishes_sibling_tool_calls_while_a_tool_call_is_stalled() {
         let running_call = ToolCallId::from("running");
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(id) => *id == running_call && !is_stalled(&simulator, &agent),
-            Hold::Detach(_) => false,
+            Hold::Detach(_) | Hold::Idle => false,
             Hold::Error => !log.executions.iter().any(|(id, _)| *id == running_call),
         });
         let calls = [
@@ -931,7 +931,7 @@ fn run_interrupts_tool_calls_running_while_stalled() {
         simulator.models.set_error(&model, Some(Recovery::Never));
         let hooks = Hooks::new(&simulator, |hold, log| match hold {
             Hold::ToolCall(_) => true,
-            Hold::Detach(_) => false,
+            Hold::Detach(_) | Hold::Idle => false,
             Hold::Error => log.executions.is_empty(),
         });
 
@@ -995,7 +995,7 @@ fn run_appends_spared_tool_results_after_a_stalled_interrupt_settles() {
         simulator.models.set_error(&model, Some(Recovery::Never));
         let hooks = Hooks::new(&simulator, |hold, _| match hold {
             Hold::ToolCall(_) => !is_stalled(&simulator, &agent),
-            Hold::Detach(_) | Hold::Error => false,
+            Hold::Detach(_) | Hold::Error | Hold::Idle => false,
         });
         let calls = [
             tool_call("interrupted", "interrupted", false),
@@ -1070,7 +1070,7 @@ fn run_continues_while_a_detached_tool_call_runs() {
         let call = ToolCallId::from("call");
         let hooks = Hooks::new(&simulator, |hold, _| match hold {
             Hold::ToolCall(id) => *id == call && !is_parked(&simulator, &agent),
-            Hold::Detach(_) | Hold::Error => false,
+            Hold::Detach(_) | Hold::Error | Hold::Idle => false,
         })
         .detaching(["call"]);
 
@@ -1138,7 +1138,7 @@ fn run_interrupts_detached_tool_calls_only_for_their_own_intents() {
         add_tools(&mut simulator, &agent, [("tool", &tool)]);
         let hooks = Hooks::new(&simulator, |hold, _| match hold {
             Hold::ToolCall(id) => ["detached", "blocked"].contains(&id.as_ref()),
-            Hold::Detach(_) | Hold::Error => false,
+            Hold::Detach(_) | Hold::Error | Hold::Idle => false,
         })
         .detaching(["detached"]);
         let calls = [
@@ -1219,7 +1219,7 @@ fn run_keeps_tool_calls_blocking_when_they_detach_after_an_interrupt() {
         add_tools(&mut simulator, &agent, [("tool", &tool)]);
         let hooks = Hooks::new(&simulator, |hold, _| match hold {
             Hold::Detach(_) => !simulator.store.snapshot()[&agent.id].interrupt_intent,
-            Hold::ToolCall(_) | Hold::Error => false,
+            Hold::ToolCall(_) | Hold::Error | Hold::Idle => false,
         })
         .detaching(["call"]);
 
@@ -1343,7 +1343,7 @@ fn run_resumes_detached_tool_calls_from_compactions() {
                         matches!(payload, EventPayload::Compaction(_))
                     })
             }
-            Hold::Detach(_) | Hold::Error => false,
+            Hold::Detach(_) | Hold::Error | Hold::Idle => false,
         })
         .detaching(["call"]);
         let ModelOutput::ToolCall(call) = tool_call("call", "tool", false) else {
@@ -1420,11 +1420,450 @@ fn run_resumes_detached_tool_calls_from_compactions() {
     }
 }
 
+#[test]
+fn run_waits_for_blocking_tool_calls_until_their_time_passes() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks =
+            Hooks::new(&simulator, |_, _| false).suspending("call", [(1_000, Some("wake"))]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            hooks.run(partition).await;
+        });
+        let suspended = simulator.store.snapshot().remove(&agent.id).unwrap();
+
+        simulator.store.wake_tool_calls(999.into());
+        scheduler.run(hooks.run(partition));
+        let early = simulator.store.snapshot().remove(&agent.id).unwrap();
+
+        simulator.store.wake_tool_calls(1_000.into());
+        scheduler.run(hooks.run(partition));
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(suspended.events.len(), 2);
+        assert_eq!(
+            suspended.unresolved_tool_calls[&"call".into()].suspended_until,
+            Some(1_000.into())
+        );
+        assert_eq!(early, suspended);
+        assert_matches!(
+            &snapshot.events[2].payload,
+            EventPayload::ToolResult(result) if result.call_id == "call".into()
+        );
+        assert_eq!(
+            snapshot.events.last().unwrap().payload,
+            EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+        assert_eq!(hooks.executions("call"), [false, false]);
+        assert_eq!(hooks.resumes("call"), [None, Some("wake".into())]);
+    }
+}
+
+#[test]
+fn run_wakes_suspended_tool_calls_of_agents_it_has_left_idle() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        scheduler.disable_suspensions();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks = Hooks::new(&simulator, |hold, log| {
+            hold == Hold::Idle && log.executions.len() < 2
+        })
+        .suspending("call", [(1_000, None)]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            let wake = async {
+                until(|| hooks.has_idled()).await;
+                simulator.store.wake_tool_calls(1_000.into());
+            };
+
+            join(hooks.run(partition), wake).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(
+            snapshot.events.last().unwrap().payload,
+            EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+        assert_eq!(hooks.executions("call"), [false, false]);
+    }
+}
+
+#[test]
+fn run_continues_while_an_async_tool_call_is_suspended() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks = Hooks::new(&simulator, |_, _| false).suspending("call", [(1_000, None)]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", true)],
+            )
+            .await;
+            hooks.run(partition).await;
+        });
+        let suspended = simulator.store.snapshot().remove(&agent.id).unwrap();
+        let parked = is_parked(&simulator, &agent);
+
+        simulator.store.wake_tool_calls(1_000.into());
+        scheduler.run(hooks.run(partition));
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        let payloads = snapshot
+            .events
+            .iter()
+            .map(|event| &event.payload)
+            .collect::<Vec<_>>();
+        assert!(parked);
+        assert!(suspended.unresolved_tool_calls.contains_key(&"call".into()));
+        assert_eq!(suspended.pending_messages, []);
+        assert_matches!(
+            payloads[suspended.events.len()],
+            EventPayload::ToolResult(result) if result.call_id == "call".into()
+        );
+        assert_eq!(
+            payloads.last(),
+            Some(&&EventPayload::TurnEnd(TurnEnd::Completed))
+        );
+        assert_eq!(hooks.executions("call"), [false, false]);
+    }
+}
+
+#[test]
+fn run_replaces_resume_values_with_each_suspension() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks = Hooks::new(&simulator, |_, _| false)
+            .detaching(["call"])
+            .suspending("call", [(1_000, Some("first")), (2_000, None)]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            hooks.run(partition).await;
+        });
+        simulator.store.wake_tool_calls(1_000.into());
+        scheduler.run(hooks.run(partition));
+        simulator.store.wake_tool_calls(2_000.into());
+        scheduler.run(hooks.run(partition));
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        let detaches = snapshot
+            .events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::ToolCallDetached(..)))
+            .count();
+        assert_eq!(detaches, 1);
+        assert!(snapshot.events.iter().any(|event| {
+            matches!(&event.payload, EventPayload::ToolResult(result) if result.call_id == "call".into())
+        }));
+        assert_eq!(hooks.executions("call"), [false, false, false]);
+        assert_eq!(hooks.resumes("call"), [None, Some("first".into()), None]);
+    }
+}
+
+#[test]
+fn run_interrupts_unsafe_tool_calls_with_the_latest_resume_value() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let suspending = Hooks::new(&simulator, |_, _| false)
+            .detaching(["detached"])
+            .suspending("suspended", [(1_000, Some("suspension"))])
+            .suspending("detached", [(1_000, Some("suspension"))]);
+        let failing = Hooks::new(&simulator, |_, _| false)
+            .detaching(["suspended", "detached"])
+            .failing(["suspended", "detached"]);
+        let calls = [
+            tool_call("suspended", "tool", false),
+            tool_call("detached", "tool", false),
+        ];
+
+        scheduler.run(async {
+            start_turn(&simulator, partition, &agent, calls).await;
+            suspending.run(partition).await;
+        });
+        simulator.store.wake_tool_calls(1_000.into());
+        scheduler.run(failing.run(partition));
+
+        assert_eq!(
+            failing.interruptions("suspended"),
+            [Some("suspended".into())]
+        );
+        assert_eq!(
+            failing.interruptions("detached"),
+            [Some("suspension".into())]
+        );
+    }
+}
+
+#[test]
+fn run_retries_woken_tool_calls_only_after_they_start() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        simulator.tools.set_error(&tool, Some(Recovery::Never));
+        let hooks = Hooks::new(&simulator, |_, _| false).suspending("call", [(0, Some("wake"))]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            hooks.run(partition).await;
+        });
+
+        let stalled = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(
+            stalled.stalled,
+            Some(StallReason::ToolError { tool: tool.clone() })
+        );
+
+        simulator.tools.set_error(&tool, None);
+        scheduler.run(async {
+            simulator
+                .store
+                .resume_agent("resume", agent.id)
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(
+            snapshot.events.last().unwrap().payload,
+            EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+        assert_eq!(hooks.executions("call"), [false, false, true]);
+        assert_eq!(
+            hooks.resumes("call"),
+            [None, Some("wake".into()), Some("wake".into())]
+        );
+    }
+}
+
+#[test]
+fn run_holds_woken_tool_calls_while_stalled() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let store = simulator.store.partition(partition);
+        let hooks = Hooks::new(&simulator, |_, _| false).suspending("call", [(1_000, None)]);
+
+        scheduler.run(async {
+            start_turn(
+                &simulator,
+                partition,
+                &agent,
+                [tool_call("call", "tool", false)],
+            )
+            .await;
+            hooks.run(partition).await;
+
+            let state = store.agent_state(agent.id).await.unwrap().unwrap();
+            store
+                .stall(
+                    agent.id,
+                    state.latest_event,
+                    state.stall_token,
+                    &StallReason::ToolError { tool: tool.clone() },
+                    None,
+                )
+                .await
+                .unwrap();
+        });
+        simulator.store.wake_tool_calls(1_000.into());
+        scheduler.run(hooks.run(partition));
+        let held = hooks.executions("call");
+
+        scheduler.run(async {
+            simulator
+                .store
+                .resume_agent("resume", agent.id)
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_eq!(held, [false]);
+        assert_eq!(
+            snapshot.events.last().unwrap().payload,
+            EventPayload::TurnEnd(TurnEnd::Completed)
+        );
+        assert_eq!(hooks.executions("call"), [false, false]);
+    }
+}
+
+#[test]
+fn run_interrupts_suspended_tool_calls_like_running_ones() {
+    for seed in 0..10 {
+        println!("seed: {seed}");
+
+        let scheduler = Scheduler::new(seed);
+        scheduler.disable_faults();
+        let mut simulator = Simulator::new(&scheduler, seed);
+        let partition = simulator.store.add_partition();
+        let Some(tool) = simulator.tools.tool_names().first().cloned() else {
+            continue;
+        };
+        let agent = agent(simulator.roles.role_names()[0].clone());
+        add_tools(&mut simulator, &agent, [("tool", &tool)]);
+        let hooks = Hooks::new(&simulator, |_, _| false)
+            .suspending("blocking", [(1_000, Some("blocking"))])
+            .suspending("async", [(1_000, Some("async"))]);
+        let calls = [
+            tool_call("blocking", "tool", false),
+            tool_call("async", "tool", true),
+        ];
+
+        scheduler.run(async {
+            start_turn(&simulator, partition, &agent, calls).await;
+            hooks.run(partition).await;
+            simulator
+                .store
+                .interrupt_agent("interrupt", agent.id, false, None)
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+        let interrupted = simulator.store.snapshot().remove(&agent.id).unwrap();
+        let spared = hooks.interruptions("async");
+
+        scheduler.run(async {
+            simulator
+                .store
+                .interrupt_tool_calls("cancel", agent.id, &["async".into()])
+                .await
+                .unwrap();
+
+            hooks.run(partition).await;
+        });
+
+        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+        assert_matches!(
+            &interrupted.events[2].payload,
+            EventPayload::ToolResult(result) if result.call_id == "blocking".into()
+        );
+        assert_eq!(
+            interrupted.events[3].payload,
+            EventPayload::TurnEnd(TurnEnd::Interrupted)
+        );
+        assert_eq!(
+            interrupted.unresolved_tool_calls[&"async".into()].suspended_until,
+            Some(1_000.into())
+        );
+        assert_eq!(spared, []);
+        assert_matches!(
+            &snapshot.events[4].payload,
+            EventPayload::ToolResult(result) if result.call_id == "async".into()
+        );
+        assert_eq!(hooks.executions("blocking"), [false]);
+        assert_eq!(hooks.executions("async"), [false]);
+        assert_eq!(hooks.interruptions("blocking"), [Some("blocking".into())]);
+        assert_eq!(hooks.interruptions("async"), [Some("async".into())]);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold<'a> {
     ToolCall(&'a ToolCallId),
     Detach(&'a ToolCallId),
     Error,
+    Idle,
 }
 
 #[derive(Default)]
@@ -1434,17 +1873,21 @@ struct Log {
     interruptions: Vec<(ToolCallId, Option<String>)>,
     completions: BTreeSet<ToolCallId>,
     has_errors: bool,
+    has_idled: bool,
 }
 
-/// Simulated tools and error handling that record tool calls and hold them, their detaches, or the
-/// handling of errors, while `is_held` returns true.
+/// Simulated tools, error handling and idle handling that record tool calls and hold them, their
+/// detaches, the handling of errors, or the end of idleness, while `is_held` returns true.
 ///
 /// Calls with detaching IDs detach first, with their ID as the resume value. Other calls do not
-/// detach.
+/// detach. Calls with suspensions end their first executions with them instead of an output.
+/// Calls with failing IDs end their other executions as unsafe to retry.
 struct Hooks<'a, 'sim, H> {
     simulator: &'a Simulator<'sim>,
     is_held: H,
     detaching: BTreeSet<ToolCallId>,
+    suspensions: BTreeMap<ToolCallId, Vec<ToolSuspension>>,
+    failing: BTreeSet<ToolCallId>,
     log: Mutex<Log>,
 }
 
@@ -1457,6 +1900,8 @@ where
             simulator,
             is_held,
             detaching: BTreeSet::new(),
+            suspensions: BTreeMap::new(),
+            failing: BTreeSet::new(),
             log: Mutex::new(Log::default()),
         }
     }
@@ -1466,9 +1911,30 @@ where
         self
     }
 
+    fn suspending<const N: usize>(
+        mut self,
+        call_id: &str,
+        suspensions: [(u64, Option<&str>); N],
+    ) -> Self {
+        let suspensions = suspensions
+            .into_iter()
+            .map(|(until, resume)| ToolSuspension {
+                until: until.into(),
+                resume: resume.map(Into::into),
+            })
+            .collect();
+        self.suspensions.insert(call_id.into(), suspensions);
+        self
+    }
+
+    fn failing<const N: usize>(mut self, call_ids: [&str; N]) -> Self {
+        self.failing = call_ids.into_iter().map(Into::into).collect();
+        self
+    }
+
     fn run(&self, partition: PartitionId) -> impl Future<Output = ()> {
         fleet_core::run(
-            &self.simulator.idle_handler,
+            self,
             self,
             self.simulator.store.partition(partition),
             &self.simulator.roles,
@@ -1501,6 +1967,10 @@ where
             .filter(|(id, _)| *id == call_id.into())
             .map(|(_, resume)| resume.clone())
             .collect()
+    }
+
+    fn has_idled(&self) -> bool {
+        self.log.lock().expect("never poisoned").has_idled
     }
 
     fn interruptions(&self, call_id: &str) -> Vec<Option<String>> {
@@ -1540,6 +2010,17 @@ where
     ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
         let call_id = &context.call_id;
         let mut log = self.log.lock().expect("never poisoned");
+        let execution = log
+            .executions
+            .iter()
+            .filter(|(id, _)| id == call_id)
+            .count();
+        let suspension = self
+            .suspensions
+            .get(call_id)
+            .and_then(|suspensions| suspensions.get(execution))
+            .cloned();
+        let fails = self.failing.contains(call_id);
         log.executions.push((call_id.clone(), is_retry));
         log.resumes.push((call_id.clone(), resume.map(Into::into)));
         drop(log);
@@ -1551,6 +2032,14 @@ where
             }))
         });
         let output = async move {
+            if let Some(suspension) = suspension {
+                return Ok(ToolEvent::Suspended(suspension));
+            }
+
+            if fails {
+                return Err(ToolsSimulatorError::unsafe_to_retry("unsafe to retry"));
+            }
+
             let mut events = pin!(self.simulator.tools.execute(context, is_retry, None, input));
             let output = loop {
                 match events
@@ -1559,6 +2048,7 @@ where
                     .expect("simulated tools end with an output")
                 {
                     Ok(ToolEvent::Detached(_)) => {}
+                    Ok(ToolEvent::Suspended(_)) => unreachable!("simulated tools do not suspend"),
                     Ok(ToolEvent::Output(output)) => break Ok(ToolEvent::Output(output)),
                     Err(error) => break Err(error),
                 }
@@ -1630,6 +2120,21 @@ where
         self.simulator
             .error_handler
             .handle_error_with_backoff(error, retries)
+    }
+}
+
+impl<H> IdleHandler for Hooks<'_, '_, H>
+where
+    H: Fn(Hold<'_>, &Log) -> bool + Sync,
+{
+    fn on_idle(&self) -> impl Future<Output = ()> + Send {
+        self.log.lock().expect("never poisoned").has_idled = true;
+        let idle = self.simulator.idle_handler.on_idle();
+
+        async move {
+            self.hold(Hold::Idle).await;
+            idle.await;
+        }
     }
 }
 
