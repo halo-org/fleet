@@ -1,4 +1,7 @@
-use super::api;
+use super::{
+    api,
+    citations::{self, Citations},
+};
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
     ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
@@ -15,7 +18,7 @@ pub enum Step {
 }
 
 enum Start {
-    Text,
+    Text(Citations),
     Reasoning,
     ToolCall(String, String),
     ProviderToolCall(String),
@@ -69,8 +72,12 @@ impl<'a> Decoder<'a> {
                 delta,
             } => {
                 let index = self.index(output_index)?;
-                if !matches!(self.pending(index)?, Start::Text) {
+                let Start::Text(citations) = self.pending_mut(index)? else {
                     return Err(protocol("text delta does not belong to a text block"));
+                };
+                let delta = citations.push(&delta);
+                if delta.is_empty() {
+                    return Ok(Step::Skip);
                 }
                 ModelResponseChunk::TextDelta(index, delta)
             }
@@ -138,6 +145,15 @@ impl<'a> Decoder<'a> {
             .ok_or_else(|| protocol("model output block has not started"))
     }
 
+    fn pending_mut(&mut self, index: u32) -> Result<&mut Start, OpenAiError> {
+        if self.output.contains_key(&index) {
+            return Err(protocol("model output block has already ended"));
+        }
+        self.started
+            .get_mut(index as usize)
+            .ok_or_else(|| protocol("model output block has not started"))
+    }
+
     fn start(
         &mut self,
         output_index: u32,
@@ -149,7 +165,10 @@ impl<'a> Decoder<'a> {
         }
 
         let (start, chunk) = match item {
-            api::Output::Message { .. } => (Start::Text, ModelResponseChunk::TextStart(index)),
+            api::Output::Message { .. } => (
+                Start::Text(Citations::default()),
+                ModelResponseChunk::TextStart(index),
+            ),
             api::Output::Reasoning { .. } => {
                 (Start::Reasoning, ModelResponseChunk::ReasoningStart(index))
             }
@@ -183,17 +202,16 @@ impl<'a> Decoder<'a> {
         let output = api::Output::deserialize(&item)
             .map_err(|error| OpenAiError::source("failed to decode model output", error))?;
         let output = match (self.pending(index)?, output) {
-            (Start::Text, api::Output::Message { phase, content }) => {
+            (Start::Text(_), api::Output::Message { phase, content }) => {
                 self.last_phase = phase;
-                ModelOutput::Text(
-                    content
-                        .into_iter()
-                        .map(|content| match content {
-                            api::Content::OutputText { text } => text,
-                            api::Content::Refusal { refusal } => refusal,
-                        })
-                        .collect(),
-                )
+                let text = content
+                    .into_iter()
+                    .map(|content| match content {
+                        api::Content::OutputText { text } => text,
+                        api::Content::Refusal { refusal } => refusal,
+                    })
+                    .collect::<String>();
+                ModelOutput::Text(citations::strip(&text))
             }
             (
                 Start::Reasoning,

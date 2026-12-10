@@ -1,4 +1,5 @@
 mod api;
+mod citations;
 mod client;
 mod compaction;
 mod decoder;
@@ -849,6 +850,27 @@ mod tests {
         assert_eq!(second["input"][1], commentary);
         assert_eq!(first["instructions"], second["instructions"]);
         assert_eq!(first["store"], false);
+    }
+
+    #[test]
+    fn generate_removes_citation_markers() {
+        let text = "MIT will host it. \u{e200}cite\u{e202}turn0news12\u{e201}";
+        let http = TestHttp::new([response(&[message(text, None)], false)]);
+        let models = models(http);
+
+        let chunks = futures_executor::block_on(
+            models
+                .generate(&context(), None, &[])
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(
+            chunks[1..3],
+            [
+                ModelResponseChunk::TextDelta(0, "MIT will host it.".into()),
+                ModelResponseChunk::OutputEnd(0, ModelOutput::Text("MIT will host it.".into())),
+            ]
+        );
     }
 
     #[test]
