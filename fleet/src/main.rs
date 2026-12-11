@@ -45,6 +45,7 @@ mod server;
 mod signals;
 mod skill_api;
 mod subscription;
+mod task_models;
 mod web_push;
 mod workspace_locks;
 
@@ -82,6 +83,7 @@ pub(crate) use self::{
     },
     roles::RoleDefinition,
     sandbox_oauth::SandboxOAuth,
+    task_models::TaskModels,
     workspace_locks::WorkspaceLocks,
 };
 

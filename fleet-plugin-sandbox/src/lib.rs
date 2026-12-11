@@ -13,7 +13,7 @@ pub(crate) use self::{
     bindings::{
         exports::fleet::providers::models::{ModelsError, ModelsErrorKind, Recovery},
         fleet::providers::types::{
-            ContentBlock, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
+            ContentBlock, MessageOrigin, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
             WorkspacesError, WorkspacesErrorKind,
         },
     },

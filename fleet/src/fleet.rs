@@ -1,6 +1,6 @@
 use crate::{
     Authentication, Config, ErrorChain, ErrorHandler, IdleHandler, Notifications, Providers,
-    SandboxOAuth, WorkspaceLocks,
+    SandboxOAuth, TaskModels, WorkspaceLocks,
 };
 use core::{error::Error, fmt, pin::pin, time::Duration};
 use fleet_core::{
@@ -281,6 +281,7 @@ impl Fleet {
         workspaces: &(impl Workspaces<Error: Send> + WorkspaceResolvers<Error: Send> + Clone + Sync),
     ) {
         let state = &self.state;
+        let models = TaskModels::new(models, state.store.clone());
 
         let agents = async {
             loop {
@@ -291,7 +292,7 @@ impl Fleet {
                     ErrorHandler,
                     &state.store,
                     &state.store,
-                    models,
+                    &models,
                     tools,
                 )
                 .await;

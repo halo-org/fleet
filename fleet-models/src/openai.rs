@@ -760,27 +760,17 @@ mod tests {
                 {
                     "type": "message",
                     "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": "<tool_result call_id=\"call-build\">",
-                        },
-                        {
-                            "type": "input_text",
-                            "text": "Built.",
-                        },
-                        {
-                            "type": "input_text",
-                            "text": "</tool_result>",
-                        },
-                    ],
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Built.",
+                    }],
                 },
             ])
         );
     }
 
     #[test]
-    fn request_wraps_messages_from_tool_calls() {
+    fn request_sends_messages_from_tool_calls_as_user_messages() {
         let models = models(TestHttp::default());
         let context = context();
         let input = [ModelInput::User(
@@ -794,20 +784,10 @@ mod tests {
             json!([{
                 "type": "message",
                 "role": "user",
-                "content": [
-                    {
-                        "type": "input_text",
-                        "text": "<tool_message call_id=\"call-monitor\">",
-                    },
-                    {
-                        "type": "input_text",
-                        "text": "The build failed.",
-                    },
-                    {
-                        "type": "input_text",
-                        "text": "</tool_message>",
-                    },
-                ],
+                "content": [{
+                    "type": "input_text",
+                    "text": "The build failed.",
+                }],
             }])
         );
     }

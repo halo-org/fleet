@@ -1284,7 +1284,7 @@ list.
 Each message records where it came from. Messages sent over HTTP, and those a tool call queues
 for a child agent through the agents capability, come from a client. A message can also come
 from one of the agent's own tool calls, though no tool sends one yet. Fleet stores its content
-as it was sent, and the model provider decides how to show the model where it came from.
+as it was sent.
 
 The payload of an input event reports the origin:
 
@@ -1301,6 +1301,20 @@ A message from a tool call has the origin `{ "type": "tool_call", "call_id": "ca
 The `user` input of a compaction reports `origin` in the same form.
 Plugins see the origin in model input and in the events the agents capability reads, so they
 must be rebuilt against the updated WIT files.
+
+Models see a message from a tool call as user content between a text block
+`<task_message task="slack-prs">` and a text block `</task_message>`, naming the
+[task handles](#tool-calls) the call holds. The late result of a
+[detached call](#detached-tool-calls) is shown the same way in a `task_result` element. Several
+handles are sorted and separated by commas, as in `task="build, lint"`, and a call with
+none is not named, as in `<task_message>`. Handles escape `&`, `"` and `<` as `&amp;`, `&quot;`
+and `&lt;`. Fleet reads the handles when it makes each request, so a call that binds another
+handle after sending a message changes how later requests show it. Model providers receive
+both as user input from the call, with the elements in its content, and send it as other user
+content. Events and the API keep the content as it was sent. So does a compaction that returns
+this input unchanged, except that a late result it keeps without its detach becomes a message
+from the call. A summary or opaque state that a compaction returns keeps what the model was
+shown.
 
 ## Detached tool calls
 
@@ -1332,8 +1346,10 @@ The payload of a detach event is
 
 Its output has the shape of a tool result's. Compactions include the output as
 `tool_call_detached` model input, and tool call queries report a detached call that is still
-pending with `"is_async": true`. Tool providers must be rebuilt against the updated WIT files,
-since `execute` now streams the events of a call.
+pending with `"is_async": true`. A result that follows its detach in the model's input is shown
+as [user content](#message-origins) that names the call's tasks. Once a compaction replaces the
+detach, the result is given to the model the way an async call's result is. Tool providers must
+be rebuilt against the updated WIT files, since `execute` now streams the events of a call.
 
 ## Suspended tool calls
 

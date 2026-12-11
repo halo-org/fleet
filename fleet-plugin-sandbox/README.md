@@ -6,7 +6,7 @@ needs credentials and workers. It does not need process, filesystem or HTTP acce
 
 ## Model
 
-`scripted` follows the latest user message. Plain text gets the reply
+`scripted` follows the latest message from a client. Plain text gets the reply
 `You said: <text>`. A JSON object is a script:
 
 ```json
@@ -21,8 +21,8 @@ needs credentials and workers. It does not need process, filesystem or HTTP acce
 }
 ```
 
-Each response since that message advances to the next step, so tool results lead
-to the following step. After the last step the model replies `Done.`. A single
+Each response since that message advances to the next step, so tool results, and
+messages and late results from tool calls, lead to the following step. After the last step the model replies `Done.`. A single
 step can be sent without `steps`. Steps accept:
 
 - `reasoning` and `text`, streamed word by word.
