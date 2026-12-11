@@ -6,12 +6,18 @@
     reason = "the registry and its providers remain available through the assertions"
 )]
 
-use core::{pin::pin, time::Duration};
+use core::{assert_matches, pin::pin, time::Duration};
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, Tool, ToolContext,
-    ToolDetach, ToolEvent, ToolOutput, ToolSuspension, Tools, ToolsErrorKind,
+    Agent, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject,
+    Message, MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
+    RuntimeStore as _, Tool, ToolCall, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolOutput,
+    ToolSuspension, Tools, ToolsErrorKind,
 };
-use fleet_wasm::{Wasm, WasmCapabilities, WasmComponent, WasmError, WasmProvider, WasmRegistry};
+use fleet_kit::{MessageRecord, Queries as _};
+use fleet_store::Store;
+use fleet_wasm::{
+    Wasm, WasmAgents, WasmCapabilities, WasmComponent, WasmError, WasmProvider, WasmRegistry,
+};
 use futures_util::{FutureExt as _, Stream, StreamExt as _, future};
 use serde_json::{Value, json};
 use std::{
@@ -600,6 +606,104 @@ fn executions_end_with_suspensions_and_resume_after_them() {
         assert_eq!(
             woken.content,
             [ContentBlock::Text("Woke from wake call.".into())]
+        );
+    });
+}
+
+#[test]
+fn executions_send_edit_and_withdraw_messages_to_their_agent() {
+    run(async |wasm, component| {
+        let store = Store::memory().unwrap();
+        let agent = Agent {
+            id: 1.into(),
+            role: Configured {
+                name: "assistant".into(),
+                config: JsonObject::new(),
+            },
+            extensions: JsonObject::new(),
+        };
+        let message = Message {
+            id: 1.into(),
+            origin: MessageOrigin::Client,
+            mode: MessageMode::Queue,
+            content: vec![],
+        };
+        let response = ModelResponse {
+            output: vec![ModelOutput::ToolCall(ToolCall {
+                id: "call".into(),
+                tool: ToolKey::Tool("message".into()),
+                is_async: true,
+                input: JsonObject::new(),
+            })],
+            usage: ModelUsage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            provenance: ModelProvenance {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+            },
+            continuation_token: None,
+        };
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .append_model_response(agent.id, 0.into(), true, &response)
+            .await
+            .unwrap();
+        let access = store.clone();
+        let provider = wasm
+            .provider(
+                component,
+                &config(&json!({ "tools": ["message"] })),
+                WasmCapabilities {
+                    workers: true,
+                    agents: Some(WasmAgents::new(move |agent, call| {
+                        let access = access.agent_access(agent);
+                        match call {
+                            Some(call) => access.for_call(call),
+                            None => access,
+                        }
+                    })),
+                    ..WasmCapabilities::default()
+                },
+            )
+            .unwrap();
+        let registry = registry([("test", provider)]);
+        let context = context(tool("test:message"));
+        let input = config(&json!({
+            "steps": [
+                { "send": ["tick", "Tick"] },
+                { "send": ["tock", "Tock"] },
+                { "edit": ["edit", 0, "Tick again"] },
+                { "withdraw": ["withdraw", 1] },
+                { "withdraw": ["withdraw again", 1] },
+            ],
+        }));
+
+        let output = text(tool_output(registry.execute(&context, false, None, &input)).await);
+        let retry = text(tool_output(registry.execute(&context, true, None, &input)).await);
+
+        assert_eq!(
+            output.as_array().unwrap()[2..],
+            [Value::Null, Value::Null, json!({ "error": "not-pending" })]
+        );
+        assert_eq!(retry, output);
+        let tick = output[0].as_str().unwrap().parse::<u128>().unwrap();
+        let messages = store.messages(agent.id, None).await.unwrap().value;
+        assert_matches!(
+            messages.as_slice(),
+            [MessageRecord::Pending { message, .. }] if *message == Message {
+                id: tick.into(),
+                origin: MessageOrigin::ToolCall("call".into()),
+                mode: MessageMode::Queue,
+                content: vec![ContentBlock::Text("Tick again".into())],
+            }
         );
     });
 }

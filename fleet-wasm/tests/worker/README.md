@@ -10,7 +10,7 @@ names. Each tool's description counts the lists so far, which the `tools` worker
 counts. The config's `max_age_ms` is the list's maximum age in milliseconds, and
 lists after the first `fail_after` fail. Executing a tool, or asking for its
 interrupted output, returns the tool name, config and definition it received as
-JSON text. Four tools behave differently when executed. `image` creates an
+JSON text. Five tools behave differently when executed. `image` creates an
 image and returns it. `detach` continues in the background with the resume value
 `task <call ID>` and runs until it is interrupted. `suspend` suspends until its
 input's `until` with the resume value `wake <call ID>`, and with a resume value
@@ -19,7 +19,12 @@ returns `Woke from <resume>.`. Interrupted output with a resume value is
 through tool access, each `{"list": null}`, `{"call": [key, tool, input]}` with
 a tool alias or a toolkit and alias pair, `{"state": null}` or
 `{"checkpoint": [state, keys]}`. It returns a JSON array with the result or
-error kind of each step, followed by the images that calls returned.
+error kind of each step, followed by the images that calls returned. `message`
+runs the `steps` of its input through the agents interface, each
+`{"send": [key, text]}` to the calling agent, or `{"edit": [key, send, text]}`
+or `{"withdraw": [key, send]}` of the message from the `send` step with that
+index among sends. It returns a JSON array with the message ID, `null` or error
+kind of each step.
 
 Its setup export describes a write-only `token` property. Its requirements
 name workers, and credentials when the config has a `token`. A `requirements`

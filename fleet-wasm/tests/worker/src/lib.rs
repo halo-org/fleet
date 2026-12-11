@@ -29,6 +29,7 @@ mod component {
             worker,
         },
         fleet::providers::{
+            agents::{self, AgentsErrorKind, MessageId},
             blobs, configuration,
             tool_access::{self, ToolAccessErrorKind},
             types::{
@@ -262,6 +263,56 @@ mod component {
         }
     }
 
+    /// Runs the `steps` of a `message` call through the agents interface and returns their
+    /// results.
+    ///
+    /// The output's text is a JSON array with the message ID, `null` or error kind of each step.
+    async fn message(context: &ToolContext, input: &str) -> ToolOutput {
+        let input: Value = serde_json::from_str(input).unwrap_or_default();
+        let mut sent = Vec::new();
+        let mut results = Vec::new();
+        let string = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let steps = input.get("steps").and_then(Value::as_array);
+        for step in steps.into_iter().flatten() {
+            let arguments = |name| step.get(name).and_then(Value::as_array).map(Vec::as_slice);
+            let message = |send: &Value| {
+                let index = usize::try_from(send.as_u64().unwrap_or_default()).unwrap_or_default();
+                let (high, low) = sent.get(index).copied().flatten().unwrap_or_default();
+                MessageId { high, low }
+            };
+            let result = if let Some([key, value]) = arguments("send") {
+                let blocks = vec![ContentBlock::Text(string(value))];
+                let id = agents::send(string(key), context.agent_id, blocks).await;
+                sent.push(id.as_ref().ok().map(|id| (id.high, id.low)));
+                id.map(|id| json!(((u128::from(id.high) << 64) | u128::from(id.low)).to_string()))
+            } else if let Some([key, send, value]) = arguments("edit") {
+                let blocks = vec![ContentBlock::Text(string(value))];
+                agents::edit(string(key), message(send), blocks)
+                    .await
+                    .map(|()| Value::Null)
+            } else if let Some([key, send]) = arguments("withdraw") {
+                agents::withdraw(string(key), message(send))
+                    .await
+                    .map(|()| Value::Null)
+            } else {
+                continue;
+            };
+            results.push(result.unwrap_or_else(|error| {
+                let kind = match error.kind {
+                    AgentsErrorKind::AgentNotFound => "agent-not-found",
+                    AgentsErrorKind::MessageNotFound => "message-not-found",
+                    AgentsErrorKind::NotPending => "not-pending",
+                    AgentsErrorKind::AccessDenied => "access-denied",
+                    AgentsErrorKind::ScopeClosed => "scope-closed",
+                    AgentsErrorKind::Conflict => "conflict",
+                    AgentsErrorKind::Other => "other",
+                };
+                json!({ "error": kind })
+            }));
+        }
+        text(Value::from(results).to_string())
+    }
+
     fn key(key: &ToolKey) -> String {
         match key {
             ToolKey::Tool(alias) => alias.clone(),
@@ -366,6 +417,7 @@ mod component {
             drop(wit_bindgen::spawn_local(async move {
                 let output = match context.tool.name.as_str() {
                     "compose" => Ok(compose(&input).await),
+                    "message" => Ok(message(&context, &input).await),
                     "detach" => {
                         let detach = ToolDetach {
                             output: text("Running in the background.".into()),

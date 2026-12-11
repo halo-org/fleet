@@ -477,6 +477,19 @@ mod tests {
                 )
                 .await
                 .map(drop),
+                <Host as agents::HostWithStore<WasmState>>::edit(
+                    accessor,
+                    "key".into(),
+                    MessageId::from(1).into(),
+                    Vec::new(),
+                )
+                .await,
+                <Host as agents::HostWithStore<WasmState>>::withdraw(
+                    accessor,
+                    "key".into(),
+                    MessageId::from(1).into(),
+                )
+                .await,
             ] {
                 let error = error.unwrap_err();
                 assert_matches!(error.kind, agents::AgentsErrorKind::AccessDenied);
