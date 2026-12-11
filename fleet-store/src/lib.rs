@@ -38,8 +38,9 @@
 //! execution whose driving call has ended. Scope records are preserved with all feature sets.
 //!
 //! The `tool-calls` feature provides `ToolCallAccess`, which binds task handles, reads the state
-//! of an agent's own tool calls and interrupts them for `fleet_kit::ToolCalls`. Consumed message
-//! counts are recorded, and task handles preserved, with all feature sets.
+//! of an agent's own tool calls and interrupts them for `fleet_kit::ToolCalls`, and
+//! `Store::task_handles`, which reads the handles bound to calls. Consumed message counts are
+//! recorded, and task handles preserved, with all feature sets.
 //!
 //! The `tool-access` feature provides `ToolAccessScope`, the receipts and state of tool calls made
 //! within a driving call through tool access. They are deleted with all feature sets when the

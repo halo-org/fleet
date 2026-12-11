@@ -12,7 +12,7 @@ use fleet_core::{
 use fleet_kit::{MessageCounts, PendingToolCall, TaskStatus};
 use fleet_store::{Store, StoreError};
 use futures_util::future::{self, Either};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn message(id: u128, mode: MessageMode) -> Message {
     Message {
@@ -490,6 +490,36 @@ fn bindings_survive_a_restart() {
         );
     });
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn calls_keep_their_handles_once_resolved() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["a", "b"]).await;
+        bind(&store, "a", "x").await.unwrap();
+        bind(&store, "a", "y").await.unwrap();
+        store
+            .append_tool_result(1.into(), &result("a"))
+            .await
+            .unwrap();
+
+        let calls = BTreeSet::from(["a".into(), "b".into(), "unknown".into()]);
+        let handles = store.task_handles(1.into(), calls).await.unwrap();
+        let unknown_agent = store
+            .task_handles(2.into(), BTreeSet::new())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            handles,
+            BTreeMap::from([
+                ("a".into(), BTreeSet::from(["x".into(), "y".into()])),
+                ("b".into(), BTreeSet::new()),
+            ])
+        );
+        assert_matches!(unknown_agent, StoreError::AgentNotFound);
+    });
 }
 
 #[test]

@@ -36,6 +36,35 @@ impl Store {
             keys: Vec::new(),
         }
     }
+
+    /// Returns the task handles bound to each of the given tool calls of an agent.
+    ///
+    /// Resolved calls keep the handles they held. Calls that do not exist are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AgentNotFound`] when the agent does not exist.
+    pub async fn task_handles(
+        &self,
+        agent: AgentId,
+        calls: BTreeSet<ToolCallId>,
+    ) -> Result<BTreeMap<ToolCallId, BTreeSet<String>>, StoreError> {
+        let agent_id = u128::from(agent);
+        self.worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                records.agent(agent_id)?;
+                calls
+                    .into_iter()
+                    .filter_map(|call| {
+                        let record = tool_call(&records, agent_id, call.as_ref()).transpose()?;
+                        Some(record.map(|record| (call, record.task_handles)))
+                    })
+                    .collect()
+            })
+            .await
+    }
 }
 
 impl ToolCallAccess {
