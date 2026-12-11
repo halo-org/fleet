@@ -428,8 +428,9 @@ pub trait RuntimeStore {
     /// Moves pending messages into the agent's event log.
     ///
     /// Consumes all pending steering messages. If there are none and `allow_queued` is true,
-    /// consumes the oldest queued message. Appending the messages and removing them from pending
-    /// storage happen atomically.
+    /// consumes the first queued message in the store's order, which is arrival order unless the
+    /// store reorders its queue. Appending the messages and removing them from pending storage
+    /// happen atomically.
     ///
     /// Returns whether any messages were consumed.
     ///
