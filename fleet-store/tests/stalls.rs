@@ -5,13 +5,14 @@
 
 use core::{assert_matches, num::NonZeroUsize, pin::Pin, pin::pin, time::Duration};
 use fleet_core::{
-    Agent, AgentId, AgentState, ClientStore as _, Configured, JsonObject, Message, MessageMode,
-    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
-    StallReason, Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
+    Agent, AgentId, AgentState, ClientStore as _, Configured, Event, EventPayload, JsonObject,
+    Message, MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
+    RuntimeStore as _, StallReason, Timestamp, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
 };
 use fleet_kit::{
     AgentCollection as _, AgentKind, AgentSummary, Agents as _, AgentsFilter, AgentsQuery,
-    AgentsScope, ChildFilter, ChildState, EventDirection, InboxFilter, Queries as _, QueryUpdate,
+    AgentsScope, ChildFilter, ChildState, EventDirection, EventQuery, EventRecord, InboxFilter,
+    Queries as _, QueryUpdate,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -559,6 +560,52 @@ fn tool_results_keep_stalls_and_wake_nothing() {
         assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Idle);
         assert!(store.agent_state(id).await.unwrap().unwrap().is_stalled);
         assert_eq!(store.next_stall_deadline().await.unwrap(), Some(1_000));
+    });
+}
+
+#[test]
+fn messages_from_tool_calls_keep_stalls() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let id = AgentId::from(1);
+        let agent = Agent {
+            id,
+            role: role(),
+            extensions: JsonObject::new(),
+        };
+        store
+            .create_agent("agent", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        let mut wakes = pin!(store.wakes());
+        assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Reconcile(id));
+
+        drive(&store, id).await;
+        stall(&store, id, &reason()).await.unwrap();
+        let access = store.agent_access(id).for_call("drive".into());
+        let tick = access.send("tick", id, &[]).await.unwrap();
+
+        assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Idle);
+        let state = store.agent_state(id).await.unwrap().unwrap();
+        assert!(state.is_stalled && state.has_pending_messages);
+        store.resume_agent("resume", id).await.unwrap();
+        assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Reconcile(id));
+        store
+            .consume_messages(id, state.latest_event, true)
+            .await
+            .unwrap();
+        let mut events = fleet_kit::Queries::events(&store, id, EventQuery::default())
+            .await
+            .unwrap()
+            .value
+            .events;
+        assert_matches!(
+            events.pop().unwrap(),
+            EventRecord::Settled(Event {
+                payload: EventPayload::Input(message, MessageOrigin::ToolCall(call), _),
+                ..
+            }) if message == tick && call == "drive".into()
+        );
     });
 }
 

@@ -1,6 +1,6 @@
 use crate::{
-    Store, StoreError, Topic,
-    records::{self, AgentRecord, Records, Request, ToolCallRecord},
+    Store, StoreError, Topic, data,
+    records::{self, AgentRecord, MessageChange, Records, Request, ToolCallRecord},
     scope_records::{REQUESTS, SCOPES},
 };
 use fleet_core::{
@@ -30,6 +30,13 @@ struct Scope {
     agent: u128,
     call: String,
     closing: bool,
+}
+
+/// A change the driving call makes to the messages it sends the caller.
+enum OwnMessage {
+    Send(data::Message),
+    Edit(u128, Vec<data::ContentBlock>),
+    Withdraw(u128),
 }
 
 impl Store {
@@ -228,11 +235,7 @@ impl AgentAccess {
                         {
                             return Err(StoreError::AgentDenied);
                         }
-                        for blob in crate::blob_records::content_ids(&message.content) {
-                            if !crate::blob_records::readable(&records, owner, Some(&call), blob)? {
-                                return Err(StoreError::BlobDenied);
-                            }
-                        }
+                        readable(&records, owner, &call, &message.content)?;
                     }
                     let (agent, wake, ancestors, caller) =
                         crate::store::apply_agent_request(&mut records, &request)?;
@@ -260,6 +263,73 @@ impl AgentAccess {
                 }
                 if wake {
                     worker.notify_wake(id, false);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Applies a change to the messages the driving call sends the caller.
+    ///
+    /// Unlike a message to a child, a message to the caller neither clears its stall nor scopes it.
+    async fn mutate_own(&self, key: String, change: OwnMessage) -> Result<(), StoreError> {
+        let owner = u128::from(self.agent);
+        let call = self
+            .call
+            .as_ref()
+            .ok_or(StoreError::ScopeClosed)?
+            .to_string();
+        self.store
+            .worker()
+            .call(move |worker| {
+                {
+                    let transaction = worker.database.begin_read()?;
+                    let receipts = transaction.open_table(REQUESTS)?;
+                    if let Some(previous) = receipts.get(key.as_str())? {
+                        let previous: Request = serde_json::from_slice(previous.value())?;
+                        return if previous == change.into_request(owner) {
+                            Ok(())
+                        } else {
+                            Err(StoreError::IdempotencyConflict)
+                        };
+                    }
+                }
+                let wake = worker.mutate_in(owner, |transaction, records, agent| {
+                    if !scope_open(records, &transaction.open_table(SCOPES)?, owner, &call)? {
+                        return Err(StoreError::ScopeClosed);
+                    }
+                    if let OwnMessage::Edit(message, _) | OwnMessage::Withdraw(message) = &change {
+                        let origin = crate::messages::pending(records, owner, *message)?
+                            .message
+                            .map(|message| message.origin);
+                        if origin != Some(data::MessageOrigin::ToolCall(call.clone())) {
+                            return Err(StoreError::MessageDenied);
+                        }
+                    }
+                    let wake = match &change {
+                        OwnMessage::Send(message) => {
+                            readable(records, owner, &call, &message.content)?;
+                            records.push_message(agent, message)?;
+                            agent.stalled.is_none().then_some(agent.interrupt_intent)
+                        }
+                        OwnMessage::Edit(message, content) => {
+                            readable(records, owner, &call, content)?;
+                            crate::messages::edit(records, agent, *message, content.clone())?;
+                            None
+                        }
+                        OwnMessage::Withdraw(message) => {
+                            crate::messages::withdraw(records, agent, *message)?;
+                            None
+                        }
+                    };
+                    let request = change.into_request(owner);
+                    transaction
+                        .open_table(REQUESTS)?
+                        .insert(key.as_str(), serde_json::to_vec(&request)?.as_slice())?;
+                    Ok(wake)
+                })?;
+                if let Some(interrupt) = wake {
+                    worker.notify_wake(owner, interrupt);
                 }
                 Ok(())
             })
@@ -343,19 +413,63 @@ impl Agents for AgentAccess {
     ) -> Result<MessageId, StoreError> {
         let key = self.key(key)?;
         let id = identity(&key, b'm');
+        let origin = if agent == self.agent {
+            MessageOrigin::ToolCall(self.call.clone().ok_or(StoreError::ScopeClosed)?)
+        } else {
+            MessageOrigin::Client
+        };
         let message = Message {
             id: id.into(),
-            origin: MessageOrigin::Client,
+            origin,
             mode: MessageMode::Queue,
             content: content.to_vec(),
         };
-        self.mutate(
-            key,
-            Request::SendMessage(agent.into(), message.into()),
-            agent.into(),
-        )
-        .await?;
+        if agent == self.agent {
+            self.mutate_own(key, OwnMessage::Send(message.into()))
+                .await?;
+        } else {
+            self.mutate(
+                key,
+                Request::SendMessage(agent.into(), message.into()),
+                agent.into(),
+            )
+            .await?;
+        }
         Ok(id.into())
+    }
+
+    async fn edit(
+        &self,
+        key: &str,
+        message: MessageId,
+        content: &[ContentBlock],
+    ) -> Result<(), StoreError> {
+        let content = content.iter().cloned().map(Into::into).collect();
+        self.mutate_own(self.key(key)?, OwnMessage::Edit(message.into(), content))
+            .await
+    }
+
+    async fn withdraw(&self, key: &str, message: MessageId) -> Result<(), StoreError> {
+        self.mutate_own(self.key(key)?, OwnMessage::Withdraw(message.into()))
+            .await
+    }
+}
+
+impl OwnMessage {
+    fn into_request(self, agent: u128) -> Request {
+        match self {
+            Self::Send(message) => Request::SendMessage(agent, message),
+            Self::Edit(message, content) => Request::ChangeMessage {
+                id: agent,
+                message,
+                change: MessageChange::Edit(content),
+            },
+            Self::Withdraw(message) => Request::ChangeMessage {
+                id: agent,
+                message,
+                change: MessageChange::Withdraw,
+            },
+        }
     }
 }
 
@@ -368,6 +482,20 @@ fn withdraw_messages(
         .collect::<Result<Vec<_>, _>>()?;
     for message in messages {
         crate::messages::withdraw(records, agent, message)?;
+    }
+    Ok(())
+}
+
+fn readable<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    agent: u128,
+    call: &str,
+    content: &[data::ContentBlock],
+) -> Result<(), StoreError> {
+    for blob in crate::blob_records::content_ids(content) {
+        if !crate::blob_records::readable(records, agent, Some(call), blob)? {
+            return Err(StoreError::BlobDenied);
+        }
     }
     Ok(())
 }
@@ -440,7 +568,10 @@ impl fleet_core::Error<AgentsErrorKind> for StoreError {
         match self {
             Self::AgentNotFound => AgentsErrorKind::AgentNotFound,
             Self::MessageNotFound => AgentsErrorKind::MessageNotFound,
-            Self::AgentDenied | Self::BlobDenied => AgentsErrorKind::AccessDenied,
+            Self::MessageNotPending => AgentsErrorKind::NotPending,
+            Self::AgentDenied | Self::BlobDenied | Self::MessageDenied => {
+                AgentsErrorKind::AccessDenied
+            }
             Self::ScopeClosed => AgentsErrorKind::ScopeClosed,
             Self::Conflict(_) | Self::IdempotencyConflict => AgentsErrorKind::Conflict,
             _ => AgentsErrorKind::Other,
