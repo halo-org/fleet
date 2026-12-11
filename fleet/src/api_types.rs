@@ -310,6 +310,24 @@ pub struct SetPinnedRequest {
     pub pinned: bool,
 }
 
+/// A request to replace the content of a pending message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditMessageRequest {
+    /// The new content blocks.
+    pub content: Vec<ApiContentBlock>,
+}
+
+/// A request to move a pending message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveMessageRequest {
+    /// The pending message to move before, or null for the end of the queue. The field must be
+    /// present.
+    #[serde(deserialize_with = "deserialize_nullable_id")]
+    pub before: Option<u128>,
+}
+
 /// A request to interrupt an agent.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1239,12 +1257,14 @@ pub enum ApiContentBlock {
 pub enum ApiMessageRecord {
     /// A message waiting to be consumed.
     Pending {
-        /// The stable position in the queue.
+        /// The position in the queue, which changes when the queue is reordered.
         #[serde(serialize_with = "serialize_id")]
         position: u128,
         /// The message.
         #[serde(flatten)]
         message: ApiMessage,
+        /// Where the message came from.
+        origin: ApiMessageOrigin,
     },
     /// A message that was consumed.
     Consumed {
@@ -2357,6 +2377,7 @@ impl From<MessageRecord> for ApiMessageRecord {
         match record {
             MessageRecord::Pending { position, message } => Self::Pending {
                 position,
+                origin: message.origin.clone().into(),
                 message: message.into(),
             },
             MessageRecord::Consumed(id) => Self::Consumed { id: id.into() },
@@ -2424,6 +2445,14 @@ fn deserialize_optional_id<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u128>, D::Error> {
     deserialize_id(deserializer).map(Some)
+}
+
+fn deserialize_nullable_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u128>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|id| id.parse().map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 fn deserialize_some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(

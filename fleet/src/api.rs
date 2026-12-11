@@ -1,7 +1,7 @@
 use crate::api_types::{
-    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiUsageTotal, PluginPreviewRequest,
-    PluginRequest, ProviderPreviewRequest, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest,
-    SetTitleRequest, UsageReadQuery,
+    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiUsageTotal, EditMessageRequest,
+    MoveMessageRequest, PluginPreviewRequest, PluginRequest, ProviderPreviewRequest,
+    ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest, UsageReadQuery,
 };
 use crate::conventions::Name;
 use crate::roles::RoleRequest;
@@ -12,7 +12,7 @@ use crate::{
     ProvidersError, SinceQuery,
 };
 use core::{convert::Infallible, error::Error, fmt, str::FromStr};
-use fleet_core::{AgentId, ClientStoreErrorKind, Error as _};
+use fleet_core::{AgentId, ClientStoreErrorKind, Error as _, MessageId};
 use fleet_kit::RoleVersion;
 use fleet_kit::{QueriesErrorKind, QueryUpdate};
 use futures_util::Stream;
@@ -144,6 +144,18 @@ where
         (&Method::POST, ["", "agents", agent_id, "messages"]) => {
             send_message(fleet, parse_id(agent_id)?, &parts.headers, body).await
         }
+        (&Method::PUT, ["", "agents", agent_id, "messages", message_id, "content"]) => {
+            let message_id = parse_id(message_id)?;
+            edit_message(fleet, parse_id(agent_id)?, message_id, &parts.headers, body).await
+        }
+        (&Method::DELETE, ["", "agents", agent_id, "messages", message_id]) => {
+            let message_id = parse_id(message_id)?;
+            withdraw_message(fleet, parse_id(agent_id)?, message_id, &parts.headers).await
+        }
+        (&Method::POST, ["", "agents", agent_id, "messages", message_id, "moves"]) => {
+            let message_id = parse_id(message_id)?;
+            move_message(fleet, parse_id(agent_id)?, message_id, &parts.headers, body).await
+        }
         (&Method::POST, ["", "agents", agent_id, "interrupts"]) => {
             interrupt_agent(fleet, parse_id(agent_id)?, &parts.headers, body).await
         }
@@ -198,8 +210,11 @@ where
             _,
             ["", "plugin-previews" | "provider-previews"]
             | ["", "agents", _, "interrupts" | "resumes"]
-            | ["", "agents", _, "tool-calls", "interrupts"],
+            | ["", "agents", _, "tool-calls", "interrupts"]
+            | ["", "agents", _, "messages", _, "moves"],
         ) => Err(ApiError::MethodNotAllowed("POST")),
+        (_, ["", "agents", _, "messages", _]) => Err(ApiError::MethodNotAllowed("DELETE")),
+        (_, ["", "agents", _, "messages", _, "content"]) => Err(ApiError::MethodNotAllowed("PUT")),
         (_, ["", "agents", _]) => Err(ApiError::MethodNotAllowed("GET, DELETE")),
         (
             _,
@@ -606,6 +621,81 @@ where
     Ok(created_response(&format!(
         "/agents/{agent_id}/messages/{message_id}",
     )))
+}
+
+async fn edit_message<B>(
+    fleet: &Fleet,
+    agent_id: AgentId,
+    message_id: MessageId,
+    headers: &HeaderMap,
+    body: B,
+) -> Result<Response<ResponseBody>, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let idempotency_key = idempotency_key(headers)?;
+    let request: EditMessageRequest = read_json(headers, body).await?;
+
+    fleet
+        .edit_message(
+            idempotency_key,
+            agent_id,
+            message_id,
+            request.content.into_iter().map(Into::into).collect(),
+        )
+        .await
+        .map_err(ApiError::Fleet)?;
+
+    Ok(empty_response(StatusCode::NO_CONTENT))
+}
+
+async fn withdraw_message(
+    fleet: &Fleet,
+    agent_id: AgentId,
+    message_id: MessageId,
+    headers: &HeaderMap,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let idempotency_key = idempotency_key(headers)?;
+
+    fleet
+        .withdraw_message(idempotency_key, agent_id, message_id)
+        .await
+        .map_err(ApiError::Fleet)?;
+
+    Ok(empty_response(StatusCode::NO_CONTENT))
+}
+
+async fn move_message<B>(
+    fleet: &Fleet,
+    agent_id: AgentId,
+    message_id: MessageId,
+    headers: &HeaderMap,
+    body: B,
+) -> Result<Response<ResponseBody>, ApiError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let idempotency_key = idempotency_key(headers)?;
+    let request: MoveMessageRequest = read_json(headers, body).await?;
+    if request.before == Some(message_id.into()) {
+        return Err(ApiError::BadRequest(
+            "A message cannot move before itself".into(),
+        ));
+    }
+
+    fleet
+        .move_message(
+            idempotency_key,
+            agent_id,
+            message_id,
+            request.before.map(Into::into),
+        )
+        .await
+        .map_err(ApiError::Fleet)?;
+
+    Ok(empty_response(StatusCode::NO_CONTENT))
 }
 
 async fn interrupt_agent<B>(
@@ -1049,6 +1139,11 @@ impl ApiError {
                 StatusCode::FORBIDDEN,
                 "agent_denied",
                 "Managed agents require a driving tool call",
+            ),
+            Self::Fleet(FleetError::Store(fleet_store::StoreError::MessageNotPending)) => (
+                StatusCode::CONFLICT,
+                "message_not_pending",
+                "Message is not pending",
             ),
             Self::PreconditionFailed
             | Self::Fleet(FleetError::Store(fleet_store::StoreError::PreconditionFailed)) => (
