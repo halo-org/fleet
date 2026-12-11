@@ -40,6 +40,8 @@ pub enum StoreError {
     MessageNotFound,
     /// The message was consumed or withdrawn or does not exist.
     MessageNotPending,
+    /// The caller cannot change the message.
+    MessageDenied,
     /// The requested revision is ahead of the agent.
     InvalidRevision,
     /// The database format is not supported.
@@ -75,6 +77,7 @@ impl fmt::Display for StoreError {
             Self::TaskHandleInUse => f.write_str("task handle in use by another tool call"),
             Self::MessageNotFound => f.write_str("message not found"),
             Self::MessageNotPending => f.write_str("message not pending"),
+            Self::MessageDenied => f.write_str("message access denied"),
             Self::InvalidRevision => f.write_str("invalid revision"),
             Self::UnsupportedFormat => f.write_str("unsupported database format"),
             Self::Closed => f.write_str("store worker stopped"),

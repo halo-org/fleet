@@ -254,7 +254,7 @@ fn error(error: &impl fleet_core::Error<AgentsErrorKind>) -> agents::AgentsError
             AgentsErrorKind::AccessDenied => agents::AgentsErrorKind::AccessDenied,
             AgentsErrorKind::ScopeClosed => agents::AgentsErrorKind::ScopeClosed,
             AgentsErrorKind::Conflict => agents::AgentsErrorKind::Conflict,
-            AgentsErrorKind::Other => agents::AgentsErrorKind::Other,
+            AgentsErrorKind::NotPending | AgentsErrorKind::Other => agents::AgentsErrorKind::Other,
         },
         message,
     }
