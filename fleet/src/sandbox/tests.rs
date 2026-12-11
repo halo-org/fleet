@@ -1321,6 +1321,65 @@ fn suspended_tool_calls_run_again_once_their_time_passes() {
 }
 
 #[test]
+fn tool_calls_send_messages_to_their_agent() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({
+            "plugin": "fixture",
+            "config": { "tools": ["message"] },
+            "capabilities": { "workers": true, "agents": true },
+        });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "message": { "name": "fixture:message" } },
+        });
+        let (status, _) = put(fleet, "/roles/notifier", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let steps = json!([
+            { "send": ["tick", "Tick"] },
+            { "send": ["tock", "Tock"] },
+            { "edit": ["edit", 0, "Tick again"] },
+            { "withdraw": ["withdraw", 1] },
+        ]);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "message", "input": { "steps": steps } }] },
+                { "text": "Sent." },
+                { "text": "Received." },
+            ],
+        });
+
+        start(fleet, "notifier", &script).await;
+        let result = events(fleet, "1").await.swap_remove(2);
+        let text = result["output"]["content"][0]["text"].as_str().unwrap();
+        let results: Value = serde_json::from_str(text).unwrap();
+        let tick = results[0].as_str().unwrap();
+        let end = fleet
+            .wait_for_turn_end(1.into(), tick.parse::<u128>().unwrap().into())
+            .await
+            .unwrap();
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(results.as_array().unwrap()[2..], [Value::Null, Value::Null]);
+        let input = events(fleet, "1")
+            .await
+            .into_iter()
+            .rfind(|event| event["type"] == "input");
+        assert_eq!(
+            input.unwrap(),
+            json!({
+                "type": "input",
+                "message_id": tick,
+                "origin": { "type": "tool_call", "call_id": result["call_id"] },
+                "content": [{ "type": "text", "text": "Tick again" }],
+            })
+        );
+        assert_eq!(reply(fleet).await, "Received.");
+    });
+}
+
+#[test]
 fn agents_created_in_nested_calls_belong_to_the_driving_call() {
     run_config(fixture_config(), async |fleet, providers| {
         let provider = json!({
@@ -4893,6 +4952,7 @@ fn roles_imports() -> Value {
 /// and `wasi:clocks/types@0.3.0` for types alone.
 fn worker_imports() -> Value {
     json!([
+        "fleet:providers/agents@0.0.0",
         "fleet:providers/blobs@0.0.0",
         "fleet:providers/configuration@0.0.0",
         "fleet:providers/tool-access@0.0.0",
