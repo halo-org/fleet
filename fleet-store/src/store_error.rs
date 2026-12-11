@@ -38,6 +38,8 @@ pub enum StoreError {
     TaskHandleInUse,
     /// The message does not exist.
     MessageNotFound,
+    /// The message was consumed or withdrawn or does not exist.
+    MessageNotPending,
     /// The requested revision is ahead of the agent.
     InvalidRevision,
     /// The database format is not supported.
@@ -72,6 +74,7 @@ impl fmt::Display for StoreError {
             Self::BudgetExceeded => f.write_str("tool access budget exceeded"),
             Self::TaskHandleInUse => f.write_str("task handle in use by another tool call"),
             Self::MessageNotFound => f.write_str("message not found"),
+            Self::MessageNotPending => f.write_str("message not pending"),
             Self::InvalidRevision => f.write_str("invalid revision"),
             Self::UnsupportedFormat => f.write_str("unsupported database format"),
             Self::Closed => f.write_str("store worker stopped"),
@@ -119,6 +122,7 @@ impl fleet_core::Error<ClientStoreErrorKind> for StoreError {
         match self {
             Self::Conflict(_)
             | Self::PreconditionFailed
+            | Self::MessageNotPending
             | Self::BlobNotFound
             | Self::InvalidBlob
             | Self::BlobTooLarge

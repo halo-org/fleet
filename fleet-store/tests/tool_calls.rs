@@ -608,6 +608,34 @@ fn state_counts_messages_since_the_driving_call() {
 }
 
 #[test]
+fn state_stops_counting_withdrawn_messages() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &[]).await;
+        let access = store.tool_call_access(1.into(), "drive".into());
+        store
+            .send_message("steer", 1.into(), &message(2, MessageMode::Steer))
+            .await
+            .unwrap();
+        let sent = access.state(None, &[], &BTreeMap::new()).await.unwrap();
+        assert_eq!(sent.messages.steering, 1);
+
+        let (state, ()) = woken(
+            &store,
+            access.state(Some(sent.revision), &[], &BTreeMap::new()),
+            async {
+                store
+                    .withdraw_message("withdraw", 1.into(), 2.into())
+                    .await
+                    .unwrap();
+            },
+        )
+        .await;
+        assert_eq!(state.unwrap().messages, MessageCounts::default());
+    });
+}
+
+#[test]
 fn state_waits_for_a_newer_revision() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();

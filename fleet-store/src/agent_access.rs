@@ -1,6 +1,6 @@
 use crate::{
     Store, StoreError, Topic,
-    records::{self, AgentRecord, MessageRecord, Records, Request, ToolCallRecord},
+    records::{self, AgentRecord, Records, Request, ToolCallRecord},
     scope_records::{REQUESTS, SCOPES},
 };
 use fleet_core::{
@@ -363,33 +363,12 @@ fn withdraw_messages(
     records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
     agent: &mut AgentRecord,
 ) -> Result<(), StoreError> {
-    let id = agent.agent.id;
     let messages = records
-        .prefix::<u128>(&records::key(records::QUEUE, id, &[]))?
+        .prefix::<u128>(&records::key(records::QUEUE, agent.agent.id, &[]))?
         .collect::<Result<Vec<_>, _>>()?;
     for message in messages {
-        let key = records::key(records::MESSAGE, id, &message.to_be_bytes());
-        let mut record = records
-            .get::<MessageRecord>(&key)?
-            .ok_or(StoreError::UnsupportedFormat)?;
-        records.change(
-            id,
-            records::MESSAGE,
-            &message.to_be_bytes(),
-            Some(record.revision),
-            agent.revision,
-        )?;
-        record.message = None;
-        record.deleted = true;
-        record.revision = agent.revision;
-        records.remove(&records::key(
-            records::QUEUE,
-            id,
-            &record.position.to_be_bytes(),
-        ))?;
-        records.put(&key, &record)?;
+        crate::messages::withdraw(records, agent, message)?;
     }
-    agent.pending_messages = 0;
     Ok(())
 }
 

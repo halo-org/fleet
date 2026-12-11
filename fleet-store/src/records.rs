@@ -152,6 +152,11 @@ pub struct Change {
 pub enum Request {
     CreateAgent(data::Agent, Option<data::Message>),
     SendMessage(u128, data::Message),
+    ChangeMessage {
+        id: u128,
+        message: u128,
+        change: MessageChange,
+    },
     InterruptAgent(
         u128,
         Option<data::Message>,
@@ -201,6 +206,17 @@ pub enum Request {
     },
 }
 
+/// A change to a pending message.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageChange {
+    /// Replaces its content.
+    Edit(Vec<data::ContentBlock>),
+    /// Withdraws it.
+    Withdraw,
+    /// Moves it before another pending message, or to the end of the queue.
+    Move(Option<u128>),
+}
+
 impl Request {
     /// Returns a fingerprint that identifies the request without its contents.
     pub fn fingerprint(&self) -> Result<[u8; 32], StoreError> {
@@ -212,6 +228,7 @@ impl Request {
         match self {
             Self::CreateAgent(agent, _) => Some(agent.id),
             Self::SendMessage(id, _)
+            | Self::ChangeMessage { id, .. }
             | Self::InterruptAgent(id, ..)
             | Self::InterruptToolCalls(id, _)
             | Self::ResumeAgent(id)
@@ -338,10 +355,8 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
             crate::blob_records::content_ids(&message.content),
         )?;
         crate::blob_records::grant(self, id, &ids)?;
-        let position = agent.next_position;
-        agent.next_position = position
-            .checked_add(1)
-            .expect("message positions do not overflow");
+        let before = crate::messages::arrival(self, id, message)?;
+        let position = crate::messages::place(self, agent, message.id, before)?;
         agent.pending_messages = agent
             .pending_messages
             .checked_add(1)
@@ -357,7 +372,6 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
                 revision: agent.revision,
             },
         )?;
-        self.put(&key(QUEUE, id, &position.to_be_bytes()), &message.id)?;
         self.change(id, MESSAGE, &message.id.to_be_bytes(), None, agent.revision)?;
         Ok(())
     }
@@ -664,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_12() {
+    fn opening_marks_format_6_databases_as_format_13() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -687,7 +701,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(12)));
+        assert_eq!(formats, (Some(6), Some(13)));
     }
 
     #[test]

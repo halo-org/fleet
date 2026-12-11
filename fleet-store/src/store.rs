@@ -35,12 +35,13 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 11 databases are upgraded transactionally to format 12, which records detached
+    /// Format 5 to 12 databases are upgraded transactionally to format 13, which records detached
     /// and suspended tool calls, gives child agents a state instead of an inbox section, indexes
     /// and counts them by the call that created them, indexes those that are stalled or have
-    /// stalled descendants and records where messages came from. Earlier messages came from
-    /// clients. Format 5 databases also gain indexes of the agents holding each blob and the
-    /// request receipts of each agent. Older binaries cannot reopen an upgraded database.
+    /// stalled descendants, records where messages came from and keeps receipts of changes to
+    /// pending messages. Earlier messages came from clients. Format 5 databases also gain indexes
+    /// of the agents holding each blob and the request receipts of each agent. Older binaries
+    /// cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -67,9 +68,9 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(12) => {}
-                None => records.put(&[], &12_u32)?,
-                Some(format @ 5..=11) => {
+                Some(13) => {}
+                None => records.put(&[], &13_u32)?,
+                Some(format @ 5..=12) => {
                     if format == 5 {
                         crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
@@ -83,7 +84,7 @@ impl Store {
                     } else if format == 9 {
                         crate::agents::index_stalled(&mut records)?;
                     }
-                    records.put(&[], &12_u32)?;
+                    records.put(&[], &13_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -252,6 +253,17 @@ fn apply_collection_request(
                 crate::agents::now_millis(),
             )?,
         ),
+        Request::ChangeMessage {
+            id,
+            message,
+            change,
+        } => (
+            *id,
+            (
+                true,
+                crate::messages::change(records, *id, *message, change)?,
+            ),
+        ),
         Request::CreateAgent(..)
         | Request::SendMessage(..)
         | Request::InterruptAgent(..)
@@ -278,6 +290,7 @@ fn apply_resume_request(
         Request::ResumeSubtree(id) => (*id, true),
         Request::CreateAgent(..)
         | Request::SendMessage(..)
+        | Request::ChangeMessage { .. }
         | Request::InterruptAgent(..)
         | Request::InterruptToolCalls(..)
         | Request::SetTitle { .. }
@@ -347,7 +360,8 @@ pub fn apply_agent_request(
             let (agent, wake, ancestors) = interrupt_tool_calls(records, *id, call_ids)?;
             return Ok((agent, wake, ancestors, None));
         }
-        Request::ResumeAgent(..)
+        Request::ChangeMessage { .. }
+        | Request::ResumeAgent(..)
         | Request::ResumeSubtree(..)
         | Request::SetTitle { .. }
         | Request::SetPinned { .. }

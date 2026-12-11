@@ -224,6 +224,47 @@ fn messages_reopen_settled_agents_before_consumption() {
 }
 
 #[test]
+fn withdrawing_the_last_pending_message_republishes_the_summary() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let queued = |id| Message {
+            mode: MessageMode::Queue,
+            ..message(id)
+        };
+        store.create_agent("create", &agent(1), None).await.unwrap();
+        store
+            .send_message("send 1", 1.into(), &queued(1))
+            .await
+            .unwrap();
+        store
+            .send_message("send 2", 1.into(), &queued(2))
+            .await
+            .unwrap();
+        let busy = summary(&store, 1).await;
+        assert_eq!(inbox(&busy), InboxState::Busy);
+
+        store
+            .withdraw_message("withdraw 1", 1.into(), 1.into())
+            .await
+            .unwrap();
+        assert_eq!(store.collection_revision().await.unwrap(), busy.version);
+        assert_eq!(summary(&store, 1).await, busy);
+
+        let (update, ()) = future::join(root_updates(&store, busy.version), async {
+            store
+                .withdraw_message("withdraw 2", 1.into(), 2.into())
+                .await
+                .unwrap();
+        })
+        .await;
+        let idle = summary(&store, 1).await;
+        assert_eq!(inbox(&idle), InboxState::Pending);
+        assert!(idle.version > busy.version);
+        assert_eq!(update.agents, vec![idle]);
+    });
+}
+
+#[test]
 fn pages_are_scans_and_a_removed_boundary_still_works() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();

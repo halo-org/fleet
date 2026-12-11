@@ -27,10 +27,11 @@ use serde::{Deserialize, Serialize};
 /// the revision. A handle that a call binds without declaring it can be reported as unknown, or as
 /// completed with an earlier call, before it is bound. Tools decide how to report unknown handles.
 ///
-/// While access is open, message counts never decrease. A pending handle completes with the same
-/// call, and a completed handle stays completed unless a call in the context binds it later. A
-/// change to the agent's tools can still leave a completed handle out while an unbound call
-/// declares it. Waits on these conditions do not depend on timing.
+/// While access is open, message counts never decrease, except when a pending message is
+/// withdrawn. A pending handle completes with the same call, and a completed handle stays
+/// completed unless a call in the context binds it later. A change to the agent's tools can still
+/// leave a completed handle out while an unbound call declares it. Waits on these conditions do
+/// not depend on timing.
 pub trait ToolCalls {
     /// Provider error.
     type Error: fleet_core::Error<ToolCallsErrorKind> + Send + 'static;
@@ -75,7 +76,8 @@ pub struct ToolCallsState {
     pub task_handles: BTreeMap<String, TaskStatus>,
     /// Messages the agent had not seen when the driving call was made, including those sent since.
     ///
-    /// Consuming a message does not change these counts.
+    /// Consuming a message does not change these counts. Withdrawing a pending message removes it
+    /// from them.
     pub messages: MessageCounts,
 }
 

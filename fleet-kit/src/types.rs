@@ -97,7 +97,7 @@ pub enum TurnStatus {
 pub enum MessageRecord {
     /// A message waiting to be consumed.
     Pending {
-        /// The stable position in the queue.
+        /// The position in the queue, which changes when the queue is reordered.
         position: u128,
         /// The message.
         message: Message,

@@ -34,7 +34,8 @@ impl Store {
     /// Claims a notification whose lease has expired, renewing its lease until `now + lease`.
     ///
     /// Notifications are created when a turn completes with no queued messages. A notification is
-    /// dropped instead of claimed once its agent records another event or queues a message.
+    /// dropped instead of claimed if its agent has recorded another event or has pending messages
+    /// when it is claimed.
     ///
     /// # Errors
     /// Returns an error if the store cannot commit the claim.

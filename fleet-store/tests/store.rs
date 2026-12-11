@@ -2,8 +2,8 @@
 
 use core::{assert_matches, pin::pin};
 use fleet_core::{
-    Agent, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload, JsonObject,
-    Message, MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance,
+    Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload,
+    JsonObject, Message, MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance,
     ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, RuntimeStore as _,
     StallReason, ToolCall, ToolDetach, ToolKey, ToolOutput, ToolResult, ToolSuspension, TurnEnd,
     Wake,
@@ -1131,5 +1131,362 @@ fn wakes_deliver_interrupts_before_idle() {
         assert_eq!(wake, Wake::Interrupt(agent.id));
         let wake = wakes.next().await.unwrap().unwrap();
         assert_eq!(wake, Wake::Idle);
+    });
+}
+
+fn from_call(id: u128, call: &str) -> Message {
+    Message {
+        origin: MessageOrigin::ToolCall(call.into()),
+        ..message(id, MessageMode::Queue)
+    }
+}
+
+/// Consumes the agent's pending messages and returns their inputs in the order consumed.
+async fn consume_all(store: &Store, agent: AgentId) -> Vec<EventPayload> {
+    let latest_event = async || {
+        let state = store
+            .agent_state(agent)
+            .await
+            .expect("agent state can be read");
+        state.expect("agent exists").latest_event
+    };
+    let first = latest_event().await;
+    let mut latest = first;
+    while store
+        .consume_messages(agent, latest, true)
+        .await
+        .expect("messages can be consumed")
+    {
+        latest = latest_event().await;
+    }
+    let Some(latest) = latest.filter(|latest| Some(*latest) != first) else {
+        return Vec::new();
+    };
+    let mut inputs = store
+        .events(agent, latest, first)
+        .map_ok(|event| event.payload)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("events can be read");
+    inputs.reverse();
+    inputs
+}
+
+/// Returns the IDs of the messages in the inputs.
+fn message_ids(inputs: &[EventPayload]) -> Vec<u128> {
+    inputs
+        .iter()
+        .map(|input| match input {
+            EventPayload::Input(id, ..) => u128::from(*id),
+            _ => panic!("event is not an input"),
+        })
+        .collect()
+}
+
+#[test]
+fn queued_messages_from_clients_come_before_those_from_tool_calls() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let messages = [
+        from_call(1, "timer"),
+        message(2, MessageMode::Queue),
+        message(3, MessageMode::Steer),
+        from_call(4, "monitor"),
+        message(5, MessageMode::Queue),
+    ];
+
+    futures_executor::block_on(async {
+        store.create_agent("create", &agent, None).await.unwrap();
+        for message in &messages {
+            let key = format!("send {}", message.id);
+            store.send_message(&key, agent.id, message).await.unwrap();
+        }
+
+        let inputs = consume_all(&store, agent.id).await;
+        assert_eq!(message_ids(&inputs), [3, 2, 5, 1, 4]);
+    });
+}
+
+#[test]
+fn moved_messages_keep_their_place_as_others_arrive() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+
+    futures_executor::block_on(async {
+        store.create_agent("create", &agent, None).await.unwrap();
+        for message in [
+            message(1, MessageMode::Queue),
+            message(2, MessageMode::Queue),
+            from_call(3, "timer"),
+        ] {
+            let key = format!("send {}", message.id);
+            store.send_message(&key, agent.id, &message).await.unwrap();
+        }
+        store
+            .move_message("first", agent.id, 3.into(), Some(1.into()))
+            .await
+            .unwrap();
+        store
+            .move_message("last", agent.id, 1.into(), None)
+            .await
+            .unwrap();
+        store
+            .move_message("last", agent.id, 1.into(), None)
+            .await
+            .unwrap();
+        store
+            .send_message("client", agent.id, &message(4, MessageMode::Queue))
+            .await
+            .unwrap();
+        store
+            .send_message("call", agent.id, &from_call(5, "timer"))
+            .await
+            .unwrap();
+
+        let inputs = consume_all(&store, agent.id).await;
+        assert_eq!(message_ids(&inputs), [3, 2, 1, 4, 5]);
+    });
+}
+
+#[test]
+fn pending_messages_can_be_edited_and_withdrawn() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let edited = vec![ContentBlock::Text("Edited".into())];
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1, MessageMode::Queue)))
+            .await
+            .unwrap();
+        store
+            .send_message("send", agent.id, &from_call(2, "timer"))
+            .await
+            .unwrap();
+        store
+            .edit_message("edit", agent.id, 1.into(), &edited)
+            .await
+            .unwrap();
+        let error = store
+            .edit_message(
+                "image",
+                agent.id,
+                1.into(),
+                &[ContentBlock::Image(1.into())],
+            )
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::BlobNotFound);
+        store
+            .withdraw_message("withdraw", agent.id, 2.into())
+            .await
+            .unwrap();
+        store
+            .withdraw_message("withdraw", agent.id, 2.into())
+            .await
+            .unwrap();
+        let error = store
+            .withdraw_message("withdraw again", agent.id, 2.into())
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::MessageNotPending);
+
+        let inputs = consume_all(&store, agent.id).await;
+        assert_eq!(
+            inputs,
+            [EventPayload::Input(1.into(), MessageOrigin::Client, edited)]
+        );
+        let state = store.agent_state(agent.id).await.unwrap().unwrap();
+        assert!(!state.has_pending_messages);
+    });
+}
+
+#[test]
+fn consumed_messages_cannot_be_changed() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let message = message(1, MessageMode::Queue);
+    let edited = [ContentBlock::Text("Edited".into())];
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message))
+            .await
+            .unwrap();
+        store
+            .send_message("send", agent.id, &from_call(2, "timer"))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+
+        for id in [1, 3] {
+            let error = store
+                .edit_message("edit", agent.id, id.into(), &edited)
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::MessageNotPending);
+            let error = store
+                .withdraw_message("withdraw", agent.id, id.into())
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::MessageNotPending);
+            let error = store
+                .move_message("move", agent.id, id.into(), None)
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::MessageNotPending);
+        }
+        for before in [1, 2] {
+            let error = store
+                .move_message("move", agent.id, 2.into(), Some(before.into()))
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::Conflict(_));
+        }
+
+        let events = store
+            .events(agent.id, 0.into(), None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            events[0].payload,
+            EventPayload::Input(message.id, message.origin, message.content)
+        );
+        let inputs = consume_all(&store, agent.id).await;
+        assert_eq!(message_ids(&inputs), [2]);
+    });
+}
+
+#[test]
+fn open_preserves_changed_messages() {
+    let path =
+        std::env::temp_dir().join(format!("fleet-store-changes-{}.redb", std::process::id()));
+    let agent = agent();
+    let edited = vec![ContentBlock::Text("Edited".into())];
+
+    futures_executor::block_on(async {
+        {
+            let store = Store::open(&path).unwrap();
+            store.create_agent("create", &agent, None).await.unwrap();
+            for message in [
+                message(1, MessageMode::Queue),
+                message(2, MessageMode::Queue),
+                from_call(3, "timer"),
+            ] {
+                let key = format!("send {}", message.id);
+                store.send_message(&key, agent.id, &message).await.unwrap();
+            }
+            store
+                .move_message("move", agent.id, 3.into(), Some(1.into()))
+                .await
+                .unwrap();
+            store
+                .edit_message("edit", agent.id, 2.into(), &edited)
+                .await
+                .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        store
+            .withdraw_message("withdraw", agent.id, 1.into())
+            .await
+            .unwrap();
+        store
+            .send_message("send 4", agent.id, &message(4, MessageMode::Queue))
+            .await
+            .unwrap();
+        store
+            .edit_message("edit", agent.id, 2.into(), &edited)
+            .await
+            .unwrap();
+
+        let inputs = consume_all(&store, agent.id).await;
+        assert_eq!(message_ids(&inputs), [3, 2, 4]);
+        assert_eq!(
+            inputs[1],
+            EventPayload::Input(2.into(), MessageOrigin::Client, edited)
+        );
+    });
+
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn managed_children_pending_messages_cannot_be_changed() {
+    let store = Store::memory().unwrap();
+    let mut child = agent();
+    child.extensions.insert(
+        "fleet.parent".into(),
+        json!({
+            "agent": "2",
+            "call": "call",
+        }),
+    );
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &child, Some(&message(1, MessageMode::Queue)))
+            .await
+            .unwrap();
+
+        let error = store
+            .edit_message("edit", child.id, 1.into(), &[])
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::AgentDenied);
+        let error = store
+            .withdraw_message("withdraw", child.id, 1.into())
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::AgentDenied);
+        let error = store
+            .move_message("move", child.id, 1.into(), None)
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::AgentDenied);
+        let inputs = consume_all(&store, child.id).await;
+        assert_eq!(message_ids(&inputs), [1]);
+    });
+}
+
+#[test]
+fn changing_pending_messages_does_not_clear_stalls() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let reason = StallReason::RoleNotFound {
+        role: "assistant".into(),
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1, MessageMode::Queue)))
+            .await
+            .unwrap();
+        store
+            .send_message("send", agent.id, &message(2, MessageMode::Queue))
+            .await
+            .unwrap();
+        let state = store.agent_state(agent.id).await.unwrap().unwrap();
+        store
+            .stall(agent.id, None, state.stall_token, &reason, None)
+            .await
+            .unwrap();
+
+        store
+            .edit_message("edit", agent.id, 1.into(), &[])
+            .await
+            .unwrap();
+        store
+            .move_message("move", agent.id, 1.into(), None)
+            .await
+            .unwrap();
+        store
+            .withdraw_message("withdraw", agent.id, 2.into())
+            .await
+            .unwrap();
+        let changed = store.agent_state(agent.id).await.unwrap().unwrap();
+        assert!(changed.is_stalled);
+        assert_eq!(changed.stall_token, state.stall_token);
     });
 }
