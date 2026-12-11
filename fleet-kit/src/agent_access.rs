@@ -11,7 +11,8 @@ use crate::{EventQuery, TurnEndEvent};
 /// Metadata reads may include ancestors. History reads require permission to inspect the agent's
 /// conversation. Mutations require a tool call. An agent runs only within the call that created it;
 /// its conversation remains readable after that call ends. A durable result or accepted
-/// interruption closes the scope, stopping owned execution, pending input and nested calls.
+/// interruption closes the scope, stopping owned execution, input pending for its agents and
+/// nested calls.
 /// Dropping an execution attempt does not close it. Retries recover the same operations after restarts.
 ///
 /// Keys identify operations within the calling agent and tool call, independently of the provider.
@@ -50,17 +51,39 @@ pub trait Agents {
         extensions: &JsonObject,
     ) -> impl Future<Output = Result<AgentId, Self::Error>> + Send;
 
-    /// Queues a message to an agent created by this call.
+    /// Queues a message to the caller or an agent created by this call.
     ///
-    /// Execution lasts until the driving call ends, not until a response or parent turn ends.
-    /// Images must be readable by the caller or an agent created by this call. Another call's
-    /// agent returns [`AccessDenied`](AgentsErrorKind::AccessDenied).
+    /// A child's execution lasts until the driving call ends, not until a response or parent turn
+    /// ends. A message to the caller comes from the driving call, does not clear a stall and
+    /// stays queued when the call ends. Images must be readable by the caller or an agent created
+    /// by this call. Another call's agent returns [`AccessDenied`](AgentsErrorKind::AccessDenied).
     fn send(
         &self,
         key: &str,
         agent: AgentId,
         content: &[ContentBlock],
     ) -> impl Future<Output = Result<MessageId, Self::Error>> + Send;
+
+    /// Replaces the content of a pending message this call sent to the caller.
+    ///
+    /// Images are checked as when sending. A message that is no longer pending returns
+    /// [`NotPending`](AgentsErrorKind::NotPending), which is final for a message that was sent.
+    /// Another sender's pending message returns [`AccessDenied`](AgentsErrorKind::AccessDenied).
+    fn edit(
+        &self,
+        key: &str,
+        message: MessageId,
+        content: &[ContentBlock],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Withdraws a pending message this call sent to the caller so that it is never consumed.
+    ///
+    /// Errors are as for [`edit`](Self::edit).
+    fn withdraw(
+        &self,
+        key: &str,
+        message: MessageId,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// The kind of error returned by agent access.
@@ -70,7 +93,9 @@ pub enum AgentsErrorKind {
     AgentNotFound,
     /// The message does not exist or was withdrawn.
     MessageNotFound,
-    /// The caller cannot access the agent.
+    /// The message was consumed or withdrawn or does not exist.
+    NotPending,
+    /// The caller cannot access the agent or change the message.
     AccessDenied,
     /// The driving call is absent or closing.
     ScopeClosed,
@@ -85,6 +110,7 @@ impl fmt::Display for AgentsErrorKind {
         f.write_str(match self {
             Self::AgentNotFound => "agent not found",
             Self::MessageNotFound => "message not found",
+            Self::NotPending => "message not pending",
             Self::AccessDenied => "agent access denied",
             Self::ScopeClosed => "agent scope closed",
             Self::Conflict => "agent operation conflict",

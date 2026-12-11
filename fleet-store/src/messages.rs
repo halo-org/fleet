@@ -290,7 +290,7 @@ pub fn place(
 }
 
 /// Returns a pending message.
-fn pending<T: ReadableTable<&'static [u8], &'static [u8]>>(
+pub fn pending<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     agent_id: u128,
     id: u128,

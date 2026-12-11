@@ -10,9 +10,9 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
-    MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
-    ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
+    Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageId,
+    MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
+    RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentKind, AgentSummary, AgentUpdates, Agents as _,
@@ -93,6 +93,43 @@ async fn root(store: &Store) {
         )
         .await
         .unwrap();
+}
+
+fn person(id: u128) -> Message {
+    Message {
+        id: id.into(),
+        origin: MessageOrigin::Client,
+        mode: MessageMode::Queue,
+        content: vec![],
+    }
+}
+
+/// Returns the IDs and origins of an agent's pending messages in queue order.
+async fn pending(store: &Store, id: AgentId) -> Vec<(MessageId, MessageOrigin)> {
+    let messages = store.messages(id, None).await.unwrap().value;
+    messages
+        .into_iter()
+        .map(|record| match record {
+            MessageRecord::Pending { message, .. } => (message.id, message.origin),
+            _ => panic!("message is not pending"),
+        })
+        .collect()
+}
+
+/// Consumes the agent's next messages and returns the input event.
+async fn consume(store: &Store, id: AgentId) -> fleet_core::EventPayload {
+    let state = store.agent_state(id).await.unwrap().unwrap();
+    store
+        .consume_messages(id, state.latest_event, true)
+        .await
+        .unwrap();
+    let events = fleet_kit::Queries::events(store, id, EventQuery::default())
+        .await
+        .unwrap();
+    match events.value.events.last().unwrap() {
+        fleet_kit::EventRecord::Settled(event) => event.payload.clone(),
+        fleet_kit::EventRecord::Deleted(_) => panic!("event is deleted"),
+    }
 }
 
 async fn released(store: &Store) -> Vec<AgentId> {
@@ -895,6 +932,9 @@ fn restart_recovers_closed_scopes_and_operation_receipts() {
                 .unwrap();
             assert_ne!(child, other);
             let message = access.send("queued", child, &[]).await.unwrap();
+            access.send("kept", 1.into(), &[]).await.unwrap();
+            let dropped = access.send("dropped", 1.into(), &[]).await.unwrap();
+            access.withdraw("withdraw", dropped).await.unwrap();
             store
                 .append_tool_result(1.into(), &result("drive"))
                 .await
@@ -921,8 +961,164 @@ fn restart_recovers_closed_scopes_and_operation_receipts() {
             .await
             .unwrap_err();
         assert_matches!(error, StoreError::IdempotencyConflict);
+        let kept = access.send("kept", 1.into(), &[]).await.unwrap();
+        let dropped = access.send("dropped", 1.into(), &[]).await.unwrap();
+        access.withdraw("withdraw", dropped).await.unwrap();
+        assert_eq!(
+            pending(&store, 1.into()).await,
+            [(kept, MessageOrigin::ToolCall("drive".into()))]
+        );
     });
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn calls_queue_messages_to_their_own_agent_after_a_persons() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let state = store.agent_state(1.into()).await.unwrap().unwrap();
+        store.park(1.into(), state.latest_event).await.unwrap();
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        let mut wakes = pin!(store.wakes());
+        while wakes.next().await.unwrap().unwrap() != Wake::Idle {}
+
+        let tick = access.send("tick", 1.into(), &[]).await.unwrap();
+        let wake = ready(pin!(wakes.next().map(Option::unwrap)));
+        let repeated = access.send("tick", 1.into(), &[]).await.unwrap();
+        store
+            .send_message("person", 1.into(), &person(2))
+            .await
+            .unwrap();
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        let remaining = store.reconcile_agent_scopes().await.unwrap();
+        let late = access.send("late", 1.into(), &[]).await.unwrap_err();
+
+        assert_eq!(wake, Wake::Reconcile(1.into()));
+        assert_eq!(repeated, tick);
+        assert_eq!(remaining, 0);
+        assert_matches!(late, StoreError::ScopeClosed);
+        assert_eq!(
+            pending(&store, 1.into()).await,
+            [
+                (2.into(), MessageOrigin::Client),
+                (tick, MessageOrigin::ToolCall("drive".into())),
+            ]
+        );
+    });
+}
+
+#[test]
+fn calls_edit_and_withdraw_their_pending_messages() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        let text = |text: &str| vec![ContentBlock::Text(text.into())];
+        let first = access.send("first", 1.into(), &text("1")).await.unwrap();
+        let second = access.send("second", 1.into(), &[]).await.unwrap();
+
+        access.edit("edit", first, &text("2")).await.unwrap();
+        access.edit("edit", first, &text("2")).await.unwrap();
+        let conflict = access.edit("edit", first, &text("3")).await.unwrap_err();
+        access.withdraw("withdraw", second).await.unwrap();
+        access.withdraw("withdraw", second).await.unwrap();
+        let withdrawn = access.withdraw("again", second).await.unwrap_err();
+        let unknown = access.withdraw("unknown", 3.into()).await.unwrap_err();
+        let input = consume(&store, 1.into()).await;
+        let consumed = access.edit("late", first, &text("4")).await.unwrap_err();
+
+        assert_matches!(conflict, StoreError::IdempotencyConflict);
+        assert_matches!(withdrawn, StoreError::MessageNotPending);
+        assert_matches!(unknown, StoreError::MessageNotPending);
+        assert_matches!(consumed, StoreError::MessageNotPending);
+        assert_eq!(
+            input,
+            fleet_core::EventPayload::Input(
+                first,
+                MessageOrigin::ToolCall("drive".into()),
+                text("2")
+            )
+        );
+        assert_eq!(pending(&store, 1.into()).await, []);
+    });
+}
+
+#[test]
+fn calls_change_only_their_own_messages_while_open() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let drive = store.agent_access(1.into()).for_call("drive".into());
+        let other = store.agent_access(1.into()).for_call("other".into());
+        let child = drive
+            .create("child", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let queued = drive.send("start", child, &[]).await.unwrap();
+        let theirs = other.send("kept", 1.into(), &[]).await.unwrap();
+        let kept = drive.send("kept", 1.into(), &[]).await.unwrap();
+        let dropped = drive.send("dropped", 1.into(), &[]).await.unwrap();
+        store
+            .send_message("person", 1.into(), &person(2))
+            .await
+            .unwrap();
+
+        let denied = [
+            drive.edit("theirs", theirs, &[]).await.unwrap_err(),
+            drive.withdraw("person", 2.into()).await.unwrap_err(),
+            drive.withdraw("queued", queued).await.unwrap_err(),
+        ];
+        drive.withdraw("withdraw", dropped).await.unwrap();
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+        let closed = drive.withdraw("closed", kept).await.unwrap_err();
+        drive.withdraw("withdraw", dropped).await.unwrap();
+
+        assert_matches!(
+            denied,
+            [
+                StoreError::MessageDenied,
+                StoreError::MessageDenied,
+                StoreError::MessageNotPending
+            ]
+        );
+        assert_matches!(closed, StoreError::ScopeClosed);
+        assert_eq!(
+            pending(&store, 1.into()).await,
+            [
+                (2.into(), MessageOrigin::Client),
+                (theirs, MessageOrigin::ToolCall("other".into())),
+                (kept, MessageOrigin::ToolCall("drive".into())),
+            ]
+        );
+    });
+}
+
+#[test]
+fn nested_calls_send_as_the_driving_call() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let drive = store.agent_access(1.into()).for_call("drive".into());
+        let nested = drive.clone().nested(vec![(0, "a".into())]);
+
+        let outer = drive.send("tick", 1.into(), &[]).await.unwrap();
+        let inner = nested.send("tick", 1.into(), &[]).await.unwrap();
+        nested.withdraw("withdraw", outer).await.unwrap();
+
+        assert_ne!(inner, outer);
+        assert_eq!(
+            pending(&store, 1.into()).await,
+            [(inner, MessageOrigin::ToolCall("drive".into()))]
+        );
+    });
 }
 
 #[cfg(feature = "blobs")]
@@ -958,6 +1154,42 @@ fn queued_images_require_the_callers_grant() {
         access.send("image", child, &content).await.unwrap();
         let bytes = store.agent_blobs(child).read(1.into(), 1000).await.unwrap();
         assert_eq!(bytes, image);
+    });
+}
+
+#[cfg(feature = "blobs")]
+#[test]
+fn edited_images_require_the_callers_grant() {
+    use fleet_kit::Blobs as _;
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        let tick = access.send("tick", 1.into(), &[]).await.unwrap();
+        let image = include_bytes!("fixtures/image.png");
+        store.put(1.into(), "image/png", image).await.unwrap();
+        let content = [ContentBlock::Image(1.into())];
+
+        let denied = access.edit("image", tick, &content).await.unwrap_err();
+        store
+            .send_message(
+                "attach",
+                1.into(),
+                &Message {
+                    content: content.to_vec(),
+                    ..person(2)
+                },
+            )
+            .await
+            .unwrap();
+        access.edit("image", tick, &content).await.unwrap();
+
+        assert_matches!(denied, StoreError::BlobDenied);
+        let messages = store.messages(1.into(), None).await.unwrap().value;
+        assert_matches!(
+            messages.last().unwrap(),
+            MessageRecord::Pending { message, .. } if message.content == content
+        );
     });
 }
 
