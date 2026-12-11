@@ -45,6 +45,17 @@ trait AgentsObject: Send + Sync {
         id: AgentId,
         content: Vec<ContentBlock>,
     ) -> BoxFuture<'_, Result<agents::MessageId, agents::AgentsError>>;
+    fn edit(
+        &self,
+        key: String,
+        message: MessageId,
+        content: Vec<ContentBlock>,
+    ) -> BoxFuture<'_, Result<(), agents::AgentsError>>;
+    fn withdraw(
+        &self,
+        key: String,
+        message: MessageId,
+    ) -> BoxFuture<'_, Result<(), agents::AgentsError>>;
 }
 
 impl WasmAgents {
@@ -151,6 +162,31 @@ impl<A: Agents + Send + Sync> AgentsObject for A {
                 .map_err(|source| error(&source))
         })
     }
+
+    fn edit(
+        &self,
+        key: String,
+        message: MessageId,
+        content: Vec<ContentBlock>,
+    ) -> BoxFuture<'_, Result<(), agents::AgentsError>> {
+        Box::pin(async move {
+            Agents::edit(self, &key, message, &content)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn withdraw(
+        &self,
+        key: String,
+        message: MessageId,
+    ) -> BoxFuture<'_, Result<(), agents::AgentsError>> {
+        Box::pin(async move {
+            Agents::withdraw(self, &key, message)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
 }
 
 impl agents::Host for WasmState {}
@@ -209,6 +245,29 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
             )
             .await
     }
+
+    async fn edit(
+        store: &Accessor<WasmState, Self>,
+        key: String,
+        message: agents::MessageId,
+        content: Vec<types::ContentBlock>,
+    ) -> Result<(), agents::AgentsError> {
+        host(store)?
+            .edit(
+                key,
+                message.into(),
+                content.into_iter().map(Into::into).collect(),
+            )
+            .await
+    }
+
+    async fn withdraw(
+        store: &Accessor<WasmState, Self>,
+        key: String,
+        message: agents::MessageId,
+    ) -> Result<(), agents::AgentsError> {
+        host(store)?.withdraw(key, message.into()).await
+    }
 }
 
 fn host(
@@ -251,10 +310,11 @@ fn error(error: &impl fleet_core::Error<AgentsErrorKind>) -> agents::AgentsError
         kind: match error.kind() {
             AgentsErrorKind::AgentNotFound => agents::AgentsErrorKind::AgentNotFound,
             AgentsErrorKind::MessageNotFound => agents::AgentsErrorKind::MessageNotFound,
+            AgentsErrorKind::NotPending => agents::AgentsErrorKind::NotPending,
             AgentsErrorKind::AccessDenied => agents::AgentsErrorKind::AccessDenied,
             AgentsErrorKind::ScopeClosed => agents::AgentsErrorKind::ScopeClosed,
             AgentsErrorKind::Conflict => agents::AgentsErrorKind::Conflict,
-            AgentsErrorKind::NotPending | AgentsErrorKind::Other => agents::AgentsErrorKind::Other,
+            AgentsErrorKind::Other => agents::AgentsErrorKind::Other,
         },
         message,
     }

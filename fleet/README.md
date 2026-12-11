@@ -1122,7 +1122,8 @@ updated WIT files before using this version.
 
 Approve `"agents": true` in a provider's capabilities and import
 `fleet:providers/agents@0.0.0`. Tool calls can create agents, queue messages, read
-permitted history and wait for the first turn end after a message is consumed.
+permitted history and wait for the first turn end after a message is consumed. They can also
+[send messages to their own agent](#messages-from-tool-calls).
 Metadata access covers relatives; history access covers the caller and its descendants.
 Workspace resolvers receive metadata access only. See [the agents plugin](../fleet-plugin-agents)
 for the simple delegation tools and parent workspace configuration.
@@ -1282,8 +1283,8 @@ list.
 ## Message origins
 
 Each message records where it came from. Messages sent over HTTP, and those a tool call queues
-for a child agent through the agents capability, come from a client. A message can also come
-from one of the agent's own tool calls, though no tool sends one yet. Fleet stores its content
+for a child agent through the agents capability, come from a client. A message a tool call
+[sends to its own agent](#messages-from-tool-calls) comes from that call. Fleet stores its content
 as it was sent or [edited](#pending-messages).
 
 The payload of an input event reports the origin:
@@ -1377,6 +1378,39 @@ clear a stall, count as sending a message or wake the agent, and starts or ends 
 Withdrawing the only pending message leaves nothing to consume. A turn that ends while a queued
 message is pending sends no [notification](#notifications), even if the message is withdrawn
 afterwards.
+
+## Messages from tool calls
+
+A tool call can tell its agent that something happened, such as a timer firing or a change it
+watches for, by sending it a message through the [agents capability](#subagents). `send` with the
+calling agent's own ID queues a message that comes from the driving call, with the origin
+`{"type":"tool_call","call_id":"call_1"}`. It goes at the end of the queue, after a person's
+queued messages, and wakes the agent as any pending message does, so an idle agent starts a turn
+for it. Each turn still consumes one queued message. Retrying `send` with the same key returns the
+same message ID without sending it again.
+
+While its message is pending, the call that sent it can replace the content with `edit` or
+withdraw the message with `withdraw`. Content is checked as for `send`, including its images. A
+message that was consumed or withdrawn, or does not exist, returns `not-pending`, whoever sent it.
+For a message that `send` returned, that is final, since a message never becomes pending again, so
+a tool can try to change its message and send a new one if it is too late. Retrying an operation
+that succeeded with the same key succeeds again without effect, even after the message was consumed
+or the call ended. A call can change only the messages it sent. A person's pending messages and
+those of other calls return `access-denied`, though a client can change the [pending
+messages](#pending-messages) of an agent it can send messages to. Whether a tool replaces, extends
+or adds to its pending messages is up to the tool.
+
+A message from a tool call does not wake a stalled agent or clear its [stall](#stalled-agents). It
+stays pending, and the agent consumes it once the stall clears. Access closes once the driving call is absent,
+resolved or being interrupted, and then new operations return `scope-closed`. Messages still
+pending stay queued, unlike the input queued for agents the call created, since they describe
+things that happened. A tool called through [tool access](#tool-access) sends messages as the
+outermost driving call, which can change them. The messages count in tool call state and hold
+back notifications like any other queued message.
+
+Receipts of these operations survive restarts, and the database format is unchanged. Plugins that
+import `fleet:providers/agents@0.0.0` must be rebuilt against the updated WIT files, since the
+interface gained `edit`, `withdraw` and the `not-pending` error kind.
 
 ## Detached tool calls
 
@@ -1572,7 +1606,8 @@ on the agent again, and it stalls again if that work hits the same error. Deadli
 while Fleet was stopped clear when it starts. While a deadline is pending, Fleet does not shut
 down when idle, so the agent retries on time. Stalls without a deadline wait for a person and do
 not by themselves keep Fleet running, though tool calls still running do. Changing roles,
-plugins, credentials, or configuration does not clear stalls. A subagent whose driving call ends
+plugins, credentials, or configuration does not clear stalls, and neither does a
+[message from one of the agent's tool calls](#messages-from-tool-calls). A subagent whose driving call ends
 has its stall cleared as its scope closes.
 
 Agent activity and summaries report `stalled`, the reason or `null`, `stalled_until`, the
