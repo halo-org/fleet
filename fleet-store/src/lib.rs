@@ -12,6 +12,10 @@
 //! once `Store::next_stall_deadline` passes, rereading it after `Store::stall_deadline_changed`.
 //! Opening the store resumes agents whose deadlines have already passed.
 //!
+//! Pending messages can be edited, withdrawn and moved with all feature sets. A queued message
+//! from a client is placed after the last pending queued message from a client and before the
+//! queued messages from tool calls that follow it. Other messages are placed at the end.
+//!
 //! Suspended tool calls are maintained with all feature sets. Hosts must run
 //! `Store::wake_tool_calls` once `Store::next_tool_call_wake` passes, rereading it after
 //! `Store::tool_call_wake_changed`. Opening the store wakes calls whose times have already passed.
@@ -60,6 +64,7 @@ mod blobs;
 mod data;
 mod deletion;
 mod listeners;
+mod messages;
 mod metadata;
 mod notification_records;
 #[cfg(feature = "notifications")]

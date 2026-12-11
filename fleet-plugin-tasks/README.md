@@ -32,7 +32,8 @@ unknown names are returned as errors without waiting or cancelling anything. A n
 that a tool takes without declaring it, such as one taken through code mode, can be
 unknown or finished until it is taken. Finished tasks stay finished unless another
 call the model could see takes the name, or a role or tool change makes such a call
-declare it. Arrived messages stay counted, so a retried wait also returns.
+declare it. Arrived messages stay counted, so a retried wait also returns, unless a
+message was withdrawn before it was consumed.
 
 ## Build
 

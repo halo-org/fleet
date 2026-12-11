@@ -1423,8 +1423,9 @@ listings can therefore change what such a call declares. Such a change does not 
 revision, so a waiting call sees it once something else does.
 
 The state also counts the messages the agent had not seen when the driving call was made,
-including those sent since. While access is open, the counts never decrease, even as messages
-are consumed. A pending handle completes with the same call. A completed handle stays completed,
+including those sent since. While access is open, the counts never decrease as messages are
+consumed, though withdrawing a pending message removes it from them. A pending handle completes
+with the same call. A completed handle stays completed,
 even when a later call reuses it, unless a call in the context binds it. A change to the role or
 tools can still leave it out while an unbound call declares it. Waits on these conditions do not
 depend on timing. Waiting for input suits synchronous waits: a steering message is consumed once
@@ -1610,10 +1611,10 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 12, which records detached and suspended tool calls, gives child agents a state,
-indexes and counts them by the call that created them, indexes those on stalled branches and
-records where messages came from. Fleet upgrades formats 5 through 11 to format 12 the first time
-it opens the database. Messages from before the upgrade came from clients. In a format 5, 6 or 7 database, children whose scope has closed
+uses format 13, which records detached and suspended tool calls, gives child agents a state,
+indexes and counts them by the call that created them, indexes those on stalled branches, records
+where messages came from and keeps receipts of changes to pending messages. Fleet upgrades formats
+5 through 12 to format 13 the first time it opens the database. Messages from before the upgrade came from clients. In a format 5, 6 or 7 database, children whose scope has closed
 become `ended`, keeping the time they entered their previous section. In a format 5 to 8
 database, calls made before the upgrade are counted, and calls that created agents change, so
 subscriptions report their counts. Indexing stalled branches changes no summaries or revisions.

@@ -27,10 +27,11 @@
 /// unknown, or as completed with an earlier call, before it is bound. Tools decide how to report
 /// unknown handles.
 ///
-/// While access is open, message counts never decrease. A pending handle completes with the same
-/// call, and a completed handle stays completed unless a call in the context binds it later. A
-/// change to the agent's role or tools can still leave a completed handle out while an unbound call
-/// declares it. Waits on these conditions do not depend on timing.
+/// While access is open, message counts never decrease, except when a pending message is
+/// withdrawn. A pending handle completes with the same call, and a completed handle stays
+/// completed unless a call in the context binds it later. A change to the agent's role or tools
+/// can still leave a completed handle out while an unbound call declares it. Waits on these
+/// conditions do not depend on timing.
 interface tool-calls {
     use types.{tool-call-id, tool-key};
 

@@ -480,3 +480,83 @@ fn updates_report_pending_interrupts() {
         assert_eq!(superseded, updates);
     });
 }
+
+#[test]
+fn changed_messages_are_reported_in_queue_order() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let from_call = Message {
+        origin: MessageOrigin::ToolCall("timer".into()),
+        ..message(3)
+    };
+    let edited = Message {
+        content: vec![ContentBlock::Text("Edited".into())],
+        ..message(1)
+    };
+    let pending = |position, message| MessageRecord::Pending { position, message };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        store
+            .send_message("send 2", agent.id, &message(2))
+            .await
+            .unwrap();
+        store
+            .send_message("send 3", agent.id, &from_call)
+            .await
+            .unwrap();
+        let sent = store.messages(agent.id, None).await.unwrap().revision;
+        store
+            .send_message("send 4", agent.id, &message(4))
+            .await
+            .unwrap();
+        let updates = store.updates(agent.id, sent).await.unwrap();
+        assert_eq!(
+            updates.messages,
+            [pending(2, message(4)), pending(3, from_call.clone())]
+        );
+
+        store
+            .edit_message("edit", agent.id, 1.into(), &edited.content)
+            .await
+            .unwrap();
+        store
+            .withdraw_message("withdraw", agent.id, 2.into())
+            .await
+            .unwrap();
+        let withdrawn = store.messages(agent.id, None).await.unwrap().revision;
+        store
+            .move_message("move", agent.id, 3.into(), Some(1.into()))
+            .await
+            .unwrap();
+        let updates = store.updates(agent.id, withdrawn).await.unwrap();
+        assert_eq!(
+            updates.messages,
+            [pending(0, from_call.clone()), pending(1, edited.clone())]
+        );
+        let changed = store.messages(agent.id, Some(updates.revision)).await;
+        assert_eq!(changed.unwrap().value, []);
+        let changed = store.messages(agent.id, Some(sent)).await.unwrap();
+        assert_eq!(
+            changed.value,
+            [
+                pending(0, from_call.clone()),
+                MessageRecord::Deleted(2.into()),
+                pending(1, edited.clone()),
+                pending(2, message(4)),
+            ]
+        );
+        let queue = store.messages(agent.id, None).await.unwrap();
+        assert_eq!(
+            queue.value,
+            [
+                pending(0, from_call),
+                pending(1, edited),
+                pending(2, message(4))
+            ]
+        );
+    });
+}

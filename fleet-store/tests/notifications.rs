@@ -181,3 +181,45 @@ fn replaced_devices_are_not_deleted_as_stale() {
         assert_eq!(store.devices().await.unwrap(), vec![]);
     });
 }
+
+#[test]
+fn turns_notify_when_their_queued_messages_were_withdrawn() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        let agent = start_turn(&store).await;
+        store
+            .send_message("queued", agent, &message(2))
+            .await
+            .unwrap();
+        store
+            .withdraw_message("withdraw", agent, 2.into())
+            .await
+            .unwrap();
+        store
+            .append_model_response(agent, 0.into(), true, &response())
+            .await
+            .unwrap();
+        assert_eq!(store.next_notification().await.unwrap(), Some(0));
+
+        let store = Store::memory().unwrap();
+        let agent = start_turn(&store).await;
+        store
+            .send_message("queued", agent, &message(2))
+            .await
+            .unwrap();
+        store
+            .append_model_response(agent, 0.into(), true, &response())
+            .await
+            .unwrap();
+        store
+            .withdraw_message("withdraw", agent, 2.into())
+            .await
+            .unwrap();
+        assert_eq!(store.next_notification().await.unwrap(), None);
+        let consumed = store
+            .consume_messages(agent, Some(2.into()), true)
+            .await
+            .unwrap();
+        assert!(!consumed);
+    });
+}
