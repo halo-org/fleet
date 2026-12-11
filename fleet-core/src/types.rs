@@ -640,7 +640,8 @@ pub enum MessageMode {
     /// The message should wait until the current turn finishes.
     ///
     /// This will cause the message to be added to the conversation after the current turn finishes.
-    /// Only one queued message will be added at a time. Others will wait for their turn. Pending
+    /// Only one queued message will be added at a time, the first in the store's order, which is
+    /// arrival order unless the store reorders its queue. Others will wait for their turn. Pending
     /// steering messages take priority. Outstanding async and detached tool calls do not delay the
     /// next turn.
     Queue,
