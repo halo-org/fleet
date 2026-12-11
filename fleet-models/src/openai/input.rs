@@ -1,8 +1,7 @@
 use super::api;
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
-    ContentBlock, MessageOrigin, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind,
-    ToolCallId, ToolResult,
+    ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind, ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -17,17 +16,7 @@ pub fn encode(
 
     for input in input {
         match input {
-            ModelInput::User(MessageOrigin::Client, content) => {
-                let content = encode_content(content);
-                items.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": content,
-                }));
-            }
-            ModelInput::User(MessageOrigin::ToolCall(call_id), content) => {
-                items.push(encode_from_call("tool_message", call_id, content));
-            }
+            ModelInput::User(_, content) => items.push(encode_user(content)),
             ModelInput::Assistant(source, output) => {
                 items.extend(encode_output(output, source == provenance, names)?);
             }
@@ -81,34 +70,16 @@ fn encode_result(result: &ToolResult) -> Value {
 
 /// Encodes the result of a call whose output was already given when it detached.
 ///
-/// A function call has one output, so the result follows as a message that names the call.
+/// A function call has one output, so the result follows as a user message.
 fn encode_late_result(result: &ToolResult) -> Value {
-    encode_from_call("tool_result", &result.call_id, &result.output.content)
+    encode_user(&result.output.content)
 }
 
-/// Encodes content from a tool call as a user message wrapped in an element that names the call.
-fn encode_from_call(element: &str, call_id: &ToolCallId, content: &[ContentBlock]) -> Value {
-    let call_id = call_id
-        .as_ref()
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;");
-    let content = [
-        vec![json!({
-            "type": "input_text",
-            "text": format!(r#"<{element} call_id="{call_id}">"#),
-        })],
-        encode_content(content),
-        vec![json!({
-            "type": "input_text",
-            "text": format!("</{element}>"),
-        })],
-    ]
-    .concat();
+fn encode_user(content: &[ContentBlock]) -> Value {
     json!({
         "type": "message",
         "role": "user",
-        "content": content,
+        "content": encode_content(content),
     })
 }
 

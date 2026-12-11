@@ -1,4 +1,4 @@
-use crate::{ContentBlock, ModelInput, ModelsError, ModelsErrorKind, Recovery};
+use crate::{ContentBlock, MessageOrigin, ModelInput, ModelsError, ModelsErrorKind, Recovery};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -109,7 +109,7 @@ impl From<Failure> for ModelsError {
 
 /// Returns the step for the next response.
 ///
-/// The latest user input selects the script, and each response since then advances it.
+/// The latest message from a client selects the script, and each response since then advances it.
 pub fn next(input: &[ModelInput]) -> Step {
     position(input).map_or_else(
         || Step::text("Done.".into()),
@@ -122,7 +122,7 @@ pub fn position(input: &[ModelInput]) -> Option<Position> {
     let mut responses = 0_usize;
     for input in input.iter().rev() {
         match input {
-            ModelInput::User((_, content)) => {
+            ModelInput::User((MessageOrigin::Client, content)) => {
                 return Some(Position {
                     script: text(content),
                     responses,
@@ -140,7 +140,9 @@ pub fn position(input: &[ModelInput]) -> Option<Position> {
                     });
                 }
             }
-            ModelInput::ToolCallDetached(_) | ModelInput::ToolResult(_) => {}
+            ModelInput::User((MessageOrigin::ToolCall(_), _))
+            | ModelInput::ToolCallDetached(_)
+            | ModelInput::ToolResult(_) => {}
         }
     }
     None
@@ -175,10 +177,7 @@ fn select(text: &str, responses: usize) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ModelCompaction, ModelOutput, ModelProvenance,
-        bindings::fleet::providers::types::MessageOrigin,
-    };
+    use crate::{ModelCompaction, ModelOutput, ModelProvenance};
 
     fn user(text: &str) -> ModelInput {
         ModelInput::User((MessageOrigin::Client, vec![ContentBlock::Text(text.into())]))
@@ -220,6 +219,19 @@ mod tests {
         assert_eq!(second.text.as_deref(), Some("Read it."));
         assert_eq!(second.delay_ms, 5);
         assert_eq!(third, Step::text("Done.".into()));
+    }
+
+    #[test]
+    fn input_from_tool_calls_keeps_the_script() {
+        let script = r#"{ "steps": [{ "text": "One" }, { "text": "Two" }] }"#;
+        let from_call = ModelInput::User((
+            MessageOrigin::ToolCall("call-build".into()),
+            vec![ContentBlock::Text("Built.".into())],
+        ));
+
+        let step = next(&[user(script), assistant(), from_call]);
+
+        assert_eq!(step, Step::text("Two".into()));
     }
 
     #[test]
