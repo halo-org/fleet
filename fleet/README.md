@@ -1284,7 +1284,7 @@ list.
 Each message records where it came from. Messages sent over HTTP, and those a tool call queues
 for a child agent through the agents capability, come from a client. A message can also come
 from one of the agent's own tool calls, though no tool sends one yet. Fleet stores its content
-as it was sent.
+as it was sent or [edited](#pending-messages).
 
 The payload of an input event reports the origin:
 
@@ -1315,6 +1315,68 @@ content. Events and the API keep the content as it was sent. So does a compactio
 this input unchanged, except that a late result it keeps without its detach becomes a message
 from the call. A summary or opaque state that a compaction returns keeps what the model was
 shown.
+
+## Pending messages
+
+`GET /agents/1/messages` lists agent `1`'s pending messages in queue order. Each reports its
+`origin` in the same form as input events:
+
+```json
+[
+  {
+    "status": "pending",
+    "position": "4",
+    "id": "12",
+    "mode": "queue",
+    "content": [{ "type": "text", "text": "Also check the docs" }],
+    "origin": { "type": "client" }
+  }
+]
+```
+
+With `since`, and in the agent subscription, changed messages are also ordered by position:
+pending ones with their current content and position, `{"status":"consumed","id":"12"}` once
+consumed and `{"status":"deleted","id":"12"}` once withdrawn. Positions are not consecutive and
+change when the queue is reordered, so order messages by them rather than counting.
+
+Steering messages are consumed together at the soonest point, in queue order. Otherwise each turn
+consumes the first queued message. A queued message from a client is placed after the last
+pending queued message from a client and before the queued messages from tool calls that follow
+it, so what a person queues comes before what tool calls queue. Other messages, including steering
+messages and those from tool calls, go at the end of the queue. Placing a message before others
+moves them one position later.
+
+Each of these requests needs an `Idempotency-Key` and returns 204. Retrying one with the same key
+succeeds without effect.
+
+- `PUT /agents/1/messages/12/content` with JSON `{"content":[{"type":"text","text":"..."}]}`
+  replaces the content of pending message `12`. Its ID, mode, origin and position are unchanged.
+  Content is checked as when sending, including its images.
+- `DELETE /agents/1/messages/12` withdraws pending message `12`. It is never consumed or added to
+  the event log, and its ID cannot be used again.
+- `POST /agents/1/messages/12/moves` with JSON `{"before":"7"}` moves message `12` before pending
+  message `7`, and `{"before":null}` moves it to the end of the queue. A series of moves can
+  produce any order.
+
+A move places only the message moved. Later messages are placed by the same rule against the
+queue as it then is. A client's queued message goes after the last pending queued message from a
+client, wherever that was moved, and a tool call's message goes at the end. So a message from a
+tool call moved ahead of a client's message stays ahead of the client's later messages, and once a
+client's message is moved to the end, the client's later messages follow it.
+
+A client can change any pending message of an agent it can send messages to, whatever its origin.
+Managed children return 403, as when sending them messages. If the message was consumed or
+withdrawn, or the agent has no message with that ID, the request returns 409 with the code
+`message_not_pending`. For a consumed or withdrawn message that outcome is final, since it never
+becomes pending again. A message that was not sent yet can still arrive, so wait for a message to
+be sent before changing it. Moving a message before one that is not pending returns 409 with the
+code `conflict`, and moving it before itself returns 400.
+
+Only pending messages change. The event log is never edited. Changing a pending message does not
+clear a stall, count as sending a message or wake the agent, and starts or ends no turn.
+Withdrawing the only pending message leaves nothing to consume. A turn that ends while a queued
+message is pending sends no [notification](#notifications), even if the message is withdrawn
+afterwards.
 
 ## Detached tool calls
 

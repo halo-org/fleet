@@ -4,8 +4,8 @@ use crate::{
 };
 use core::{error::Error, fmt, pin::pin, time::Duration};
 use fleet_core::{
-    Agent, AgentId, ClientStore as _, Error as _, ErrorHandler as _, JsonObject, Message,
-    MessageId, Models, Role, RoleName, ToolCallId, Tools,
+    Agent, AgentId, ClientStore as _, ContentBlock, Error as _, ErrorHandler as _, JsonObject,
+    Message, MessageId, Models, Role, RoleName, ToolCallId, Tools,
 };
 use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentMetadata, AgentUpdates, AgentsPage, AgentsQuery,
@@ -1024,6 +1024,73 @@ impl Fleet {
                 .state
                 .store
                 .send_message(&idempotency_key, agent_id, &message)
+                .await
+        })
+        .await
+    }
+
+    /// Replaces the content of an agent's pending message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shutdown has begun, the message is not pending or the mutation fails.
+    pub async fn edit_message(
+        &self,
+        idempotency_key: String,
+        agent_id: AgentId,
+        message_id: MessageId,
+        content: Vec<ContentBlock>,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| {
+            fleet
+                .state
+                .store
+                .edit_message(&idempotency_key, agent_id, message_id, &content)
+                .await
+        })
+        .await
+    }
+
+    /// Withdraws an agent's pending message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shutdown has begun, the message is not pending or the mutation fails.
+    pub async fn withdraw_message(
+        &self,
+        idempotency_key: String,
+        agent_id: AgentId,
+        message_id: MessageId,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| {
+            fleet
+                .state
+                .store
+                .withdraw_message(&idempotency_key, agent_id, message_id)
+                .await
+        })
+        .await
+    }
+
+    /// Moves an agent's pending message before another pending message, or to the end of the
+    /// queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shutdown has begun, either message is not pending or the mutation
+    /// fails.
+    pub async fn move_message(
+        &self,
+        idempotency_key: String,
+        agent_id: AgentId,
+        message_id: MessageId,
+        before: Option<MessageId>,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| {
+            fleet
+                .state
+                .store
+                .move_message(&idempotency_key, agent_id, message_id, before)
                 .await
         })
         .await
@@ -3370,6 +3437,9 @@ mod tests {
                                 "text": "Hello",
                             },
                         ],
+                        "origin": {
+                            "type": "client",
+                        },
                     },
                 ])
             );
@@ -3420,6 +3490,312 @@ mod tests {
 
             fleet.shutdown();
             assert!(body.frame().await.is_none());
+        });
+    }
+
+    fn message_request(
+        method: &str,
+        path: &str,
+        key: &str,
+        body: Option<&Value>,
+    ) -> Request<Full<Bytes>> {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("idempotency-key", key);
+        match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(body).unwrap()))),
+            None => request.body(Full::new(Bytes::new())),
+        }
+        .unwrap()
+    }
+
+    /// Returns a response's status and its body, or null when it has none.
+    async fn respond(fleet: &Fleet, request: Request<Full<Bytes>>) -> (StatusCode, Value) {
+        let response = crate::api::handle(fleet.clone(), request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, body)
+    }
+
+    /// Returns the data of the next subscription update.
+    async fn next_update<B>(body: &mut B) -> Value
+    where
+        B: Body<Data = Bytes> + Unpin,
+        B::Error: core::fmt::Debug,
+    {
+        let frame = next_frame(body).await;
+        serde_json::from_str(frame.split_once("data: ").unwrap().1).unwrap()
+    }
+
+    /// Returns the IDs and positions of messages.
+    fn positions(messages: &Value) -> Vec<(&str, &str)> {
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| {
+                let id = message["id"].as_str().unwrap();
+                (id, message["position"].as_str().unwrap_or_default())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pending_messages_are_changed_and_reported_in_queue_order() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let messages = [
+            (3, MessageOrigin::Client),
+            (4, MessageOrigin::ToolCall("timer".into())),
+            (5, MessageOrigin::Client),
+        ];
+        let edit = json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Tock",
+                },
+            ],
+        });
+        let first = json!({
+            "before": "3",
+        });
+
+        runtime.block_on(async {
+            let fleet = idle_fleet().await;
+            let store = &fleet.state.store;
+            for (id, origin) in messages {
+                let message = Message {
+                    id: id.into(),
+                    origin,
+                    mode: MessageMode::Queue,
+                    content: vec![ContentBlock::Text("Tick".into())],
+                };
+                let key = format!("send {id}");
+                store.send_message(&key, 1.into(), &message).await.unwrap();
+            }
+            let revision = fleet.messages(1.into(), None).await.unwrap().revision;
+            let (_, messages) = respond(&fleet, request("/agents/1/messages")).await;
+            assert_eq!(positions(&messages), [("3", "1"), ("5", "2"), ("4", "3")]);
+            assert_eq!(
+                messages[2],
+                json!({
+                    "status": "pending",
+                    "position": "3",
+                    "id": "4",
+                    "mode": "queue",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Tick",
+                        },
+                    ],
+                    "origin": {
+                        "type": "tool_call",
+                        "call_id": "timer",
+                    },
+                })
+            );
+            let mut subscription = request("/agents/1/subscription");
+            subscription
+                .headers_mut()
+                .insert("last-event-id", revision.to_string().parse().unwrap());
+            let mut updates = crate::api::handle(fleet.clone(), subscription)
+                .await
+                .unwrap()
+                .into_body();
+
+            let change =
+                message_request("PUT", "/agents/1/messages/4/content", "edit", Some(&edit));
+            let (update, (status, _)) = future::join(next_update(&mut updates), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                respond(&fleet, change).await
+            })
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(update["messages"][0]["content"], edit["content"]);
+            assert_eq!(positions(&update["messages"]), [("4", "3")]);
+
+            let change =
+                message_request("POST", "/agents/1/messages/4/moves", "move", Some(&first));
+            assert_eq!(respond(&fleet, change).await.0, StatusCode::NO_CONTENT);
+            let update = next_update(&mut updates).await;
+            assert_eq!(
+                positions(&update["messages"]),
+                [("4", "1"), ("3", "2"), ("5", "3")]
+            );
+
+            for _ in 0..2 {
+                let change = message_request("DELETE", "/agents/1/messages/3", "withdraw", None);
+                assert_eq!(respond(&fleet, change).await.0, StatusCode::NO_CONTENT);
+            }
+            let update = next_update(&mut updates).await;
+            assert_eq!(
+                update,
+                json!({
+                    "messages": [
+                        {
+                            "status": "deleted",
+                            "id": "3",
+                        },
+                    ],
+                })
+            );
+
+            let (_, messages) = respond(&fleet, request("/agents/1/messages")).await;
+            assert_eq!(positions(&messages), [("4", "1"), ("5", "3")]);
+        });
+    }
+
+    #[test]
+    fn message_changes_report_messages_that_are_not_pending() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let empty = json!({
+            "content": [],
+        });
+        let end = json!({
+            "before": null,
+        });
+        let consumed = json!({
+            "before": "2",
+        });
+        let cases = [
+            (
+                "PUT",
+                "/agents/1/messages/2/content",
+                Some(&empty),
+                "message_not_pending",
+            ),
+            (
+                "DELETE",
+                "/agents/1/messages/2",
+                None,
+                "message_not_pending",
+            ),
+            (
+                "DELETE",
+                "/agents/1/messages/9",
+                None,
+                "message_not_pending",
+            ),
+            (
+                "POST",
+                "/agents/1/messages/2/moves",
+                Some(&end),
+                "message_not_pending",
+            ),
+            (
+                "POST",
+                "/agents/1/messages/3/moves",
+                Some(&consumed),
+                "conflict",
+            ),
+        ];
+
+        runtime.block_on(async {
+            let fleet = idle_fleet().await;
+            let message = Message {
+                id: 3.into(),
+                origin: MessageOrigin::Client,
+                mode: MessageMode::Queue,
+                content: vec![ContentBlock::Text("Hello".into())],
+            };
+            let store = &fleet.state.store;
+            store
+                .send_message("send", 1.into(), &message)
+                .await
+                .unwrap();
+            let (_, pending) = respond(&fleet, request("/agents/1/messages")).await;
+
+            for (method, path, body, code) in cases {
+                let change = message_request(method, path, "change", body);
+                let (status, error) = respond(&fleet, change).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(error["error"]["code"], code);
+            }
+
+            let (_, unchanged) = respond(&fleet, request("/agents/1/messages")).await;
+            assert_eq!(unchanged, pending);
+        });
+    }
+
+    #[test]
+    fn message_changes_reject_invalid_requests() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let image = json!({
+            "content": [
+                {
+                    "type": "image",
+                    "blob_id": "9",
+                },
+            ],
+        });
+        let itself = json!({
+            "before": "2",
+        });
+        let missing = json!({});
+        let cases = [
+            ("POST", "/agents/1/messages/2/moves", Some(&itself), 400),
+            ("POST", "/agents/1/messages/2/moves", Some(&missing), 400),
+            ("PUT", "/agents/1/messages/2/content", Some(&image), 404),
+            ("DELETE", "/agents/9/messages/2", None, 404),
+            ("DELETE", "/agents/7/messages/1", None, 403),
+            ("GET", "/agents/1/messages/2", None, 405),
+            ("GET", "/agents/1/messages/2/moves", None, 405),
+        ];
+        let child = Agent {
+            id: 7.into(),
+            role: Configured {
+                name: "role-0".into(),
+                config: JsonObject::new(),
+            },
+            extensions: JsonObject::from_iter([(
+                "fleet.parent".into(),
+                json!({
+                    "agent": "1",
+                    "call": "call",
+                }),
+            )]),
+        };
+
+        runtime.block_on(async {
+            let fleet = fleet().await;
+            let message = Message {
+                id: 1.into(),
+                origin: MessageOrigin::Client,
+                mode: MessageMode::Queue,
+                content: vec![ContentBlock::Text("Hello".into())],
+            };
+            fleet
+                .state
+                .store
+                .create_agent("child", &child, Some(&message))
+                .await
+                .unwrap();
+
+            for (method, path, body, status) in cases {
+                let change = message_request(method, path, "change", body);
+                assert_eq!(respond(&fleet, change).await.0.as_u16(), status);
+            }
+            let mut change = message_request("DELETE", "/agents/1/messages/2", "missing", None);
+            change.headers_mut().remove("idempotency-key");
+            assert_eq!(respond(&fleet, change).await.0, StatusCode::BAD_REQUEST);
         });
     }
 
