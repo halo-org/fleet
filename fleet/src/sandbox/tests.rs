@@ -1481,6 +1481,7 @@ fn code_calls_hidden_tools_and_toolkits() {
         let request = json!({ "plugin": "codemode" });
         let (status, preview) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(preview["requirements"]["agents"], true);
         assert_eq!(preview["requirements"]["blobs"], true);
         assert_eq!(preview["requirements"]["tool_access"], true);
         put_coder(
@@ -1782,6 +1783,398 @@ fn code_cannot_read_the_clock_or_random_numbers() {
                 .unwrap(),
             json!([time, time, time, random, "1970-01-01T00:00:00.000Z"])
         );
+    });
+}
+
+#[test]
+fn loops_run_until_done_and_queue_their_messages() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_looper(fleet, true, &[]).await;
+        let code = "
+            const echoed = tools.echo({});
+            tools.forever({});
+            await echoed;
+            const count = state.count + 1;
+            const message = `${state.task} ${count}`;
+            return count === 3
+                ? { message, done: message }
+                : { state: { ...state, count }, next: now, message };
+        ";
+        let counter = |task: &str, queue: &str| {
+            let state = json!({ "task": task, "count": 0 });
+            looped(task, code, json!({ "state": state, "queue": queue }))
+        };
+        let wait = json!({ "tool": "wait", "input": { "tasks": ["each", "replace", "append"] } });
+        let script = json!({
+            "steps": [
+                {
+                    "tool_calls": [
+                        counter("each", "each"),
+                        counter("replace", "replace"),
+                        counter("append", "append"),
+                        wait,
+                    ],
+                },
+                { "text": "Waited." },
+            ],
+        });
+
+        let end = start(fleet, "looper", &script).await;
+        let events = events_until(fleet, |events| {
+            let ends = events.iter().filter(|event| event["type"] == "turn_end");
+            ends.count() == 6
+        })
+        .await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let mut detached = events
+            .iter()
+            .filter(|event| event["type"] == "tool_call_detached")
+            .map(|event| event["output"]["content"][0]["text"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        detached.sort_unstable();
+        assert_eq!(
+            detached,
+            [
+                "Running in the background as task append.",
+                "Running in the background as task each.",
+                "Running in the background as task replace.",
+            ]
+        );
+        let mut results = result_texts(&events);
+        results.sort_unstable();
+        assert_eq!(
+            results,
+            [
+                "Finished: append, each, replace.",
+                "append 3",
+                "each 3",
+                "replace 3",
+            ]
+        );
+        let mut messages = tool_messages(&events);
+        messages.sort_unstable();
+        assert_eq!(
+            messages,
+            [
+                "append 1\n\nappend 2\n\nappend 3",
+                "each 1",
+                "each 2",
+                "each 3",
+                "replace 3",
+            ]
+        );
+    });
+}
+
+#[test]
+fn loops_send_a_new_message_once_their_last_was_read() {
+    run_config(codemode_config(), async |fleet, providers| {
+        put_looper(fleet, true, &[]).await;
+        let write = json!({ "path": "seen.txt", "content": "" });
+        let code = r#"
+            if (state === null) {
+                return { state: 1, next: now, message: "Take note." };
+            }
+            const seen = await tools.read({ path: "seen.txt" }).then(() => true, () => false);
+            return seen ? { message: "Seen.", done: "Done." } : { next: now + 10 };
+        "#;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [looped("watch", code, json!({ "queue": "replace" }))] },
+                { "text": "Watching." },
+                { "tool_calls": [{ "tool": "write", "input": write }] },
+                { "text": "Noted." },
+            ],
+        });
+
+        start_looper(fleet, &script).await;
+        let events = events_until(fleet, |events| {
+            result_texts(events).contains(&"Done.") && tool_messages(events).len() == 2
+        })
+        .await;
+
+        assert_eq!(
+            result_texts(&events),
+            ["Wrote 0 bytes to seen.txt.", "Done."]
+        );
+        assert_eq!(tool_messages(&events), ["Take note.", "Seen."]);
+        assert_eq!(
+            workspace_file(providers, "1", "seen.txt").await.as_deref(),
+            Some("")
+        );
+    });
+}
+
+#[test]
+fn loops_are_cancelled_as_tasks() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_looper(fleet, true, &[]).await;
+        let code = r#"return { next: now + 3600000, message: "Tick." };"#;
+        let hourly = looped("hourly", code, json!({}));
+        let script = json!({
+            "steps": [
+                { "tool_calls": [hourly.clone(), hourly] },
+                { "text": "Started." },
+                { "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["hourly"] } }] },
+                { "text": "Cancelled." },
+            ],
+        });
+
+        start_looper(fleet, &script).await;
+        let events = events_until(fleet, |events| result_texts(events).len() == 3).await;
+
+        assert_eq!(tool_messages(&events), ["Tick."]);
+        let mut results = result_texts(&events);
+        results.sort_unstable();
+        assert_eq!(
+            results,
+            [
+                "Another running call already uses the task name hourly. Choose a different name.",
+                "Stopped: hourly.",
+                "The loop was interrupted. Its pending messages stay queued.",
+            ]
+        );
+    });
+}
+
+#[test]
+fn failed_iterations_retry_at_their_time() {
+    run_config(codemode_config(), async |fleet, providers| {
+        let unapproved = json!({ "plugin": "registry" });
+        let (status, _) = put_provider(fleet, "guarded", None, &unapproved).await;
+        assert_eq!(status, StatusCode::CREATED);
+        put_looper(fleet, true, &[("providers", "guarded:list_providers")]).await;
+        let code = r#"
+            await tools.write({ path: "now.txt", content: String(now) });
+            await tools.providers({});
+            return { done: now };
+        "#;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [looped("failing", code, json!({}))] },
+                { "text": "Started." },
+            ],
+        });
+        start_looper(fleet, &script).await;
+        let stalled = stalled(fleet).await;
+        let written = workspace_file(providers, "1", "now.txt").await.unwrap();
+
+        let approved = json!({ "plugin": "registry", "capabilities": { "registry": "read" } });
+        replace_provider(fleet, "guarded", &approved).await;
+        let (status, _) = call(fleet, "POST", "/agents/1/resumes", Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let events = events_until(fleet, |events| !result_texts(events).is_empty()).await;
+
+        assert_eq!(
+            stalled,
+            json!({ "kind": "tool_error", "tool": "codemode:loop" })
+        );
+        assert_eq!(result_texts(&events), [written.as_str()]);
+    });
+}
+
+#[test]
+fn loops_without_agents_access_stall_until_it_is_granted() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_looper(fleet, false, &[]).await;
+        let code = r#"return { message: String(now), done: "Sent." };"#;
+        let script = json!({
+            "steps": [{ "tool_calls": [looped("notify", code, json!({}))] }, { "text": "Started." }],
+        });
+        start_looper(fleet, &script).await;
+        let stalled = stalled(fleet).await;
+
+        let granted = unix_millis();
+        let codemode = json!({
+            "plugin": "codemode",
+            "capabilities": { "agents": true, "blobs": true, "tool_access": true },
+        });
+        replace_provider(fleet, "codemode", &codemode).await;
+        let (status, _) = call(fleet, "POST", "/agents/1/resumes", Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let events = events_until(fleet, |events| {
+            !result_texts(events).is_empty() && !tool_messages(events).is_empty()
+        })
+        .await;
+
+        assert_eq!(
+            stalled,
+            json!({ "kind": "tool_error", "tool": "codemode:loop" })
+        );
+        assert_eq!(result_texts(&events), ["Sent."]);
+        let sent = tool_messages(&events)[0].parse::<u64>().unwrap();
+        assert!(sent < granted);
+    });
+}
+
+#[test]
+fn loops_continue_after_a_restart() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = Store::memory().unwrap();
+
+            for restarted in [false, true] {
+                let _permit = fleet_permit().await;
+                let (fleet, providers) = open_store(codemode_config(), &directory(), store.clone())
+                    .await
+                    .unwrap();
+                let registry = providers.registry();
+                if restarted {
+                    put_codemode(&fleet, true).await;
+                }
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    future::join(fleet.run(registry, registry, registry), async {
+                        if restarted {
+                            let write = json!({ "path": "restarted.txt", "content": "" });
+                            let script = json!({
+                                "steps": [
+                                    { "tool_calls": [{ "tool": "write", "input": write }] },
+                                    { "text": "Restarted." },
+                                ],
+                            });
+                            send(&fleet, 2, &script).await;
+                            let events =
+                                events_until(&fleet, |events| result_texts(events).len() == 3)
+                                    .await;
+                            let mut results = result_texts(&events);
+                            results.sort_unstable();
+                            assert_eq!(
+                                results,
+                                [
+                                    "Kept.",
+                                    "Wrote 0 bytes to restarted.txt.",
+                                    "Wrote 5 bytes to kept.txt.",
+                                ]
+                            );
+                        } else {
+                            put_looper(&fleet, true, &[]).await;
+                            let code = r#"
+                                if (state === null) {
+                                    const kept = await tools.read({ path: "kept.txt" });
+                                    return { state: kept, next: now, message: "Waiting." };
+                                }
+                                const restarted = await tools.read({ path: "restarted.txt" })
+                                    .then(() => true, () => false);
+                                return restarted ? { done: state } : { next: now + 50 };
+                            "#;
+                            let write = json!({ "path": "kept.txt", "content": "Kept." });
+                            let script = json!({
+                                "steps": [
+                                    { "tool_calls": [{ "tool": "write", "input": write }] },
+                                    { "tool_calls": [looped("later", code, json!({}))] },
+                                    { "text": "Started." },
+                                ],
+                            });
+                            start_looper(&fleet, &script).await;
+                            let events = events_until(&fleet, |events| {
+                                let ends =
+                                    events.iter().filter(|event| event["type"] == "turn_end");
+                                ends.count() == 2
+                            })
+                            .await;
+                            assert_eq!(tool_messages(&events), ["Waiting."]);
+                            assert_eq!(result_texts(&events), ["Wrote 5 bytes to kept.txt."]);
+                        }
+                        fleet.shutdown();
+                    }),
+                )
+                .await
+                .unwrap();
+                providers.shutdown().await;
+            }
+        });
+}
+
+#[test]
+fn loops_end_with_errors_as_execute_does() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_looper(fleet, true, &[]).await;
+        let throws = r#"
+            console.log(`iteration ${state}`);
+            if (state === 1) throw new Error("boom");
+            return { state: 1, next: now };
+        "#;
+        let script = json!({
+            "steps": [
+                {
+                    "tool_calls": [
+                        looped("throws", throws, json!({ "state": 0 })),
+                        looped("invalid", r#"return { next: "soon" };"#, json!({})),
+                        looped("spins", "for (;;) {}", json!({})),
+                        looped("empty", "return;", json!({})),
+                        { "tool": "loop", "input": { "code": "return;" } },
+                        {
+                            "tool": "wait",
+                            "input": { "tasks": ["throws", "invalid", "spins", "empty"] },
+                        },
+                    ],
+                },
+                { "text": "Done." },
+            ],
+        });
+
+        let end = start(fleet, "looper", &script).await;
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let events = events(fleet, "1").await;
+        let mut results = result_texts(&events);
+        results.sort_unstable();
+        let expected = [
+            "An iteration must return an object with `next` or `done`, not undefined.",
+            "Finished: empty, invalid, spins, throws.",
+            "The script computed for too long.",
+            "`next` must be a time in Unix milliseconds, as a whole number.",
+            "iteration 1\nUncaught Error: boom\n",
+            "missing field `task`",
+        ];
+        assert_eq!(results.len(), expected.len(), "{results:?}");
+        for (result, expected) in results.iter().zip(expected) {
+            assert!(result.starts_with(expected), "{result:?}");
+        }
+    });
+}
+
+#[test]
+fn loops_called_through_tool_access_fail_before_they_run() {
+    run_config(codemode_config(), async |fleet, providers| {
+        put_coder(
+            fleet,
+            &[("loop", "codemode:loop"), ("write", "tools:write")],
+        )
+        .await;
+        let looped = r#"
+            await tools.write({ path: "ran.txt", content: "" });
+            return { message: "Ran.", next: now };
+        "#;
+        let code = format!(
+            r#"return await tools.loop({{ task: "nested", code: {} }});"#,
+            Value::from(looped)
+        );
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": { "code": code } }] },
+                { "text": "Done." },
+            ],
+        });
+        let agent = json!({ "id": "1", "role": "coder", "message": message(1, &script) });
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let stalled = stalled(fleet).await;
+        let (status, pending) = call(fleet, "GET", "/agents/1/messages", None).await;
+
+        assert_eq!(
+            stalled,
+            json!({ "kind": "tool_error", "tool": "codemode:execute" })
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pending, json!([]));
+        assert_eq!(workspace_file(providers, "1", "ran.txt").await, None);
     });
 }
 
@@ -5131,22 +5524,30 @@ fn workspace(name: &str, agent: u128) -> WorkspaceContext {
     }
 }
 
-/// Creates the fixture and code mode providers and the role `coder`, whose `execute` calls the
-/// given tools and the fixture's toolkit `kit`, hidden from the model.
-async fn put_coder(fleet: &Fleet, tools: &[(&str, &str)]) {
+/// Creates the fixture provider and the code mode provider, with agents access if `agents`.
+async fn put_codemode(fleet: &Fleet, agents: bool) {
     let fixture = json!({
         "plugin": "fixture",
-        "config": { "tools": ["echo", "image"], "toolkits": { "kit": { "echo": "echo" } } },
+        "config": {
+            "tools": ["detach", "echo", "image"],
+            "toolkits": { "kit": { "echo": "echo" } },
+        },
         "capabilities": { "workers": true, "blobs": true },
     });
     let (status, _) = put_provider(fleet, "fixture", None, &fixture).await;
     assert_eq!(status, StatusCode::CREATED);
     let codemode = json!({
         "plugin": "codemode",
-        "capabilities": { "blobs": true, "tool_access": true },
+        "capabilities": { "agents": agents, "blobs": true, "tool_access": true },
     });
     let (status, _) = put_provider(fleet, "codemode", None, &codemode).await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+/// Creates the fixture and code mode providers and the role `coder`, whose `execute` calls the
+/// given tools and the fixture's toolkit `kit`, hidden from the model.
+async fn put_coder(fleet: &Fleet, tools: &[(&str, &str)]) {
+    put_codemode(fleet, true).await;
     let hidden = |name: &str| json!({ "name": name, "hidden": true });
     let mut role_tools = json!({ "execute": { "name": "codemode:execute" } });
     for (alias, name) in tools {
@@ -5160,6 +5561,96 @@ async fn put_coder(fleet: &Fleet, tools: &[(&str, &str)]) {
     });
     let (status, _) = put(fleet, "/roles/coder", None, &role).await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+/// Creates the fixture and code mode providers, with agents access for code mode if `agents`,
+/// and the role `looper`. Its model sees `loop`, `wait`, `cancel` and `write`, and its loops also
+/// call `read`, `echo`, `forever`, which never finishes, and the given tools, hidden from the
+/// model.
+async fn put_looper(fleet: &Fleet, agents: bool, tools: &[(&str, &str)]) {
+    put_codemode(fleet, agents).await;
+    let hidden = |name: &str| json!({ "name": name, "hidden": true });
+    let mut role_tools = json!({
+        "loop": { "name": "codemode:loop" },
+        "wait": { "name": "tasks:wait" },
+        "cancel": { "name": "tasks:cancel" },
+        "write": { "name": "tools:write" },
+        "read": hidden("tools:read"),
+        "echo": hidden("fixture:echo"),
+        "forever": hidden("fixture:detach"),
+    });
+    for (alias, name) in tools {
+        role_tools[*alias] = hidden(name);
+    }
+    let role = json!({
+        "model": { "name": "sandbox:scripted" },
+        "tools": role_tools,
+        "workspace": { "name": "sandbox:default" },
+    });
+    let (status, _) = put(fleet, "/roles/looper", None, &role).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+/// Returns a scripted `loop` call with a task and code, adding them to the rest of the input.
+fn looped(task: &str, code: &str, mut input: Value) -> Value {
+    input["task"] = task.into();
+    input["code"] = code.into();
+    json!({ "tool": "loop", "input": input })
+}
+
+/// Creates agent 1 with the role `looper` and a script, without waiting for its turn.
+async fn start_looper(fleet: &Fleet, script: &Value) {
+    let agent = json!({ "id": "1", "role": "looper", "message": message(1, script) });
+    let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+/// Waits until agent 1's events meet a condition and returns them.
+async fn events_until(fleet: &Fleet, condition: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    loop {
+        let events = events(fleet, "1").await;
+        if condition(&events) {
+            return events;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until agent 1 is stalled and returns why.
+async fn stalled(fleet: &Fleet) -> Value {
+    loop {
+        let (_, activity) = call(fleet, "GET", "/agents/1/activity", None).await;
+        if !activity["stalled"].is_null() {
+            return activity["stalled"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Returns the texts of the tool results among events.
+fn result_texts(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "tool_result")
+        .map(|event| event["output"]["content"][0]["text"].as_str().unwrap())
+        .collect()
+}
+
+/// Returns the texts of the messages from tool calls among events, in the order they were read.
+fn tool_messages(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "input" && event["origin"]["type"] == "tool_call")
+        .map(|event| event["content"][0]["text"].as_str().unwrap())
+        .collect()
+}
+
+/// Returns the time in Unix milliseconds.
+fn unix_millis() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    u64::try_from(now.as_millis()).unwrap()
 }
 
 /// Runs each code in an `execute` call of agent 1 with the role `coder` and returns the outputs.

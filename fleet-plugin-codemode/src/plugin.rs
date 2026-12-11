@@ -26,6 +26,28 @@ The value the code returns comes back after the lines logged with `console.log`,
 unless it is a string. Return only the data the answer needs. The current time and random \
 numbers are not available.";
 
+const LOOP_DESCRIPTION: &str = "\
+Runs JavaScript repeatedly in the background, at times the code chooses, and sends you a \
+message when something needs your attention. Use it for schedules, polling and monitors. The \
+first iteration starts once the call is in the background, which can be after your current \
+response, and nothing runs between iterations. Call it directly: called from `execute`, it fails \
+before running anything.
+
+The code is the body of an async function that runs once per iteration, with the same `tools`, \
+`search`, `console` and limits as `execute`. It also receives `state`, the state kept from the \
+previous iteration, which is the input's `state` or null at first, and `now`, the time of the \
+iteration in Unix milliseconds. `Date.now()` and random numbers are not available. It returns an \
+object with these properties:
+
+- `next`: when to run the next iteration, in Unix milliseconds, such as `now + 60000`. Required \
+unless the loop is done.
+- `state`: the state for the next iteration. The current state is kept if it is omitted.
+- `message`: text to send you now. An idle agent starts a turn for it.
+- `done`: ends the loop with this value as the result of this call.
+
+An uncaught error ends the loop with the log and the error. The loop runs as the named task until \
+it is done or cancelled. Messages it sent stay queued when it ends.";
+
 struct CodeMode;
 
 #[derive(Deserialize)]
@@ -37,7 +59,7 @@ struct Input {
 impl tools::Guest for CodeMode {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn list_tools() -> Result<ToolList, ToolsError> {
-        let tool = Tool {
+        let execute = Tool {
             name: "execute".into(),
             description: Some(DESCRIPTION.into()),
             is_async: false,
@@ -57,8 +79,48 @@ impl tools::Guest for CodeMode {
             output_schema: None,
             extensions: json!({ "fleet.title": "Run JavaScript" }).to_string(),
         };
+        let repeat = Tool {
+            name: "loop".into(),
+            description: Some(LOOP_DESCRIPTION.into()),
+            is_async: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "A name for the loop, unique among running tasks. Cancel \
+                                        the task to stop the loop.",
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": "JavaScript statements to run as the body of an async \
+                                        function in each iteration.",
+                    },
+                    "state": {
+                        "description": "The state of the first iteration. Defaults to null.",
+                    },
+                    "queue": {
+                        "type": "string",
+                        "enum": ["each", "replace", "append"],
+                        "description": "What a message does while the loop's previous message \
+                                        is still waiting to be read: `each` sends another \
+                                        message, `replace` replaces the waiting message and \
+                                        `append` adds to it. Defaults to `each`.",
+                    },
+                },
+                "required": ["task", "code"],
+                "additionalProperties": false,
+            })
+            .to_string(),
+            output_schema: None,
+            extensions: json!({
+                "fleet.title": "Run JavaScript repeatedly",
+                "fleet.task_handle": "task",
+            })
+            .to_string(),
+        };
         Ok(ToolList {
-            tools: vec![tool],
+            tools: vec![execute, repeat],
             toolkits: Vec::new(),
             max_age: MaxAge::UntilReplaced,
         })
@@ -66,14 +128,17 @@ impl tools::Guest for CodeMode {
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
-        _context: ToolContext,
+        context: ToolContext,
         _is_retry: bool,
-        _resume: Option<String>,
+        resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        if context.tool.name == "loop" {
+            return crate::repeat::execute(context, resume, input);
+        }
         output_stream(async move {
             match serde_json::from_str::<Input>(&input) {
-                Ok(input) => crate::script::run(&input.code).await,
+                Ok(input) => crate::script::execute(&input.code).await,
                 Err(error) => Ok(error_output(error.to_string())),
             }
         })
@@ -81,10 +146,13 @@ impl tools::Guest for CodeMode {
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
-        _context: ToolContext,
+        context: ToolContext,
         _resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
+        if context.tool.name == "loop" {
+            return Ok(crate::repeat::interrupted_output());
+        }
         Ok(error_output("The script was interrupted.".into()))
     }
 }
@@ -100,7 +168,7 @@ fn output_stream(
     reader
 }
 
-fn error_output(text: String) -> ToolOutput {
+pub fn error_output(text: String) -> ToolOutput {
     ToolOutput {
         content: vec![ContentBlock::Text(text)],
         structured_content: None,
@@ -126,7 +194,7 @@ impl setup::Guest for CodeMode {
             workspaces: false,
             roles: RoleAccess::None,
             skills: SkillAccess::None,
-            agents: false,
+            agents: true,
             tool_calls: false,
             tool_access: true,
             registry: RegistryAccess::None,
@@ -136,8 +204,7 @@ impl setup::Guest for CodeMode {
 
 /// The clock `QuickJS` reads, which is fixed so that runs are reproducible.
 ///
-/// Scripts cannot read it. `QuickJS` also seeds its hashing from it. Defining it here keeps the
-/// component from importing a clock.
+/// Scripts cannot read it. `QuickJS` also seeds its hashing from it.
 #[unsafe(no_mangle)]
 pub const extern "C" fn __rquickjs_host_now_us() -> f64 {
     0.0

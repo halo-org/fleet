@@ -3,9 +3,12 @@
 Provides `execute`, which runs JavaScript written by a model. The script calls the other
 tools of the agent's role as async functions through [tool access](../fleet/README.md#tool-access),
 so a model can chain calls and process their results without returning each result to its
-context. The plugin embeds [QuickJS](https://github.com/quickjs-ng/quickjs) through
-[rquickjs](https://github.com/DelSkayn/rquickjs). It needs tool access, and blob access to return
-the images of the tools it calls. It does not need process, filesystem or HTTP access.
+context. It also provides [`loop`](#loops), which runs such a script repeatedly in the background
+and messages the agent when something happens. The plugin embeds
+[QuickJS](https://github.com/quickjs-ng/quickjs) through
+[rquickjs](https://github.com/DelSkayn/rquickjs). It needs tool access, blob access to return the
+images of the tools it calls, and agents access for loops to message their agent. It does not need
+process, filesystem or HTTP access.
 
 ## Scripts
 
@@ -63,6 +66,76 @@ calls instead. If the outputs of a run's calls exceed `tool_access_budget_bytes`
 error suggesting smaller runs. Calls whose results have not reached the script when its function
 settles are cancelled, though they may already have taken effect.
 
+## Loops
+
+`loop` runs a script repeatedly at times the script chooses, and sends the agent a message when
+something needs its attention. Schedules, polling and monitors are loops: a cheap check runs
+often, and the model is involved only when the check finds something. Nothing runs between
+iterations. Its input has:
+
+- `task`, a [task handle](../fleet/README.md#tool-calls) that names the call, so that the
+  [tasks plugin](../fleet-plugin-tasks)'s `wait` and `cancel` find it. A name that another
+  unresolved call of the agent holds returns an error.
+- `code`, the body of an async function that runs once per iteration. Besides what an `execute`
+  script can use, it receives `state` and `now`, the time of the iteration in Unix milliseconds.
+- `state`, the JSON value the first iteration receives as `state`, `null` by default.
+- `queue`, what a message does while the loop's previous message is still pending. `each`, the
+  default, sends another message. `replace` replaces the content of the pending message, and
+  `append` adds the new text after a blank line to the text the loop sent, replacing any change a
+  client made to the pending message. Once the previous message was read or withdrawn, the loop
+  sends a new one.
+
+An iteration returns an object with these properties:
+
+- `next`, when the next iteration runs, in Unix milliseconds, such as `now + 60_000`. A time that
+  has passed, including `now`, runs the next iteration as soon as Fleet wakes the call, with no
+  minimum interval. It is required unless the loop is done.
+- `state`, the state of the next iteration. The current state is kept if it is omitted.
+- `message`, text to send the agent now as a
+  [message from the tool call](../fleet/README.md#messages-from-tool-calls). An idle agent starts a
+  turn for it.
+- `done`, which ends the loop with this value as the call's output, shown as `execute` shows a
+  returned value.
+
+`message` and `next` count as omitted when they are `null`. Other properties and values of the
+wrong type end the loop with an error.
+
+The first execution binds the task, detaches with the output
+`Running in the background as task {task}.` and [suspends](../fleet/README.md#suspended-tool-calls)
+until the current time, so that no iteration runs before the call is in the background. The first
+iteration runs as soon as Fleet executes the call again, which can be after the model's current
+response finishes. After each iteration, the loop sends its message, keeps its state and suspends
+until `next`. A call that wakes while its agent is stalled waits until the stall clears, and the
+iteration then runs once with the time it actually runs. Interrupting the call or cancelling its
+task ends it with an interrupted output. Messages it sent that are still pending stay queued.
+
+Each iteration runs as an `execute` script does, with the same limits. Its log is shown only if it
+ends the loop. An uncaught exception or an invalid returned value ends the loop with the
+iteration's log and the error as an error output, which reaches the agent as any result of a
+detached call does. A tool that fails with an error rather than an output fails the call with the
+same error and recovery, as for `execute`, and so does a failure to message the agent. A provider
+without agents access stalls the agent once a loop sends a message, until access is granted and the
+agent is resumed.
+
+An iteration keeps its time in [tool access](../fleet/README.md#tool-access) state before it runs,
+and the message it returned before sending it. Its tool calls and message operations are keyed by
+the iteration's number. After sending the message, the loop keeps the next iteration's state and
+forgets the iteration's tool calls in one checkpoint. A retried iteration therefore runs with the
+same `now` and the stored results of its calls, and sends the message an earlier attempt returned
+with the same operations, so the message is neither lost nor sent twice, even if the retried script
+returns another. A retried run that makes fewer calls than an earlier attempt, as can happen after
+a change to the role, leaves the earlier attempt's other results stored until the call ends.
+
+The state a loop keeps stays the size of its `state`, the message of the current iteration and, for
+`append`, the text of its pending message. Fleet keeps a receipt of each message operation, with
+its content, until the agent is deleted, so that storage grows with the messages a loop sends or
+changes, and with the full text of each `append`.
+
+Calls through tool access cannot suspend. A `loop` called from `execute` or another tool binds its
+task to the driving call and then fails with recovery `never` when it first suspends, before it
+runs any iteration or sends a message. `execute` fails with the same error, which stalls the agent.
+Call `loop` directly.
+
 ## Limits
 
 - Memory: 64 MiB, and as much again to describe the result.
@@ -111,6 +184,7 @@ Then create the provider with `PUT /providers/codemode`:
 {
   "plugin": "codemode",
   "capabilities": {
+    "agents": true,
     "blobs": true,
     "tool_access": true
   }
@@ -118,15 +192,18 @@ Then create the provider with `PUT /providers/codemode`:
 ```
 
 The plugin's [setup](../fleet/README.md#setup) schema describes no provider config, and its
-requirements are blob and tool access.
+requirements are agents, blob and tool access.
 
-Give the role `execute` and hide the tools that scripts should call instead, here a tool and the
-toolkit of an [MCP](../fleet-plugin-mcp) provider named `linear`:
+Give the role `execute` and `loop`, with the tasks plugin's `cancel` to stop loops, and hide the
+tools that scripts should call instead, here a tool and the toolkit of an
+[MCP](../fleet-plugin-mcp) provider named `linear`:
 
 ```json
 {
   "tools": {
     "execute": { "name": "codemode:execute" },
+    "loop": { "name": "codemode:loop" },
+    "cancel": { "name": "tasks:cancel" },
     "read": { "name": "tools:read", "hidden": true }
   },
   "toolkits": {
