@@ -38,6 +38,8 @@ pub struct WasmCapabilities {
     ///
     /// Access restricted to binding task handles is not a grant.
     pub tool_calls: Option<WasmToolCalls>,
+    /// Private checkpoints for tool calls. This is not a capability grant.
+    pub call_state: Option<crate::WasmCallState>,
     /// The tools of the calling agent's role, available within tool calls.
     pub tool_access: Option<WasmToolAccess>,
     /// Plugins and providers that tool calls can manage.
@@ -549,9 +551,6 @@ mod tests {
                 )
                 .await
                 .map(drop),
-                <Host as tool_access::HostWithStore<WasmState>>::state(accessor)
-                    .await
-                    .map(drop),
                 <Host as tool_access::HostWithStore<WasmState>>::checkpoint(
                     accessor,
                     Vec::new(),
@@ -560,7 +559,7 @@ mod tests {
                 .await,
             ] {
                 let error = error.unwrap_err();
-                assert_matches!(error.kind, tool_access::ToolAccessErrorKind::Other);
+                assert_matches!(error.kind, types::ToolAccessErrorKind::Other);
                 assert_eq!(error.message, "this provider was not granted tool access");
             }
         });

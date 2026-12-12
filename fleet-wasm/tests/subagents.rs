@@ -2,6 +2,8 @@
 
 #![cfg(test)]
 
+mod common;
+
 use core::{convert::Infallible, future::ready, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _,
@@ -77,8 +79,8 @@ fn build() -> PathBuf {
     target.join("wasm32-unknown-unknown/debug")
 }
 
-/// Tool call access that is never used, since these tests delegate synchronously.
-struct UnusedToolCalls;
+/// Accepts task handles without providing access to other calls.
+struct Handles;
 
 #[derive(Clone)]
 struct Providers {
@@ -147,20 +149,27 @@ impl Workspaces for Providers {
             .push((context.clone(), write.clone()));
         ready(Ok(()))
     }
-    fn exec(
+    async fn exec(
         &self,
         _: &WorkspaceContext,
-        _: bool,
+        is_retry: bool,
         _: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send {
-        core::future::pending()
+    ) -> Result<WorkspaceOutput, Self::Error> {
+        if !is_retry {
+            return core::future::pending().await;
+        }
+        Ok(WorkspaceOutput {
+            exit: fleet_kit::WorkspaceExit::Terminated,
+            stdout: fleet_kit::CapturedOutput::default(),
+            stderr: fleet_kit::CapturedOutput::default(),
+        })
     }
 }
 
-impl ToolCalls for UnusedToolCalls {
+impl ToolCalls for Handles {
     type Error = Infallible;
     fn bind(&self, _: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        core::future::pending()
+        ready(Ok(()))
     }
     fn state(
         &self,
@@ -190,6 +199,15 @@ fn configured<N: From<&'static str>>(name: &'static str) -> Configured<N> {
         config: JsonObject::new(),
     }
 }
+fn context(agent_id: AgentId, tool: &'static str, call: &str) -> ToolContext {
+    ToolContext {
+        tool: ConfiguredTool::Tool(configured(tool)),
+        agent_id,
+        call_id: call.into(),
+        role_extensions: JsonObject::new(),
+    }
+}
+
 fn response(output: Vec<ModelOutput>) -> ModelResponse {
     ModelResponse {
         output,
@@ -244,7 +262,7 @@ fn providers(
                     WasmBlobs::new(store.clone())
                         .with_agents(move |id, call| blob_store.agent_blobs(id).for_call(call)),
                 ),
-                tool_calls: Some(WasmToolCalls::new(|_, _| UnusedToolCalls)),
+                tool_calls: Some(WasmToolCalls::new(|_, _| Handles)),
                 ..WasmCapabilities::default()
             },
         )
@@ -264,6 +282,8 @@ fn providers(
             tools_component,
             &JsonObject::new(),
             WasmCapabilities {
+                call_state: Some(common::call_state()),
+                tool_calls: Some(WasmToolCalls::new(|_, _| Handles)),
                 workspace_access: Some(WasmWorkspaceAccess::new(move |agent| {
                     AgentWorkspaces::new(
                         agent,
@@ -375,6 +395,40 @@ async fn tool_output(
 }
 
 #[test]
+fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
+    let wasm = Wasm::new().unwrap();
+    let (agents, tools) = components(&wasm);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = Store::memory().unwrap();
+            start(&store).await;
+            let (_, registry) = providers(
+                &wasm,
+                &agents,
+                &tools,
+                &store,
+                &Arc::default(),
+                &Arc::default(),
+            );
+            let context = context(1.into(), "tools:bash", "drive");
+            let input = object(json!({ "command": "sleep 30", "background_after_ms": 0 }));
+            let first_event = async |is_retry| {
+                let mut events = pin!(registry.execute(&context, is_retry, &input));
+                events.next().await.unwrap().unwrap()
+            };
+
+            let first = first_event(false).await;
+            let retry = first_event(true).await;
+
+            assert!(matches!(first, ToolEvent::Detached(_)));
+            assert_eq!(retry, first);
+        });
+}
+
+#[test]
 fn parent_workspace_on_root_returns_tool_errors() {
     let wasm = Wasm::new().unwrap();
     let (agents_component, tools_component) = components(&wasm);
@@ -413,13 +467,8 @@ fn parent_workspace_on_root_returns_tool_errors() {
                     }),
                 ),
             ] {
-                let context = ToolContext {
-                    tool: ConfiguredTool::Tool(configured(name)),
-                    agent_id: 2.into(),
-                    call_id: name.into(),
-                    role_extensions: JsonObject::new(),
-                };
-                let output = tool_output(tools.execute(&context, false, None, &object(input)))
+                let context = self::context(2.into(), name, name);
+                let output = tool_output(tools.execute(&context, false, &object(input)))
                     .await
                     .unwrap();
 
@@ -459,21 +508,12 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
                 &reads,
                 &writes,
             );
-            let context = ToolContext {
-                tool: ConfiguredTool::Tool(configured("tools:read")),
-                agent_id: 1.into(),
-                call_id: "read".into(),
-                role_extensions: JsonObject::new(),
-            };
+            let context = self::context(1.into(), "tools:read", "read");
 
-            let error = tool_output(tools.execute(
-                &context,
-                false,
-                None,
-                &object(json!({ "path": "file" })),
-            ))
-            .await
-            .unwrap_err();
+            let error =
+                tool_output(tools.execute(&context, false, &object(json!({ "path": "file" }))))
+                    .await
+                    .unwrap_err();
             let kind: ToolsErrorKind = error.kind();
 
             assert_eq!(kind, ToolsErrorKind::Other);
@@ -504,27 +544,16 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                     &reads,
                     &writes,
                 );
-                let context = ToolContext {
-                    tool: ConfiguredTool::Tool(configured("renamed:oneshot_agent")),
-                    agent_id: 1.into(),
-                    call_id: "drive".into(),
-                    role_extensions: JsonObject::new(),
-                };
+                let context = self::context(1.into(), "renamed:oneshot_agent", "drive");
                 let input = object(json!({ "role": "child", "prompt": "Read the file" }));
                 let (output, child) = futures_util::future::join(
-                    tool_output(registry.execute(&context, false, None, &input)),
+                    tool_output(registry.execute(&context, false, &input)),
                     async {
                         let child = queued_child(&store).await;
-                        let context = ToolContext {
-                            tool: ConfiguredTool::Tool(configured("tools:read")),
-                            agent_id: child,
-                            call_id: "read".into(),
-                            role_extensions: JsonObject::new(),
-                        };
+                        let context = self::context(child, "tools:read", "read");
                         let output = tool_output(tools_registry.execute(
                             &context,
                             false,
-                            None,
                             &object(json!({ "path": "file" })),
                         ))
                         .await
@@ -553,7 +582,6 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                         ..context
                     },
                     true,
-                    None,
                     &input,
                 ))
                 .await
@@ -622,12 +650,7 @@ fn delegation_forwards_and_returns_images() {
                     &reads,
                     &writes,
                 );
-                let context = ToolContext {
-                    tool: ConfiguredTool::Tool(configured("renamed:oneshot_agent")),
-                    agent_id: 1.into(),
-                    call_id: "drive".into(),
-                    role_extensions: JsonObject::new(),
-                };
+                let context = self::context(1.into(), "renamed:oneshot_agent", "drive");
                 let input = object(json!({
                     "role": "child",
                     "prompt": "Crop the image",
@@ -636,17 +659,12 @@ fn delegation_forwards_and_returns_images() {
                 let text = "Cropped as image reference 2, not 3.";
 
                 let (output, ()) = futures_util::future::join(
-                    tool_output(registry.execute(&context, false, None, &input)),
+                    tool_output(registry.execute(&context, false, &input)),
                     async {
                         let child = queued_child(&store).await;
-                        let context = ToolContext {
-                            tool: ConfiguredTool::Tool(configured("tools:write")),
-                            agent_id: child,
-                            call_id: "write".into(),
-                            role_extensions: JsonObject::new(),
-                        };
+                        let context = self::context(child, "tools:write", "write");
                         let input = object(json!({ "path": "image.png", "blob": "1" }));
-                        let events = tools_registry.execute(&context, false, None, &input);
+                        let events = tools_registry.execute(&context, false, &input);
                         let output = tool_output(events).await.unwrap();
                         assert!(!output.is_error);
                         let (workspace, write) = writes.lock().unwrap().first().unwrap().clone();
@@ -718,12 +736,7 @@ fn delegation_rejects_unavailable_images() {
                 &reads,
                 &writes,
             );
-            let context = ToolContext {
-                tool: ConfiguredTool::Tool(configured("renamed:oneshot_agent")),
-                agent_id: 1.into(),
-                call_id: "drive".into(),
-                role_extensions: JsonObject::new(),
-            };
+            let context = self::context(1.into(), "renamed:oneshot_agent", "drive");
 
             for reference in ["1", "2", "image"] {
                 let input = object(json!({
@@ -731,7 +744,7 @@ fn delegation_rejects_unavailable_images() {
                     "prompt": "Crop the image",
                     "images": [reference],
                 }));
-                let output = tool_output(registry.execute(&context, false, None, &input))
+                let output = tool_output(registry.execute(&context, false, &input))
                     .await
                     .unwrap();
 

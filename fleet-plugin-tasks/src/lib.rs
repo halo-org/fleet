@@ -5,9 +5,7 @@ mod bindings;
 pub(crate) use self::bindings::{
     exports::fleet::providers::{
         setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
-        tools::{
-            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
-        },
+        tools::{Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError},
     },
     fleet::providers::{
         tool_calls::{self, TaskStatus, ToolCallsError, ToolCallsErrorKind, ToolCallsState},
@@ -88,7 +86,6 @@ impl Guest for Tasks {
     async fn execute(
         context: ToolContext,
         _is_retry: bool,
-        _resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         output_stream(async move {
@@ -104,19 +101,15 @@ impl Guest for Tasks {
                     is_error: false,
                 }),
                 Err(Error::Input(message)) => Ok(error_output(message)),
-                Err(Error::Interrupted) => Ok(interrupted_output(&context)),
+                Err(Error::Interrupted) => Ok(interrupted(&context)),
                 Err(Error::Tools(error)) => Err(error),
             }
         })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupted_output(
-        context: ToolContext,
-        _resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        Ok(interrupted_output(&context))
+    async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+        Ok(interrupted(&context))
     }
 }
 
@@ -283,14 +276,13 @@ fn tool_calls_error(context: &str, error: &ToolCallsError) -> Error {
         ToolCallsErrorKind::Conflict
         | ToolCallsErrorKind::HandleInUse
         | ToolCallsErrorKind::Other => Error::Tools(ToolsError {
-            kind: ToolsErrorKind::Other,
             recovery: Recovery::Unknown,
             message: format!("{context}: {}", error.message),
         }),
     }
 }
 
-fn interrupted_output(context: &ToolContext) -> ToolOutput {
+fn interrupted(context: &ToolContext) -> ToolOutput {
     error_output(match context.tool.name.as_str() {
         "cancel" => "The cancellation was interrupted. Some tasks may already be stopping.",
         _ => "The wait was interrupted.",

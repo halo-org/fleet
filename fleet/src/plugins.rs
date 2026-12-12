@@ -5,10 +5,10 @@ use crate::{
 use core::{error::Error, time::Duration};
 use fleet_core::JsonObject;
 use fleet_wasm::{
-    Wasm, WasmAgents, WasmBlobs, WasmCapabilities, WasmCommand, WasmComponent, WasmCredentials,
-    WasmError, WasmMount, WasmOrigin, WasmPluginRegistry, WasmProcessAccess, WasmProvider,
-    WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles, WasmSkillAccess,
-    WasmSkills, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
+    Wasm, WasmAgents, WasmBlobs, WasmCallState, WasmCapabilities, WasmCommand, WasmComponent,
+    WasmCredentials, WasmError, WasmMount, WasmOrigin, WasmPluginRegistry, WasmProcessAccess,
+    WasmProvider, WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles,
+    WasmSkillAccess, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -687,6 +687,13 @@ pub fn capabilities_for(
             tool_calls(fleet, registry, nested_calls)
         } else {
             tool_calls(fleet, registry, nested_calls).bind_only()
+        }),
+        call_state: Some({
+            let store = fleet.blob_store().clone();
+            let calls = nested_calls.clone();
+            WasmCallState::new(move |agent, call| {
+                PluginToolAccess::new(store.clone(), agent, call, calls.clone())
+            })
         }),
         tool_access: capabilities
             .tool_access

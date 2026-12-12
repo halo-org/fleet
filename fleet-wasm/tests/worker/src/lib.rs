@@ -22,19 +22,15 @@ mod component {
             },
             prompts,
             setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
-            tools::{
-                self, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, ToolSuspension, Toolkit,
-                ToolsError, ToolsErrorKind,
-            },
+            tools::{self, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError},
             worker,
         },
         fleet::providers::{
             agents::{self, AgentsErrorKind, MessageId},
-            blobs, configuration,
-            tool_access::{self, ToolAccessErrorKind},
+            blobs, call_state, configuration, tool_access,
             types::{
                 BlobId, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
-                ToolContext, ToolKey, ToolOutput,
+                ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
             },
             workers::{self, Connection, Listener},
         },
@@ -229,9 +225,13 @@ mod component {
                         json!({ "text": texts, "is_error": output.is_error })
                     })
             } else if step.get("state").is_some() {
-                tool_access::state().await.map(|state| {
+                call_state::get().await.map(|state| {
                     json!(state.map(|state| String::from_utf8_lossy(&state).into_owned()))
                 })
+            } else if let Some(state) = step.get("save") {
+                call_state::checkpoint(text(state).into_bytes())
+                    .await
+                    .map(|()| Value::Null)
             } else if let Some([state, forget]) = arguments("checkpoint") {
                 let forget = forget.as_array().into_iter().flatten().map(text).collect();
                 let state = text(state).into_bytes();
@@ -320,18 +320,40 @@ mod component {
         }
     }
 
-    /// Suspends until the input's `until` with a resume value, or returns the resume value.
-    fn suspend(context: &ToolContext, resume: Option<String>, input: &str) -> ToolEvent {
+    fn state_error(error: bindings::fleet::providers::types::ToolAccessError) -> ToolsError {
+        ToolsError {
+            recovery: error.recovery,
+            message: error.message,
+        }
+    }
+
+    async fn saved() -> Result<Option<String>, ToolsError> {
+        Ok(call_state::get()
+            .await
+            .map_err(state_error)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    async fn suspend(
+        context: &ToolContext,
+        is_retry: bool,
+        input: &str,
+    ) -> Result<ToolEvent, ToolsError> {
+        if let Some(state) = saved().await? {
+            if !is_retry {
+                return Ok(ToolEvent::Output(text(format!("Woke from {state}."))));
+            }
+        } else {
+            call_state::checkpoint(format!("wake {}", context.call_id).into_bytes())
+                .await
+                .map_err(state_error)?;
+        }
         let input: Value = serde_json::from_str(input).unwrap_or_default();
-        resume.map_or_else(
-            || {
-                ToolEvent::Suspended(ToolSuspension {
-                    until: input["until"].as_u64().unwrap_or_default(),
-                    resume: Some(format!("wake {}", context.call_id)),
-                })
-            },
-            |resume| ToolEvent::Output(text(format!("Woke from {resume}."))),
-        )
+        let until = input
+            .get("until")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        Ok(ToolEvent::Suspended(until))
     }
 
     /// Creates an image whose ID is derived from the call ID and returns it.
@@ -346,7 +368,6 @@ mod component {
         blobs::put(id, "image/png".into(), IMAGE.to_vec())
             .await
             .map_err(|error| ToolsError {
-                kind: ToolsErrorKind::Other,
                 recovery: Recovery::Unknown,
                 message: error.message,
             })?;
@@ -360,7 +381,6 @@ mod component {
     impl tools::Guest for Component {
         async fn list_tools() -> Result<ToolList, ToolsError> {
             let error = |message| ToolsError {
-                kind: ToolsErrorKind::Other,
                 recovery: Recovery::Unknown,
                 message,
             };
@@ -409,8 +429,7 @@ mod component {
         #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
         async fn execute(
             context: ToolContext,
-            _is_retry: bool,
-            resume: Option<String>,
+            is_retry: bool,
             input: String,
         ) -> StreamReader<Result<ToolEvent, ToolsError>> {
             let (mut writer, reader) = bindings::wit_stream::new();
@@ -419,12 +438,14 @@ mod component {
                     "compose" => Ok(compose(&input).await),
                     "message" => Ok(message(&context, &input).await),
                     "detach" => {
-                        let detach = ToolDetach {
-                            output: text("Running in the background.".into()),
-                            resume: Some(format!("task {}", context.call_id)),
-                        };
+                        let checkpoint = format!("task {}", context.call_id);
+                        if let Err(error) = call_state::checkpoint(checkpoint.into_bytes()).await {
+                            drop(writer.write_one(Err(state_error(error))).await);
+                            return;
+                        }
+                        let output = text("Running in the background.".into());
                         if writer
-                            .write_one(Ok(ToolEvent::Detached(detach)))
+                            .write_one(Ok(ToolEvent::Detached(output)))
                             .await
                             .is_none()
                         {
@@ -434,8 +455,8 @@ mod component {
                     }
                     "image" => image(&context).await,
                     "suspend" => {
-                        let event = suspend(&context, resume, &input);
-                        drop(writer.write_one(Ok(event)).await);
+                        let event = suspend(&context, is_retry, &input).await;
+                        drop(writer.write_one(event).await);
                         return;
                     }
                     _ => Ok(output(context, "executed")),
@@ -445,13 +466,11 @@ mod component {
             reader
         }
 
-        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-        async fn interrupted_output(
-            context: ToolContext,
-            resume: Option<String>,
-            _input: String,
-        ) -> Result<ToolOutput, ToolsError> {
-            Ok(resume.map_or_else(
+        async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+            if !matches!(context.tool.name.as_str(), "detach" | "suspend") {
+                return Ok(output(context, "interrupted"));
+            }
+            Ok(saved().await?.map_or_else(
                 || output(context, "interrupted"),
                 |resume| text(format!("Stopped {resume}.")),
             ))

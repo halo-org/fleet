@@ -468,39 +468,12 @@ pub enum ToolEvent {
     /// The call continues in the background.
     ///
     /// Only the first detach of a call counts.
-    Detached(ToolDetach),
-    /// The call waits until a time, which ends this execution without resolving it.
-    Suspended(ToolSuspension),
+    /// The output is shown to the model unless the call was already async.
+    Detached(ToolOutput),
+    /// The call waits until the given time. This ends the execution without resolving the call.
+    Suspended(Timestamp),
     /// The output of the call, which ends its execution.
     Output(ToolOutput),
-}
-
-/// A tool call that continues in the background.
-///
-/// Once its detach is recorded, a call counts as an async call.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ToolDetach {
-    /// The output the model sees until the call has a result.
-    ///
-    /// The output of an async call is not shown.
-    pub output: ToolOutput,
-    /// A value passed back to the tool when the call is retried or interrupted.
-    ///
-    /// This is opaque to core.
-    pub resume: Option<String>,
-}
-
-/// A tool call that waits until a time.
-///
-/// Once the time has passed, the call is executed again. That execution is not a retry.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ToolSuspension {
-    /// When the call is executed again.
-    pub until: Timestamp,
-    /// A value passed back to the tool when the call is executed again, retried or interrupted.
-    ///
-    /// It replaces any value saved earlier. This is opaque to core.
-    pub resume: Option<String>,
 }
 
 // === Toolkits ===
@@ -807,7 +780,7 @@ pub enum EventPayload {
     /// Response from the agent.
     ModelResponse(ModelResponse),
     /// A tool call that continues in the background.
-    ToolCallDetached(ToolCallId, ToolDetach),
+    ToolCallDetached(ToolCallId, ToolOutput),
     /// Result of a tool called by the agent.
     ToolResult(ToolResult),
     /// Replacement model context and pending tool calls.

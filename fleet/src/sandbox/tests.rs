@@ -1086,6 +1086,35 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
 }
 
 #[test]
+fn tools_checkpoint_without_access_to_other_tools() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({ "plugin": "fixture", "config": { "tools": ["compose"] }, "capabilities": { "workers": true } });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "compose": { "name": "fixture:compose" } },
+        });
+        let (status, _) = put(fleet, "/roles/composer", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "compose", "input": {"steps":[
+                    { "save": "private" }, { "state": null }, { "list": null }
+                ]} }] },
+                { "text": "Done." },
+            ],
+        });
+        start(fleet, "composer", &script).await;
+        let history = events(fleet, "1").await;
+        let results: Value =
+            serde_json::from_str(history[2]["output"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(results, json!([null, "private", {"error":"other"}]));
+    });
+}
+
+#[test]
 fn tools_call_the_tools_of_their_agents_role() {
     run_config(fixture_config(), async |fleet, _| {
         let provider = json!({
@@ -5122,6 +5151,7 @@ fn worker_imports() -> Value {
     json!([
         "fleet:providers/agents@0.0.0",
         "fleet:providers/blobs@0.0.0",
+        "fleet:providers/call-state@0.0.0",
         "fleet:providers/configuration@0.0.0",
         "fleet:providers/tool-access@0.0.0",
         "fleet:providers/workers@0.0.0",
@@ -5264,7 +5294,7 @@ async fn output(
     is_retry: bool,
     input: &JsonObject,
 ) -> Result<ToolOutput, WasmError> {
-    let mut events = pin!(registry.execute(context, is_retry, None, input));
+    let mut events = pin!(registry.execute(context, is_retry, input));
     loop {
         match events.next().await.expect("tools end with an output")? {
             ToolEvent::Output(output) => return Ok(output),

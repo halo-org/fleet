@@ -294,7 +294,8 @@ fn receipts_survive_restarts_until_the_driving_call_resolves() {
             .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
             .await
             .unwrap();
-        let interrupted = scope.state().await.unwrap_err();
+        let interrupted = scope.state().await.unwrap().unwrap();
+        let write = scope.checkpoint(b"changed", &[], BUDGET).await.unwrap_err();
         let result = ToolResult {
             call_id: "drive".into(),
             output: output("done"),
@@ -309,8 +310,32 @@ fn receipts_survive_restarts_until_the_driving_call_resolves() {
         assert_eq!(completed, ToolAccessReceipt::Completed(output("a")));
         assert_eq!(started, ToolAccessReceipt::Started);
         assert_eq!(state.unwrap(), b"state");
-        assert_matches!(interrupted, StoreError::ScopeClosed);
+        assert_eq!(interrupted, b"state");
+        assert_matches!(write, StoreError::ScopeClosed);
         assert_matches!(resolved, StoreError::ScopeClosed);
         assert_matches!(large_state, StoreError::ScopeClosed);
+    });
+}
+
+#[test]
+fn scheduling_preserves_the_calls_checkpoint() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store).await;
+        let id = fleet_core::ToolCallId::from("drive");
+        let scope = store.tool_access_scope(1.into(), id.clone());
+        scope.checkpoint(&[0, 255], &[], BUDGET).await.unwrap();
+
+        store
+            .detach_tool_call(1.into(), &id, &output("running"))
+            .await
+            .unwrap();
+        store
+            .suspend_tool_call(1.into(), &id, 1.into())
+            .await
+            .unwrap();
+
+        let checkpoint = store.tool_checkpoint(1.into(), &id).await.unwrap().unwrap();
+        assert_eq!(checkpoint, [0, 255]);
     });
 }

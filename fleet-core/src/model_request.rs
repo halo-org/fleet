@@ -176,11 +176,11 @@ where
 
                     input_buffer.push(response_input);
                 }
-                EventPayload::ToolCallDetached(call_id, detach) => {
+                EventPayload::ToolCallDetached(call_id, output) => {
                     unmatched_results.remove(call_id);
                     input_buffer.push(ModelInput::ToolCallDetached(ToolResult {
                         call_id: call_id.clone(),
-                        output: detach.output.clone(),
+                        output: output.clone(),
                     }));
                 }
                 EventPayload::ToolResult(result) => {
@@ -273,8 +273,8 @@ mod tests {
     use super::*;
     use crate::{
         Compaction, Configured, ContentBlock, JsonObject, MessageOrigin, ModelCompaction,
-        ModelProvenance, ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolDetach,
-        ToolKey, ToolOutput, TurnEnd,
+        ModelProvenance, ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolKey,
+        ToolOutput, TurnEnd,
     };
     use alloc::vec;
     use core::fmt;
@@ -511,13 +511,7 @@ mod tests {
     fn prepare_keeps_detaches_before_their_late_results() {
         let detached = Event {
             cursor: 3.into(),
-            payload: EventPayload::ToolCallDetached(
-                "call".into(),
-                ToolDetach {
-                    output: tool_result("Building").output,
-                    resume: Some("task".into()),
-                },
-            ),
+            payload: EventPayload::ToolCallDetached("call".into(), tool_result("Building").output),
         };
         let retained = Event {
             cursor: 2.into(),
