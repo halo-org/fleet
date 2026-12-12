@@ -96,6 +96,17 @@ impl OpenAiError {
         Self { recovery, ..self }
     }
 
+    pub(crate) fn is_unsupported_subscription_capability(&self) -> bool {
+        matches!(
+            &self.detail,
+            Detail::Api {
+                status: Some(StatusCode::BAD_REQUEST),
+                code: Some(code),
+                ..
+            } if code == "subscription_sharing_unsupported_capability"
+        )
+    }
+
     pub(crate) fn is_unsupported_route(&self) -> bool {
         matches!(
             &self.detail,
