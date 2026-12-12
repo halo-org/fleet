@@ -1323,6 +1323,14 @@ mod tests {
             future::ready(Err(Unavailable))
         }
 
+        fn cancel(
+            &self,
+            _: &fleet_kit::WorkspaceContext,
+            _: &str,
+        ) -> impl Future<Output = Result<(), Unavailable>> + Send {
+            future::ready(Err(Unavailable))
+        }
+
         fn exec(
             &self,
             _: &fleet_kit::WorkspaceContext,

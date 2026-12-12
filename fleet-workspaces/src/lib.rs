@@ -246,6 +246,14 @@ where
             .await
             .map_err(|source| provider_error("could not execute workspace command", source))
     }
+
+    async fn cancel(&self, binding: &WorkspaceBinding, id: &str) -> Result<(), WorkspaceError> {
+        self.check(binding)?;
+        self.workspaces
+            .cancel(&binding.context, id)
+            .await
+            .map_err(|source| provider_error("could not cancel workspace command", source))
+    }
 }
 
 fn directory(directory: Option<&str>) -> Result<(), WorkspaceError> {

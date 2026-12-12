@@ -104,17 +104,7 @@ impl Task {
             Either::Left((result, _)) => (result?, false),
             Either::Right(((), run)) => {
                 if !resumed {
-                    crate::call_state::checkpoint(path.as_bytes().to_vec())
-                        .await
-                        .map_err(|error| {
-                            Error::Tools(ToolsError {
-                                recovery: error.recovery,
-                                message: format!(
-                                    "could not checkpoint Bash log: {}",
-                                    error.message
-                                ),
-                            })
-                        })?;
+                    super::checkpoint(&workspace, Some(path.clone())).await?;
                 }
                 let output = self.detach(&workspace, &path).await;
                 drop(writer.write_one(Ok(ToolEvent::Detached(output))).await);

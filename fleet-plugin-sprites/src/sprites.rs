@@ -382,7 +382,7 @@ impl Response {
 /// Output is not limited, because the commands bound it.
 fn command(program: &str, args: &[&str]) -> WorkspaceCommand {
     WorkspaceCommand {
-        id: "file".into(),
+        id: String::new(),
         program: program.into(),
         args: args.iter().map(|&arg| arg.to_owned()).collect(),
         env: vec![("LC_ALL".into(), "C".into())],

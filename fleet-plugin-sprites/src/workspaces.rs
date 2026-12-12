@@ -277,7 +277,7 @@ impl Guest for Sprites {
     async fn exec(
         context: WorkspaceContext,
         is_retry: bool,
-        command: WorkspaceCommand,
+        mut command: WorkspaceCommand,
     ) -> Result<WorkspaceOutput, WorkspacesError> {
         if is_retry {
             return Err(crate::error(
@@ -287,8 +287,31 @@ impl Guest for Sprites {
         }
         let (config, sprite) = load(&context)?;
         let env = env(&config).await?;
+        command.id = execution(&context, &command.id);
         run(&sprite, &config.directory(&context.id), &env, command).await
     }
+
+    async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
+        let (_, sprite, _) = parse(&context)?;
+        let args = vec![
+            "-c".into(),
+            crate::exec::CANCEL.into(),
+            "bash".into(),
+            execution(&context, &id),
+        ];
+        match provision(&sprite, &[], "cancel command", args).await {
+            Err(WorkspacesError {
+                kind: WorkspacesErrorKind::NotFound,
+                ..
+            }) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+fn execution(context: &WorkspaceContext, id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!("{}-{:x}", crate::hex(&context.id), Sha256::digest(id))
 }
 
 fn load(context: &WorkspaceContext) -> Result<(Config, Sprite), WorkspacesError> {
@@ -348,7 +371,7 @@ async fn provision(
     args: Vec<String>,
 ) -> Result<(), WorkspacesError> {
     let command = WorkspaceCommand {
-        id: name.into(),
+        id: String::new(),
         program: "bash".into(),
         args,
         env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],

@@ -780,6 +780,16 @@ impl Workspaces for WasmRegistry {
             Err(WasmError::workspace_not_found(&context.workspace.name))
         }
     }
+
+    async fn cancel(&self, context: &WorkspaceContext, id: &str) -> Result<(), Self::Error> {
+        if let Some((_, name, provider)) = self.provider(context.workspace.name.as_ref())
+            && let Some(workspaces) = &provider.workspaces
+        {
+            workspaces.cancel(name, context, id).await
+        } else {
+            Err(WasmError::workspace_not_found(&context.workspace.name))
+        }
+    }
 }
 
 /// Splits a name into its namespace and item.

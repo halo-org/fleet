@@ -149,6 +149,14 @@ impl Workspaces for Providers {
             .push((context.clone(), write.clone()));
         ready(Ok(()))
     }
+    fn cancel(
+        &self,
+        _: &WorkspaceContext,
+        _: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
+
     async fn exec(
         &self,
         _: &WorkspaceContext,
