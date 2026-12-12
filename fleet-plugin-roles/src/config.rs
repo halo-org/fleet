@@ -1,5 +1,5 @@
 use crate::{
-    Recovery, Roles, ToolsError, ToolsErrorKind,
+    Recovery, Roles, ToolsError,
     bindings::{
         exports::fleet::providers::setup::{
             self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess,
@@ -24,7 +24,6 @@ impl Config {
 
     fn parse(config: &str) -> Result<Self, ToolsError> {
         serde_json::from_str(config).map_err(|error| ToolsError {
-            kind: ToolsErrorKind::Other,
             recovery: Recovery::Unknown,
             message: format!("invalid provider config: {error}"),
         })

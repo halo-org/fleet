@@ -5,7 +5,7 @@ use crate::{
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message,
     ModelResponse, ModelResponseChunk, RuntimeStore, StallReason, StallToken, Timestamp,
-    ToolCallId, ToolDetach, ToolResult, ToolSuspension, Wake,
+    ToolCallId, ToolOutput, ToolResult, Wake,
 };
 use futures_util::{Stream, stream};
 use redb::ReadableDatabase as _;
@@ -35,10 +35,11 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 12 databases are upgraded transactionally to format 13, which records detached
-    /// and suspended tool calls, gives child agents a state instead of an inbox section, indexes
-    /// and counts them by the call that created them, indexes those that are stalled or have
-    /// stalled descendants, records where messages came from and keeps receipts of changes to
+    /// Format 5 to 13 databases are upgraded transactionally to format 14, which stores private
+    /// checkpoints separately from tool call records. Earlier upgrades recorded detached
+    /// and suspended tool calls, gave child agents a state instead of an inbox section, indexed
+    /// and counted them by the call that created them, indexed those that are stalled or have
+    /// stalled descendants, recorded where messages came from and kept receipts of changes to
     /// pending messages. Earlier messages came from clients. Format 5 databases also gain indexes
     /// of the agents holding each blob and the request receipts of each agent. Older binaries
     /// cannot reopen an upgraded database.
@@ -68,9 +69,9 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(13) => {}
-                None => records.put(&[], &13_u32)?,
-                Some(format @ 5..=12) => {
+                Some(14) => {}
+                None => records.put(&[], &14_u32)?,
+                Some(format @ 5..=13) => {
                     if format == 5 {
                         crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
@@ -84,7 +85,8 @@ impl Store {
                     } else if format == 9 {
                         crate::agents::index_stalled(&mut records)?;
                     }
-                    records.put(&[], &13_u32)?;
+                    crate::tool_access_records::migrate_checkpoints(&mut records)?;
+                    records.put(&[], &14_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -458,10 +460,9 @@ fn detach_synchronous_tool_call(
         .synchronous_tool_calls
         .checked_sub(1)
         .expect("synchronous call is pending");
-    let resume = detach.resume.clone();
     let event =
         records.append_event(agent, data::EventPayload::ToolCallDetached(call_id, detach))?;
-    record.detach(Some(event), resume);
+    record.detach = Some(records::ToolCallDetach { event: Some(event) });
     records.change(
         agent.agent.id,
         records::TOOL_CALL,
@@ -1137,7 +1138,7 @@ impl RuntimeStore for Store {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> Result<(bool, Option<String>), StoreError> {
+    ) -> Result<bool, StoreError> {
         let call_id = call_id.clone();
         self.worker()
             .call(move |worker| {
@@ -1155,7 +1156,7 @@ impl RuntimeStore for Store {
                     }
                     let prepared = core::mem::replace(&mut record.prepared, true);
                     records.put(&key, &record)?;
-                    Ok((prepared, record.resume().map(Into::into)))
+                    Ok(prepared)
                 })
             })
             .await
@@ -1165,10 +1166,12 @@ impl RuntimeStore for Store {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        detach: &ToolDetach,
+        output: &ToolOutput,
     ) -> Result<(), StoreError> {
         let call_id = String::from(call_id.clone());
-        let detach: data::ToolDetach = detach.clone().into();
+        let detach = data::ToolDetach {
+            output: output.clone().into(),
+        };
         self.worker()
             .call(move |worker| {
                 let key = records::key(records::TOOL_CALL, agent_id.into(), call_id.as_bytes());
@@ -1192,7 +1195,7 @@ impl RuntimeStore for Store {
                         return Err(StoreError::Conflict("tool call is interrupted"));
                     }
                     if record.call.is_async {
-                        record.detach(None, detach.resume.clone());
+                        record.detach = Some(records::ToolCallDetach { event: None });
                         records.put(&key, &record)?;
                         None
                     } else {
@@ -1217,11 +1220,10 @@ impl RuntimeStore for Store {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        suspension: &ToolSuspension,
+        until: Timestamp,
     ) -> Result<(), StoreError> {
         let call_id = String::from(call_id.clone());
-        let until = u64::from(suspension.until);
-        let resume = suspension.resume.clone();
+        let until = u64::from(until);
         self.worker()
             .call(move |worker| {
                 let (waits, wake) = worker.mutate(agent_id.into(), |records, agent| {
@@ -1237,7 +1239,6 @@ impl RuntimeStore for Store {
                         agent,
                         &mut record,
                         until,
-                        resume,
                         crate::agents::now_millis(),
                     )?;
                     records.put(&key, &record)?;

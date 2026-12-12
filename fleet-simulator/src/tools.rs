@@ -6,8 +6,8 @@ use core::fmt;
 use fastrand::Rng;
 use fleet_core::{
     AgentId, ConfiguredTool, ContentBlock, JsonObject, JsonValue, Recovery, Tool, ToolCall,
-    ToolCallId, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolName, ToolOutput, Toolkit,
-    ToolkitName, Tools, ToolsErrorKind,
+    ToolCallId, ToolContext, ToolEvent, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
+    ToolsErrorKind,
 };
 use futures_util::{Stream, StreamExt as _, stream};
 use std::{
@@ -29,7 +29,6 @@ struct State {
     tools: BTreeMap<ToolName, ToolState>,
     errors: BTreeMap<ToolName, Recovery>,
     non_retry_calls: BTreeSet<(AgentId, ToolCallId)>,
-    detached_calls: BTreeSet<(AgentId, ToolCallId)>,
 }
 
 struct ToolState {
@@ -46,14 +45,14 @@ pub struct ToolsSimulatorError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ToolsSimulatorErrorInner {
     Random(RandomError),
-    Kind(ToolsErrorKind, &'static str),
+    Other(&'static str),
     Configured(Recovery),
 }
 
 struct ToolsSimulatorConfig {
     load: WrapConfig,
     execute: WrapConfig,
-    interrupted_output: TrySuspendConfig,
+    interrupt: TrySuspendConfig,
     unknown_tool_output: TrySuspendConfig,
     tool_count: usize,
     description: Probability,
@@ -81,7 +80,6 @@ impl<'sim> ToolsSimulator<'sim> {
                 tools,
                 errors: BTreeMap::new(),
                 non_retry_calls: BTreeSet::new(),
-                detached_calls: BTreeSet::new(),
             }),
         }
     }
@@ -157,7 +155,14 @@ impl<'sim> ToolsSimulator<'sim> {
             .ok_or_else(|| ToolsSimulatorError::other("unknown tool"))?;
 
         if is_retry && !is_safe_to_retry {
-            return Err(ToolsSimulatorError::unsafe_to_retry("unsafe to retry"));
+            return Ok(ToolOutput {
+                content: vec![ContentBlock::Text(format!(
+                    "Tool call interrupted: {}",
+                    tool.name
+                ))],
+                structured_content: None,
+                is_error: true,
+            });
         }
 
         if input.len() != 1 || !input.get("input").is_some_and(JsonValue::is_string) {
@@ -219,14 +224,12 @@ impl Tools for ToolsSimulator<'_> {
         &self,
         context: &ToolContext,
         is_retry: bool,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
         let detach = self.state.lock().expect("never poisoned").record_attempt(
             &self.config,
             context,
             is_retry,
-            resume,
         );
         let output = self.scheduler.wrap(
             &self.config.execute,
@@ -238,19 +241,13 @@ impl Tools for ToolsSimulator<'_> {
             .chain(stream::once(output).map(|output| output.map(ToolEvent::Output)))
     }
 
-    async fn interrupted_output(
+    async fn interrupt(
         &self,
         context: &ToolContext,
-        resume: Option<&str>,
         _input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
-        self.state
-            .lock()
-            .expect("never poisoned")
-            .check_resume(context, resume);
-
         self.scheduler
-            .try_suspend(&self.config.interrupted_output, ToolsSimulatorError::random)
+            .try_suspend(&self.config.interrupt, ToolsSimulatorError::random)
             .await?;
 
         if let ConfiguredTool::Tool(tool) = &context.tool
@@ -311,61 +308,29 @@ impl State {
         config: &ToolsSimulatorConfig,
         context: &ToolContext,
         is_retry: bool,
-        resume: Option<&str>,
-    ) -> Option<ToolDetach> {
-        let call = (context.agent_id, context.call_id.clone());
-
+    ) -> Option<ToolOutput> {
         assert!(
-            is_retry || self.non_retry_calls.insert(call.clone()),
+            is_retry
+                || self
+                    .non_retry_calls
+                    .insert((context.agent_id, context.call_id.clone())),
             "tool call must have at most one non-retry execution",
         );
-        assert!(
-            resume.is_none() || is_retry,
-            "only a retry can resume a tool call",
-        );
-        self.check_resume(context, resume);
 
         let fails = matches!(&context.tool, ConfiguredTool::Tool(tool) if self.errors.contains_key(&tool.name));
 
-        (!fails && config.detach.sample(&mut self.rng)).then(|| {
-            self.detached_calls.insert(call);
-
-            ToolDetach {
-                output: ToolOutput {
-                    content: content::generate(&mut self.rng, &config.output_content),
-                    structured_content: None,
-                    is_error: false,
-                },
-                resume: Some(context.call_id.to_string()),
-            }
+        (!fails && config.detach.sample(&mut self.rng)).then(|| ToolOutput {
+            content: content::generate(&mut self.rng, &config.output_content),
+            structured_content: None,
+            is_error: false,
         })
-    }
-
-    fn check_resume(&self, context: &ToolContext, resume: Option<&str>) {
-        assert!(
-            resume.is_none_or(|resume| {
-                resume == context.call_id.as_ref()
-                    && self
-                        .detached_calls
-                        .contains(&(context.agent_id, context.call_id.clone()))
-            }),
-            "tool call must resume with the value of its detach",
-        );
     }
 }
 
 impl ToolsSimulatorError {
-    /// Creates an error that makes retrying the tool call unsafe.
-    #[must_use]
-    pub const fn unsafe_to_retry(message: &'static str) -> Self {
-        Self {
-            inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::UnsafeToRetry, message),
-        }
-    }
-
     const fn other(message: &'static str) -> Self {
         Self {
-            inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::Other, message),
+            inner: ToolsSimulatorErrorInner::Other(message),
         }
     }
 
@@ -380,7 +345,7 @@ impl fmt::Display for ToolsSimulatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.inner {
             ToolsSimulatorErrorInner::Random(_) => f.write_str("tools simulator error"),
-            ToolsSimulatorErrorInner::Kind(_, message) => {
+            ToolsSimulatorErrorInner::Other(message) => {
                 write!(f, "tools simulator error: {message}")
             }
             ToolsSimulatorErrorInner::Configured(_) => {
@@ -394,25 +359,20 @@ impl core::error::Error for ToolsSimulatorError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.inner {
             ToolsSimulatorErrorInner::Random(error) => Some(error),
-            ToolsSimulatorErrorInner::Kind(..) | ToolsSimulatorErrorInner::Configured(_) => None,
+            ToolsSimulatorErrorInner::Other(_) | ToolsSimulatorErrorInner::Configured(_) => None,
         }
     }
 }
 
 impl fleet_core::Error<ToolsErrorKind> for ToolsSimulatorError {
     fn kind(&self) -> ToolsErrorKind {
-        match self.inner {
-            ToolsSimulatorErrorInner::Random(_) | ToolsSimulatorErrorInner::Configured(_) => {
-                ToolsErrorKind::Other
-            }
-            ToolsSimulatorErrorInner::Kind(kind, _) => kind,
-        }
+        ToolsErrorKind::Other
     }
 
     fn recovery(&self) -> Recovery {
         match self.inner {
             ToolsSimulatorErrorInner::Configured(recovery) => recovery,
-            ToolsSimulatorErrorInner::Random(_) | ToolsSimulatorErrorInner::Kind(..) => {
+            ToolsSimulatorErrorInner::Random(_) | ToolsSimulatorErrorInner::Other(_) => {
                 Recovery::Unknown
             }
         }
@@ -424,7 +384,7 @@ impl ToolsSimulatorConfig {
         Self {
             load: WrapConfig::generate(rng),
             execute: WrapConfig::generate(rng),
-            interrupted_output: TrySuspendConfig::generate(rng),
+            interrupt: TrySuspendConfig::generate(rng),
             unknown_tool_output: TrySuspendConfig::generate(rng),
             tool_count: rng.usize(0..=5),
             description: Probability::generate(rng),
@@ -525,7 +485,7 @@ mod tests {
             is_retry: bool,
             input: &JsonObject,
         ) -> Result<ToolOutput, ToolsSimulatorError> {
-            let mut events = pin!(self.execute(context, is_retry, None, input));
+            let mut events = pin!(self.execute(context, is_retry, input));
 
             loop {
                 match events
@@ -578,19 +538,7 @@ mod tests {
                         .now_or_never()
                         .unwrap();
 
-                    if is_retry && !is_safe_to_retry {
-                        assert!(matches!(
-                            result,
-                            Err(ToolsSimulatorError {
-                                inner: ToolsSimulatorErrorInner::Kind(
-                                    ToolsErrorKind::UnsafeToRetry,
-                                    _
-                                ),
-                            })
-                        ));
-                    } else {
-                        assert!(!result.unwrap().is_error);
-                    }
+                    assert_eq!(result.unwrap().is_error, is_retry && !is_safe_to_retry);
                 }
             }
         }
@@ -710,18 +658,6 @@ mod tests {
             .unwrap();
 
         assert!(unstructured.structured_content.is_none());
-
-        let retry = simulator
-            .output(&context(9), true, &input)
-            .now_or_never()
-            .unwrap();
-
-        assert!(matches!(
-            retry,
-            Err(ToolsSimulatorError {
-                inner: ToolsSimulatorErrorInner::Kind(ToolsErrorKind::UnsafeToRetry, _),
-            })
-        ));
     }
 
     #[test]

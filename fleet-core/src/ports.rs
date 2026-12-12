@@ -2,10 +2,10 @@ use crate::{
     Agent, AgentId, AgentState, Compaction, Event, EventCursor, JsonObject, Message, Model,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
     ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
-    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolDetach,
-    ToolEvent, ToolName, ToolOutput, ToolResult, ToolSuspension, Toolkit, ToolkitName, Wake,
+    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent,
+    ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
 };
-use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::fmt;
 use futures_util::Stream;
 
@@ -123,8 +123,8 @@ pub enum ModelsErrorKind {
 pub trait Tools {
     /// The error type returned by this provider.
     ///
-    /// Unless the runtime recovers from its kind, its [`recovery`](crate::Error::recovery)
-    /// decides whether the runtime retries a failed call or stalls the agent.
+    /// Its [`recovery`](crate::Error::recovery) decides whether the runtime retries a failed
+    /// call or stalls the agent.
     type Error: crate::Error<ToolsErrorKind> + 'static;
 
     /// Returns the tools and toolkits that exist among the given names.
@@ -144,11 +144,9 @@ pub trait Tools {
 
     /// Streams the execution of a tool.
     ///
-    /// `is_retry` indicates whether this execution of the call may have been attempted before. An
-    /// earlier attempt may still be running or may already have completed. The execution after a
-    /// suspension is not a retry. `resume` is the value saved when an earlier execution detached
-    /// or suspended the call. Like `is_retry`, it belongs to the call, so it reaches whichever
-    /// tool the call's key resolves to.
+    /// `is_retry` indicates whether this execution may have been attempted before. An earlier
+    /// attempt may still be running or may already have completed. The first execution after a
+    /// suspension is not a retry.
     ///
     /// A successful stream emits exactly one [`Output`](ToolEvent::Output) or
     /// [`Suspended`](ToolEvent::Suspended) as its final item. Before it, a
@@ -157,37 +155,26 @@ pub trait Tools {
     ///
     /// # Errors
     ///
-    /// Yields errors with the following error kinds:
-    ///
-    /// - [`UnsafeToRetry`](ToolsErrorKind::UnsafeToRetry) when a retry cannot be executed safely.
-    /// - [`Other`](ToolsErrorKind::Other) when there are any other provider specific errors.
-    ///
-    /// An error terminates the stream.
-    ///
-    /// Note that tool outputs can signal their own errors via [`ToolOutput::is_error`]. These are
-    /// still considered successful so shouldn't be retried.
+    /// A provider error ends the stream. If retrying would be unsafe, return an
+    /// [`Output`](ToolEvent::Output) with [`is_error`](ToolOutput::is_error) set instead.
     fn execute(
         &self,
         context: &ToolContext,
         is_retry: bool,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send;
 
-    /// Returns the output for an interrupted tool call.
+    /// Interrupts a call and returns its output.
     ///
-    /// The runtime has stopped executing the call. The tool may clean up work that continues
-    /// elsewhere, such as the work identified by `resume`, the value saved when the call
-    /// detached or suspended. This may be called more than once for a call.
+    /// The tool may need to stop external work. The call may not have started yet.
+    /// This operation can be retried, including after a restart.
     ///
     /// # Errors
     ///
-    /// Returns an [`Other`](ToolsErrorKind::Other) error when the provider fails to produce the
-    /// output.
-    fn interrupted_output(
+    /// Returns [`Other`](ToolsErrorKind::Other) when interruption fails.
+    fn interrupt(
         &self,
         context: &ToolContext,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send;
 
@@ -207,9 +194,7 @@ pub trait Tools {
 /// The kind of error returned by a tools provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ToolsErrorKind {
-    /// The tool call cannot be retried safely because it risks repeating effects of an earlier attempt.
-    UnsafeToRetry,
-    /// An error not covered by any other kind.
+    /// A provider error.
     Other,
 }
 
@@ -544,10 +529,9 @@ pub trait RuntimeStore {
 
     /// Prepares a tool call.
     ///
-    /// Returns whether the same tool call has previously been prepared and its resume value. The
+    /// Returns whether the same tool call has previously been prepared. The
     /// first preparation for a given agent ID and call ID pair, and the first after each
-    /// suspension, returns `false`. Other preparations return `true`. The resume value is the one
-    /// saved by the call's latest suspension or by its first detach, whichever came later.
+    /// suspension, returns `false`. Other preparations return `true`.
     ///
     /// A previous preparation does not guarantee that execution actually began.
     ///
@@ -563,14 +547,13 @@ pub trait RuntimeStore {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> impl Future<Output = Result<(bool, Option<String>), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Records that a tool call continues in the background.
     ///
     /// Appends a [`ToolCallDetached`](crate::EventPayload::ToolCallDetached) event, after which the
-    /// call counts as async and the agent is woken. For a call that is already async, only saves
-    /// the resume value. The first detach of a call wins. Later ones succeed without changing
-    /// anything.
+    /// call counts as async and the agent is woken. No event is appended for an async call.
+    /// The first detach of a call wins. Later ones succeed without changing anything.
     ///
     /// # Errors
     ///
@@ -586,16 +569,16 @@ pub trait RuntimeStore {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        detach: &ToolDetach,
+        output: &ToolOutput,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Records that a tool call waits until a time.
     ///
-    /// Saves the resume value, and the next preparation of the call returns `false`. The call is
+    /// The next preparation of the call returns `false`. The call is
     /// one of the agent's [`suspended_tool_calls`](AgentState::suspended_tool_calls) until its time
     /// passes. Then the agent is woken, unless it is stalled, also when the time has already passed.
     /// Suspending does not change the event log. Suspending a call that is already suspended
-    /// replaces its time and resume value.
+    /// replaces its time.
     ///
     /// # Errors
     ///
@@ -609,7 +592,7 @@ pub trait RuntimeStore {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        suspension: &ToolSuspension,
+        until: Timestamp,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends a tool result to the agent's event log.
@@ -864,19 +847,17 @@ macro_rules! impl_tools_for_pointer {
                 &self,
                 context: &ToolContext,
                 is_retry: bool,
-                resume: Option<&str>,
                 input: &JsonObject,
             ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
-                (**self).execute(context, is_retry, resume, input)
+                (**self).execute(context, is_retry, input)
             }
 
-            fn interrupted_output(
+            fn interrupt(
                 &self,
                 context: &ToolContext,
-                resume: Option<&str>,
                 input: &JsonObject,
             ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send {
-                (**self).interrupted_output(context, resume, input)
+                (**self).interrupt(context, input)
             }
 
             fn unknown_tool_output(
@@ -1079,7 +1060,7 @@ macro_rules! impl_runtime_store_for_pointer {
                 &self,
                 agent_id: AgentId,
                 call_id: &ToolCallId,
-            ) -> impl Future<Output = Result<(bool, Option<String>), Self::Error>> + Send {
+            ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
                 (**self).prepare_tool_call(agent_id, call_id)
             }
 
@@ -1087,18 +1068,18 @@ macro_rules! impl_runtime_store_for_pointer {
                 &self,
                 agent_id: AgentId,
                 call_id: &ToolCallId,
-                detach: &ToolDetach,
+                output: &ToolOutput,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-                (**self).detach_tool_call(agent_id, call_id, detach)
+                (**self).detach_tool_call(agent_id, call_id, output)
             }
 
             fn suspend_tool_call(
                 &self,
                 agent_id: AgentId,
                 call_id: &ToolCallId,
-                suspension: &ToolSuspension,
+                until: Timestamp,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-                (**self).suspend_tool_call(agent_id, call_id, suspension)
+                (**self).suspend_tool_call(agent_id, call_id, until)
             }
 
             fn append_tool_result(
@@ -1238,7 +1219,6 @@ impl fmt::Display for ModelsErrorKind {
 impl fmt::Display for ToolsErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsafeToRetry => f.write_str("unsafe to retry"),
             Self::Other => f.write_str("other error"),
         }
     }

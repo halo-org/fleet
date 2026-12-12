@@ -198,8 +198,8 @@ A server that no longer knows the task, for example because it expired, ends the
 with a tool error saying its result is lost. Other failures of `tasks/get` fail the call
 as for other requests.
 
-Fleet keeps the task ID as the call's resume value. A retry, for example after a
-restart, binds the ID again and resumes polling without calling the tool. Interrupting
+The plugin checkpoints the task ID before detaching. A retry binds the ID again,
+repeats the detach and resumes polling without calling the tool. Interrupting
 the call sends `tasks/cancel` and then returns the interrupted output. Cancellation only
 asks the server to stop, and a server that no longer knows the task needs no
 cancelling. Both use the provider's current config, so after its `url` changes they send
@@ -209,13 +209,10 @@ If another running call of the agent holds the task's ID, the plugin cancels the
 and returns a tool error without detaching. Another failure to bind the ID before the
 detach also cancels the task and fails the call. A failure to bind it again on a retry
 fails the call and leaves the task running. If Fleet stops after the server starts a task
-but before the detach is stored, a retry calls the tool again, as for any retry, and may
-start a second task.
+but before the ID is saved, a retry follows the usual rules below and may start a second task.
 
-Calls through tool access ignore detaches, so they poll until the task ends, and Fleet
-keeps no resume value for them. A retry of such a call, for example after a failed poll,
-calls the tool again as any retry does, and interrupting the driving call does not
-cancel the task.
+Calls through tool access save the task ID too, but keep their caller waiting until
+the task ends. Cancelling the driving call interrupts its unfinished nested calls.
 
 Task IDs are recorded in the agent's history like any tool output. The specification
 lets servers use them as bearer tokens, but also requires servers to authorize each
@@ -224,7 +221,7 @@ request about a task.
 ## Retries
 
 MCP has no idempotency key, and the specification treats tool annotations as untrusted.
-A call Fleet retries, which may already have run, fails as unsafe to retry unless
+A call Fleet retries, which may already have run, returns an error output unless
 `trust_annotations` is `true` and the definition marks the tool `readOnlyHint` or
 `idempotentHint`. Without a definition, a retry is unsafe. A retry of a call that
 detached as a task resumes the task instead. An interrupted call returns a tool error

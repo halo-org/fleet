@@ -16,11 +16,11 @@ pub(crate) use self::{
     authentication::HostCredentials,
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, Toolkit, ToolsError,
-            ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError,
         },
         fleet::providers::{
             blobs::{self, BlobsErrorKind},
+            call_state,
             tool_calls::{self, ToolCallsErrorKind},
             types::{AgentId, BlobId, ContentBlock, Tool, ToolContext, ToolOutput},
         },
@@ -33,10 +33,11 @@ use fleet_core::Timestamp;
 use http::StatusCode;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
-use tasks::Task;
 use wit_bindgen::{StreamReader, StreamWriter};
 
 struct Mcp;
+
+const INTERRUPTED: &str = "The tool call was interrupted. Its effects may have already occurred.";
 
 #[cfg(target_arch = "wasm32")]
 bindings::export!(Mcp with_types_in bindings);
@@ -74,23 +75,18 @@ impl Guest for Mcp {
     async fn execute(
         context: ToolContext,
         is_retry: bool,
-        resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         let (mut writer, reader) = bindings::wit_stream::new();
         drop(wit_bindgen::spawn_local(async move {
-            let output = execute(&context, is_retry, resume, &input, &mut writer).await;
+            let output = execute(&context, is_retry, &input, &mut writer).await;
             drop(writer.write_one(output.map(ToolEvent::Output)).await);
         }));
         reader
     }
 
-    async fn interrupted_output(
-        _context: ToolContext,
-        resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        if let Some(id) = resume {
+    async fn interrupt(_context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+        if let Some(id) = task_id().await? {
             let config = Config::load().map_err(rejected)?;
             config.client().cancel_task(&id).await.map_err(|error| {
                 tools_error(
@@ -106,6 +102,18 @@ impl Guest for Mcp {
     }
 }
 
+async fn task_id() -> Result<Option<String>, ToolsError> {
+    call_state::get()
+        .await
+        .map_err(|error| ToolsError {
+            recovery: error.recovery,
+            message: format!("could not read MCP task ID: {}", error.message),
+        })?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| rejected("invalid MCP task ID".into()))
+}
+
 /// Calls a tool and returns its output.
 ///
 /// When the server runs the call as a task, the call binds the task's ID as its task handle,
@@ -113,20 +121,19 @@ impl Guest for Mcp {
 async fn execute(
     context: &ToolContext,
     is_retry: bool,
-    resume: Option<String>,
     input: &str,
     writer: &mut StreamWriter<Result<ToolEvent, ToolsError>>,
 ) -> Result<ToolOutput, ToolsError> {
     let config = Config::load().map_err(rejected)?;
     let client = config.client();
-    let (id, delay) = if let Some(id) = resume {
+    let (id, delay, status) = if let Some(id) = task_id().await? {
         tool_calls::bind(id.clone()).await.map_err(|error| {
             bind_error(format!(
                 "could not bind task {id} to the call: {}",
                 error.message
             ))
         })?;
-        (id, Duration::ZERO)
+        (id, Duration::ZERO, None)
     } else {
         let task = match call(&config, context, is_retry, input).await? {
             Called::Output(output) => return store(context.agent_id, output).await,
@@ -149,18 +156,23 @@ async fn execute(
                 ))),
             };
         }
-        let detach = ToolDetach {
-            output: ToolOutput {
-                content: vec![ContentBlock::Text(detached(&task))],
-                structured_content: None,
-                is_error: false,
-            },
-            resume: Some(task.id.clone()),
-        };
-        drop(writer.write_one(Ok(ToolEvent::Detached(detach))).await);
+        call_state::checkpoint(task.id.as_bytes().to_vec())
+            .await
+            .map_err(|error| ToolsError {
+                recovery: error.recovery,
+                message: format!(
+                    "could not checkpoint MCP task {}: {}",
+                    task.id, error.message
+                ),
+            })?;
         let delay = task.poll_interval();
-        (task.id, delay)
+        (task.id, delay, task.status_message)
     };
+    drop(
+        writer
+            .write_one(Ok(ToolEvent::Detached(detached(&id, status.as_deref()))))
+            .await,
+    );
     let output = client.finish_task(&id, delay).await.map_err(|error| {
         tools_error(
             &format!(
@@ -189,11 +201,10 @@ async fn call(
     };
     let arguments =
         serde_json::from_str::<Map<String, Value>>(input).map_err(|error| ToolsError {
-            kind: ToolsErrorKind::Other,
             recovery: Recovery::Unknown,
             message: format!("invalid tool input: {error}"),
         })?;
-    config
+    match config
         .client()
         .call_tool(
             &context.tool.name,
@@ -202,32 +213,36 @@ async fn call(
             attempt,
         )
         .await
-        .map_err(|error| {
-            tools_error(
-                &format!(
-                    "could not call {} on the MCP server at {}",
-                    context.tool.name, config.url
-                ),
-                &error,
-            )
-        })
+    {
+        Ok(called) => Ok(called),
+        Err(client::Error::UnsafeToRetry) => Ok(Output::error(INTERRUPTED).into()),
+        Err(error) => Err(tools_error(
+            &format!(
+                "could not call {} on the MCP server at {}",
+                context.tool.name, config.url
+            ),
+            &error,
+        )),
+    }
 }
 
 /// Returns the output that tells the model the call continues as a task.
-fn detached(task: &Task) -> String {
-    let mut text = format!("Running in the background as task {}.", task.id);
-    if let Some(message) = &task.status_message {
+fn detached(id: &str, status: Option<&str>) -> ToolOutput {
+    let mut text = format!("Running in the background as task {id}.");
+    if let Some(message) = status {
         text.push('\n');
         text.push_str(message);
     }
-    text
+    ToolOutput {
+        content: vec![ContentBlock::Text(text)],
+        structured_content: None,
+        is_error: false,
+    }
 }
 
 fn interrupted() -> ToolOutput {
     ToolOutput {
-        content: vec![ContentBlock::Text(
-            "The tool call was interrupted. Its effects may have already occurred.".into(),
-        )],
+        content: vec![ContentBlock::Text(INTERRUPTED.into())],
         structured_content: None,
         is_error: true,
     }
@@ -235,7 +250,6 @@ fn interrupted() -> ToolOutput {
 
 const fn bind_error(message: String) -> ToolsError {
     ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message,
     }
@@ -280,7 +294,6 @@ async fn store(agent_id: AgentId, output: Output) -> Result<ToolOutput, ToolsErr
                     }
                     Err(error) => {
                         return Err(ToolsError {
-                            kind: ToolsErrorKind::Other,
                             recovery: match error.kind {
                                 BlobsErrorKind::Denied => Recovery::Never,
                                 _ => Recovery::Unknown,
@@ -320,7 +333,6 @@ fn blob_id(agent_id: AgentId, media_type: &str, content: &[u8]) -> BlobId {
 
 const fn rejected(message: String) -> ToolsError {
     ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Never,
         message,
     }
@@ -328,10 +340,6 @@ const fn rejected(message: String) -> ToolsError {
 
 fn tools_error(context: &str, error: &client::Error) -> ToolsError {
     ToolsError {
-        kind: match error {
-            client::Error::UnsafeToRetry => ToolsErrorKind::UnsafeToRetry,
-            _ => ToolsErrorKind::Other,
-        },
         recovery: recovery(error, now),
         message: format!("{context}: {}", error_chain(error)),
     }
@@ -398,30 +406,19 @@ mod tests {
         use fleet_core::Recovery::{Never, Unknown};
 
         let cases = [
-            (client::Error::SignIn, ToolsErrorKind::Other, Never),
-            (
-                client::Error::UnsafeToRetry,
-                ToolsErrorKind::UnsafeToRetry,
-                Unknown,
-            ),
+            (client::Error::SignIn, Never),
             (
                 client::Error::Unsupported(
                     "it answered HTTP 404 Not Found without a JSON-RPC error".into(),
                 ),
-                ToolsErrorKind::Other,
                 Never,
             ),
-            (
-                client::Error::Timeout(Duration::from_secs(300)),
-                ToolsErrorKind::Other,
-                Unknown,
-            ),
-            (client::Error::Ended, ToolsErrorKind::Other, Unknown),
-            (rpc_error(-32600), ToolsErrorKind::Other, Never),
-            (rpc_error(-32603), ToolsErrorKind::Other, Unknown),
+            (client::Error::Timeout(Duration::from_secs(300)), Unknown),
+            (client::Error::Ended, Unknown),
+            (rpc_error(-32600), Never),
+            (rpc_error(-32603), Unknown),
             (
                 client::Error::Send(Box::new(std::io::Error::other("connection refused"))),
-                ToolsErrorKind::Other,
                 Unknown,
             ),
         ];
@@ -431,12 +428,11 @@ mod tests {
             .map(|(error, ..)| tools_error("could not call echo", error))
             .collect::<Vec<_>>();
 
-        for (error, (_, kind, recovery)) in errors.iter().zip(&cases) {
-            assert_eq!(error.kind, *kind);
+        for (error, (_, recovery)) in errors.iter().zip(&cases) {
             assert_eq!(core(error.recovery), *recovery);
         }
         assert_eq!(
-            errors[7].message,
+            errors[6].message,
             "could not call echo: could not send the request: connection refused",
         );
     }

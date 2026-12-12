@@ -109,8 +109,8 @@ pub enum PluginToolAccessError<E> {
         /// The error from the tools provider.
         source: E,
     },
-    /// The tool's interrupted output could not be produced.
-    ProduceInterruptedOutput {
+    /// The tool could not be interrupted.
+    InterruptTool {
         /// The tool called.
         tool: ToolKey,
         /// The error from the tools provider.
@@ -326,7 +326,7 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
             call_id: running.id.1.clone(),
             role_extensions,
         };
-        let mut events = pin!(tools.execute(&context, is_retry, None, input));
+        let mut events = pin!(tools.execute(&context, is_retry, input));
         let output = loop {
             match events.next().await {
                 Some(Ok(ToolEvent::Detached(_))) => {}
@@ -334,18 +334,6 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
                     return Err(PluginToolAccessError::Suspended(tool.clone()));
                 }
                 Some(Ok(ToolEvent::Output(output))) => break output,
-                Some(Err(error))
-                    if fleet_core::Error::<ToolsErrorKind>::kind(&error)
-                        == ToolsErrorKind::UnsafeToRetry =>
-                {
-                    break tools
-                        .interrupted_output(&context, None, input)
-                        .await
-                        .map_err(|source| PluginToolAccessError::ProduceInterruptedOutput {
-                            tool: tool.clone(),
-                            source,
-                        })?;
-                }
                 Some(Err(source)) => {
                     return Err(PluginToolAccessError::ExecuteTool {
                         tool: tool.clone(),
@@ -361,11 +349,38 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
             .map_err(PluginToolAccessError::Store)
     }
 
-    async fn state(&self) -> Result<Option<Vec<u8>>, Self::Error> {
-        self.records
-            .state()
+    async fn interrupt(&self) -> Result<(), Self::Error> {
+        let pending = self
+            .records
+            .pending()
             .await
-            .map_err(PluginToolAccessError::Store)
+            .map_err(PluginToolAccessError::Store)?;
+        let interrupt = async |(generation, call): (u64, fleet_core::ToolCall)| {
+            let tools = self.tools()?;
+            let (tool, role_extensions) = match self.configured(&tools, &call.tool).await {
+                Err(PluginToolAccessError::ToolNotFound(_)) => return Ok(()),
+                configured => configured?,
+            };
+            let running = self.register(generation, call.id.as_ref());
+            let context = ToolContext {
+                tool,
+                agent_id: self.agent,
+                call_id: running.id.1.clone(),
+                role_extensions,
+            };
+            tools
+                .interrupt(&context, &call.input)
+                .await
+                .map_err(|source| PluginToolAccessError::InterruptTool {
+                    tool: call.tool,
+                    source,
+                })?;
+            Ok(())
+        };
+        futures_util::future::join_all(pending.into_iter().map(interrupt))
+            .await
+            .into_iter()
+            .collect()
     }
 
     async fn checkpoint(&self, state: &[u8], forget: &[String]) -> Result<(), Self::Error> {
@@ -385,6 +400,24 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
             .collect::<Result<Vec<_>, _>>()?;
         self.records
             .checkpoint(state, forget, self.calls.budget)
+            .await
+            .map_err(PluginToolAccessError::Store)
+    }
+}
+
+impl<T: Tools<Error: Send> + Send + Sync> fleet_kit::CallState for PluginToolAccess<T> {
+    type Error = PluginToolAccessError<T::Error>;
+
+    async fn get(&self) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.records
+            .state()
+            .await
+            .map_err(PluginToolAccessError::Store)
+    }
+
+    async fn checkpoint(&self, state: &[u8]) -> Result<(), Self::Error> {
+        self.records
+            .checkpoint(state, &[], self.calls.budget)
             .await
             .map_err(PluginToolAccessError::Store)
     }
@@ -507,12 +540,8 @@ impl<E> fmt::Display for PluginToolAccessError<E> {
             Self::ExecuteTool { tool, source: _ } => {
                 write!(f, "tool {} failed", describe(tool))
             }
-            Self::ProduceInterruptedOutput { tool, source: _ } => {
-                write!(
-                    f,
-                    "could not produce the interrupted output of tool {}",
-                    describe(tool)
-                )
+            Self::InterruptTool { tool, source: _ } => {
+                write!(f, "could not interrupt tool {}", describe(tool))
             }
             Self::IncompleteOutput(tool) => {
                 write!(f, "tool {} ended without an output", describe(tool))
@@ -536,7 +565,7 @@ impl<E: Error + 'static> Error for PluginToolAccessError<E> {
             Self::InvalidParameters { source, .. } => Some(source),
             Self::LoadTools { source, .. }
             | Self::ExecuteTool { source, .. }
-            | Self::ProduceInterruptedOutput { source, .. } => Some(source),
+            | Self::InterruptTool { source, .. } => Some(source),
             Self::RoleNotFound(_)
             | Self::ToolNotFound(_)
             | Self::Unlisted { .. }
@@ -562,7 +591,7 @@ impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAcces
             | Self::ToolsUnavailable
             | Self::LoadTools { .. }
             | Self::ExecuteTool { .. }
-            | Self::ProduceInterruptedOutput { .. }
+            | Self::InterruptTool { .. }
             | Self::IncompleteOutput(_)
             | Self::Suspended(_) => ToolAccessErrorKind::Other,
         }
@@ -577,7 +606,7 @@ impl<E: fleet_core::Error<ToolsErrorKind> + 'static> fleet_core::Error<ToolAcces
             | Self::Suspended(_) => Recovery::Never,
             Self::LoadTools { source, .. }
             | Self::ExecuteTool { source, .. }
-            | Self::ProduceInterruptedOutput { source, .. } => source.recovery(),
+            | Self::InterruptTool { source, .. } => source.recovery(),
             Self::Store(_)
             | Self::ToolsUnavailable
             | Self::IncompleteOutput(_)
@@ -594,8 +623,8 @@ mod tests {
     use fleet_core::{
         ClientStore as _, Configured, ContentBlock, Error as _, Message, MessageMode,
         MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RoleParameter,
-        RoleParameterTarget, RoleTool, RoleToolkit, Tool, ToolCall, ToolDetach, ToolName,
-        ToolResult, ToolSuspension, Toolkit, ToolkitName,
+        RoleParameterTarget, RoleTool, RoleToolkit, Tool, ToolCall, ToolName, ToolResult, Toolkit,
+        ToolkitName,
     };
     use fleet_kit::RoleStore as _;
     use futures_util::{
@@ -616,6 +645,7 @@ mod tests {
         store: OnceLock<Store>,
         calls: OnceLock<Arc<NestedCalls<Self>>>,
         executions: Mutex<Vec<(ToolContext, bool)>>,
+        interruptions: Mutex<Vec<Option<Vec<u8>>>>,
         gate: tokio::sync::Notify,
     }
 
@@ -648,38 +678,34 @@ mod tests {
             &self,
             context: &ToolContext,
             is_retry: bool,
-            _: Option<&str>,
             input: &JsonObject,
         ) -> impl Stream<Item = Result<ToolEvent, Failed>> + Send {
-            let detach = ToolDetach {
-                output: text("detached"),
-                resume: None,
-            };
-            let suspension = input
-                .get("until")
-                .and_then(serde_json::Value::as_u64)
-                .map(|until| ToolSuspension {
-                    until: until.into(),
-                    resume: None,
-                });
-            stream::iter([Ok(ToolEvent::Detached(detach))]).chain(stream::once(async move {
-                match suspension {
-                    Some(suspension) => Ok(ToolEvent::Suspended(suspension)),
-                    None => self
-                        .output(context, is_retry, input)
+            stream::iter([Ok(ToolEvent::Detached(text("detached")))]).chain(stream::once(
+                async move {
+                    if let Some(until) = input.get("until").and_then(serde_json::Value::as_u64) {
+                        return Ok(ToolEvent::Suspended(until.into()));
+                    }
+                    self.output(context, is_retry, input)
                         .await
-                        .map(ToolEvent::Output),
-                }
-            }))
+                        .map(ToolEvent::Output)
+                },
+            ))
         }
 
-        fn interrupted_output(
+        async fn interrupt(
             &self,
-            _: &ToolContext,
-            _: Option<&str>,
+            context: &ToolContext,
             _: &JsonObject,
-        ) -> impl Future<Output = Result<ToolOutput, Failed>> + Send {
-            future::ready(Ok(text("interrupted")))
+        ) -> Result<ToolOutput, Failed> {
+            let access = PluginToolAccess::new(
+                self.store.get().unwrap().clone(),
+                context.agent_id,
+                context.call_id.clone(),
+                self.calls.get().unwrap().clone(),
+            );
+            let state = fleet_kit::CallState::get(&access).await.unwrap();
+            self.interruptions.lock().unwrap().push(state);
+            Ok(text("interrupted"))
         }
 
         fn unknown_tool_output(
@@ -698,6 +724,17 @@ mod tests {
             is_retry: bool,
             input: &JsonObject,
         ) -> Result<ToolOutput, Failed> {
+            if let Some(checkpoint) = input.get("checkpoint").and_then(serde_json::Value::as_str) {
+                let access = PluginToolAccess::new(
+                    self.store.get().unwrap().clone(),
+                    context.agent_id,
+                    context.call_id.clone(),
+                    self.calls.get().unwrap().clone(),
+                );
+                fleet_kit::CallState::checkpoint(&access, checkpoint.as_bytes())
+                    .await
+                    .unwrap();
+            }
             let executions = {
                 let mut executions = self.executions.lock().unwrap();
                 executions.push((context.clone(), is_retry));
@@ -710,7 +747,7 @@ mod tests {
             match name {
                 "script:flaky" if executions == 1 => Err(Failed(ToolsErrorKind::Other)),
                 "script:unsafe" if !is_retry => pending().await,
-                "script:unsafe" => Err(Failed(ToolsErrorKind::UnsafeToRetry)),
+                "script:unsafe" => Ok(text("unsafe to retry")),
                 "script:gate" => {
                     self.gate.notified().await;
                     Ok(text("opened"))
@@ -734,7 +771,7 @@ mod tests {
                 .await
                 .unwrap();
             let scope = calls.scope(context.agent_id, context.call_id.clone());
-            let state = access.state().await.unwrap();
+            let state = fleet_kit::CallState::get(&access).await.unwrap();
             output.structured_content = Some(json!({
                 "call": scope.call.to_string(),
                 "keys": scope.keys,
@@ -1019,10 +1056,9 @@ mod tests {
             assert_eq!(failed.recovery(), Recovery::At(5.into()));
             assert_eq!(retried, text(""));
             assert!(cancelled);
-            assert_eq!(
-                (interrupted, replayed),
-                (text("interrupted"), text("interrupted"))
-            );
+            assert!(script.interruptions.lock().unwrap().is_empty());
+            assert_eq!(interrupted, text("unsafe to retry"));
+            assert_eq!(replayed, interrupted);
             let a = nested_call_id(&"drive".into(), 0, "a");
             let b = nested_call_id(&"drive".into(), 1, "b");
             assert_eq!(
@@ -1034,6 +1070,66 @@ mod tests {
                     ("script:unsafe".into(), b, true),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn interruption_reaches_unfinished_calls_with_their_own_checkpoints() {
+        run(async || {
+            let script = Arc::new(Script::default());
+            let (store, access) = access(&script, 4096).await;
+            access
+                .call("a", &ToolKey::Tool("echo".into()), &input("done"))
+                .await
+                .unwrap();
+            let started = async {
+                while script.executions.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let gate = ToolKey::Tool("gate".into());
+            let input = JsonObject::from_iter([("checkpoint".into(), "job".into())]);
+            let call = access.call("b", &gate, &input);
+            assert!(matches!(
+                future::select(pin!(call), pin!(started)).await,
+                Either::Right(_)
+            ));
+            store
+                .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
+                .await
+                .unwrap();
+            access.interrupt().await.unwrap();
+            assert_eq!(
+                *script.interruptions.lock().unwrap(),
+                [Some(b"job".to_vec())]
+            );
+        });
+    }
+
+    #[test]
+    fn interruption_skips_nested_tools_removed_from_the_role() {
+        run(async || {
+            let script = Arc::default();
+            let (store, access) = access(&script, 4096).await;
+            access
+                .records
+                .start("a", &ToolKey::Tool("gate".into()), &input(""), 4096)
+                .await
+                .unwrap();
+            let mut stored = store.role(&"assistant".into()).await.unwrap().unwrap();
+            stored.role.tools.remove(&"gate".into());
+            store
+                .put_role("remove", &stored.role, Some(stored.version))
+                .await
+                .unwrap();
+            store
+                .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
+                .await
+                .unwrap();
+
+            access.interrupt().await.unwrap();
+
+            assert!(script.interruptions.lock().unwrap().is_empty());
         });
     }
 
@@ -1115,7 +1211,7 @@ mod tests {
             let closed = [
                 access.list().await.map(drop),
                 access.call("a", &echo, &input("one")).await.map(drop),
-                access.state().await.map(drop),
+                fleet_kit::CallState::get(&access).await.map(drop),
                 access.checkpoint(b"", &[]).await,
             ];
 

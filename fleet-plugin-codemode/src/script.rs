@@ -1,9 +1,12 @@
 use crate::{
     bindings::{
-        exports::fleet::providers::tools::{ToolsError, ToolsErrorKind},
+        exports::fleet::providers::tools::ToolsError,
         fleet::providers::{
-            tool_access::{self, ToolAccessError, ToolAccessErrorKind},
-            types::{BlobId, ContentBlock, Recovery, ToolKey, ToolOutput},
+            tool_access,
+            types::{
+                BlobId, ContentBlock, Recovery, ToolAccessError, ToolAccessErrorKind, ToolKey,
+                ToolOutput,
+            },
         },
     },
     catalog::{self, Entry},
@@ -141,7 +144,6 @@ pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
         })
     })
     .map_err(|message| ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Never,
         message: format!("could not define the tools of the role in the script: {message}"),
     })?;
@@ -528,7 +530,6 @@ fn stopped(error: ToolAccessError) -> Result<&'static str, ToolsError> {
         ToolAccessErrorKind::ToolNotFound
         | ToolAccessErrorKind::ScopeClosed
         | ToolAccessErrorKind::Other => Err(ToolsError {
-            kind: ToolsErrorKind::Other,
             recovery: error.recovery,
             message: error.message,
         }),
@@ -554,7 +555,6 @@ fn output(
 
 fn engine_error(error: &Error) -> ToolsError {
     ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message: format!("the JavaScript engine failed: {error}"),
     }

@@ -1,5 +1,5 @@
 use crate::{
-    Agents, Recovery, ToolContext, ToolsError, ToolsErrorKind,
+    Agents, Recovery, ToolContext, ToolsError,
     bindings::{
         exports::fleet::providers::setup::{
             self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess,
@@ -90,7 +90,6 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
 
 fn error(error: impl core::fmt::Display) -> ToolsError {
     ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message: format!("invalid config: {error}"),
     }

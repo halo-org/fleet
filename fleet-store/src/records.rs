@@ -130,15 +130,12 @@ pub struct ToolCallRecord {
 pub struct ToolCallDetach {
     /// The cursor of its event, absent for an async call.
     pub event: Option<u128>,
-    pub resume: Option<String>,
 }
 
 /// A tool call's latest suspension.
 #[derive(Serialize, Deserialize)]
 pub struct ToolCallSuspension {
     pub until: u64,
-    /// The resume value, replaced by a first detach after the suspension.
-    pub resume: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -497,7 +494,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
             data::EventPayload::Input(_, content, _) => {
                 crate::blob_records::validate(self, crate::blob_records::content_ids(content))?
             }
-            data::EventPayload::ToolCallDetached(_, data::ToolDetach { output, .. })
+            data::EventPayload::ToolCallDetached(_, data::ToolDetach { output })
             | data::EventPayload::ToolResult(data::ToolResult { output, .. }) => {
                 crate::blob_records::validate(
                     self,
@@ -588,23 +585,6 @@ impl AgentRecord {
 }
 
 impl ToolCallRecord {
-    /// Records the call's first detach.
-    pub fn detach(&mut self, event: Option<u128>, resume: Option<String>) {
-        if let Some(suspension) = &mut self.suspension {
-            suspension.resume.clone_from(&resume);
-        }
-        self.detach = Some(ToolCallDetach { event, resume });
-    }
-
-    /// Returns the value saved by the call's latest suspension or first detach.
-    pub fn resume(&self) -> Option<&str> {
-        match (&self.suspension, &self.detach) {
-            (Some(suspension), _) => suspension.resume.as_deref(),
-            (None, Some(detach)) => detach.resume.as_deref(),
-            (None, None) => None,
-        }
-    }
-
     /// Returns whether the agent can continue before the call completes.
     pub const fn is_async(&self) -> bool {
         self.call.is_async || self.detach.is_some()
@@ -678,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_13() {
+    fn opening_marks_format_6_databases_as_format_14() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -701,7 +681,45 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(13)));
+        assert_eq!(formats, (Some(6), Some(14)));
+    }
+
+    #[test]
+    fn migration_keeps_the_latest_pending_checkpoint() {
+        use crate::tool_access_records as access;
+        use redb::ReadableTable as _;
+
+        futures_executor::block_on(async {
+            let store = store_with_agent().await;
+            store
+                .worker()
+                .call(|worker| {
+                    let transaction = worker.database.begin_write()?;
+                    let mut records = Records(transaction.open_table(RECORDS)?);
+                    let call = key(TOOL_CALL, 1, b"call");
+                    records.put(&key(PENDING_TOOL, 1, b"call"), &"call")?;
+                    let pending = json!({
+                        "call": { "id": "call", "tool": "test", "is_async": false, "input": {} },
+                        "prepared": true, "revision": 1, "created_at": 1,
+                        "detach": { "event": 2, "resume": "started" },
+                        "suspension": { "until": 42, "resume": "waiting" },
+                    });
+                    records.put(&call, &pending)?;
+
+                    access::migrate_checkpoints(&mut records)?;
+
+                    let state = access::key(1, &json!(["call", []]))?;
+                    let stored = records.0.get(state.as_slice())?.unwrap();
+                    let (_, bytes) = access::checkpoint(stored.value())?;
+                    assert_eq!(bytes, b"waiting");
+                    let migrated = records.get::<serde_json::Value>(&call)?.unwrap();
+                    assert_eq!(migrated["detach"], json!({ "event": 2 }));
+                    assert_eq!(migrated["suspension"], json!({ "until": 42 }));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
     }
 
     #[test]
@@ -733,7 +751,6 @@ mod tests {
                 "call".into(),
                 data::ToolDetach {
                     output: output.clone(),
-                    resume: None,
                 },
             ),
             data::EventPayload::ToolResult(data::ToolResult {
@@ -855,7 +872,6 @@ mod tests {
         let mut detached = stored.clone();
         detached["detach"] = json!({
             "event": 3,
-            "resume": "task",
         });
 
         let record = serde_json::from_value::<ToolCallRecord>(stored.clone()).unwrap();

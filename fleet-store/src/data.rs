@@ -163,7 +163,6 @@ pub struct ToolOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDetach {
     pub output: ToolOutput,
-    pub resume: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,9 +403,12 @@ impl From<fleet_core::EventPayload> for EventPayload {
                 value_1.into(),
             ),
             fleet_core::EventPayload::ModelResponse(value_0) => Self::ModelResponse(value_0.into()),
-            fleet_core::EventPayload::ToolCallDetached(value_0, value_1) => {
-                Self::ToolCallDetached(value_0.into(), value_1.into())
-            }
+            fleet_core::EventPayload::ToolCallDetached(value_0, value_1) => Self::ToolCallDetached(
+                value_0.into(),
+                ToolDetach {
+                    output: value_1.into(),
+                },
+            ),
             fleet_core::EventPayload::ToolResult(value_0) => Self::ToolResult(value_0.into()),
             fleet_core::EventPayload::Compaction(value_0) => Self::Compaction(value_0.into()),
             fleet_core::EventPayload::TurnEnd(value_0) => Self::TurnEnd(value_0.into()),
@@ -424,7 +426,7 @@ impl From<EventPayload> for fleet_core::EventPayload {
             ),
             EventPayload::ModelResponse(value_0) => Self::ModelResponse(value_0.into()),
             EventPayload::ToolCallDetached(value_0, value_1) => {
-                Self::ToolCallDetached(value_0.into(), value_1.into())
+                Self::ToolCallDetached(value_0.into(), value_1.output.into())
             }
             EventPayload::ToolResult(value_0) => Self::ToolResult(value_0.into()),
             EventPayload::Compaction(value_0) => Self::Compaction(value_0.into()),
@@ -725,24 +727,6 @@ impl From<ToolOutput> for fleet_core::ToolOutput {
             content: value.content.into_iter().map(Into::into).collect(),
             structured_content: value.structured_content,
             is_error: value.is_error,
-        }
-    }
-}
-
-impl From<fleet_core::ToolDetach> for ToolDetach {
-    fn from(value: fleet_core::ToolDetach) -> Self {
-        Self {
-            output: value.output.into(),
-            resume: value.resume,
-        }
-    }
-}
-
-impl From<ToolDetach> for fleet_core::ToolDetach {
-    fn from(value: ToolDetach) -> Self {
-        Self {
-            output: value.output.into(),
-            resume: value.resume,
         }
     }
 }

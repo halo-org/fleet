@@ -2,6 +2,21 @@ use alloc::{string::String, vec::Vec};
 use core::fmt;
 use fleet_core::{JsonObject, Tool, ToolKey, ToolOutput};
 
+/// A private checkpoint for one tool invocation, including a nested invocation.
+///
+/// Checkpoints survive retries and restarts. The caller can read its checkpoint during
+/// interruption. Resolving the driving call or forgetting the invocation removes it.
+pub trait CallState {
+    /// Provider error.
+    type Error: fleet_core::Error<ToolAccessErrorKind> + Send + 'static;
+
+    /// Returns the last checkpoint, if any.
+    fn get(&self) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send;
+
+    /// Durably replaces the checkpoint without changing scheduling. Only during execution.
+    fn checkpoint(&self, state: &[u8]) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
 /// Tools of the calling agent's role, called within a driving tool call.
 ///
 /// Access closes once the driving call is absent, resolved or being interrupted. Calls made through
@@ -23,9 +38,9 @@ pub trait ToolAccess {
 
     /// Runs a tool of the agent's current role, or returns the output stored for the key.
     ///
-    /// The tool runs with the config and parameters of a direct call. Unsafe retries return the
-    /// tool's interrupted output. A call starts only while the retained outputs and state are
-    /// within the budget, and its output is stored even if it exceeds it.
+    /// The tool runs with the config and parameters of a direct call.
+    /// A call starts only while the retained outputs and state are within the budget.
+    /// Its output is stored even if it exceeds the budget.
     fn call(
         &self,
         key: &str,
@@ -33,8 +48,9 @@ pub trait ToolAccess {
         input: &JsonObject,
     ) -> impl Future<Output = Result<ToolOutput, Self::Error>> + Send;
 
-    /// Returns the caller's state, if it has one.
-    fn state(&self) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send;
+    /// Interrupts unfinished calls after the host stops executing their caller.
+    /// Only the host uses this operation. It may repeat it after a failure.
+    fn interrupt(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Replaces the caller's state and forgets the calls with the given keys in one step.
     ///

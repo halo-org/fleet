@@ -1,20 +1,20 @@
 use crate::{
     Store, StoreError, data,
     records::{self, Records, ToolCallRecord},
-    tool_access_records,
+    tool_access_records::{self, len},
 };
-use fleet_core::{AgentId, JsonObject, ToolCallId, ToolKey, ToolOutput};
+use fleet_core::{AgentId, JsonObject, ToolCall, ToolCallId, ToolKey, ToolOutput};
 use fleet_kit::ToolAccessErrorKind;
-use redb::{ReadableDatabase as _, ReadableTable as _};
+use redb::ReadableDatabase as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Receipts and state of the calls a caller makes through tool access within a driving call.
 ///
-/// Access closes once the driving call is absent, resolved or being interrupted. Resolving the
-/// driving call deletes its receipts and state. Receipts and state count toward a budget by the
-/// size of their keys and values, shared by the nested callers within the driving call. Callers
-/// must not forget a call while it runs.
+/// Access closes once the driving call is absent or resolved. Only state reads remain available
+/// during interruption. Resolving the driving call deletes its receipts and state. They count
+/// toward a budget by the size of their keys and values, shared by the nested callers within
+/// the driving call. Callers must not forget a call while it runs.
 ///
 /// Each caller has a generation, which starts at zero and advances with each checkpoint. A call
 /// keeps the generation it started in until it is forgotten, so a key used again after it is
@@ -43,6 +43,9 @@ struct Receipt {
     request: [u8; 32],
     generation: u64,
     output: Option<data::ToolOutput>,
+    /// The key, tool and input needed to interrupt an unfinished invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<data::ToolCall>,
 }
 
 /// The generation of a receipt, read without its output.
@@ -135,6 +138,12 @@ impl ToolAccessScope {
         input: &JsonObject,
         budget: u64,
     ) -> Result<(ToolAccessReceipt, u64), StoreError> {
+        let pending = ToolCall {
+            id: key.into(),
+            tool: tool.clone(),
+            is_async: false,
+            input: input.clone(),
+        };
         let (agent, call, key) = self.receipt_key(key)?;
         let state = tool_access_records::key(agent, &(&call, &self.keys))?;
         let request = request(tool, input)?;
@@ -155,22 +164,20 @@ impl ToolAccessScope {
                         return Ok((ToolAccessReceipt::Completed(output.into()), generation));
                     }
                     let size = tool_access_records::key(agent, &(&call,))?;
-                    let mut bytes = records.get::<u64>(&size)?.unwrap_or(0);
-                    if bytes > budget {
+                    if records.get::<u64>(&size)?.unwrap_or(0) > budget {
                         return Err(StoreError::BudgetExceeded);
                     }
                     if let Some(previous) = previous {
                         (ToolAccessReceipt::Started, previous.generation)
                     } else {
-                        let generation = generation(&records, &state)?;
+                        let generation = tool_access_records::generation(&records, &state)?;
                         let value = serde_json::to_vec(&Receipt {
                             request,
                             generation,
                             output: None,
+                            pending: Some(pending.into()),
                         })?;
-                        records.0.insert(key.as_slice(), value.as_slice())?;
-                        bytes = bytes.saturating_add(len(&key)).saturating_add(len(&value));
-                        records.put(&size, &bytes)?;
+                        tool_access_records::replace(&mut records, &size, &key, &value, 0)?;
                         (ToolAccessReceipt::New, generation)
                     }
                 };
@@ -206,13 +213,9 @@ impl ToolAccessScope {
                 let output = {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     check_open(&records, agent, &call)?;
-                    let Some(previous) = records.0.get(key.as_slice())?.map(|value| {
-                        let bytes = len(value.value());
-                        serde_json::from_slice::<Receipt>(value.value()).map(|value| (value, bytes))
-                    }) else {
+                    let Some(previous) = records.get::<Receipt>(&key)? else {
                         return Ok(output.into());
                     };
-                    let (previous, previous_bytes) = previous?;
                     if previous.request != request || previous.generation != generation {
                         return Ok(output.into());
                     }
@@ -223,15 +226,10 @@ impl ToolAccessScope {
                         request,
                         generation,
                         output: Some(output.clone()),
+                        pending: None,
                     })?;
-                    records.0.insert(key.as_slice(), value.as_slice())?;
                     let size = tool_access_records::key(agent, &(&call,))?;
-                    let bytes = records
-                        .get::<u64>(&size)?
-                        .unwrap_or(0)
-                        .saturating_sub(previous_bytes)
-                        .saturating_add(len(&value));
-                    records.put(&size, &bytes)?;
+                    tool_access_records::replace(&mut records, &size, &key, &value, 0)?;
                     output
                 };
                 transaction.commit()?;
@@ -240,28 +238,40 @@ impl ToolAccessScope {
             .await
     }
 
-    /// Returns the caller's state, if it has one.
+    /// Returns the caller's unfinished direct calls for interruption, with their generations.
+    /// The call ID in each request is its key within this caller.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::ScopeClosed`] once access closes.
-    pub async fn state(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        let agent = u128::from(self.agent);
-        let call = self.call.to_string();
-        let key = tool_access_records::key(agent, &(&call, &self.keys))?;
+    /// Returns an error when the receipts cannot be read.
+    pub async fn pending(&self) -> Result<Vec<(u64, ToolCall)>, StoreError> {
+        let mut prefix =
+            tool_access_records::key(self.agent.into(), &(&self.call.as_ref(), &self.keys))?;
+        *prefix.last_mut().expect("key ends in a closing bracket") = b',';
         self.store
             .worker()
             .call(move |worker| {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
-                check_open(&records, agent, &call)?;
-                records
-                    .0
-                    .get(key.as_slice())?
-                    .map(|value| Ok(checkpoint(value.value())?.1.to_vec()))
-                    .transpose()
+                let mut pending = Vec::new();
+                for receipt in records.prefix::<Receipt>(&prefix)? {
+                    let receipt = receipt?;
+                    if let Some(call) = receipt.pending {
+                        pending.push((receipt.generation, call.into()));
+                    }
+                }
+                Ok(pending)
             })
             .await
+    }
+
+    /// Returns the caller's state, including during interruption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ScopeClosed`] once access closes.
+    pub async fn state(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        tool_access_records::read(&self.store, self.agent, &self.call, &self.keys).await
     }
 
     /// Replaces the caller's state, forgets calls and advances the caller's generation in one
@@ -328,21 +338,7 @@ impl ToolAccessScope {
                                 false
                             })?;
                     }
-                    let generation = generation(&records, &key)?.saturating_add(1);
-                    if let Some(previous) = records.0.remove(key.as_slice())? {
-                        removed = removed
-                            .saturating_add(len(&key))
-                            .saturating_add(len(previous.value()));
-                    }
-                    let value = [generation.to_be_bytes().as_slice(), &state].concat();
-                    records.0.insert(key.as_slice(), value.as_slice())?;
-                    let bytes = records
-                        .get::<u64>(&size)?
-                        .unwrap_or(0)
-                        .saturating_sub(removed)
-                        .saturating_add(len(&key))
-                        .saturating_add(len(&value));
-                    records.put(&size, &bytes)?;
+                    tool_access_records::save(&mut records, &size, &key, &state, removed)?;
                 }
                 transaction.commit()?;
                 Ok(())
@@ -390,27 +386,6 @@ fn receipt<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     Ok(receipt)
 }
 
-/// Returns the generation of the caller with the given state key.
-fn generation<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
-    records: &Records<T>,
-    key: &[u8],
-) -> Result<u64, StoreError> {
-    records
-        .0
-        .get(key)?
-        .map_or(Ok(0), |value| Ok(checkpoint(value.value())?.0))
-}
-
-/// Splits a caller's stored checkpoint into its generation and state.
-fn checkpoint(value: &[u8]) -> Result<(u64, &[u8]), StoreError> {
-    let (generation, state) = value.split_first_chunk().ok_or_else(|| {
-        StoreError::Encoding(serde::de::Error::custom(
-            "tool access state lacks a generation",
-        ))
-    })?;
-    Ok((u64::from_be_bytes(*generation), state))
-}
-
 fn request(tool: &ToolKey, input: &JsonObject) -> Result<[u8; 32], StoreError> {
     let tool = match tool {
         ToolKey::Tool(alias) => (None, alias.as_ref()),
@@ -425,10 +400,6 @@ impl From<Receipt> for ToolAccessReceipt {
             .output
             .map_or(Self::Started, |output| Self::Completed(output.into()))
     }
-}
-
-fn len(value: &[u8]) -> u64 {
-    u64::try_from(value.len()).expect("stored values fit in u64")
 }
 
 impl fleet_core::Error<ToolAccessErrorKind> for StoreError {

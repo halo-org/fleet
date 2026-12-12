@@ -8,7 +8,7 @@ use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, ClientStoreErrorKind, Compaction, Event, EventCursor,
     EventPayload, Message, MessageId, MessageMode, ModelOutput, ModelResponse, ModelResponseChunk,
     RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp, ToolCallId,
-    ToolDetach, ToolResult, ToolSuspension, TurnEnd, Wake,
+    ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use futures_util::{Stream, StreamExt as _, future, stream};
 use std::{
@@ -76,8 +76,6 @@ pub struct ToolCallSnapshot {
     pub is_async: bool,
     /// Whether the call has detached.
     pub is_detached: bool,
-    /// The resume value saved when the call detached or suspended.
-    pub resume: Option<String>,
     /// When the call is executed again, if it is suspended until a time that has not passed.
     pub suspended_until: Option<Timestamp>,
 }
@@ -705,7 +703,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> Result<(bool, Option<String>), Self::Error> {
+    ) -> Result<bool, Self::Error> {
         self.store
             .scheduler
             .wrap(
@@ -723,7 +721,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        detach: &ToolDetach,
+        output: &ToolOutput,
     ) -> Result<(), Self::Error> {
         self.store
             .scheduler
@@ -732,7 +730,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
                 StoreSimulatorError::random,
                 async {
                     self.store
-                        .mutate(|state| state.detach_tool_call(agent_id, call_id, detach))
+                        .mutate(|state| state.detach_tool_call(agent_id, call_id, output))
                 },
             )
             .await
@@ -742,7 +740,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        suspension: &ToolSuspension,
+        until: Timestamp,
     ) -> Result<(), Self::Error> {
         self.store
             .scheduler
@@ -751,7 +749,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
                 StoreSimulatorError::random,
                 async {
                     self.store
-                        .mutate(|state| state.suspend_tool_call(agent_id, call_id, suspension))
+                        .mutate(|state| state.suspend_tool_call(agent_id, call_id, until))
                 },
             )
             .await
@@ -1288,7 +1286,6 @@ impl State {
                         has_been_prepared: false,
                         is_async: call.is_async,
                         is_detached: false,
-                        resume: None,
                         suspended_until: None,
                     },
                 );
@@ -1389,7 +1386,7 @@ impl State {
         &mut self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-    ) -> Result<(bool, Option<String>), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         let agent = self
             .agents
             .get_mut(&agent_id)
@@ -1407,14 +1404,14 @@ impl State {
         let previously_prepared = call.has_been_prepared;
         call.has_been_prepared = true;
 
-        Ok((previously_prepared, call.resume.clone()))
+        Ok(previously_prepared)
     }
 
     fn detach_tool_call(
         &mut self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        detach: &ToolDetach,
+        output: &ToolOutput,
     ) -> Result<(), RuntimeError> {
         let agent = self
             .agents
@@ -1443,12 +1440,10 @@ impl State {
         let was_async = call.is_async;
         call.is_async = true;
         call.is_detached = true;
-        call.resume.clone_from(&detach.resume);
-
         if !was_async {
             agent.append_event(EventPayload::ToolCallDetached(
                 call_id.clone(),
-                detach.clone(),
+                output.clone(),
             ));
 
             if let Some(owner) = agent.wake_owner {
@@ -1463,7 +1458,7 @@ impl State {
         &mut self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        suspension: &ToolSuspension,
+        until: Timestamp,
     ) -> Result<(), RuntimeError> {
         let agent = self
             .agents
@@ -1480,8 +1475,7 @@ impl State {
             .ok_or_else(|| RuntimeError::conflict("tool call is already resolved"))?;
 
         call.has_been_prepared = false;
-        call.resume.clone_from(&suspension.resume);
-        call.suspended_until = (suspension.until > self.now).then_some(suspension.until);
+        call.suspended_until = (until > self.now).then_some(until);
 
         if call.suspended_until.is_none()
             && let Some(owner) = agent.wake_owner
@@ -2156,7 +2150,6 @@ mod tests {
             has_been_prepared,
             is_async,
             is_detached: false,
-            resume: None,
             suspended_until: None,
         };
 
@@ -2309,17 +2302,15 @@ mod tests {
         assert_eq!(after.pending_messages, before.pending_messages);
         assert_eq!(after.unresolved_tool_calls, before.unresolved_tool_calls);
         assert_eq!(after.parked_at, Some(2.into()));
-        assert_eq!(
+        assert!(
             store
                 .mutate(|state| state.prepare_tool_call(0.into(), &"a".into()))
-                .unwrap(),
-            (true, None)
+                .unwrap()
         );
-        assert_eq!(
-            store
+        assert!(
+            !store
                 .mutate(|state| state.prepare_tool_call(0.into(), &"b".into()))
-                .unwrap(),
-            (false, None)
+                .unwrap()
         );
     }
 
@@ -2554,11 +2545,10 @@ mod tests {
         let store = populated_store(&scheduler);
         let id = AgentId::from(0);
 
-        assert_eq!(
+        assert!(
             store
                 .mutate(|state| state.prepare_tool_call(id, &"a".into()))
-                .unwrap(),
-            (true, None)
+                .unwrap()
         );
 
         store
@@ -2617,20 +2607,17 @@ mod tests {
     }
 
     #[test]
-    fn detaches_keep_the_first_resume_value_and_unblock_calls() {
+    fn detaches_unblock_calls_once() {
         let scheduler = Scheduler::new(0);
         let store = populated_store(&scheduler);
         let id = AgentId::from(0);
-        let detach = |resume: &str| ToolDetach {
-            output: tool_result("detached").output,
-            resume: Some(resume.into()),
-        };
+        let output = tool_result("detached").output;
 
         store
-            .mutate(|state| state.detach_tool_call(id, &"a".into(), &detach("first")))
+            .mutate(|state| state.detach_tool_call(id, &"a".into(), &output))
             .unwrap();
         store
-            .mutate(|state| state.detach_tool_call(id, &"a".into(), &detach("second")))
+            .mutate(|state| state.detach_tool_call(id, &"a".into(), &output))
             .unwrap();
         let preparation = store
             .mutate(|state| state.prepare_tool_call(id, &"a".into()))
@@ -2647,16 +2634,16 @@ mod tests {
             .mutate(|state| state.append_model_response(id, 3.into(), true, &response(&[])))
             .unwrap_err();
         store
-            .mutate(|state| state.detach_tool_call(id, &"sync".into(), &detach("task")))
+            .mutate(|state| state.detach_tool_call(id, &"sync".into(), &output))
             .unwrap();
         store
             .mutate(|state| state.append_model_response(id, 4.into(), true, &response(&[])))
             .unwrap();
         let resolved = store
-            .mutate(|state| state.detach_tool_call(id, &"a".into(), &detach("late")))
+            .mutate(|state| state.detach_tool_call(id, &"a".into(), &output))
             .unwrap_err();
         let unknown = store
-            .mutate(|state| state.detach_tool_call(id, &"missing".into(), &detach("late")))
+            .mutate(|state| state.detach_tool_call(id, &"missing".into(), &output))
             .unwrap_err();
         let synchronous = store
             .mutate(|state| {
@@ -2678,7 +2665,7 @@ mod tests {
             .unwrap();
 
         let snapshot = store.snapshot().remove(&id).unwrap();
-        assert_eq!(preparation, (true, Some("first".into())));
+        assert!(preparation);
         assert_eq!(blocked.kind(), RuntimeStoreErrorKind::Conflict);
         assert_eq!(resolved.kind(), RuntimeStoreErrorKind::Conflict);
         assert_eq!(unknown.kind(), RuntimeStoreErrorKind::Conflict);
@@ -2689,7 +2676,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.events[4].payload,
-            EventPayload::ToolCallDetached("sync".into(), detach("task"))
+            EventPayload::ToolCallDetached("sync".into(), output)
         );
         assert_eq!(
             snapshot.unresolved_tool_calls[&"sync".into()],
@@ -2697,7 +2684,6 @@ mod tests {
                 has_been_prepared: false,
                 is_async: true,
                 is_detached: true,
-                resume: Some("task".into()),
                 suspended_until: None,
             }
         );

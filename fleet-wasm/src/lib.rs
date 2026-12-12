@@ -107,6 +107,7 @@ mod convert;
 mod wasm;
 mod wasm_agents;
 mod wasm_blobs;
+mod wasm_call_state;
 mod wasm_capabilities;
 mod wasm_credentials;
 mod wasm_error;
@@ -136,6 +137,7 @@ pub use self::{
     wasm::{Wasm, WasmComponent},
     wasm_agents::WasmAgents,
     wasm_blobs::WasmBlobs,
+    wasm_call_state::WasmCallState,
     wasm_capabilities::{WasmCapabilities, WasmMount},
     wasm_credentials::WasmCredentials,
     wasm_error::WasmError,

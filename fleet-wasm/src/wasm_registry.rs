@@ -307,6 +307,7 @@ impl WasmProvider {
             models.set_blobs(blob_host.clone());
         }
         if let Some(tools) = &mut tools {
+            tools.set_call_state(capabilities.call_state);
             tools.set_blobs(blob_host);
             tools.set_roles(roles);
             tools.set_skills(skills);
@@ -584,7 +585,6 @@ impl Tools for WasmRegistry {
         &self,
         context: &ToolContext,
         is_retry: bool,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Stream<Item = Result<ToolEvent, Self::Error>> + Send {
         stream::once(self.target(context)).flat_map(move |target| match target {
@@ -592,14 +592,7 @@ impl Tools for WasmRegistry {
                 tools,
                 name,
                 definition,
-            }) => Either::Left(tools.execute(
-                &name,
-                definition.as_ref(),
-                context,
-                is_retry,
-                resume,
-                input,
-            )),
+            }) => Either::Left(tools.execute(&name, definition.as_ref(), context, is_retry, input)),
             Ok(Target::Unknown(output)) => {
                 Either::Right(stream::iter([Ok(ToolEvent::Output(output))]))
             }
@@ -607,10 +600,9 @@ impl Tools for WasmRegistry {
         })
     }
 
-    async fn interrupted_output(
+    async fn interrupt(
         &self,
         context: &ToolContext,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> Result<ToolOutput, Self::Error> {
         let target = self.target(context).await?;
@@ -621,7 +613,7 @@ impl Tools for WasmRegistry {
                 definition,
             } => {
                 tools
-                    .interrupted_output(&name, definition.as_ref(), context, resume, input)
+                    .interrupt(&name, definition.as_ref(), context, input)
                     .await
             }
             Target::Unknown(output) => Ok(output),

@@ -2165,13 +2165,9 @@ impl From<EventPayload> for ApiEventPayload {
                 content: content.into_iter().map(Into::into).collect(),
             },
             EventPayload::ModelResponse(response) => Self::ModelResponse(response.into()),
-            EventPayload::ToolCallDetached(call_id, detach) => Self::ToolCallDetached(
-                ToolResult {
-                    call_id,
-                    output: detach.output,
-                }
-                .into(),
-            ),
+            EventPayload::ToolCallDetached(call_id, output) => {
+                Self::ToolCallDetached(ToolResult { call_id, output }.into())
+            }
             EventPayload::ToolResult(result) => Self::ToolResult(result.into()),
             EventPayload::Compaction(compaction) => Self::Compaction(compaction.into()),
             EventPayload::TurnEnd(turn_end) => Self::TurnEnd {

@@ -12,18 +12,17 @@ const WAKE: u8 = 31;
 
 /// Suspends the tool call until `until` and returns whether it waits for a wake time.
 ///
-/// A time at or before `now` only replaces the call's resume value.
+/// A time at or before `now` makes the call immediately runnable.
 pub fn suspend(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     agent: &mut AgentRecord,
     call: &mut ToolCallRecord,
     until: u64,
-    resume: Option<String>,
     now: u64,
 ) -> Result<bool, StoreError> {
     remove(records, agent, call)?;
     call.prepared = false;
-    call.suspension = Some(ToolCallSuspension { until, resume });
+    call.suspension = Some(ToolCallSuspension { until });
     if until <= now {
         return Ok(false);
     }

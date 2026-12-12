@@ -352,11 +352,8 @@ impl From<Event> for agents::Event {
                 EventPayload::ModelResponse(response) => {
                     agents::EventPayload::ModelResponse((&response).into())
                 }
-                EventPayload::ToolCallDetached(call_id, detach) => {
-                    let result = ToolResult {
-                        call_id,
-                        output: detach.output,
-                    };
+                EventPayload::ToolCallDetached(call_id, output) => {
+                    let result = ToolResult { call_id, output };
                     agents::EventPayload::ToolCallDetached((&result).into())
                 }
                 EventPayload::ToolResult(result) => {

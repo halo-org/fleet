@@ -6,12 +6,14 @@
     reason = "the registry and its providers remain available through the assertions"
 )]
 
+mod common;
+
 use core::{assert_matches, pin::pin, time::Duration};
 use fleet_core::{
     Agent, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject,
     Message, MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
-    RuntimeStore as _, Tool, ToolCall, ToolContext, ToolDetach, ToolEvent, ToolKey, ToolOutput,
-    ToolSuspension, Tools, ToolsErrorKind,
+    RuntimeStore as _, Tool, ToolCall, ToolContext, ToolEvent, ToolKey, ToolOutput, Tools,
+    ToolsErrorKind,
 };
 use fleet_kit::{MessageRecord, Queries as _};
 use fleet_store::Store;
@@ -84,6 +86,7 @@ fn provider(wasm: &Wasm, component: &WasmComponent, config: Value) -> WasmProvid
         &config,
         WasmCapabilities {
             workers: true,
+            call_state: Some(common::call_state()),
             ..WasmCapabilities::default()
         },
     )
@@ -177,8 +180,7 @@ fn context(tool: ConfiguredTool) -> ToolContext {
 
 /// Executes a tool and describes its output.
 async fn execute(registry: &WasmRegistry, tool: ConfiguredTool) -> Value {
-    let output =
-        tool_output(registry.execute(&context(tool), false, None, &JsonObject::new())).await;
+    let output = tool_output(registry.execute(&context(tool), false, &JsonObject::new())).await;
     text(output)
 }
 
@@ -197,10 +199,8 @@ async fn tool_output(
 }
 
 /// Asks for a tool's interrupted output and describes it.
-async fn interrupted_output(registry: &WasmRegistry, tool: ConfiguredTool) -> Value {
-    let output = registry
-        .interrupted_output(&context(tool), None, &JsonObject::new())
-        .await;
+async fn interrupt(registry: &WasmRegistry, tool: ConfiguredTool) -> Value {
+    let output = registry.interrupt(&context(tool), &JsonObject::new()).await;
     text(output)
 }
 
@@ -473,17 +473,17 @@ fn executed_tools_receive_their_listed_definitions() {
 
         let plain = execute(&registry, tool("test:read")).await;
         let member = execute(&registry, toolkit("test:files", "load")).await;
-        let interrupted = interrupted_output(&registry, toolkit("test:files", "load")).await;
+        let interrupted = interrupt(&registry, toolkit("test:files", "load")).await;
         let relisted = listed(&registry, "test:read").await;
         let unknown = [
             execute(&registry, toolkit("missing:files", "load")).await,
             execute(&registry, toolkit("test:kit", "load")).await,
             execute(&registry, toolkit("test:files", "read")).await,
-            interrupted_output(&registry, toolkit("test:files", "save")).await,
+            interrupt(&registry, toolkit("test:files", "save")).await,
         ];
         let unavailable = [
             execute(&registry, toolkit("failing:kit", "read")).await,
-            interrupted_output(&registry, toolkit("failing:kit", "read")).await,
+            interrupt(&registry, toolkit("failing:kit", "read")).await,
         ];
         let without_definition = execute(&registry, tool("failing:read")).await;
 
@@ -541,7 +541,7 @@ fn executed_tools_receive_their_listed_definitions() {
 }
 
 #[test]
-fn executions_stream_detaches_and_interruptions_receive_resume_values() {
+fn executions_stream_detaches() {
     run(async |wasm, component| {
         let registry = registry([(
             "test",
@@ -550,35 +550,23 @@ fn executions_stream_detaches_and_interruptions_receive_resume_values() {
         let context = context(tool("test:detach"));
         let input = JsonObject::new();
 
-        let mut events = pin!(registry.execute(&context, false, None, &input));
+        let mut events = pin!(registry.execute(&context, false, &input));
         let detached = events.next().await.unwrap().unwrap();
         let running = events.next().now_or_never();
-        let interrupted = registry
-            .interrupted_output(&context, Some("task call"), &input)
-            .await
-            .unwrap();
-
         assert_eq!(
             detached,
-            ToolEvent::Detached(ToolDetach {
-                output: ToolOutput {
-                    content: vec![ContentBlock::Text("Running in the background.".into())],
-                    structured_content: None,
-                    is_error: false,
-                },
-                resume: Some("task call".into()),
+            ToolEvent::Detached(ToolOutput {
+                content: vec![ContentBlock::Text("Running in the background.".into())],
+                structured_content: None,
+                is_error: false,
             })
         );
         assert!(running.is_none());
-        assert_eq!(
-            interrupted.content,
-            [ContentBlock::Text("Stopped task call.".into())]
-        );
     });
 }
 
 #[test]
-fn executions_end_with_suspensions_and_resume_after_them() {
+fn retry_repeats_a_suspension_before_resuming_on_wake() {
     run(async |wasm, component| {
         let registry = registry([(
             "test",
@@ -587,25 +575,27 @@ fn executions_end_with_suspensions_and_resume_after_them() {
         let context = context(tool("test:suspend"));
         let input = config(&json!({ "until": 1_000 }));
 
-        let suspended = registry
-            .execute(&context, false, None, &input)
-            .map(Result::unwrap)
-            .collect::<Vec<_>>()
-            .await;
-        let woken = tool_output(registry.execute(&context, false, Some("wake call"), &input))
-            .await
-            .unwrap();
+        let execute = async |is_retry| {
+            registry
+                .execute(&context, is_retry, &input)
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+                .await
+        };
 
+        let first = execute(false).await;
+        let retried = execute(true).await;
+        let woken = execute(false).await;
+
+        assert_eq!(first, [ToolEvent::Suspended(1_000.into())]);
+        assert_eq!(retried, first);
         assert_eq!(
-            suspended,
-            [ToolEvent::Suspended(ToolSuspension {
-                until: 1_000.into(),
-                resume: Some("wake call".into()),
+            woken,
+            [ToolEvent::Output(ToolOutput {
+                content: vec![ContentBlock::Text("Woke from wake call.".into())],
+                structured_content: None,
+                is_error: false,
             })]
-        );
-        assert_eq!(
-            woken.content,
-            [ContentBlock::Text("Woke from wake call.".into())]
         );
     });
 }
@@ -687,8 +677,8 @@ fn executions_send_edit_and_withdraw_messages_to_their_agent() {
             ],
         }));
 
-        let output = text(tool_output(registry.execute(&context, false, None, &input)).await);
-        let retry = text(tool_output(registry.execute(&context, true, None, &input)).await);
+        let output = text(tool_output(registry.execute(&context, false, &input)).await);
+        let retry = text(tool_output(registry.execute(&context, true, &input)).await);
 
         assert_eq!(
             output.as_array().unwrap()[2..],

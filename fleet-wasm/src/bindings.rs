@@ -74,7 +74,7 @@ pub mod tool_access_host {
     });
 }
 
-pub use tool_access_host::fleet::providers::tool_access;
+pub use tool_access_host::fleet::providers::{call_state, tool_access};
 
 pub mod authentication {
     wasmtime::component::bindgen!({

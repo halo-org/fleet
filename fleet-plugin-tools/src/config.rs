@@ -1,5 +1,5 @@
 use crate::{
-    Recovery, ToolContext, Tools, ToolsError, ToolsErrorKind,
+    Recovery, ToolContext, Tools, ToolsError,
     bindings::{
         exports::fleet::providers::setup::{
             self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess,
@@ -102,7 +102,6 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
 
 fn error(error: impl core::fmt::Display) -> ToolsError {
     ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message: error.to_string(),
     }

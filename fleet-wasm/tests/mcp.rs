@@ -6,6 +6,8 @@
     reason = "the registry and its providers remain available through the assertions"
 )]
 
+mod common;
+
 use core::{
     convert::Infallible,
     future,
@@ -14,8 +16,8 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, Error as _, JsonObject, ToolCallId, ToolContext,
-    ToolEvent, ToolOutput, Tools, ToolsErrorKind,
+    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolCallId, ToolContext, ToolEvent,
+    ToolOutput, Tools,
 };
 use fleet_kit::{
     Blobs as _, Credential, Credentials, Revision, ToolCalls, ToolCallsErrorKind, ToolCallsState,
@@ -537,6 +539,7 @@ fn run_with(
                     WasmBlobs::new(store.clone()).with_agents(move |_, _| blob_store.clone()),
                 ),
                 tool_calls: Some(tool_calls),
+                call_state: Some(common::call_state()),
                 ..WasmCapabilities::default()
             },
         )
@@ -569,19 +572,29 @@ fn context(name: &str) -> ToolContext {
 
 /// Calls a tool through the `default` toolkit.
 async fn call(registry: &WasmRegistry, name: &str, input: Value) -> Result<ToolOutput, WasmError> {
-    tool_output(registry.execute(&context(name), false, None, input.as_object().unwrap())).await
+    tool_output(registry.execute(&context(name), false, input.as_object().unwrap())).await
 }
 
-/// Runs `slow`, which the server runs as the task named by `task`, and returns its events.
-async fn slow(registry: &WasmRegistry, resume: Option<&str>, task: &str) -> Vec<ToolEvent> {
+/// Starts a task but drops the stream before recording the detach.
+async fn start_task(registry: &WasmRegistry, task: &str) {
     let input = json!({ "task": task });
+    let context = ToolContext {
+        call_id: task.into(),
+        ..context("slow")
+    };
+    let mut events = pin!(registry.execute(&context, false, input.as_object().unwrap()));
+    let first = events.next().await.unwrap().unwrap();
+    assert!(matches!(first, ToolEvent::Detached(_)));
+}
+
+async fn slow(registry: &WasmRegistry, is_retry: bool, task: &str) -> Vec<ToolEvent> {
+    let input = json!({ "task": task });
+    let context = ToolContext {
+        call_id: task.into(),
+        ..context("slow")
+    };
     registry
-        .execute(
-            &context("slow"),
-            resume.is_some(),
-            resume,
-            input.as_object().unwrap(),
-        )
+        .execute(&context, is_retry, input.as_object().unwrap())
         .map(Result::unwrap)
         .collect()
         .await
@@ -763,12 +776,17 @@ fn retries_are_refused_without_trusted_annotations() {
             role_extensions: JsonObject::new(),
         };
 
-        let error = tool_output(registry.execute(&context, true, None, &JsonObject::new()))
+        let output = tool_output(registry.execute(&context, true, &JsonObject::new()))
             .await
-            .unwrap_err();
+            .unwrap();
 
-        let kind: ToolsErrorKind = error.kind();
-        assert_eq!(kind, ToolsErrorKind::UnsafeToRetry);
+        assert!(output.is_error);
+        assert_eq!(
+            output.content,
+            [ContentBlock::Text(
+                "The tool call was interrupted. Its effects may have already occurred.".into()
+            )]
+        );
         assert_eq!(server.mirrored("mcp-name"), Vec::<Option<String>>::new());
     });
 }
@@ -794,16 +812,15 @@ fn dropping_a_call_closes_its_request() {
 fn tasks_detach_with_their_id_and_end_with_their_result() {
     let handles = Handles::default();
     run_with(handles.tool_calls(), async |registry, server, _, _| {
-        let events = slow(registry, None, "786f").await;
+        let events = slow(registry, false, "786f").await;
 
         let [ToolEvent::Detached(detach), ToolEvent::Output(output)] = events.as_slice() else {
             panic!("expected a detach and an output: {events:?}")
         };
         assert_eq!(
-            text(&detach.output),
+            text(detach),
             json!({ "text": ["Running in the background as task 786f.\nQueued."], "is_error": false }),
         );
-        assert_eq!(detach.resume.as_deref(), Some("786f"));
         assert_eq!(
             text(output),
             json!({ "text": ["finished 786f"], "is_error": false })
@@ -824,15 +841,21 @@ fn tasks_detach_with_their_id_and_end_with_their_result() {
 fn retried_tasks_resume_polling_without_calling_the_tool() {
     let handles = Handles::default();
     run_with(handles.tool_calls(), async |registry, server, _, _| {
-        let resumed = slow(registry, Some("786f"), "786f").await;
-        let gone = slow(registry, Some("gone"), "gone").await;
+        start_task(registry, "786f").await;
+        let resumed = slow(registry, true, "786f").await;
+        start_task(registry, "gone").await;
+        let gone = slow(registry, true, "gone").await;
 
-        let [ToolEvent::Output(resumed)] = resumed.as_slice() else {
+        let [ToolEvent::Detached(running), ToolEvent::Output(resumed)] = resumed.as_slice() else {
             panic!("expected an output: {resumed:?}")
         };
-        let [ToolEvent::Output(gone)] = gone.as_slice() else {
+        let [ToolEvent::Detached(_), ToolEvent::Output(gone)] = gone.as_slice() else {
             panic!("expected an output: {gone:?}")
         };
+        assert_eq!(
+            text(running),
+            json!({"text": ["Running in the background as task 786f."], "is_error": false})
+        );
         assert_eq!(
             text(resumed),
             json!({ "text": ["finished 786f"], "is_error": false })
@@ -846,12 +869,14 @@ fn retried_tasks_resume_polling_without_calling_the_tool() {
                 "is_error": true,
             }),
         );
-        assert_eq!(*handles.0.lock().unwrap(), ["786f", "gone"]);
+        assert_eq!(*handles.0.lock().unwrap(), ["786f", "786f", "gone", "gone"]);
         assert_eq!(
             server.requests(),
             [
+                ("tools/call".into(), "slow".into()),
                 ("tasks/get".into(), "786f".into()),
                 ("tasks/get".into(), "786f".into()),
+                ("tools/call".into(), "slow".into()),
                 ("tasks/get".into(), "gone".into()),
             ],
         );
@@ -862,7 +887,7 @@ fn retried_tasks_resume_polling_without_calling_the_tool() {
 fn tasks_whose_id_is_in_use_are_cancelled() {
     let handles = Handles::default();
     run_with(handles.tool_calls(), async |registry, server, _, _| {
-        let events = slow(registry, None, "taken").await;
+        let events = slow(registry, false, "taken").await;
 
         let [ToolEvent::Output(output)] = events.as_slice() else {
             panic!("expected only an output: {events:?}")
@@ -891,12 +916,11 @@ fn tasks_need_no_tool_calls_grant() {
     let handles = Handles::default();
     let tool_calls = handles.tool_calls().bind_only();
     run_with(tool_calls, async |registry, server, _, _| {
-        let events = slow(registry, None, "786f").await;
+        let events = slow(registry, false, "786f").await;
 
-        let [ToolEvent::Detached(detach), ToolEvent::Output(output)] = events.as_slice() else {
+        let [ToolEvent::Detached(_), ToolEvent::Output(output)] = events.as_slice() else {
             panic!("expected a detach and an output: {events:?}")
         };
-        assert_eq!(detach.resume.as_deref(), Some("786f"));
         assert_eq!(
             text(output),
             json!({ "text": ["finished 786f"], "is_error": false })
@@ -919,14 +943,13 @@ fn interrupting_a_task_cancels_it() {
         let input = json!({ "task": "786f" });
         let input = input.as_object().unwrap();
 
-        let resumed = registry
-            .interrupted_output(&context("slow"), Some("786f"), input)
-            .await
-            .unwrap();
-        let fresh = registry
-            .interrupted_output(&context("slow"), None, input)
-            .await
-            .unwrap();
+        start_task(registry, "786f").await;
+        let task = ToolContext {
+            call_id: "786f".into(),
+            ..context("slow")
+        };
+        let resumed = registry.interrupt(&task, input).await.unwrap();
+        let fresh = registry.interrupt(&context("slow"), input).await.unwrap();
 
         let interrupted = json!({
             "text": ["The tool call was interrupted. Its effects may have already occurred."],
@@ -934,6 +957,12 @@ fn interrupting_a_task_cancels_it() {
         });
         assert_eq!(text(&resumed), interrupted);
         assert_eq!(text(&fresh), interrupted);
-        assert_eq!(server.requests(), [("tasks/cancel".into(), "786f".into())]);
+        assert_eq!(
+            server.requests(),
+            [
+                ("tools/call".into(), "slow".into()),
+                ("tasks/cancel".into(), "786f".into())
+            ]
+        );
     });
 }

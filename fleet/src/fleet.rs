@@ -1215,8 +1215,7 @@ mod tests {
     use fleet_core::{
         Compaction, Configured, ContentBlock, JsonObject, MessageMode, MessageOrigin, ModelOutput,
         ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, RoleTool,
-        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, ToolSuspension,
-        Wake,
+        RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, Wake,
     };
     use fleet_wasm::WasmRegistry;
     use http_body_util::{BodyExt as _, Full};
@@ -2218,12 +2217,8 @@ mod tests {
                 .await
                 .unwrap();
             let until = crate::fleet::now() + 100;
-            let suspension = ToolSuspension {
-                until: until.into(),
-                resume: None,
-            };
             store
-                .suspend_tool_call(1.into(), &"call".into(), &suspension)
+                .suspend_tool_call(1.into(), &"call".into(), until.into())
                 .await
                 .unwrap();
             let fleet = Fleet::new(store, Some(Duration::from_millis(10)));

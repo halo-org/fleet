@@ -6,7 +6,7 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk,
-    ModelUsage, RuntimeStore as _, ToolCall, ToolDetach, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    ModelUsage, RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
@@ -330,10 +330,7 @@ fn tool_calls_report_only_detaches_that_unblock_calls() {
     let store = Store::memory().unwrap();
     let agent = agent();
     let calls = response(vec![tool_call("async", true), tool_call("sync", false)]);
-    let detach = ToolDetach {
-        output: tool_result("sync").output,
-        resume: Some("task".into()),
-    };
+    let detach = tool_result("sync").output;
 
     futures_executor::block_on(async {
         store

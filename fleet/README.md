@@ -35,8 +35,8 @@ fail to load. Restart Fleet after changing bundled plugins. Plugins can also be
 agent has been settled this many milliseconds, as described in
 [Workspaces](#workspaces).
 
-`tool_access_budget_bytes` limits the outputs and state that [tool access](#tool-access)
-keeps within each driving call. It defaults to 67108864, which is 64 MiB.
+`tool_access_budget_bytes` limits [call state](#call-state) and [tool access](#tool-access)
+receipts within each driving call. It defaults to 67108864, which is 64 MiB.
 
 `public_url` is the URL at which browsers reach Fleet's HTTP API, such as
 `https://fleet.example.com`, or `https://fleet.example.com/api` when a front end
@@ -1413,20 +1413,38 @@ Receipts of these operations survive restarts, and the database format is unchan
 import `fleet:providers/agents@0.0.0` must be rebuilt against the updated WIT files, since the
 interface gained `edit`, `withdraw` and the `not-pending` error kind.
 
+## Call state
+
+A tool can import `fleet:providers/call-state@0.0.0` without a capability grant. `get`
+returns its last private checkpoint, if any. `checkpoint` durably replaces it with bytes
+without detaching, suspending or ending the execution. Each nested invocation has its own
+checkpoint. They share the driving call's `tool_access_budget_bytes` with its receipts.
+Resolving that call removes them all. Use blobs or workspace files for retained content.
+
+Checkpoints don't enter conversation history. State belongs to the call, not the plugin
+instance: a retry can reach a different tool if the role changes. Use stable operation IDs
+for external work. A checkpoint cannot make an external request atomic with a Fleet write.
+
+`execute` receives the context, `is-retry` and input. A retry can start after a checkpoint
+but before Fleet records a detach or suspension. Save enough to repeat that decision. For
+example, save a task ID before detaching. On retry, bind it again, emit the detach and
+resume polling. For a timer, save the deadline and suspend again if it hasn't passed.
+
+If repeating an operation would be unsafe, return a tool output with `is-error` set.
+On cancellation, Fleet stops execution and calls `interrupt` with the context and input.
+It can read the checkpoint but cannot replace it. Cleanup must be safe to repeat. Errors
+follow normal retry and stall handling before the call can resolve.
+Rebuild tools against the current WIT and update them together with Fleet.
+
 ## Detached tool calls
 
 A tool can let a call continue in the background. It first gives an output for the model,
-such as `Running in the background as task 786f.`, and optionally a resume value. Fleet records
-the detach as an event, and from then on the call counts as async. The model continues without
+such as `Running in the background as task 786f`. Fleet records the detach as an event,
+and from then on the call counts as async. The model continues without
 waiting, interrupting the agent leaves the call running and interrupting the call stops it. Its
 result arrives later, as for an async call, and the agent responds to it. Only the first detach
-of a call counts. A call that is already being interrupted cannot detach. It stays blocking, and
-its resume value is not kept. When a tool declared async detaches, Fleet keeps its resume value
-but records no event, since the model never waited for the call.
-
-Fleet passes the resume value back to the tool when it retries the call, such as after a
-restart, and when it asks for the call's interrupted output. The tool can then resume its work
-or clean it up. The value is private to the tool and is not reported to clients.
+of a call counts. A blocking call that is already being interrupted cannot detach. For an
+already async call Fleet records no detach event, since the model never waited for the call.
 
 The payload of a detach event is
 
@@ -1445,25 +1463,22 @@ Its output has the shape of a tool result's. Compactions include the output as
 `tool_call_detached` model input, and tool call queries report a detached call that is still
 pending with `"is_async": true`. A result that follows its detach in the model's input is shown
 as [user content](#message-origins) that names the call's tasks. Once a compaction replaces the
-detach, the result is given to the model the way an async call's result is. Tool providers must
-be rebuilt against the updated WIT files, since `execute` now streams the events of a call.
+detach, the result is given to the model the way an async call's result is.
 
 ## Suspended tool calls
 
-A tool can end an execution of a call by suspending it until a time in Unix milliseconds, with an
-optional resume value. The call stays unresolved but nothing runs for it, so the tool's plugin
-instance can be dropped. Fleet keeps only the time and the resume value. Once the time passes,
-Fleet executes the call again and passes the resume value. That execution is not a retry, so
-`is-retry` is false, but a retry of it, such as after a restart, sets it. Each suspension
-replaces the resume value, including one saved by a detach. Intervals, schedules and time zones
-are up to the tool, which can read the time through `wasi:clocks/system-clock`.
+A tool can end an execution of a call by suspending it until a time in Unix milliseconds.
+The call stays unresolved but nothing runs for it, so the tool's plugin
+instance can be dropped. Once the time passes, Fleet executes the call again. That execution
+is not a retry, so `is-retry` is false, but a retry of it, such as after a restart, sets it.
+Intervals, schedules and time zones are up to the tool, which can read the time through
+`wasi:clocks/system-clock`.
 
 Suspending adds no event, so the model does not see it, and is independent of detaching. A
 blocking call that suspends keeps the turn waiting, as one that is still running does. A detached
 or async call that suspends does not delay the turn. Interrupts treat a suspended call as any
-other unresolved call, and its interrupted output receives the resume value. Subagents and other
-resources of the call remain, since the call is unresolved. Tool call queries report it as
-pending.
+other unresolved call. Subagents and other resources of the call remain, since the call is
+unresolved. Tool call queries report it as pending.
 
 A time that has passed, also while Fleet was stopped, wakes the call once as soon as possible.
 Waking or interrupting a suspended detached or async call does not cancel a model request or
@@ -1554,16 +1569,17 @@ interrupted.
 Keys identify calls within the driving call. Fleet records that a call started before running the
 tool and stores its output, including outputs with `is-error` set. Calling a key again returns the
 stored output without running the tool. A call that started without storing an output runs again
-as a retry, and a tool that reports `unsafe-to-retry` gives its interrupted output, which is
-stored. A call that fails stores no output: the caller gets the error with its recovery, and
+as a retry. A call that fails stores no output: the caller gets the error with its recovery, and
 calling the key again retries the tool. A caller can fail its own call with that error, and when
-Fleet retries it, replay its calls to continue. Cancelling a call stops the tool. Calls with the
-same key run one at a time, and reusing a key with another tool or input conflicts. Calls ignore a
-tool's `is_async`, a call that detaches runs on until its output, a call that suspends fails with
-recovery `never`, and outputs are limited as for other tool calls.
+Fleet retries it, replay its calls to continue. When a caller is cancelled, Fleet interrupts
+unfinished nested calls before interrupting the caller. A tool removed from the role can no
+longer be asked to clean up. Dropping an individual request does not cancel the driving call.
+Calls with the same key run one at a time. Reusing a key with another tool or input conflicts.
+Calls ignore a tool's `is_async`. A call that detaches runs on until its output, and a call
+that suspends fails with recovery `never`. Outputs are limited as for other tool calls.
 
-`state` and `checkpoint` let a caller bound its replay. `checkpoint` replaces the caller's opaque
-state and forgets the calls with the given keys in one transaction. A running call cannot be
+`tool-access.checkpoint` replaces the same [call state](#call-state) as `call-state.checkpoint`
+and forgets the calls with the given keys in one transaction. A running call cannot be
 forgotten. Forgetting a call also forgets the receipts and state of the calls it made, but not
 their effects or the receipts of other capabilities. A key identifies a call until it is forgotten.
 A forgotten key used again is a new call, with a new call ID and its own operation keys in other
@@ -1582,8 +1598,7 @@ Receipts and state survive restarts and are deleted when the driving call resolv
 deleted. `tool_access_budget_bytes` limits their stored size within a driving call. A call does
 not start while the limit is exceeded and returns `budget-exceeded`, but a call that started
 stores its output even if that exceeds the limit. A checkpoint whose state alone exceeds the
-limit is rejected. Plugins that export setup must be rebuilt, since its required access gained
-`tool-access`. Other plugins that do not import the interface need no rebuild.
+limit is rejected. Plugins using tool access must read state through `call-state.get`.
 
 The [code mode plugin](../fleet-plugin-codemode) provides `execute`, which runs JavaScript that
 calls the tools of the role through this interface.
@@ -1709,10 +1724,13 @@ bytes can remain in `fleet.db` until the pages are reused.
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
 separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 13, which records detached and suspended tool calls, gives child agents a state,
-indexes and counts them by the call that created them, indexes those on stalled branches, records
-where messages came from and keeps receipts of changes to pending messages. Fleet upgrades formats
-5 through 12 to format 13 the first time it opens the database. Messages from before the upgrade came from clients. In a format 5, 6 or 7 database, children whose scope has closed
+uses format 14. Fleet upgrades formats 5 through 13 on open, moving pending calls' resume
+values into their checkpoints. If a custom tool has both a resume value and a tool access
+checkpoint, finish its call before upgrading. Fleet refuses to overwrite either value.
+Earlier upgrades recorded detached and suspended tool calls, gave child agents a state,
+indexed and counted them by the call that created them, indexed those on stalled branches,
+recorded where messages came from and kept receipts of changes to pending messages. Messages
+without an origin came from clients. In a format 5, 6 or 7 database, children whose scope has closed
 become `ended`, keeping the time they entered their previous section. In a format 5 to 8
 database, calls made before the upgrade are counted, and calls that created agents change, so
 subscriptions report their counts. Indexing stalled branches changes no summaries or revisions.

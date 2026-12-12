@@ -1,6 +1,6 @@
 use crate::{
-    Error, Events, Recovery, ToolDetach, ToolEvent, ToolOutput, ToolsError, ToolsErrorKind,
-    WorkspaceBinding, WorkspacesErrorKind,
+    Error, Events, Recovery, ToolEvent, ToolOutput, ToolsError, WorkspaceBinding,
+    WorkspacesErrorKind,
     bindings::{
         fleet::providers::tool_calls::{self, ToolCallsErrorKind},
         wasi::clocks::monotonic_clock,
@@ -54,7 +54,6 @@ impl Task {
             )),
             ToolCallsErrorKind::ScopeClosed => Error::Interrupted,
             ToolCallsErrorKind::Conflict | ToolCallsErrorKind::Other => Error::Tools(ToolsError {
-                kind: ToolsErrorKind::Other,
                 recovery: Recovery::Unknown,
                 message: format!("failed to bind task {name}: {}", error.message),
             }),
@@ -91,21 +90,35 @@ impl Task {
         let path = format!("{}/output.log", self.directory);
         command.output_limit = limit.max(1);
         let run = pin!(workspace_access::exec(workspace.clone(), is_retry, command));
-        let (mut result, detached) = if resumed {
-            (run.await?, true)
+        let timer = pin!(async {
+            if self.delay_ms != 0 {
+                monotonic_clock::wait_for(self.delay_ms.saturating_mul(1_000_000)).await;
+            }
+        });
+        let race = if resumed {
+            Either::Right(((), run))
         } else {
-            let timer = async {
-                if self.delay_ms != 0 {
-                    monotonic_clock::wait_for(self.delay_ms.saturating_mul(1_000_000)).await;
+            future::select(run, timer).await
+        };
+        let (mut result, detached) = match race {
+            Either::Left((result, _)) => (result?, false),
+            Either::Right(((), run)) => {
+                if !resumed {
+                    crate::call_state::checkpoint(path.as_bytes().to_vec())
+                        .await
+                        .map_err(|error| {
+                            Error::Tools(ToolsError {
+                                recovery: error.recovery,
+                                message: format!(
+                                    "could not checkpoint Bash log: {}",
+                                    error.message
+                                ),
+                            })
+                        })?;
                 }
-            };
-            match future::select(run, pin!(timer)).await {
-                Either::Left((result, _)) => (result?, false),
-                Either::Right(((), run)) => {
-                    let detach = self.detach(&workspace, &path).await;
-                    drop(writer.write_one(Ok(ToolEvent::Detached(detach))).await);
-                    (run.await?, true)
-                }
+                let output = self.detach(&workspace, &path).await;
+                drop(writer.write_one(Ok(ToolEvent::Detached(output))).await);
+                (run.await?, true)
             }
         };
         if result.stdout.head != b"." {
@@ -128,19 +141,16 @@ impl Task {
         Ok(super::render(&result, detached.then_some(&path)))
     }
 
-    async fn detach(&self, workspace: &WorkspaceBinding, path: &str) -> ToolDetach {
+    async fn detach(&self, workspace: &WorkspaceBinding, path: &str) -> ToolOutput {
         let file = format!("{}/pid", self.directory);
         let pid = read_pid(workspace, &file).await.map_or_else(
             || format!("PID file: {file}"),
             |number| format!("PID: {number}"),
         );
-        ToolDetach {
-            output: crate::success_output(format!(
-                "Running in the background as task {}.\n{pid}\nOutput: {path}",
-                self.name
-            )),
-            resume: Some(path.into()),
-        }
+        crate::success_output(format!(
+            "Running in the background as task {}.\n{pid}\nOutput: {path}",
+            self.name
+        ))
     }
 
     fn collect(&self, id: String, shell: String, limit: u64, keep: bool) -> WorkspaceCommand {

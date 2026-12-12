@@ -2,6 +2,7 @@ package fleet:plugin-mcp@0.0.0;
 
 /// Tools from a Model Context Protocol server.
 world plugin {
+    import fleet:providers/call-state@0.0.0;
     import fleet:providers/configuration@0.0.0;
     import fleet:providers/credentials@0.0.0;
     import fleet:providers/blobs@0.0.0;

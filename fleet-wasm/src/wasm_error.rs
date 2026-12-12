@@ -40,7 +40,6 @@ enum Kind {
         message: String,
     },
     Tool {
-        kind: ToolsErrorKind,
         recovery: Recovery,
         message: String,
     },
@@ -127,10 +126,6 @@ impl WasmError {
 
     pub(crate) fn from_tool(error: tools::ToolsError) -> Self {
         Self(Kind::Tool {
-            kind: match error.kind {
-                tools::ToolsErrorKind::UnsafeToRetry => ToolsErrorKind::UnsafeToRetry,
-                tools::ToolsErrorKind::Other => ToolsErrorKind::Other,
-            },
             recovery: recovery(error.recovery),
             message: error.message,
         })
@@ -235,14 +230,7 @@ impl fleet_core::Error<ModelsErrorKind> for WasmError {
 
 impl fleet_core::Error<ToolsErrorKind> for WasmError {
     fn kind(&self) -> ToolsErrorKind {
-        match &self.0 {
-            Kind::Tool { kind, .. } => *kind,
-            Kind::Workspace {
-                kind: WorkspacesErrorKind::UnsafeToRetry,
-                message: _,
-            } => ToolsErrorKind::UnsafeToRetry,
-            _ => ToolsErrorKind::Other,
-        }
+        ToolsErrorKind::Other
     }
 
     fn recovery(&self) -> Recovery {
@@ -296,10 +284,8 @@ mod tests {
             message: "The command may still be running".into(),
         });
         let kind: WorkspacesErrorKind = error.kind();
-        let tool_kind: ToolsErrorKind = error.kind();
 
         assert_eq!(kind, WorkspacesErrorKind::UnsafeToRetry);
-        assert_eq!(tool_kind, ToolsErrorKind::UnsafeToRetry);
         assert_eq!(error.to_string(), "The command may still be running");
     }
 
@@ -312,7 +298,6 @@ mod tests {
         ]
         .map(|recovery| {
             let source = Arc::new(WasmError::from_tool(tools::ToolsError {
-                kind: tools::ToolsErrorKind::UnsafeToRetry,
                 recovery,
                 message: "Sign in".into(),
             }));

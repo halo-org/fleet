@@ -68,7 +68,6 @@ impl tools::Guest for CodeMode {
     async fn execute(
         _context: ToolContext,
         _is_retry: bool,
-        _resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         output_stream(async move {
@@ -80,11 +79,7 @@ impl tools::Guest for CodeMode {
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupted_output(
-        _context: ToolContext,
-        _resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
+    async fn interrupt(_context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
         Ok(error_output("The script was interrupted.".into()))
     }
 }

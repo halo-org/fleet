@@ -312,16 +312,14 @@ mod tests {
             &self,
             _: &ToolContext,
             _: bool,
-            _: Option<&str>,
             _: &JsonObject,
         ) -> impl Stream<Item = Result<ToolEvent, Unavailable>> + Send {
             stream::iter([Err(Unavailable)])
         }
 
-        fn interrupted_output(
+        fn interrupt(
             &self,
             _: &ToolContext,
-            _: Option<&str>,
             _: &JsonObject,
         ) -> impl Future<Output = Result<ToolOutput, Unavailable>> + Send {
             future::ready(Err(Unavailable))
