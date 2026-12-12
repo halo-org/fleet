@@ -1177,6 +1177,174 @@ fn tools_call_the_tools_of_their_agents_role() {
     });
 }
 
+#[cfg(unix)]
+fn run_bash(test: impl AsyncFnOnce(&Fleet, &Path)) {
+    let directory = temporary_directory();
+    let mut config = config(json!({}));
+    config.plugins.insert(
+        "host".parse().unwrap(),
+        crate::PluginConfig::Local {
+            path: plugins().join("fleet_plugin_host.wasm"),
+        },
+    );
+    runtime().block_on(run_installed(config, &directory, async |fleet, _| {
+        let host = json!({
+            "process": true,
+            "filesystem": [
+                { "host_path": "/tmp", "guest_path": "/tmp", "read_only": true },
+                { "host_path": directory.join("data"), "guest_path": "/state", "read_only": false },
+            ],
+        });
+        for (name, capabilities) in [
+            ("sandbox", json!({ "workers": true, "credentials": true })),
+            ("host", host),
+            ("tools", json!({ "workspaces": ["host"], "blobs": true })),
+            ("tasks", json!({ "tool_calls": true })),
+        ] {
+            let provider = json!({ "plugin": name, "capabilities": capabilities });
+            let (status, body) = put_provider(fleet, name, None, &provider).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": {
+                "bash": { "name": "tools:bash", "config": { "output_limit": 5 } },
+                "wait": { "name": "tasks:wait" },
+            },
+            "workspace": { "name": "host:default", "config": { "cwd": "/tmp" } },
+        });
+        let (status, body) = put(fleet, "/roles/runner", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        test(fleet, &directory).await;
+    }));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_logs_output_while_running_in_the_background() {
+    run_bash(async |fleet, directory| {
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "bash", "input": {
+                    "command": "printf fast", "background_after_ms": 10000,
+                } }] },
+                { "tool_calls": [{ "tool": "bash", "input": {
+                    "command": "printf start; printf error >&2; echo $$ > started; while [ ! -f release ]; do sleep 0.05; done; printf end; exit 7",
+                    "cwd": directory, "background_after_ms": 200, "timeout_ms": 15000,
+                } }] },
+                { "text": "Waiting." },
+            ],
+        });
+
+        let end = start(fleet, "runner", &script).await;
+        let history = events(fleet, "1").await;
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(history[2]["output"]["content"][0]["text"], "fast");
+        assert_eq!(history[4]["type"], "tool_call_detached");
+        let message = history[4]["output"]["content"][0]["text"].as_str().unwrap();
+        let (task, path) = message.split_once("\nOutput: ").unwrap();
+        let (name, pid_line) = task
+            .strip_prefix("Running in the background as task ")
+            .unwrap()
+            .split_once(".\n")
+            .unwrap();
+        let log = Path::new(path);
+        while !directory.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid = fs::read_to_string(directory.join("started")).unwrap();
+        assert_eq!(fs::read_to_string(log.with_file_name("pid")).unwrap(), pid);
+        assert!(
+            pid_line == format!("PID: {}", pid.trim())
+                || pid_line == format!("PID file: {}", log.with_file_name("pid").display())
+        );
+        assert_eq!(fs::read(log).unwrap(), b"starterror");
+
+        let finish = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "bash", "input": {
+                    "command": "touch release", "cwd": directory, "background_after_ms": 10000,
+                } }] },
+                { "tool_calls": [{ "tool": "wait", "input": { "tasks": [name] } }] },
+                { "text": "Done." },
+            ],
+        });
+        let end = send(fleet, 2, &finish).await;
+        let results: Vec<_> = events(fleet, "1")
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "tool_result")
+            .collect();
+        let result = results
+            .iter()
+            .find(|event| event["call_id"] == history[4]["call_id"])
+            .unwrap();
+
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert!(
+            results
+                .iter()
+                .any(|event| event["output"]["content"][0]["text"]
+                    == "The command completed with no output.")
+        );
+        assert_eq!(result["output"]["is_error"], true);
+        assert_eq!(
+            result["output"]["content"][0]["text"],
+            format!("sta\n[Omitted 8 bytes of tool output]\nnd\n[exit status 7]\nOutput: {path}\n")
+        );
+        assert_eq!(
+            results.last().unwrap()["output"]["content"][0]["text"],
+            format!("Finished: {name}.")
+        );
+        assert_eq!(fs::read(log).unwrap(), b"starterrorend");
+        remove_log(log);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_can_background_immediately_and_still_time_out() {
+    run_bash(async |fleet, _| {
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "bash", "input": {
+                    "command": "printf hello; exec sleep 30", "background_after_ms": 0, "timeout_ms": 1000,
+                } }] },
+                { "text": "Waiting." },
+            ],
+        });
+        let end = start(fleet, "runner", &script).await;
+        let history = events(fleet, "1").await;
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(history[2]["type"], "tool_call_detached");
+        let message = history[2]["output"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.starts_with("Running in the background as task bash-"));
+        let (_, path) = message.split_once("\nOutput: ").unwrap();
+        let output = loop {
+            let history = events(fleet, "1").await;
+            if let Some(result) = history.iter().find(|event| event["type"] == "tool_result") {
+                break result["output"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert_eq!(output["is_error"], true);
+        assert_eq!(
+            output["content"][0]["text"],
+            format!("hello\n[timed out]\nOutput: {path}\n")
+        );
+        remove_log(Path::new(path));
+    });
+}
+
+#[cfg(unix)]
+fn remove_log(log: &Path) {
+    fs::remove_file(log).unwrap();
+    fs::remove_file(log.with_file_name("pid")).unwrap();
+    fs::remove_dir(log.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn detached_tool_calls_outlast_their_turn_until_they_are_interrupted() {
     run_config(fixture_config(), async |fleet, _| {

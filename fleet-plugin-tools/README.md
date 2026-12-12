@@ -24,6 +24,35 @@ agent. Other workspace setup failures remain retryable.
 Retried Bash calls pass the retry flag to the workspace. File mutations refuse
 retries because the original write may have succeeded.
 
+## Background commands
+
+By default `bash` waits for the command to finish. Set `background_after_ms` to
+wait at most that long before continuing as a [background task](../fleet/README.md#detached-tool-calls).
+Zero backgrounds immediately. `timeout_ms` still limits the whole execution.
+
+```json
+{
+  "command": "cargo test --workspace",
+  "background_after_ms": 10000
+}
+```
+
+When the command goes into the background, the model gets a generated task
+name, the path to the full combined output and the workspace PID (or a PID file
+path if the PID isn't available yet). The model can use that name with the
+[tasks plugin](../fleet-plugin-tasks)'s `wait` and `cancel`. The result arrives
+automatically when the command ends, with the usual output limit and the log path.
+
+Calls with `background_after_ms` log from the start in a private directory under
+`/tmp` in the workspace environment. They need a writable `/tmp` and standard
+Unix utilities. A second workspace command collects the start and end of the log
+and removes the files for commands that finished in the foreground. Background
+logs are not size limited or removed by the plugin. Interrupted calls can also
+leave files behind. With output redirected to a file, the command finishes when
+its shell exits. The result does not wait for later output from processes the
+shell leaves running. The workspace provider still controls cancellation,
+timeouts and retries.
+
 ## Build
 
 From the repository root, with `wasm32-unknown-unknown` installed:
