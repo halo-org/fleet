@@ -102,7 +102,17 @@ workspace without credits and a plan that does not include the model stall the a
 until it is resumed. Fix the account first. Other failures, including limits without
 a time, are retried with backoff.
 
-Responses are not stored by the API. Reasoning and compaction state are retained
-in Fleet's history. Compaction, continuation recovery, provider tools and image
-encoding are handled by `fleet-models`. Images are read through the host's blob
-capability. Filesystem and process access are not required.
+The plugin uses the public Responses API with `store: false`. It sends the same
+`session-id` for each request from an agent, using the agent's ID. The role's
+system prompt comes first, or just after the last checkpoint, so it can be
+cached with the history. Cache reuse depends on the model and how much of the
+prompt is unchanged.
+
+When Fleet requests compaction, the plugin appends any compaction instructions
+and a `compaction_trigger` to the same input. It waits for the completed
+response and its token usage. The model and account must support explicit
+compaction. Fleet retains the encrypted checkpoint in its history and sends
+it in place of the compacted input.
+
+Images are read through the host's blob capability. Filesystem and process
+access are not required.

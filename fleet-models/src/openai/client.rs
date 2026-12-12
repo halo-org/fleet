@@ -2,7 +2,7 @@ use super::api;
 use crate::{Credentials, Http, OpenAiError};
 use bytes::Bytes;
 use core::pin::Pin;
-use fleet_core::{ModelsErrorKind, Recovery, Timestamp};
+use fleet_core::{AgentId, ModelsErrorKind, Recovery, Timestamp};
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,8 @@ pub struct Client<H, C> {
 }
 
 #[derive(Clone, Copy)]
-pub struct ErrorScope {
+pub struct RequestScope {
+    pub chatgpt_session: Option<AgentId>,
     pub continuation: bool,
     pub compaction: bool,
 }
@@ -77,8 +78,8 @@ where
 {
     pub async fn events(
         &self,
-        request: &(impl Serialize + Sync),
-        scope: ErrorScope,
+        request: &api::Request,
+        scope: RequestScope,
     ) -> Result<Events, OpenAiError> {
         let response = self.post(&self.responses, request, true, scope).await?;
         let request_id = request_id(&response);
@@ -116,7 +117,7 @@ where
     pub async fn compact(
         &self,
         request: &api::CompactRequest<'_>,
-        scope: ErrorScope,
+        scope: RequestScope,
     ) -> Result<api::CompactResponse, OpenAiError> {
         let response = self.post(&self.compactions, request, false, scope).await?;
         let body = read_body(response.into_body(), usize::MAX).await?;
@@ -129,7 +130,7 @@ where
         url: &Uri,
         body: &(impl Serialize + Sync),
         streaming: bool,
-        scope: ErrorScope,
+        scope: RequestScope,
     ) -> Result<Response<H::Body>, OpenAiError> {
         let body = Bytes::from(
             serde_json::to_vec(body)
@@ -145,6 +146,11 @@ where
             *request.method_mut() = http::Method::POST;
             *request.uri_mut() = url.clone();
             *request.headers_mut() = credentials.clone();
+            if let Some(agent) = scope.chatgpt_session {
+                let session = header::HeaderValue::from_str(&agent.to_string())
+                    .map_err(|error| OpenAiError::source("invalid ChatGPT session ID", error))?;
+                request.headers_mut().insert("session-id", session);
+            }
             request.headers_mut().insert(
                 header::CONTENT_TYPE,
                 header::HeaderValue::from_static("application/json"),
@@ -236,7 +242,7 @@ fn api_error(
     detail: api::ApiError,
     status: Option<StatusCode>,
     request_id: Option<String>,
-    scope: ErrorScope,
+    scope: RequestScope,
     recovery: Recovery,
 ) -> OpenAiError {
     let kind = detail.kind(scope.continuation, scope.compaction);

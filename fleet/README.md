@@ -1892,5 +1892,4 @@ no single model.
 Totals are kept when their agents are [deleted](#deleting-agents) and are never pruned. Usage
 from before Fleet recorded it is not included, and neither are model calls that fail or are
 interrupted before their response is stored, so totals can be lower than what providers bill.
-When the OpenAI provider cannot use standalone compaction, its fallback reports no tokens, so
-that compaction counts with zero tokens. Totals count tokens, not cost.
+Totals count tokens, not cost.

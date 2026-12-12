@@ -65,7 +65,12 @@ impl Guest for OpenAi {
 fn provider() -> Result<OpenAiModels<WasiHttp, HostCredentials, HostBlobs>, ModelsError> {
     let config: Config = serde_json::from_str(&configuration::get()).map_err(crate::error)?;
     OpenAiModels::new(WasiHttp, HostCredentials, config.into())
-        .map(|models| models.with_clock(crate::now).with_blobs(HostBlobs))
+        .map(|models| {
+            models
+                .with_chatgpt()
+                .with_clock(crate::now)
+                .with_blobs(HostBlobs)
+        })
         .map_err(ModelsError::from)
 }
 

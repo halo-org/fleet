@@ -7,7 +7,7 @@ mod images;
 mod input;
 
 use self::{
-    client::{Client, ErrorScope, Events},
+    client::{Client, Events, RequestScope},
     decoder::{Decoder, Step},
 };
 use crate::{Credentials, Http, OpenAiError, ToolNameRules, ToolNames};
@@ -66,19 +66,19 @@ impl Default for OpenAiConfig {
 /// a function name is rejected.
 ///
 /// Commentary and token limit continuations are handled within each response.
-/// Compaction retains provider state for later requests. If standalone compaction is not
-/// authorized, a streaming request stops at the first completed checkpoint. This fallback
-/// uses the provider's default compaction instructions. Its token usage is unavailable
-/// and is reported as zero.
+/// Compaction retains provider state for later requests. It uses the standalone
+/// compaction endpoint unless configured for [ChatGPT](https://chatgpt.com)
+/// with [`Self::with_chatgpt`].
 pub struct OpenAiModels<H, C, B = NoBlobs> {
     blobs: B,
     client: Client<H, C>,
     config: OpenAiConfig,
+    chatgpt: bool,
 }
 
 struct ResponseStream<'a> {
     request: api::Request,
-    scope: ErrorScope,
+    scope: RequestScope,
     decoder: Decoder<'a>,
     events: Option<Events>,
     input_len: usize,
@@ -98,12 +98,23 @@ impl<H, C> OpenAiModels<H, C> {
         Ok(Self {
             client,
             config,
+            chatgpt: false,
             blobs: NoBlobs,
         })
     }
 }
 
 impl<H, C, B> OpenAiModels<H, C, B> {
+    /// Uses Sign in with [ChatGPT](https://chatgpt.com). Requests are stateless, use a stable session per
+    /// agent and request compaction on the same Responses endpoint as generation.
+    /// This disables [`OpenAiConfig::store`].
+    #[must_use]
+    pub const fn with_chatgpt(mut self) -> Self {
+        self.chatgpt = true;
+        self.config.store = false;
+        self
+    }
+
     /// Supplies the current time, so that rate limited requests can report when to retry.
     ///
     /// Without a clock, `Retry-After` headers and usage limit reset times are ignored.
@@ -121,6 +132,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         OpenAiModels {
             client: self.client,
             config: self.config,
+            chatgpt: self.chatgpt,
             blobs,
         }
     }
@@ -129,6 +141,21 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         ModelProvenance {
             provider_id: self.config.provider_id.clone(),
             model_id: context.model.name.to_string(),
+        }
+    }
+
+    fn scope(
+        &self,
+        context: &ModelContext,
+        continuation: Option<&ModelContinuation>,
+        input: &[ModelInput],
+    ) -> RequestScope {
+        RequestScope {
+            chatgpt_session: self.chatgpt.then_some(context.agent_id),
+            continuation: continuation.is_some(),
+            compaction: input
+                .iter()
+                .any(|input| matches!(input, ModelInput::Compaction(_, _))),
         }
     }
 
@@ -164,7 +191,13 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         let previous_response_id = self.continuation(context, continuation)?;
         let names = ToolNames::new(FUNCTION_NAMES, context.tools.iter().map(|tool| &tool.key))
             .map_err(|error| OpenAiError::rejected("conflicting tool names", error))?;
-        let input = input::encode(input, &self.provenance(context), &names)?;
+        let prompt = (!context.system_prompt.is_empty()).then_some(context.system_prompt.as_str());
+        let (developer, instructions) = if self.chatgpt {
+            (prompt, None)
+        } else {
+            (None, prompt.map(str::to_owned))
+        };
+        let input = input::encode(developer, input, &self.provenance(context), &names)?;
         let tools = context
             .tools
             .iter()
@@ -182,8 +215,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
 
         let request = api::Request {
             model: context.model.name.to_string(),
-            instructions: (!context.system_prompt.is_empty())
-                .then(|| context.system_prompt.clone()),
+            instructions,
             input,
             tools,
             reasoning: api::Reasoning {
@@ -232,12 +264,7 @@ where
             Err(error) => return Either::Right(stream::iter([Err(error)])),
         };
         let state = ResponseStream {
-            scope: ErrorScope {
-                continuation: continuation.is_some(),
-                compaction: input
-                    .iter()
-                    .any(|input| matches!(input, ModelInput::Compaction(_, _))),
-            },
+            scope: self.scope(context, continuation, input),
             decoder: Decoder::new(
                 &context.tools,
                 names,
@@ -277,19 +304,13 @@ where
         instructions: Option<&str>,
     ) -> Result<ModelCompactionResponse, Self::Error> {
         let (request, _) = self.request(context, continuation, input)?;
-        let scope = ErrorScope {
-            continuation: continuation.is_some(),
-            compaction: input
-                .iter()
-                .any(|input| matches!(input, ModelInput::Compaction(_, _))),
-        };
         compaction::compact(
             &self.client,
             &self.blobs,
             request,
             self.provenance(context),
             instructions,
-            scope,
+            self.scope(context, continuation, input),
         )
         .await
     }
@@ -491,18 +512,6 @@ mod tests {
             .header("x-request-id", "request-test")
             .body(stream::iter(vec![Ok(Bytes::from(body.to_string()))]))
             .unwrap()
-    }
-
-    fn rejected_compaction() -> Response<Body> {
-        json_response(
-            StatusCode::UNAUTHORIZED,
-            &json!({
-                "error": {
-                    "code": "hardened_oauth_rule_missing",
-                    "message": "This ChatPass credential is not authorized for the requested operation.",
-                },
-            }),
-        )
     }
 
     #[test]
@@ -1824,37 +1833,24 @@ mod tests {
         );
         let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
         let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
+        assert!(!requests[0].headers().contains_key("session-id"));
         assert_eq!(compact["instructions"], "Keep the important facts.");
         assert_eq!(generate["input"], output);
         assert_eq!(generate["instructions"], "Be helpful.");
     }
 
     #[test]
-    fn compact_preserves_the_request_when_falling_back_to_streaming() {
+    fn chatgpt_compacts_on_the_generation_route_and_replays_the_checkpoint() {
         let checkpoint = json!({
             "type": "compaction",
             "id": "cmp_first",
             "encrypted_content": "original-context",
         });
         let http = TestHttp::new([
-            rejected_compaction(),
-            response(
-                &[
-                    checkpoint.clone(),
-                    message("The task is finished.", Some("final_answer")),
-                    json!({
-                        "type": "compaction",
-                        "id": "cmp_later",
-                        "encrypted_content": "later-context",
-                    }),
-                ],
-                false,
-            ),
+            response(core::slice::from_ref(&checkpoint), false),
             response(&[message("Running the tests.", None)], false),
         ]);
-        let credentials = RefreshingCredentials::new(true);
-        let models =
-            OpenAiModels::new(http.clone(), &credentials, OpenAiConfig::default()).unwrap();
+        let models = models(http.clone()).with_chatgpt();
         let mut context = context();
         context.model.config = json!({
             "effort": "high",
@@ -1893,38 +1889,57 @@ mod tests {
         assert_eq!(
             compacted.usage,
             ModelUsage {
-                input: 0,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                context: 0,
+                input: 8,
+                output: 3,
+                cache_read: 4,
+                cache_write: 2,
+                context: 11,
             }
         );
         let requests = http.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].uri().path(), "/v1/responses/compact");
-        assert_eq!(requests[1].uri().path(), "/v1/responses");
-        assert_eq!(requests[1].headers()[header::AUTHORIZATION], "Bearer old");
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.uri().path(), "/v1/responses");
+            assert_eq!(request.headers()["session-id"], "1");
+            assert!(!request.headers().contains_key("thread-id"));
+            assert!(!request.headers().contains_key("x-client-request-id"));
+        }
         let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
-        let streaming: Value = serde_json::from_slice(requests[1].body()).unwrap();
-        let generate: Value = serde_json::from_slice(requests[2].body()).unwrap();
-        assert_eq!(streaming["instructions"], generate["instructions"]);
-        assert_eq!(streaming["tools"], generate["tools"]);
-        assert_eq!(streaming["reasoning"], generate["reasoning"]);
-        assert_eq!(streaming["input"], compact["input"]);
-        assert!(streaming.get("tool_choice").is_none());
+        let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
+        let developer = json!({
+            "type": "message",
+            "role": "developer",
+            "content": "Be helpful.",
+        });
+        assert!(compact.get("instructions").is_none());
+        assert_eq!(compact["tools"], generate["tools"]);
+        assert_eq!(compact["reasoning"], generate["reasoning"]);
         assert_eq!(
-            streaming["context_management"][0]["compact_threshold"],
-            1024
+            compact["input"],
+            json!([
+                developer,
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Run the tests." }],
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "Keep the test commands.",
+                },
+                { "type": "compaction_trigger" },
+            ])
         );
-        assert_eq!(streaming["store"], false);
-        assert_eq!(generate["input"], json!([checkpoint]));
-        assert!(generate.get("context_management").is_none());
-        assert!(generate.get("tool_choice").is_none());
+        assert!(compact.get("context_management").is_none());
+        assert_eq!(compact["store"], false);
+        assert_eq!(compact["stream"], true);
+        assert!(generate.get("instructions").is_none());
+        assert_eq!(generate["input"], json!([checkpoint, developer]));
     }
 
     #[test]
-    fn compact_does_not_fall_back_for_unrelated_errors() {
+    fn compact_preserves_http_error_kinds() {
         for (status, code, kind) in [
             (
                 StatusCode::UNAUTHORIZED,
@@ -1963,7 +1978,26 @@ mod tests {
 
     #[test]
     fn compact_rejects_incomplete_and_unsafe_streamed_output() {
+        let checkpoint = json!({
+            "type": "compaction",
+            "encrypted_content": "opaque",
+        });
+        let done = json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": checkpoint,
+        });
         for response in [
+            sse(core::slice::from_ref(&done)),
+            sse(&[
+                done,
+                json!({
+                    "type": "response.completed",
+                    "response": {},
+                }),
+            ]),
+            response(core::slice::from_ref(&checkpoint), true),
+            response(&[checkpoint, message("Unexpected", None)], false),
             sse(&[]),
             sse(&[json!({
                 "type": "response.output_item.added",
@@ -2023,7 +2057,7 @@ mod tests {
                 },
             })]),
         ] {
-            let models = models(TestHttp::new([rejected_compaction(), response]));
+            let models = models(TestHttp::new([response])).with_chatgpt();
             let context = context();
 
             let error =
@@ -2035,17 +2069,25 @@ mod tests {
 
     #[test]
     fn compact_preserves_stream_error_kinds() {
-        let models = models(TestHttp::new([
-            rejected_compaction(),
-            sse(&[json!({
+        let models = models(TestHttp::new([sse(&[
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "compaction",
+                    "encrypted_content": "opaque",
+                },
+            }),
+            json!({
                 "type": "response.failed",
                 "response": {
                     "error": {
                         "code": "context_length_exceeded",
                     },
                 },
-            })]),
-        ]));
+            }),
+        ])]))
+        .with_chatgpt();
         let context = context();
 
         let error =
@@ -2055,59 +2097,42 @@ mod tests {
     }
 
     #[test]
-    fn compact_returns_a_checkpoint_without_waiting_for_response_completion() {
-        let checkpoint = json!({
-            "type": "compaction",
-            "encrypted_content": "opaque-context",
-        });
-        let models = models(TestHttp::new([
-            json_response(
-                StatusCode::FORBIDDEN,
-                &json!({
-                    "error": {
-                        "code": "subscription_sharing_route_not_supported",
-                    },
-                }),
-            ),
-            sse(&[
-                json!({
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "item": {
-                        "type": "compaction",
-                    },
-                }),
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": 0,
-                    "item": checkpoint,
-                }),
-                json!({
-                    "type": "response.failed",
-                    "response": {
-                        "error": {
-                            "code": "server_error",
-                        },
-                    },
-                }),
-            ]),
-        ]));
-        let context = context();
+    fn chatgpt_keeps_session_affinity_across_retries_and_continuations() {
+        let http = TestHttp::new([
+            rejection(StatusCode::UNAUTHORIZED, &[]),
+            response(&[message("Looking…", Some("commentary"))], false),
+            response(&[message("Done.", None)], false),
+            response(&[message("Hi.", None)], false),
+        ]);
+        let credentials = RefreshingCredentials::new(true);
+        let models = OpenAiModels::new(http.clone(), &credentials, OpenAiConfig::default())
+            .unwrap()
+            .with_chatgpt();
+        let mut context = context();
+        context.system_prompt.clear();
+        for id in [1, 2] {
+            context.agent_id = id.into();
+            futures_executor::block_on(
+                models.generate(&context, None, &[]).try_collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
 
-        let compacted =
-            futures_executor::block_on(models.compact(&context, None, &[], None)).unwrap();
-
-        let ModelInput::Compaction(_, state) = &compacted.input[0] else {
-            panic!("expected compaction");
-        };
-        let state: Value = serde_json::from_str(state.redacted_content.as_ref().unwrap()).unwrap();
-        assert_eq!(state["output"], json!([checkpoint]));
-        assert_eq!(compacted.usage.output, 0);
+        let requests = http.requests();
+        assert_eq!(requests.len(), 4);
+        for (request, session) in requests.iter().zip(["1", "1", "1", "2"]) {
+            assert_eq!(request.headers()["session-id"], session);
+            assert!(!request.headers().contains_key("thread-id"));
+            assert!(!request.headers().contains_key("x-client-request-id"));
+        }
+        let first: Value = serde_json::from_slice(requests[0].body()).unwrap();
+        assert_eq!(first["input"], json!([]));
+        assert!(first.get("instructions").is_none());
     }
 
     #[test]
-    fn compact_requests_full_input_before_falling_back_with_a_continuation() {
-        let http = TestHttp::new([rejected_compaction()]);
+    fn chatgpt_rejects_stored_continuations_before_sending() {
+        let http = TestHttp::default();
         let models = OpenAiModels::new(
             http.clone(),
             HeaderMap::new(),
@@ -2116,7 +2141,8 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_chatgpt();
         let context = context();
         let continuation = ModelContinuation {
             provenance: models.provenance(&context),
@@ -2128,7 +2154,7 @@ mod tests {
                 .unwrap_err();
 
         assert_eq!(error.kind(), ModelsErrorKind::InvalidContinuation);
-        assert_eq!(http.requests().len(), 1);
+        assert!(http.requests().is_empty());
     }
 
     #[test]
@@ -2343,6 +2369,29 @@ mod tests {
             );
         }
         response
+    }
+
+    #[test]
+    fn unsupported_routes_do_not_reject_valid_credentials() {
+        for code in [
+            "hardened_oauth_rule_missing",
+            "subscription_sharing_route_not_supported",
+        ] {
+            let http = TestHttp::new([json_response(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": { "code": code } }),
+            )]);
+            let credentials = RefreshingCredentials::new(true);
+            let models = OpenAiModels::new(http, &credentials, OpenAiConfig::default())
+                .unwrap()
+                .with_chatgpt();
+
+            let error = futures_executor::block_on(models.compact(&context(), None, &[], None))
+                .unwrap_err();
+
+            assert!(error.to_string().contains(code));
+            assert_eq!(credentials.challenges(), []);
+        }
     }
 
     #[test]
