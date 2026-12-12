@@ -118,6 +118,14 @@ impl Guest for Host {
         let cwd = config.path(command.cwd.as_deref().unwrap_or(""))?;
         crate::process::run(cwd, command).await
     }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "dropping exec already drops the child process"
+    )]
+    async fn cancel(_: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
+        Ok(())
+    }
 }
 
 fn config(context: &WorkspaceContext) -> Result<Config, WorkspacesError> {

@@ -64,35 +64,23 @@ impl Guest for Tools {
     }
 
     async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
-        interrupted(&context).await
+        let log = if context.tool.name == "bash" {
+            bash::interrupt(&context).await?
+        } else {
+            None
+        };
+        Ok(interrupted(log.as_deref()))
     }
 }
 
-async fn interrupted(context: &ToolContext) -> Result<ToolOutput, ToolsError> {
+fn interrupted(log: Option<&str>) -> ToolOutput {
     let mut message =
         String::from("The tool call was interrupted. Its effects may have already occurred.");
-    if context.tool.name == "bash"
-        && let Some(path) = log_path().await?
-    {
+    if let Some(path) = log {
         message.push_str("\nOutput: ");
-        message.push_str(&path);
+        message.push_str(path);
     }
-    Ok(error_output(message))
-}
-
-async fn log_path() -> Result<Option<String>, ToolsError> {
-    call_state::get()
-        .await
-        .map_err(|error| ToolsError {
-            recovery: error.recovery,
-            message: format!("could not read Bash checkpoint: {}", error.message),
-        })?
-        .map(String::from_utf8)
-        .transpose()
-        .map_err(|_| ToolsError {
-            recovery: Recovery::Never,
-            message: "invalid Bash checkpoint".into(),
-        })
+    error_output(message)
 }
 
 type Events = wit_bindgen::StreamWriter<Result<ToolEvent, ToolsError>>;
@@ -123,18 +111,7 @@ async fn execute(
         },
     };
     let result = match context.tool.name.as_str() {
-        "bash" => {
-            bash::execute(
-                context,
-                &config,
-                workspace,
-                is_retry,
-                is_retry && log_path().await?.is_some(),
-                input,
-                writer,
-            )
-            .await
-        }
+        "bash" => bash::execute(context, is_retry, &config, workspace, input, writer).await,
         "read" => files::read(context, &config, workspace, input).await,
         "write" => files::write(workspace, is_retry, input).await,
         "edit" => files::edit(&config, workspace, is_retry, input).await,
@@ -143,10 +120,7 @@ async fn execute(
     match result {
         Ok(output) => Ok(output),
         Err(Error::Input(message)) => Ok(error_output(message)),
-        Err(Error::Workspace(error)) => match error.kind {
-            WorkspacesErrorKind::UnsafeToRetry => interrupted(context).await,
-            _ => Ok(error_output(error.message)),
-        },
+        Err(Error::Workspace(error)) => Ok(error_output(error.message)),
         Err(Error::Blobs(error)) => Err(ToolsError {
             recovery: Recovery::Unknown,
             message: format!("failed to access blob: {}", error.message),

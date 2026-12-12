@@ -40,6 +40,11 @@ trait AccessObject: Send + Sync {
         is_retry: bool,
         command: types::WorkspaceCommand,
     ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>>;
+    fn cancel(
+        &self,
+        binding: workspace_access::WorkspaceBinding,
+        id: String,
+    ) -> BoxFuture<'_, Result<(), types::WorkspacesError>>;
 }
 
 impl WasmWorkspaceAccess {
@@ -149,6 +154,18 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
             Ok(convert_output(output))
         })
     }
+
+    fn cancel(
+        &self,
+        binding: workspace_access::WorkspaceBinding,
+        id: String,
+    ) -> BoxFuture<'_, Result<(), types::WorkspacesError>> {
+        Box::pin(async move {
+            WorkspaceAccess::cancel(self, &convert_binding(binding)?, &id)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
 }
 
 impl workspace_access::Host for WasmState {}
@@ -181,6 +198,13 @@ impl workspace_access::HostWithStore<WasmState> for HasSelf<WasmState> {
         command: types::WorkspaceCommand,
     ) -> Result<types::WorkspaceOutput, types::WorkspacesError> {
         host(store)?.exec(binding, is_retry, command).await
+    }
+    async fn cancel(
+        store: &Accessor<WasmState, Self>,
+        binding: workspace_access::WorkspaceBinding,
+        id: String,
+    ) -> Result<(), types::WorkspacesError> {
+        host(store)?.cancel(binding, id).await
     }
 }
 

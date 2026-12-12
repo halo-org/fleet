@@ -166,8 +166,11 @@ stops on the sprite one byte past its limit.
 Commands run through a bash wrapper that reads the command and its environment
 from standard input, so values are not part of request URLs or process arguments.
 Output is spooled to files on the sprite, and the start and end of each stream
-within the output limit are returned when the command ends. Timeouts kill the command's process
-group. Exits caused by signals are reported as codes above 128.
+within the output limit are returned when the command ends. Timeouts and explicit cancellation
+signal the command's process group. The wrapper listens on a private pipe for its command ID.
+Cancellation leaves an empty stop directory under `/tmp` so a request still in transit cannot
+start the program later. Closing the HTTP connection alone does not cancel a command.
+Processes that leave the group can survive. Exits caused by signals are reported as codes above 128.
 
 ## Limitations
 

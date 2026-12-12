@@ -90,4 +90,11 @@ pub trait WorkspaceAccess {
         is_retry: bool,
         command: &WorkspaceCommand,
     ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
+
+    /// Cancels a command in the bound environment. See [`crate::Workspaces::cancel`].
+    fn cancel(
+        &self,
+        binding: &WorkspaceBinding,
+        id: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }

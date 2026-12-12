@@ -53,6 +53,10 @@ interface workspaces {
     /// A retry that could repeat effects returns unsafe-to-retry.
     exec: async func(context: workspace-context, is-retry: bool, command: workspace-command)
         -> result<workspace-output, workspaces-error>;
+
+    /// Requests termination after dropping exec. Use the original context and command ID.
+    /// Repeated requests and requests for an absent command succeed.
+    cancel: async func(context: workspace-context, id: string) -> result<_, workspaces-error>;
 }
 
 /// A component that provides workspaces.

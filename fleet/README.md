@@ -1115,8 +1115,11 @@ Failures are retried with backoff, separately for each agent. A release whose ro
 or workspace config is rejected as invalid, for example because the role was
 deleted, is logged and dropped.
 
-Workspace providers implement `release`. Rebuild provider components against the
-updated WIT files before using this version.
+Dropping a workspace `exec` does not guarantee the command stops. On cancellation,
+tools can call `workspace-access.cancel` with the original binding and command ID.
+The provider requests termination. Repeated requests and absent commands are safe.
+Workspace providers must implement `cancel` alongside `release`. Rebuild workspace
+providers and tools against the updated WIT files before upgrading Fleet.
 
 ## Subagents
 
