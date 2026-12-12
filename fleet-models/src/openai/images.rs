@@ -2,71 +2,44 @@ use crate::OpenAiError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fleet_core::{BlobId, ModelsErrorKind};
 use fleet_kit::{Blobs, BlobsErrorKind};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, btree_map::Entry};
 
+const MAX_IMAGES: usize = 1_500;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_REQUEST_BYTES: u64 = 40 * 1024 * 1024;
 
-fn image_urls(values: &[Value]) -> Result<Vec<String>, OpenAiError> {
-    fn visit(value: &Value, urls: &mut Vec<String>) -> Result<(), OpenAiError> {
+fn images(values: &mut [Value]) -> Vec<&mut Value> {
+    fn visit<'a>(value: &'a mut Value, images: &mut Vec<&'a mut Value>) {
+        if value.get("type").and_then(Value::as_str) == Some("input_image") {
+            images.push(value);
+            return;
+        }
         match value {
             Value::Object(object) => {
-                if object.get("type").and_then(Value::as_str) == Some("input_image") {
-                    let url = object
-                        .get("image_url")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid("image has no usable URL"))?;
-                    urls.push(url.into());
-                } else {
-                    for value in object.values() {
-                        visit(value, urls)?;
-                    }
+                for value in object.values_mut() {
+                    visit(value, images);
                 }
             }
             Value::Array(values) => {
                 for value in values {
-                    visit(value, urls)?;
+                    visit(value, images);
                 }
             }
             _ => {}
         }
-        Ok(())
     }
-    let mut urls = Vec::new();
+    let mut images = Vec::new();
     for value in values {
-        visit(value, &mut urls)?;
+        visit(value, &mut images);
     }
-    Ok(urls)
+    images
 }
 
-fn replace(values: &mut [Value], replacements: &BTreeMap<String, String>) {
-    fn visit(value: &mut Value, replacements: &BTreeMap<String, String>) {
-        match value {
-            Value::Object(object) => {
-                if object.get("type").and_then(Value::as_str) == Some("input_image") {
-                    if let Some(url) = object.get_mut("image_url")
-                        && let Some(replacement) =
-                            url.as_str().and_then(|url| replacements.get(url))
-                    {
-                        *url = replacement.clone().into();
-                    }
-                } else {
-                    for value in object.values_mut() {
-                        visit(value, replacements);
-                    }
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    visit(value, replacements);
-                }
-            }
-            _ => {}
-        }
-    }
-    for value in values {
-        visit(value, replacements);
+fn image_url(image: &mut Value) -> Result<&mut String, OpenAiError> {
+    match image.get_mut("image_url") {
+        Some(Value::String(url)) => Ok(url),
+        _ => Err(invalid("image has no usable URL")),
     }
 }
 
@@ -77,54 +50,83 @@ pub async fn resolve<B: Blobs + Sync>(
 where
     B::Error: Send + Sync,
 {
-    let urls = image_urls(values)?;
-    if urls.len() > 20 {
-        return Err(invalid("too many images in model input"));
+    let mut images = images(values);
+    let mut omitted = images.len();
+    let mut remaining = MAX_REQUEST_BYTES;
+    let mut loaded = BTreeMap::new();
+    for (index, image) in images.iter_mut().enumerate().rev().take(MAX_IMAGES) {
+        if remaining == 0 {
+            break;
+        }
+        let url = image_url(image)?;
+        let (size, data) = match loaded.entry(url.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let Some(blob) = load(blobs, url, remaining).await? else {
+                    break;
+                };
+                entry.insert(blob)
+            }
+        };
+        let Some(rest) = remaining.checked_sub(*size) else {
+            break;
+        };
+        remaining = rest;
+        url.clone_from(data);
+        omitted = index;
     }
-    let mut replacements = BTreeMap::new();
-    let mut size = 0_u64;
-    for url in urls {
-        let id = url
-            .strip_prefix("fleet-blob:")
-            .and_then(|id| id.parse::<u128>().ok())
-            .ok_or_else(|| invalid("image has no durable blob reference"))?;
-        let info = blobs
-            .get(id.into())
-            .await
-            .map_err(|error| blob_error(id.into(), error))?
-            .ok_or_else(|| blob_error(id.into(), BlobsErrorKind::NotFound))?;
-        if info.image.is_none()
-            || !matches!(
-                info.media_type.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            )
-        {
-            return Err(invalid("blob is not a supported image"));
-        }
-        size = size.saturating_add(info.size);
-        if info.size > MAX_IMAGE_BYTES || size > MAX_REQUEST_BYTES {
-            return Err(invalid("image input exceeds request limits"));
-        }
-        if replacements.contains_key(&url) {
-            continue;
-        }
-        let bytes = blobs
-            .read(id.into(), MAX_IMAGE_BYTES)
-            .await
-            .map_err(|error| blob_error(id.into(), error))?;
-        if u64::try_from(bytes.len()).ok() != Some(info.size) {
-            return Err(invalid("image blob size changed"));
-        }
-        replacements.insert(
-            url,
-            format!("data:{};base64,{}", info.media_type, STANDARD.encode(bytes)),
-        );
+    for image in images.into_iter().take(omitted) {
+        *image = json!({
+            "type": "input_text",
+            "text": "[Image omitted to fit the request.]",
+        });
     }
-    replace(values, &replacements);
-    Ok(replacements
+    Ok(loaded
         .into_iter()
-        .map(|(reference, data)| (data, reference))
+        .map(|(reference, (_, data))| (data, reference))
         .collect())
+}
+
+async fn load<B: Blobs + Sync>(
+    blobs: &B,
+    url: &str,
+    remaining: u64,
+) -> Result<Option<(u64, String)>, OpenAiError>
+where
+    B::Error: Send + Sync,
+{
+    let id = url
+        .strip_prefix("fleet-blob:")
+        .and_then(|id| id.parse::<u128>().ok())
+        .ok_or_else(|| invalid("image has no durable blob reference"))?;
+    let info = blobs
+        .get(id.into())
+        .await
+        .map_err(|error| blob_error(id.into(), error))?
+        .ok_or_else(|| blob_error(id.into(), BlobsErrorKind::NotFound))?;
+    if info.image.is_none()
+        || !matches!(
+            info.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    {
+        return Err(invalid("blob is not a supported image"));
+    }
+    if info.size > MAX_IMAGE_BYTES {
+        return Err(invalid("image input exceeds request limits"));
+    }
+    if info.size > remaining {
+        return Ok(None);
+    }
+    let bytes = blobs
+        .read(id.into(), MAX_IMAGE_BYTES)
+        .await
+        .map_err(|error| blob_error(id.into(), error))?;
+    if u64::try_from(bytes.len()).ok() != Some(info.size) {
+        return Err(invalid("image blob size changed"));
+    }
+    let data = format!("data:{};base64,{}", info.media_type, STANDARD.encode(bytes));
+    Ok(Some((info.size, data)))
 }
 
 pub fn retain(
@@ -132,8 +134,9 @@ pub fn retain(
     references: &BTreeMap<String, String>,
     continuation: bool,
 ) -> Result<(), OpenAiError> {
-    for url in image_urls(values)? {
-        references.get(&url).ok_or_else(|| {
+    for image in images(values) {
+        let url = image_url(image)?;
+        let reference = references.get(url).ok_or_else(|| {
             OpenAiError::new(
                 if continuation {
                     ModelsErrorKind::InvalidContinuation
@@ -143,8 +146,8 @@ pub fn retain(
                 "compaction retained an image without a durable blob reference",
             )
         })?;
+        url.clone_from(reference);
     }
-    replace(values, references);
     Ok(())
 }
 
@@ -163,7 +166,6 @@ fn blob_error(
 mod tests {
     use super::*;
     use fleet_core::Error as _;
-    use serde_json::json;
 
     #[test]
     fn compaction_rejects_unresolved_images_and_requests_full_replay_when_possible() {
@@ -201,18 +203,77 @@ mod tests {
     }
 
     #[test]
-    fn excessive_images_fail_before_blob_access() {
-        futures_executor::block_on(async {
-            let mut values = vec![
-                json!({
+    fn only_the_newest_images_are_loaded() {
+        let image = include_bytes!("../../../fleet-store/tests/fixtures/image.png");
+        let blobs = fleet_store::Store::memory().unwrap();
+        let output = vec![
+            json!({
+                "type": "input_image",
+                "image_url": "fleet-blob:2",
+            });
+            1_500
+        ];
+        let mut input = [
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Image reference: 1",
+                }, {
                     "type": "input_image",
                     "image_url": "fleet-blob:1",
-                });
-                21
-            ];
-            let error = resolve(&mut values, &fleet_kit::NoBlobs).await.unwrap_err();
+                }],
+            }),
+            json!({
+                "type": "function_call_output",
+                "call_id": "screenshots",
+                "output": output,
+            }),
+        ];
 
-            assert_eq!(error.to_string(), "too many images in model input");
+        futures_executor::block_on(async {
+            blobs.put(2.into(), "image/png", image).await.unwrap();
+            resolve(&mut input, &blobs).await.unwrap();
         });
+
+        assert_eq!(input[0]["content"][0]["text"], "Image reference: 1");
+        assert_eq!(
+            input[0]["content"][1],
+            json!({
+                "type": "input_text",
+                "text": "[Image omitted to fit the request.]",
+            })
+        );
+        let data = format!("data:image/png;base64,{}", STANDARD.encode(image));
+        let output = input[1]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1_500);
+        for part in output {
+            assert_eq!(part["image_url"], data);
+        }
+    }
+
+    #[test]
+    fn repeated_images_count_towards_the_byte_limit() {
+        let mut image = include_bytes!("../../../fleet-store/tests/fixtures/image.png").to_vec();
+        image.resize(3 * 1024 * 1024, 0);
+        let blobs = fleet_store::Store::memory().unwrap();
+        let mut input = vec![
+            json!({
+                "type": "input_image",
+                "image_url": "fleet-blob:1",
+            });
+            14
+        ];
+
+        futures_executor::block_on(async {
+            blobs.put(1.into(), "image/png", &image).await.unwrap();
+            resolve(&mut input, &blobs).await.unwrap();
+        });
+
+        assert_eq!(input[0]["type"], "input_text");
+        for part in &input[1..] {
+            assert_eq!(part["type"], "input_image");
+        }
     }
 }

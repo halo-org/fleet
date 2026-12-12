@@ -4,7 +4,9 @@
 //! a native HTTP client. No async runtime is required when using a custom client.
 //! Use [`OpenAiModels::with_blobs`] to supply image access through [`fleet_kit::Blobs`].
 //! Image bytes are resolved only while preparing requests, not while loading conversation history.
-//! Compaction preserves image references in provider state.
+//! [`OpenAiModels`] sends up to 1,500 images and 40 MiB of image data before base64 encoding.
+//! It keeps the newest images and replaces older ones with a note in the request.
+//! Compaction stores blob references for the images it retains.
 //!
 //! ```no_run
 //! # #[cfg(feature = "reqwest")]
