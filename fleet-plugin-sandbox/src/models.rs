@@ -309,6 +309,7 @@ fn usage(input: &[ModelInput], output: usize) -> ModelUsage {
         output: u32::try_from(output).unwrap_or(u32::MAX),
         cache_read: 0,
         cache_write: 0,
+        context: u32::try_from(input.saturating_add(output)).unwrap_or(u32::MAX),
     }
 }
 

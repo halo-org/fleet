@@ -280,6 +280,7 @@ impl From<Usage> for ModelUsage {
             output: usage.output_tokens,
             cache_read: usage.input_tokens_details.cached_tokens,
             cache_write: usage.input_tokens_details.cache_write_tokens,
+            context: usage.input_tokens.saturating_add(usage.output_tokens),
         }
     }
 }

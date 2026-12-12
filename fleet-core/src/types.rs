@@ -216,7 +216,7 @@ pub enum ModelInput {
 pub struct ModelResponse {
     /// The response output blocks.
     pub output: Vec<ModelOutput>,
-    /// How many tokens were used to serve this response.
+    /// Total tokens used across all requests that served this response.
     pub usage: ModelUsage,
     /// Provenance to identify which underlying model served this response.
     pub provenance: ModelProvenance,
@@ -331,6 +331,8 @@ pub struct ModelUsage {
     pub cache_read: u32,
     /// Tokens written to cache.
     pub cache_write: u32,
+    /// Tokens in context after the call.
+    pub context: u32,
 }
 
 /// Continuation from a model response.

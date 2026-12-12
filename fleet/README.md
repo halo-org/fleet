@@ -1248,7 +1248,8 @@ in `subagents`, read at the page's `Read-Revision`:
       "input": 1200,
       "output": 40,
       "cache_read": 0,
-      "cache_write": 0
+      "cache_write": 0,
+      "context": 1240
     },
     "provenance": {
       "provider_id": "openai",
@@ -1876,6 +1877,9 @@ count under its own role. `kind` is `model_response` or `compaction`. `input` in
 `cache_read` and `cache_write`, so the share of input read from cache is `cache_read / input`.
 `requests` counts stored responses and compactions. A provider may make several HTTP requests for
 one of them, such as when the OpenAI provider continues a response that reached its token limit.
+The OpenAI provider sums token usage across these requests. The event's `usage.context`
+counts only the final request's input and output. Fleet uses this size to decide when to
+compact. Context size is not summed in `/usage`.
 
 The range selects the UTC hours that start within it. A day's `start` is local midnight, and the
 day holds each hour that starts on it. With an offset that is not a whole number of hours, the

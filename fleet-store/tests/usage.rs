@@ -24,6 +24,7 @@ const fn usage(input: u32) -> ModelUsage {
         output: 2,
         cache_read: 3,
         cache_write: 1,
+        context: input.saturating_add(2),
     }
 }
 

@@ -47,6 +47,7 @@ fn response(output: Vec<ModelOutput>) -> ModelResponse {
             output: 1,
             cache_read: 0,
             cache_write: 0,
+            context: 2,
         },
         provenance: ModelProvenance {
             provider_id: "test".into(),

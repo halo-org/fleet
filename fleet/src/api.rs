@@ -1322,6 +1322,7 @@ mod tests {
                 output: 2,
                 cache_read: 6,
                 cache_write: 1,
+                context: 12,
             },
             provenance: ModelProvenance {
                 provider_id: "openai".into(),
@@ -1364,6 +1365,7 @@ mod tests {
                 output: 5,
                 cache_read: 0,
                 cache_write: 0,
+                context: 105,
             },
         };
 

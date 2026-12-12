@@ -1149,6 +1149,8 @@ pub struct ApiModelUsage {
     pub cache_read: u32,
     /// The tokens written to cache.
     pub cache_write: u32,
+    /// Tokens in context after the call.
+    pub context: u32,
 }
 
 /// The source of a model response.
@@ -1940,12 +1942,14 @@ impl From<ModelUsage> for ApiModelUsage {
             output,
             cache_read,
             cache_write,
+            context,
         } = usage;
         Self {
             input,
             output,
             cache_read,
             cache_write,
+            context,
         }
     }
 }
@@ -2648,6 +2652,7 @@ mod tests {
                     output: 20,
                     cache_read: 80,
                     cache_write: 0,
+                    context: 105,
                 },
                 provenance: ModelProvenance {
                     provider_id: "provider".into(),
@@ -2699,6 +2704,7 @@ mod tests {
                         "output": 20,
                         "cache_read": 80,
                         "cache_write": 0,
+                        "context": 105,
                     },
                     "provenance": {
                         "provider_id": "provider",
@@ -2922,6 +2928,7 @@ mod tests {
                     output: 20,
                     cache_read: 0,
                     cache_write: 0,
+                    context: 120,
                 },
             }),
         };
