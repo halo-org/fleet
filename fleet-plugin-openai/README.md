@@ -115,4 +115,9 @@ compaction. Fleet retains the encrypted checkpoint in its history and sends
 it in place of the compacted input.
 
 Images are read through the host's blob capability. Filesystem and process
-access are not required.
+access are not required. Generation and compaction include the newest images
+that fit within 1,500 images and 40 MiB of image data before base64 encoding.
+Each occurrence counts. The plugin replaces older images with a note in the
+request, keeping their text references. The original messages and blobs are
+unchanged. Replacing an older image can limit prompt cache reuse from that
+point in the conversation.

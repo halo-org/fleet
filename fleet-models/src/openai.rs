@@ -2167,14 +2167,20 @@ mod tests {
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(image)
         );
-        let retained = json!([{
-            "type": "message",
-            "role": "user",
-            "content": [{
-                "type": "input_image",
-                "image_url": data_url,
-            }],
-        }]);
+        let retained = Value::Array(vec![
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Image reference: 1",
+                }, {
+                    "type": "input_image",
+                    "image_url": data_url,
+                }],
+            });
+            21
+        ]);
         let http = TestHttp::new([
             json_response(
                 StatusCode::OK,
@@ -2191,10 +2197,8 @@ mod tests {
         let blobs = fleet_store::Store::memory().unwrap();
         let models = models(http.clone()).with_blobs(blobs.clone());
         let context = context();
-        let input = [ModelInput::User(
-            MessageOrigin::Client,
-            vec![ContentBlock::Image(1.into())],
-        )];
+        let message = ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Image(1.into())]);
+        let input = vec![message; 21];
 
         futures_executor::block_on(async {
             blobs.put(1.into(), "image/png", image).await.unwrap();
@@ -2213,11 +2217,7 @@ mod tests {
         let requests = http.requests();
         let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
         let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
-        assert_eq!(
-            compact["input"][0]["content"][0]["text"],
-            "Image reference: 1"
-        );
-        assert_eq!(compact["input"][0]["content"][1]["image_url"], data_url);
+        assert_eq!(compact["input"], retained);
         assert_eq!(generate["input"], retained);
     }
 
