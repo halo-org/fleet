@@ -78,7 +78,7 @@ where
 {
     pub async fn events(
         &self,
-        request: &api::Request,
+        request: &(impl Serialize + Sync),
         scope: RequestScope,
     ) -> Result<Events, OpenAiError> {
         let response = self.post(&self.responses, request, true, scope).await?;

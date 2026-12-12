@@ -1,6 +1,6 @@
 use super::{
     api,
-    client::{Client, RequestScope},
+    client::{Client, Events, RequestScope},
     images, input,
 };
 use crate::{Credentials, Http, OpenAiError};
@@ -9,7 +9,21 @@ use fleet_core::{
 };
 use fleet_kit::Blobs;
 use futures_util::StreamExt as _;
+use serde::Serialize;
 use serde_json::{Value, json};
+
+#[derive(Serialize)]
+struct AutomaticCompaction {
+    #[serde(flatten)]
+    request: api::Request,
+    context_management: [ContextManagement; 1],
+}
+
+#[derive(Serialize)]
+struct ContextManagement {
+    r#type: &'static str,
+    compact_threshold: u32,
+}
 
 pub async fn compact<H, C, B>(
     client: &Client<H, C>,
@@ -30,8 +44,7 @@ where
         if let Some(instructions) = instructions {
             request.input.push(input::developer(instructions));
         }
-        request.input.push(json!({ "type": "compaction_trigger" }));
-        stream(client, &request, scope).await?
+        stream(client, request, scope).await?
     } else {
         client
             .compact(
@@ -71,42 +84,37 @@ where
 
 async fn stream<H: Http + Sync, C: Credentials + Sync>(
     client: &Client<H, C>,
-    request: &api::Request,
+    mut request: api::Request,
     scope: RequestScope,
 ) -> Result<api::CompactResponse, OpenAiError> {
-    let mut events = client.events(request, scope).await?;
-    let mut checkpoint = None;
+    request.input.push(json!({ "type": "compaction_trigger" }));
+    let mut events = match client.events(&request, scope).await {
+        Ok(events) => events,
+        Err(error) if error.is_unsupported_subscription_capability() => {
+            request.input.pop();
+            let automatic = AutomaticCompaction {
+                request,
+                context_management: [ContextManagement {
+                    r#type: "compaction",
+                    compact_threshold: 1024,
+                }],
+            };
+            let mut events = client.events(&automatic, scope).await?;
+            return Ok(api::CompactResponse {
+                output: vec![checkpoint(&mut events).await?],
+                usage: api::Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    input_tokens_details: api::InputTokensDetails::default(),
+                },
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let item = checkpoint(&mut events).await?;
     while let Some(event) = events.next().await {
         match event? {
-            api::Event::OutputAdded {
-                output_index: 0,
-                item,
-            } if checkpoint.is_none()
-                && item.get("type").and_then(Value::as_str) == Some("compaction") => {}
-            api::Event::OutputDone {
-                output_index: 0,
-                item,
-            } if checkpoint.is_none()
-                && item.get("type").and_then(Value::as_str) == Some("compaction") =>
-            {
-                if item
-                    .get("status")
-                    .is_some_and(|status| !status.is_null() && status != "completed")
-                {
-                    return Err(invalid("compaction contains unfinished output"));
-                }
-                if item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                {
-                    return Err(invalid("compaction has no encrypted content"));
-                }
-                checkpoint = Some(item);
-            }
             api::Event::Completed { response } if response.error.is_none() => {
-                let item =
-                    checkpoint.ok_or_else(|| invalid("compaction returned no checkpoint"))?;
                 let usage = response
                     .usage
                     .ok_or_else(|| invalid("compaction returned no token usage"))?;
@@ -120,6 +128,42 @@ async fn stream<H: Http + Sync, C: Credentials + Sync>(
         }
     }
     Err(invalid("compaction stream ended before completion"))
+}
+
+async fn checkpoint(events: &mut Events) -> Result<Value, OpenAiError> {
+    while let Some(event) = events.next().await {
+        match event? {
+            api::Event::OutputAdded {
+                output_index: 0,
+                item,
+            } if item.get("type").and_then(Value::as_str) == Some("compaction") => {}
+            api::Event::OutputDone {
+                output_index: 0,
+                item,
+            } if item.get("type").and_then(Value::as_str) == Some("compaction") => {
+                if item
+                    .get("status")
+                    .is_some_and(|status| !status.is_null() && status != "completed")
+                {
+                    return Err(invalid("compaction contains unfinished output"));
+                }
+                if item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(invalid("compaction has no encrypted content"));
+                }
+                return Ok(item);
+            }
+            api::Event::Completed { .. } => {
+                return Err(invalid("compaction returned no checkpoint"));
+            }
+            api::Event::Unknown => {}
+            _ => return Err(invalid("unexpected output during compaction")),
+        }
+    }
+    Err(invalid("compaction stream ended before the checkpoint"))
 }
 
 const fn invalid(message: &'static str) -> OpenAiError {

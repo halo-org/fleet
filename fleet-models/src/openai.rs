@@ -1938,6 +1938,99 @@ mod tests {
         assert_eq!(generate["input"], json!([checkpoint, developer]));
     }
 
+    fn unsupported_capability() -> Response<Body> {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": {
+                    "code": "subscription_sharing_unsupported_capability",
+                },
+            }),
+        )
+    }
+
+    #[test]
+    fn chatgpt_uses_an_automatic_checkpoint_when_the_trigger_is_rejected() {
+        let checkpoint = json!({
+            "type": "compaction",
+            "encrypted_content": "saved context",
+        });
+        let http = TestHttp::new([
+            unsupported_capability(),
+            response(
+                &[
+                    checkpoint.clone(),
+                    message("Not part of the checkpoint", None),
+                ],
+                false,
+            ),
+            response(&[message("Resumed", None)], false),
+        ]);
+        let models = models(http.clone()).with_chatgpt();
+        let context = context();
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("Run the tests.".into())],
+        )];
+
+        let compacted = futures_executor::block_on(models.compact(
+            &context,
+            None,
+            &input,
+            Some("Keep the test commands."),
+        ))
+        .unwrap();
+        futures_executor::block_on(
+            models
+                .generate(&context, None, &compacted.input)
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let requests = http.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].headers()["session-id"], "1");
+        let mut expected: Value = serde_json::from_slice(requests[0].body()).unwrap();
+        let trigger = expected["input"].as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(trigger, json!({ "type": "compaction_trigger" }));
+        expected["context_management"] = json!([{
+            "type": "compaction",
+            "compact_threshold": 1024,
+        }]);
+        let automatic: Value = serde_json::from_slice(requests[1].body()).unwrap();
+        assert_eq!(automatic, expected);
+        assert_eq!(
+            compacted.usage,
+            ModelUsage {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context: 0,
+            }
+        );
+        let resumed: Value = serde_json::from_slice(requests[2].body()).unwrap();
+        assert_eq!(resumed["input"], json!([checkpoint, expected["input"][0]]));
+        assert!(resumed.get("context_management").is_none());
+    }
+
+    #[test]
+    fn chatgpt_requires_a_checkpoint_before_generation_and_only_falls_back_once() {
+        for fallback in [
+            unsupported_capability(),
+            response(&[message("Not a checkpoint", None)], false),
+        ] {
+            let http = TestHttp::new([unsupported_capability(), fallback]);
+            let models = models(http.clone()).with_chatgpt();
+
+            let error = futures_executor::block_on(models.compact(&context(), None, &[], None))
+                .unwrap_err();
+
+            assert_eq!(error.kind(), ModelsErrorKind::Other);
+            assert_eq!(http.requests().len(), 2);
+        }
+    }
+
     #[test]
     fn compact_preserves_http_error_kinds() {
         for (status, code, kind) in [
@@ -1957,22 +2050,19 @@ mod tests {
                 ModelsErrorKind::ContextTooLong,
             ),
         ] {
-            let http = TestHttp::new([json_response(
-                status,
-                &json!({
-                    "error": {
-                        "code": code,
-                    },
-                }),
-            )]);
-            let models = models(http.clone());
+            let body = json!({
+                "error": {
+                    "code": code,
+                },
+            });
+            let http = TestHttp::new([json_response(status, &body), json_response(status, &body)]);
             let context = context();
-
-            let error =
-                futures_executor::block_on(models.compact(&context, None, &[], None)).unwrap_err();
-
-            assert_eq!(error.kind(), kind);
-            assert_eq!(http.requests().len(), 1);
+            for models in [models(http.clone()), models(http.clone()).with_chatgpt()] {
+                let error = futures_executor::block_on(models.compact(&context, None, &[], None))
+                    .unwrap_err();
+                assert_eq!(error.kind(), kind);
+            }
+            assert_eq!(http.requests().len(), 2);
         }
     }
 

@@ -110,9 +110,12 @@ prompt is unchanged.
 
 When Fleet requests compaction, the plugin appends any compaction instructions
 and a `compaction_trigger` to the same input. It waits for the completed
-response and its token usage. The model and account must support explicit
-compaction. Fleet retains the encrypted checkpoint in its history and sends
-it in place of the compacted input.
+response and its token usage. If the subscription rejects the trigger as an
+unsupported capability, the plugin requests automatic compaction instead. It
+stops at the first complete encrypted checkpoint, before generation continues.
+Automatic compaction requires at least 1,024 input tokens. Usage is unavailable
+on this path and recorded as zero. Fleet retains the checkpoint in its history
+and sends it in place of the compacted input.
 
 Images are read through the host's blob capability. Filesystem and process
 access are not required. Generation and compaction include the newest images
