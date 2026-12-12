@@ -8,7 +8,7 @@ mod role;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError,
         },
         fleet::providers::{
             roles::{self, RolesError, RolesErrorKind},
@@ -174,7 +174,6 @@ impl Guest for Roles {
     async fn execute(
         context: ToolContext,
         is_retry: bool,
-        _resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         output_stream(async move {
@@ -195,11 +194,7 @@ impl Guest for Roles {
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupted_output(
-        context: ToolContext,
-        _resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
+    async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
         Ok(error_output(match context.tool.name.as_str() {
             "write_role" => {
                 "The tool call was interrupted. The role may already have been written."
@@ -362,7 +357,6 @@ async fn current(name: &str) -> Result<(Role, roles::RoleVersion), Error> {
         .ok_or_else(|| Error::Input(format!("Role {name} does not exist.")))?;
     let role = Role::try_from(stored.role).map_err(|error| {
         Error::Tools(ToolsError {
-            kind: ToolsErrorKind::Other,
             recovery: Recovery::Unknown,
             message: format!("host returned an invalid role: {error}"),
         })
@@ -398,7 +392,6 @@ impl From<serde_json::Error> for Error {
 
 fn service_error(context: &str, error: &RolesError) -> Error {
     Error::Tools(ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message: format!("{context}: {}", error.message),
     })

@@ -377,6 +377,30 @@ interface types {
         at(u64),
     }
 
+    /// The kind of error returned by tool access or call state.
+    enum tool-access-error-kind {
+        /// The tool is not in the agent's role.
+        tool-not-found,
+        /// The driving call is absent, resolved or being interrupted.
+        scope-closed,
+        /// The retained outputs and state exceed the budget.
+        budget-exceeded,
+        /// State or operation arguments conflict.
+        conflict,
+        /// An error not covered by any other kind, including errors of the called tool.
+        other,
+    }
+
+    /// An error returned by tool access or call state.
+    record tool-access-error {
+        /// The kind of error.
+        kind: tool-access-error-kind,
+        /// When retrying may succeed.
+        recovery: recovery,
+        /// A description of the error.
+        message: string,
+    }
+
     // === Workspaces ===
 
     /// The metadata of a workspace.

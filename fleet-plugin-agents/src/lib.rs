@@ -7,7 +7,7 @@ mod workspaces;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError,
         },
         fleet::providers::{
             agents::{self, AgentsError, EventDirection, EventPayload, EventQuery, TurnEnd},
@@ -84,7 +84,6 @@ impl Guest for Agents {
     async fn execute(
         context: ToolContext,
         _is_retry: bool,
-        _resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         output_stream(async move {
@@ -97,19 +96,15 @@ impl Guest for Agents {
             match oneshot(&context, &input).await {
                 Ok(output) => Ok(output),
                 Err(Error::Input(message)) => Ok(error_output(message)),
-                Err(Error::Interrupted) => Ok(interrupted_output()),
+                Err(Error::Interrupted) => Ok(interrupted()),
                 Err(Error::Tools(error)) => Err(error),
             }
         })
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupted_output(
-        _context: ToolContext,
-        _resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        Ok(interrupted_output())
+    async fn interrupt(_context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+        Ok(interrupted())
     }
 }
 
@@ -353,13 +348,12 @@ fn agents_error(context: &str, error: &AgentsError) -> Error {
 
 fn service_error(context: &str, error: &impl core::fmt::Display) -> Error {
     Error::Tools(ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message: format!("{context}: {error}"),
     })
 }
 
-fn interrupted_output() -> ToolOutput {
+fn interrupted() -> ToolOutput {
     error_output("The tool call was interrupted. Its remaining agent work is being stopped.")
 }
 

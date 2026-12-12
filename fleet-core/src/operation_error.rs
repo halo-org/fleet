@@ -91,7 +91,7 @@ pub enum OperationError<S, R, M, T> {
         call_id: ToolCallId,
         source: T,
     },
-    ProduceInterruptedToolOutput {
+    InterruptTool {
         tool: ConfiguredTool,
         call_id: ToolCallId,
         source: T,
@@ -208,7 +208,7 @@ where
                 source,
                 ..
             }
-            | Self::ProduceInterruptedToolOutput {
+            | Self::InterruptTool {
                 tool: ConfiguredTool::Tool(tool),
                 source,
                 ..
@@ -223,7 +223,7 @@ where
                 source,
                 ..
             }
-            | Self::ProduceInterruptedToolOutput {
+            | Self::InterruptTool {
                 tool: ConfiguredTool::Toolkit(toolkit, _),
                 source,
                 ..
@@ -364,22 +364,22 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
                 r#"could not execute tool "{tool}" of toolkit "{}" for tool call "{call_id}""#,
                 toolkit.name,
             ),
-            Self::ProduceInterruptedToolOutput {
+            Self::InterruptTool {
                 tool: ConfiguredTool::Tool(tool),
                 call_id,
                 source: _,
             } => write!(
                 f,
-                r#"could not produce interrupted output from tool "{}" for tool call "{call_id}""#,
+                r#"could not interrupt tool "{}" for tool call "{call_id}""#,
                 tool.name,
             ),
-            Self::ProduceInterruptedToolOutput {
+            Self::InterruptTool {
                 tool: ConfiguredTool::Toolkit(toolkit, tool),
                 call_id,
                 source: _,
             } => write!(
                 f,
-                r#"could not produce interrupted output from tool "{tool}" of toolkit "{}" for tool call "{call_id}""#,
+                r#"could not interrupt tool "{tool}" of toolkit "{}" for tool call "{call_id}""#,
                 toolkit.name,
             ),
             Self::ProduceUnknownToolOutput {
@@ -472,7 +472,7 @@ where
             | Self::CompactModelInput { source, .. } => Some(source),
             Self::LoadTools { source, .. }
             | Self::ExecuteTool { source, .. }
-            | Self::ProduceInterruptedToolOutput { source, .. }
+            | Self::InterruptTool { source, .. }
             | Self::ProduceUnknownToolOutput { source, .. } => Some(source),
             Self::ApplyModelParameters { source, .. }
             | Self::ApplyToolParameters { source, .. }

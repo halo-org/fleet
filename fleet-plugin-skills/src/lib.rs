@@ -8,7 +8,7 @@ mod write;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError,
         },
         fleet::providers::{
             blobs::{self, BlobsError, BlobsErrorKind},
@@ -56,7 +56,6 @@ impl Guest for Skills {
     async fn execute(
         context: ToolContext,
         is_retry: bool,
-        _resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         output_stream(async move {
@@ -81,11 +80,7 @@ impl Guest for Skills {
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupted_output(
-        context: ToolContext,
-        _resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
+    async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
         Ok(error_output(match context.tool.name.as_str() {
             "copy_skill" => {
                 "The tool call was interrupted. Some files may already have been copied."
@@ -140,7 +135,6 @@ async fn workspace() -> Result<WorkspaceBinding, Error> {
                 ))
             }
             _ => Error::Tools(ToolsError {
-                kind: ToolsErrorKind::Other,
                 recovery: Recovery::Unknown,
                 message: format!("failed to open workspace: {}", error.message),
             }),
@@ -178,14 +172,7 @@ impl From<serde_json::Error> for Error {
 
 impl From<WorkspacesError> for Error {
     fn from(error: WorkspacesError) -> Self {
-        match error.kind {
-            WorkspacesErrorKind::UnsafeToRetry => Self::Tools(ToolsError {
-                kind: ToolsErrorKind::UnsafeToRetry,
-                recovery: Recovery::Unknown,
-                message: error.message,
-            }),
-            _ => Self::Input(error.message),
-        }
+        Self::Input(error.message)
     }
 }
 
@@ -195,7 +182,6 @@ impl From<BlobsError> for Error {
             BlobsErrorKind::TooLarge => Self::Input("The image is too large to read.".into()),
             BlobsErrorKind::InvalidData => Self::Input("The image is invalid.".into()),
             _ => Self::Tools(ToolsError {
-                kind: ToolsErrorKind::Other,
                 recovery: Recovery::Unknown,
                 message: format!("failed to store image: {}", error.message),
             }),
@@ -205,7 +191,6 @@ impl From<BlobsError> for Error {
 
 fn service_error(context: &str, error: &SkillsError) -> Error {
     Error::Tools(ToolsError {
-        kind: ToolsErrorKind::Other,
         recovery: Recovery::Unknown,
         message: format!("{context}: {}", error.message),
     })

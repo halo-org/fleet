@@ -3,6 +3,7 @@ package fleet:test-worker@0.0.0;
 world plugin {
     import fleet:providers/agents@0.0.0;
     import fleet:providers/blobs@0.0.0;
+    import fleet:providers/call-state@0.0.0;
     import fleet:providers/configuration@0.0.0;
     import fleet:providers/tool-access@0.0.0;
     import fleet:providers/workers@0.0.0;

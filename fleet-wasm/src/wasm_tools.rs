@@ -11,7 +11,7 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
-use fleet_core::{ContentBlock, JsonObject, Tool, ToolContext, ToolDetach, ToolEvent, ToolOutput};
+use fleet_core::{ContentBlock, JsonObject, Tool, ToolContext, ToolEvent, ToolOutput};
 use futures_channel::{mpsc, oneshot};
 use futures_util::{Sink as _, Stream, StreamExt as _, future, stream};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
 /// or until its stream is dropped.
 #[derive(Clone)]
 pub struct WasmTools {
+    call_state: Option<crate::WasmCallState>,
     list: WasmToolList,
     blobs: Option<crate::WasmBlobs>,
     roles: Option<crate::WasmRoles>,
@@ -54,6 +55,7 @@ impl WasmTools {
     ) -> Result<Self, WasmError> {
         Ok(Self {
             list: WasmToolList::default(),
+            call_state: None,
             blobs: None,
             roles: None,
             skills: None,
@@ -62,6 +64,10 @@ impl WasmTools {
             environment,
             workers,
         })
+    }
+
+    pub(crate) fn set_call_state(&mut self, state: Option<crate::WasmCallState>) {
+        self.call_state = state;
     }
 
     pub(crate) fn set_blobs(&mut self, blobs: Option<crate::WasmBlobs>) {
@@ -140,13 +146,11 @@ impl WasmTools {
         definition: Option<&Tool>,
         context: &ToolContext,
         is_retry: bool,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> impl Stream<Item = Result<ToolEvent, WasmError>> + Send + use<> {
         let tools = self.clone();
         let tool_context = types::ToolContext::new(name, definition, context);
-        let mut store = self.execution_store(context);
-        let resume = resume.map(Into::into);
+        let mut store = self.call_store(context, true);
         let input = serde_json::to_string(input);
         let (sender, receiver) = mpsc::channel(0);
         let run = async move {
@@ -161,7 +165,7 @@ impl WasmTools {
                 .run_concurrent(async |accessor| {
                     let events = instance
                         .fleet_providers_tools()
-                        .call_execute(accessor, tool_context, is_retry, resume, input)
+                        .call_execute(accessor, tool_context, is_retry, input)
                         .await
                         .map_err(WasmError::runtime)?;
                     accessor
@@ -192,13 +196,12 @@ impl WasmTools {
             let context = context.clone();
             async move {
                 match event? {
-                    ToolEvent::Detached(detach) => Ok(ToolEvent::Detached(ToolDetach {
-                        output: tools
-                            .validate_output(&context, limit_output(detach.output))
+                    ToolEvent::Detached(output) => Ok(ToolEvent::Detached(
+                        tools
+                            .validate_output(&context, limit_output(output))
                             .await?,
-                        resume: detach.resume,
-                    })),
-                    ToolEvent::Suspended(suspension) => Ok(ToolEvent::Suspended(suspension)),
+                    )),
+                    ToolEvent::Suspended(until) => Ok(ToolEvent::Suspended(until)),
                     ToolEvent::Output(output) => Ok(ToolEvent::Output(
                         tools
                             .validate_output(&context, limit_output(output))
@@ -209,32 +212,31 @@ impl WasmTools {
         })
     }
 
-    pub(crate) async fn interrupted_output(
+    pub(crate) async fn interrupt(
         &self,
         name: &str,
         definition: Option<&Tool>,
         context: &ToolContext,
-        resume: Option<&str>,
         input: &JsonObject,
     ) -> Result<ToolOutput, WasmError> {
         let tool_context = types::ToolContext::new(name, definition, context);
-        let mut store = self.store();
+        if let Some(access) = &self.environment.tool_access {
+            access
+                .interrupt(context.agent_id, context.call_id.clone())
+                .await?;
+        }
+        let mut store = self.call_store(context, false);
         let instance = self
             .instance
             .instantiate_async(&mut store)
             .await
             .map_err(WasmError::runtime)?;
         let input = serde_json::to_string(input)?;
-        store.data_mut().set_blobs(
-            self.blobs
-                .as_ref()
-                .and_then(|blobs| blobs.for_call(context.agent_id, context.call_id.clone())),
-        );
         let output = store
             .run_concurrent(async |accessor| {
                 instance
                     .fleet_providers_tools()
-                    .call_interrupted_output(accessor, tool_context, resume.map(Into::into), input)
+                    .call_interrupt(accessor, tool_context, input)
                     .await
             })
             .await
@@ -246,13 +248,27 @@ impl WasmTools {
             .await
     }
 
-    fn execution_store(&self, context: &ToolContext) -> Store<WasmState> {
+    fn call_store(&self, context: &ToolContext, executing: bool) -> Store<WasmState> {
         let mut store = self.store();
         store.data_mut().set_blobs(
             self.blobs
                 .as_ref()
                 .and_then(|blobs| blobs.for_call(context.agent_id, context.call_id.clone())),
         );
+        store.data_mut().set_workspace_access(
+            self.environment
+                .workspace_access
+                .as_ref()
+                .map(|access| access.for_agent(context.agent_id)),
+        );
+        store.data_mut().set_checkpoint(
+            self.call_state
+                .as_ref()
+                .map(|state| state.for_call(context.agent_id, context.call_id.clone(), executing)),
+        );
+        if !executing {
+            return store;
+        }
         store.data_mut().set_roles(
             self.roles
                 .as_ref()
@@ -281,12 +297,6 @@ impl WasmTools {
                 .tool_access
                 .as_ref()
                 .map(|access| access.for_call(context.agent_id, context.call_id.clone())),
-        );
-        store.data_mut().set_workspace_access(
-            self.environment
-                .workspace_access
-                .as_ref()
-                .map(|access| access.for_agent(context.agent_id)),
         );
         store
     }
@@ -358,9 +368,7 @@ impl StreamConsumer<WasmState> for EventConsumer {
                     tools::ToolEvent::Detached(detach) => {
                         detach.try_into().map(ToolEvent::Detached)
                     }
-                    tools::ToolEvent::Suspended(suspension) => {
-                        Ok(ToolEvent::Suspended(suspension.into()))
-                    }
+                    tools::ToolEvent::Suspended(until) => Ok(ToolEvent::Suspended(until.into())),
                     tools::ToolEvent::Output(output) => output.try_into().map(ToolEvent::Output),
                 });
             let finished = matches!(

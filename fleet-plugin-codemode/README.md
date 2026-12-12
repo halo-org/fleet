@@ -52,8 +52,8 @@ makes the same calls in the same order when the role lists the same tools and th
 the same results, and each call is keyed by its position. When Fleet retries `execute`, the
 script runs again from the start, tool access returns the stored outputs of the calls that
 completed, and the script continues past the call that failed. A call that was still running
-when an attempt failed runs again as a retry, so a tool that is unsafe to retry returns its
-interrupted output to the script. `Promise.race` settles with the call made first, not the one
+when an attempt failed runs again as a retry, so a tool that is unsafe to retry returns an
+error output to the script. `Promise.race` settles with the call made first, not the one
 that finishes first.
 
 If a retried run makes a different call under the key of a call an earlier attempt made, as can

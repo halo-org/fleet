@@ -7,7 +7,7 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage,
-    RuntimeStore as _, ToolCall, ToolCallId, ToolDetach, ToolKey, ToolOutput, ToolResult,
+    RuntimeStore as _, ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{MessageCounts, PendingToolCall, TaskStatus};
 use fleet_store::{Store, StoreError};
@@ -536,10 +536,7 @@ fn state_reports_detached_calls_as_async() {
             output: vec![ModelOutput::ToolCall(sync.clone())],
             ..response(&[])
         };
-        let detach = ToolDetach {
-            output: result("sync").output,
-            resume: None,
-        };
+        let detach = result("sync").output;
         let access = store.tool_call_access(1.into(), "drive".into());
 
         store

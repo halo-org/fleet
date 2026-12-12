@@ -8,11 +8,11 @@ mod files;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, Toolkit, ToolsError,
-            ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError,
         },
         fleet::providers::{
             blobs::{self, BlobsError, BlobsErrorKind},
+            call_state,
             types::{
                 self, AgentId, BlobId, ContentBlock, Tool, ToolContext, ToolOutput,
                 WorkspacesError, WorkspacesErrorKind,
@@ -53,31 +53,34 @@ impl Guest for Tools {
     async fn execute(
         context: ToolContext,
         is_retry: bool,
-        resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         let (mut writer, reader) = bindings::wit_stream::new();
         drop(wit_bindgen::spawn_local(async move {
-            let output = execute(&context, is_retry, resume, &input, &mut writer).await;
+            let output = execute(&context, is_retry, &input, &mut writer).await;
             drop(writer.write_one(output.map(ToolEvent::Output)).await);
         }));
         reader
     }
 
-    #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupted_output(
-        _context: ToolContext,
-        resume: Option<String>,
-        _input: String,
-    ) -> Result<ToolOutput, ToolsError> {
-        let mut message =
-            String::from("The tool call was interrupted. Its effects may have already occurred.");
-        if let Some(path) = resume {
-            message.push_str("\nOutput: ");
-            message.push_str(&path);
-        }
-        Ok(error_output(message))
+    async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+        let log = if context.tool.name == "bash" {
+            bash::interrupt(&context).await?
+        } else {
+            None
+        };
+        Ok(interrupted(log.as_deref()))
     }
+}
+
+fn interrupted(log: Option<&str>) -> ToolOutput {
+    let mut message =
+        String::from("The tool call was interrupted. Its effects may have already occurred.");
+    if let Some(path) = log {
+        message.push_str("\nOutput: ");
+        message.push_str(path);
+    }
+    error_output(message)
 }
 
 type Events = wit_bindgen::StreamWriter<Result<ToolEvent, ToolsError>>;
@@ -85,7 +88,6 @@ type Events = wit_bindgen::StreamWriter<Result<ToolEvent, ToolsError>>;
 async fn execute(
     context: &ToolContext,
     is_retry: bool,
-    resume: Option<String>,
     input: &str,
     writer: &mut Events,
 ) -> Result<ToolOutput, ToolsError> {
@@ -109,18 +111,7 @@ async fn execute(
         },
     };
     let result = match context.tool.name.as_str() {
-        "bash" => {
-            bash::execute(
-                context,
-                &config,
-                workspace,
-                is_retry,
-                resume.is_some(),
-                input,
-                writer,
-            )
-            .await
-        }
+        "bash" => bash::execute(context, is_retry, &config, workspace, input, writer).await,
         "read" => files::read(context, &config, workspace, input).await,
         "write" => files::write(workspace, is_retry, input).await,
         "edit" => files::edit(&config, workspace, is_retry, input).await,
@@ -129,12 +120,8 @@ async fn execute(
     match result {
         Ok(output) => Ok(output),
         Err(Error::Input(message)) => Ok(error_output(message)),
-        Err(Error::Workspace(error)) => match error.kind {
-            WorkspacesErrorKind::UnsafeToRetry => Err(service_error(error)),
-            _ => Ok(error_output(error.message)),
-        },
+        Err(Error::Workspace(error)) => Ok(error_output(error.message)),
         Err(Error::Blobs(error)) => Err(ToolsError {
-            kind: ToolsErrorKind::Other,
             recovery: Recovery::Unknown,
             message: format!("failed to access blob: {}", error.message),
         }),
@@ -169,10 +156,6 @@ impl From<BlobsError> for Error {
 
 fn service_error(error: WorkspacesError) -> ToolsError {
     ToolsError {
-        kind: match error.kind {
-            WorkspacesErrorKind::UnsafeToRetry => ToolsErrorKind::UnsafeToRetry,
-            _ => ToolsErrorKind::Other,
-        },
         recovery: Recovery::Unknown,
         message: error.message,
     }

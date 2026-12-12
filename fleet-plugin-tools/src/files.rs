@@ -1,6 +1,6 @@
 use crate::{
     AgentId, BlobId, BlobsErrorKind, Config, ContentBlock, Error, Tool, ToolContext, ToolOutput,
-    WorkspaceBinding, WorkspacesError, WorkspacesErrorKind, blobs, types,
+    WorkspaceBinding, blobs, types,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -163,7 +163,7 @@ pub async fn write(
     let input: Write = serde_json::from_str(input)?;
     validate_path(&input.path)?;
     if is_retry {
-        return Err(unsafe_retry());
+        return Ok(unsafe_retry());
     }
     let content = match (input.content, input.blob) {
         (Some(content), None) => content.into_bytes(),
@@ -196,7 +196,7 @@ pub async fn edit(
     let input: EditFile = serde_json::from_str(input)?;
     validate_path(&input.path)?;
     if is_retry {
-        return Err(unsafe_retry());
+        return Ok(unsafe_retry());
     }
     let original = crate::workspace_access::read(
         workspace.clone(),
@@ -312,11 +312,8 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn unsafe_retry() -> Error {
-    Error::Workspace(WorkspacesError {
-        kind: WorkspacesErrorKind::UnsafeToRetry,
-        message: "The file may have already changed. Read it before trying again.".into(),
-    })
+fn unsafe_retry() -> ToolOutput {
+    crate::error_output("The file may have already changed. Read it before trying again.")
 }
 
 #[cfg(test)]

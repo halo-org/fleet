@@ -4,26 +4,50 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+/// Fences a late start and waits for the timeout watchdog to signal the command's group.
+pub const CANCEL: &str = r#"d=/tmp/fleet-exec-$1
+mkdir -m 700 -- "$d.stop" 2>/dev/null || [ -d "$d.stop" ] || exit 1
+if [ -p "$d/stop" ]; then
+    exec 9<>"$d/stop" || { [ ! -p "$d/stop" ]; exit; }
+    printf '\n' >&9 || exit 1
+    flock -w 5 9 || { echo 'command did not acknowledge cancellation' >&2; exit 1; }
+    rm -rf -- "$d"
+fi"#;
+
 /// Reads the command from standard input, runs it and reports buffered output.
 ///
 /// Exports variables with a builtin so their values stay out of process arguments. Unsetting them
 /// first keeps special shell variables from altering their values.
 /// Prints keepalive lines while the command runs so idle connections stay open.
-/// Sets the exit trap only after starting the background subshells. A helper receiving SIGTERM
-/// before bash resets its inherited traps could otherwise delete the output before the wrapper
-/// reads it.
+/// The wrapper and watchdog hold the pipe lock. A leftover pipe without owners cannot stall
+/// cancellation. Install exit traps after spawning helpers so they cannot inherit cleanup.
 const SCRIPT: &str = r#"set -m
 IFS= read -r -d '' t; IFS= read -r -d '' l; IFS= read -r -d '' c
 IFS= read -r -d '' n; e=(); for ((i=0;i<n;i++)); do IFS= read -r -d '' v; e+=("$v"); done
 IFS= read -r -d '' n; a=(); for ((i=0;i<n;i++)); do IFS= read -r -d '' v; a+=("$v"); done
+IFS= read -r -d '' id
 cd -- "$c" || exit 1
-d=$(mktemp -d) || exit 1
+if [ -n "$id" ]; then
+    d=/tmp/fleet-exec-$id
+    mkdir -m 700 -- "$d" || exit 1
+    mkfifo -m 600 "$d/stop" && exec 9<>"$d/stop" && flock -n 9 || { rm -rf -- "$d"; exit 1; }
+    if [ -d "$d.stop" ]; then rm -rf -- "$d"; exit 1; fi
+else
+    d=$(mktemp -d) || exit 1
+fi
 x() { unset -v -- a e "${@%%=*}"; [ "$#" = 0 ] || export -- "$@"; }
-(set -- "${a[@]}"; x "${e[@]}" 2>/dev/null || { echo 'could not set environment variables' >&2; exit 125; }; exec env -- "$@") <&0 >"$d/1" 2>"$d/2" & p=$!
-(sleep "$t"; : >"$d/t"; kill -KILL -- -"$p") >/dev/null 2>&1 & w=$!
-(while sleep 10; do echo .; done) & k=$!
-trap 'rm -rf -- "$d"' EXIT
+(set -- "${a[@]}"; x "${e[@]}" 2>/dev/null || { echo 'could not set environment variables' >&2; exit 125; }; exec env -- "$@") <&0 9>&- >"$d/1" 2>"$d/2" & p=$!
+(if [ -n "$id" ]; then
+    IFS= read -r -t "$t" <&9 || : >"$d/t"
+else
+    sleep "$t"; : >"$d/t"
+fi
+kill -KILL -- -"$p"
+kill -0 "$$" || rm -rf -- "$d") >/dev/null 2>&1 & w=$!
+(while sleep 10; do echo .; done) 9>&- & k=$!
+trap 'rm -f -- "$d/1" "$d/2" "$d/t"' EXIT
 wait "$p"; s=$?
+trap 'rm -rf -- "$d"' EXIT
 kill -- -"$w" -"$k" 2>/dev/null; wait
 if [ -e "$d/t" ]; then echo timeout; else echo "exit $s"; fi
 for f in "$d/1" "$d/2"; do
@@ -83,6 +107,7 @@ pub fn body(command: WorkspaceCommand, cwd: &str) -> Result<Vec<u8>, WorkspacesE
     fields.push(command.args.len().saturating_add(1).to_string());
     fields.push(command.program);
     fields.extend(command.args);
+    fields.push(command.id);
     if fields.iter().any(|field| field.contains('\0')) {
         return Err(crate::error(
             WorkspacesErrorKind::Other,
@@ -230,7 +255,7 @@ mod tests {
 
         assert_eq!(
             body,
-            b"1.500\x00100\x00/home/sprite\x001\x00NAME=a=b\x003\x00printf\x00%s\n\x00a b\x00input",
+            b"1.500\x00100\x00/home/sprite\x001\x00NAME=a=b\x003\x00printf\x00%s\n\x00a b\x001\x00input",
         );
     }
 
@@ -262,6 +287,79 @@ mod tests {
 
             assert!(matches!(error.kind, WorkspacesErrorKind::Other));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_after_the_sprite_lost_its_processes_clears_the_pipe() {
+        use std::{fs, process::Command};
+
+        let id = format!("stale-{}", std::process::id());
+        let directory = format!("/tmp/fleet-exec-{id}");
+        fs::create_dir(&directory).unwrap();
+        let pipe = Command::new("mkfifo")
+            .arg(format!("{directory}/stop"))
+            .status()
+            .unwrap();
+        assert!(pipe.success());
+
+        let status = Command::new("bash")
+            .args(["-c", CANCEL, "bash", &id])
+            .status()
+            .unwrap();
+
+        assert!(status.success());
+        assert!(!fs::exists(&directory).unwrap());
+        fs::remove_dir(format!("{directory}.stop")).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_stops_the_group_and_fences_late_starts() {
+        use core::time::Duration;
+        use std::{fs, process::Command, thread};
+
+        let id = format!("test-{}", std::process::id());
+        let directory = format!("/tmp/fleet-exec-{id}-test");
+        fs::create_dir(&directory).unwrap();
+        let run = || WorkspaceCommand {
+            id: id.clone(),
+            program: "bash".into(),
+            args: vec![
+                "-c".into(),
+                "(touch started; sleep 1; touch finished) & wait".into(),
+            ],
+            timeout_ms: 5000,
+            ..command()
+        };
+        let cancel = || {
+            let status = Command::new("bash")
+                .args(["-c", CANCEL, "bash", &id])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        let first = run();
+        let cwd = directory.clone();
+        let running = thread::spawn(move || local(first, &cwd));
+        let started = format!("{directory}/started");
+        while !fs::exists(&started).unwrap() {
+            assert!(!running.is_finished());
+            thread::sleep(Duration::from_millis(10));
+        }
+        cancel();
+        let result = parse(&running.join().unwrap()).unwrap();
+        assert!(matches!(result.exit, WorkspaceExit::Code(137)));
+        cancel();
+        fs::remove_file(&started).unwrap();
+        let late = local(run(), &directory);
+        assert!(parse(&late).is_err());
+        thread::sleep(Duration::from_millis(1100));
+        assert!(!fs::exists(&started).unwrap());
+        assert!(!fs::exists(format!("{directory}/finished")).unwrap());
+        fs::remove_dir(directory).unwrap();
+        fs::remove_dir(format!("/tmp/fleet-exec-{id}.stop")).unwrap();
     }
 
     #[cfg(target_os = "linux")]

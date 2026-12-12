@@ -3,6 +3,7 @@ package fleet:plugin-tools@0.0.0;
 /// Basic tools backed by workspace providers.
 world plugin {
     import fleet:providers/blobs@0.0.0;
+    import fleet:providers/call-state@0.0.0;
     import fleet:providers/configuration@0.0.0;
     import fleet:providers/tool-calls@0.0.0;
     import fleet:providers/workspace-access@0.0.0;

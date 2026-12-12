@@ -1,7 +1,7 @@
 /// Provides access to tools.
 ///
 /// Tools should keep their output to a sensible size for a model's context. For outputs from
-/// execute, including those of detaches, and interrupted-output, the host keeps the start and end
+/// execute, including those of detaches, and interrupt, the host keeps the start and end
 /// of text content over 128 KiB across all blocks. It drops structured content over 128 KiB of
 /// JSON.
 interface tools {
@@ -9,22 +9,12 @@ interface tools {
         json-object, tool, tool-alias, tool-name, toolkit-name, tool-context, tool-output, recovery,
     };
 
-    /// The kind of error returned by a tools provider.
-    enum tools-error-kind {
-        /// Retrying the tool call risks repeating effects of an earlier attempt.
-        unsafe-to-retry,
-        /// An error not covered by any other kind.
-        other,
-    }
-
     /// An error returned by a tools provider.
     record tools-error {
-        /// The kind of error.
-        kind: tools-error-kind,
         /// When retrying the call may succeed.
         ///
-        /// Unless the kind is unsafe-to-retry, Fleet stalls the agent for never, until the time
-        /// for at, and retries with backoff for unknown.
+        /// Fleet stalls the agent for never, until the time for at, and retries with backoff
+        /// for unknown.
         recovery: recovery,
         /// A description of the error.
         message: string,
@@ -63,42 +53,19 @@ interface tools {
         max-age: max-age,
     }
 
-    /// A tool call that continues in the background.
-    ///
-    /// Once its detach is recorded, a call counts as an async call.
-    record tool-detach {
-        /// The output the model sees until the call has a result.
-        ///
-        /// The output of an async call is not shown.
-        output: tool-output,
-        /// A value passed back to the tool when the call is retried or interrupted.
-        resume: option<string>,
-    }
-
-    /// A tool call that waits until a time.
-    ///
-    /// Once the time has passed, the host executes the call again. That execution is not a retry.
-    record tool-suspension {
-        /// When the host executes the call again, in Unix milliseconds.
-        until: u64,
-        /// A value passed back to the tool when the call is executed again, retried or interrupted.
-        ///
-        /// It replaces any value saved earlier.
-        resume: option<string>,
-    }
-
     /// An event of a tool call's execution.
     variant tool-event {
         /// The call continues in the background.
         ///
         /// Only the first detach of a call counts. A call that binds task handles binds them
         /// before it detaches.
-        detached(tool-detach),
-        /// The call waits until a time, which ends this execution without resolving it.
+        /// The output is shown to the model unless the call was already async.
+        detached(tool-output),
+        /// The call waits until the given time in Unix milliseconds.
         ///
         /// Only a call that the host executes for an agent can suspend. A call made through tool
         /// access fails instead.
-        suspended(tool-suspension),
+        suspended(u64),
         /// The output of the call, which ends its execution.
         output(tool-output),
     }
@@ -112,12 +79,11 @@ interface tools {
 
     /// Streams the execution of a tool.
     ///
-    /// The context names one tool, also when a model called it through a toolkit.
-    ///
-    /// is-retry indicates whether this execution of the call may have been attempted before.
-    /// An earlier attempt may still be running or may already have completed. The execution after
-    /// a suspension is not a retry. Resume is the value saved when an earlier execution detached or
-    /// suspended the call.
+    /// The context names one tool, also when a model called it through a toolkit. is-retry
+    /// indicates whether this execution may have been attempted before. The first execution
+    /// after suspension is not a retry. If retrying is unsafe, return an output with is-error set.
+    /// A retry can start after a checkpoint but before the host records a detach or suspension.
+    /// Repeat the scheduling decision if it still applies.
     ///
     /// A successful stream emits exactly one output or suspended as its final item. Before it,
     /// detached lets the call continue in the background. Ending without either means an
@@ -126,19 +92,15 @@ interface tools {
     execute: async func(
         context: tool-context,
         is-retry: bool,
-        resume: option<string>,
         input: json-object,
     ) -> stream<result<tool-event, tools-error>>;
 
-    /// Returns the output for an interrupted tool call.
+    /// Interrupts a cancelled call and returns its output.
     ///
-    /// The host has stopped executing the call. The tool may clean up work that continues
-    /// elsewhere, such as the work identified by resume, the value saved when the call detached or
-    /// suspended.
-    /// This may be called more than once for a call.
-    interrupted-output: async func(
+    /// Use call-state.get to recover the last checkpoint. Cleanup must be safe to repeat,
+    /// including after a restart. The call may not have started yet.
+    interrupt: async func(
         context: tool-context,
-        resume: option<string>,
         input: json-object,
     ) -> result<tool-output, tools-error>;
 }

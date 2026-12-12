@@ -29,6 +29,7 @@ pub struct WasmEnvironment {
 }
 
 pub struct WasmState {
+    checkpoint: Option<crate::wasm_call_state::Checkpoint>,
     agents: Option<WasmAgents>,
     workspace_access: Option<WasmWorkspaceAccess>,
     tool_calls: Option<WasmToolCalls>,
@@ -67,6 +68,7 @@ impl WasmState {
         *wasi.filesystem() = filesystem;
 
         Self {
+            checkpoint: None,
             agents,
             workspace_access,
             tool_calls,
@@ -118,6 +120,14 @@ impl WasmState {
 
     pub fn set_tool_calls(&mut self, tool_calls: Option<WasmToolCalls>) {
         self.tool_calls = tool_calls;
+    }
+
+    pub const fn checkpoint(&self) -> Option<&crate::wasm_call_state::Checkpoint> {
+        self.checkpoint.as_ref()
+    }
+
+    pub fn set_checkpoint(&mut self, checkpoint: Option<crate::wasm_call_state::Checkpoint>) {
+        self.checkpoint = checkpoint;
     }
 
     pub fn tool_access(&self) -> Option<WasmToolAccess> {

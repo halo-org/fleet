@@ -6,13 +6,58 @@
 //! caller's generation as eight big-endian bytes.
 
 use crate::{
-    StoreError,
+    Store, StoreError,
     records::{self, Records},
 };
-use redb::Table;
+use fleet_core::{AgentId, ToolCallId};
+use redb::{ReadableDatabase as _, ReadableTable as _, Table};
 
 /// A receipt, state or size of tool access within a driving call, keyed by the agent.
 pub const TOOL_ACCESS: u8 = 26;
+
+impl Store {
+    /// Returns a pending tool call's private checkpoint, including during interruption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ScopeClosed`] for an absent or resolved call.
+    pub async fn tool_checkpoint(
+        &self,
+        agent: AgentId,
+        call: &ToolCallId,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        read(self, agent, call, &[]).await
+    }
+}
+
+pub async fn read(
+    store: &Store,
+    agent: AgentId,
+    call: &ToolCallId,
+    keys: &[(u64, String)],
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let agent = u128::from(agent);
+    let call = call.to_string();
+    let key = key(agent, &(&call, keys))?;
+    store
+        .worker()
+        .call(move |worker| {
+            let transaction = worker.database.begin_read()?;
+            let records = Records(transaction.open_table(records::RECORDS)?);
+            if records
+                .get::<String>(&records::key(records::PENDING_TOOL, agent, call.as_bytes()))?
+                .is_none()
+            {
+                return Err(StoreError::ScopeClosed);
+            }
+            records
+                .0
+                .get(key.as_slice())?
+                .map(|value| Ok(checkpoint(value.value())?.1.to_vec()))
+                .transpose()
+        })
+        .await
+}
 
 /// Removes the receipts and state of a driving call.
 pub fn remove(
@@ -45,4 +90,119 @@ pub fn prefix(agent: u128, value: &impl serde::Serialize) -> Result<Vec<u8>, Sto
     let mut key = key(agent, value)?;
     while key.pop_if(|byte| *byte == b']').is_some() {}
     Ok(key)
+}
+
+/// Replaces the checkpoint and accounts for it and any forgotten receipts.
+pub fn save(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    size: &[u8],
+    key: &[u8],
+    state: &[u8],
+    removed: u64,
+) -> Result<(), StoreError> {
+    let generation = generation(records, key)?.saturating_add(1);
+    let value = [generation.to_be_bytes().as_slice(), state].concat();
+    replace(records, size, key, &value, removed)
+}
+
+/// Replaces a checkpoint or receipt, updating the driving call's stored size.
+pub fn replace(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    size: &[u8],
+    key: &[u8],
+    value: &[u8],
+    mut removed: u64,
+) -> Result<(), StoreError> {
+    if let Some(previous) = records.0.insert(key, value)? {
+        removed = removed
+            .saturating_add(len(key))
+            .saturating_add(len(previous.value()));
+    }
+    let bytes = records
+        .get::<u64>(size)?
+        .unwrap_or(0)
+        .saturating_sub(removed)
+        .saturating_add(len(key))
+        .saturating_add(len(value));
+    records.put(size, &bytes)
+}
+
+/// Returns the generation of the caller with the given state key.
+pub fn generation<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    key: &[u8],
+) -> Result<u64, StoreError> {
+    records
+        .0
+        .get(key)?
+        .map_or(Ok(0), |value| Ok(checkpoint(value.value())?.0))
+}
+
+/// Splits a caller's stored checkpoint into its generation and state.
+pub fn checkpoint(value: &[u8]) -> Result<(u64, &[u8]), StoreError> {
+    let (generation, state) = value.split_first_chunk().ok_or_else(|| {
+        StoreError::Encoding(serde::de::Error::custom(
+            "tool access state lacks a generation",
+        ))
+    })?;
+    Ok((u64::from_be_bytes(*generation), state))
+}
+
+pub fn len(value: &[u8]) -> u64 {
+    u64::try_from(value.len()).expect("stored values fit in u64")
+}
+
+/// Moves format 13 resume values to the driving calls' private checkpoints.
+pub fn migrate_checkpoints(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+) -> Result<(), StoreError> {
+    #[derive(serde::Deserialize)]
+    struct Transition {
+        resume: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Legacy {
+        detach: Option<Transition>,
+        suspension: Option<Transition>,
+    }
+    let pending = records
+        .0
+        .range([records::PENDING_TOOL].as_slice()..[records::PENDING_TOOL + 1].as_slice())?
+        .map(|entry| {
+            let (key, value) = entry?;
+            let (_, suffix) = key
+                .value()
+                .split_first()
+                .ok_or(StoreError::UnsupportedFormat)?;
+            let (agent, _) = suffix
+                .split_first_chunk()
+                .ok_or(StoreError::UnsupportedFormat)?;
+            Ok((
+                u128::from_be_bytes(*agent),
+                serde_json::from_slice::<String>(value.value())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    for (agent, call) in pending {
+        let record_key = records::key(records::TOOL_CALL, agent, call.as_bytes());
+        let legacy = records
+            .get::<Legacy>(&record_key)?
+            .ok_or(StoreError::UnsupportedFormat)?;
+        if let Some(old) = legacy.suspension.or(legacy.detach) {
+            if let Some(resume) = old.resume {
+                let keys: &[(u64, String)] = &[];
+                let state = key(agent, &(&call, keys))?;
+                if generation(records, &state)? != 0 {
+                    return Err(StoreError::UnsupportedFormat);
+                }
+                let size = key(agent, &(&call,))?;
+                save(records, &size, &state, resume.as_bytes(), 0)?;
+            }
+            let record = records
+                .get::<records::ToolCallRecord>(&record_key)?
+                .ok_or(StoreError::UnsupportedFormat)?;
+            records.put(&record_key, &record)?;
+        }
+    }
+    Ok(())
 }

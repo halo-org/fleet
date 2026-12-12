@@ -1086,6 +1086,35 @@ fn delegated_tasks_can_be_awaited_and_cancelled() {
 }
 
 #[test]
+fn tools_checkpoint_without_access_to_other_tools() {
+    run_config(fixture_config(), async |fleet, _| {
+        let provider = json!({ "plugin": "fixture", "config": { "tools": ["compose"] }, "capabilities": { "workers": true } });
+        let (status, _) = put_provider(fleet, "fixture", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "compose": { "name": "fixture:compose" } },
+        });
+        let (status, _) = put(fleet, "/roles/composer", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "compose", "input": {"steps":[
+                    { "save": "private" }, { "state": null }, { "list": null }
+                ]} }] },
+                { "text": "Done." },
+            ],
+        });
+        start(fleet, "composer", &script).await;
+        let history = events(fleet, "1").await;
+        let results: Value =
+            serde_json::from_str(history[2]["output"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(results, json!([null, "private", {"error":"other"}]));
+    });
+}
+
+#[test]
 fn tools_call_the_tools_of_their_agents_role() {
     run_config(fixture_config(), async |fleet, _| {
         let provider = json!({
@@ -1209,6 +1238,7 @@ fn run_bash(test: impl AsyncFnOnce(&Fleet, &Path)) {
             "model": { "name": "sandbox:scripted" },
             "tools": {
                 "bash": { "name": "tools:bash", "config": { "output_limit": 5 } },
+                "cancel": { "name": "tasks:cancel" },
                 "wait": { "name": "tasks:wait" },
             },
             "workspace": { "name": "host:default", "config": { "cwd": "/tmp" } },
@@ -1334,6 +1364,64 @@ fn bash_can_background_immediately_and_still_time_out() {
             output["content"][0]["text"],
             format!("hello\n[timed out]\nOutput: {path}\n")
         );
+        remove_log(Path::new(path));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_background_bash_preserves_its_log_and_stops_the_command() {
+    run_bash(async |fleet, directory| {
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "bash", "input": {
+                    "command": "printf ready; while [ ! -f release ]; do sleep .05; done; touch finished",
+                    "cwd": directory, "background_after_ms": 0, "timeout_ms": 15000,
+                } }] },
+                { "text": "Waiting." },
+            ],
+        });
+        start(fleet, "runner", &script).await;
+        let history = events(fleet, "1").await;
+        let message = history[2]["output"]["content"][0]["text"].as_str().unwrap();
+        let (task, path) = message.split_once("\nOutput: ").unwrap();
+        let name = task
+            .strip_prefix("Running in the background as task ")
+            .unwrap()
+            .split_once('.')
+            .unwrap()
+            .0;
+        while !fs::read(path).is_ok_and(|log| log == b"ready") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancel = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "cancel", "input": { "tasks": [name] } }] },
+                { "text": "Done." },
+            ],
+        });
+
+        send(fleet, 2, &cancel).await;
+        fs::write(directory.join("release"), "").unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let history = events(fleet, "1").await;
+        let results: Vec<_> = history
+            .iter()
+            .filter(|event| event["type"] == "tool_result")
+            .collect();
+        assert_eq!(results[0]["output"]["is_error"], true);
+        assert!(
+            results[0]["output"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("Output: {path}"))
+        );
+        assert_eq!(
+            results[1]["output"]["content"][0]["text"],
+            format!("Stopped: {name}.")
+        );
+        assert!(!directory.join("finished").exists());
         remove_log(Path::new(path));
     });
 }
@@ -5122,6 +5210,7 @@ fn worker_imports() -> Value {
     json!([
         "fleet:providers/agents@0.0.0",
         "fleet:providers/blobs@0.0.0",
+        "fleet:providers/call-state@0.0.0",
         "fleet:providers/configuration@0.0.0",
         "fleet:providers/tool-access@0.0.0",
         "fleet:providers/workers@0.0.0",
@@ -5264,7 +5353,7 @@ async fn output(
     is_retry: bool,
     input: &JsonObject,
 ) -> Result<ToolOutput, WasmError> {
-    let mut events = pin!(registry.execute(context, is_retry, None, input));
+    let mut events = pin!(registry.execute(context, is_retry, input));
     loop {
         match events.next().await.expect("tools end with an output")? {
             ToolEvent::Output(output) => return Ok(output),
