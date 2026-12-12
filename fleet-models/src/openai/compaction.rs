@@ -1,7 +1,7 @@
 use super::{
     api,
-    client::{Client, ErrorScope},
-    images,
+    client::{Client, RequestScope},
+    images, input,
 };
 use crate::{Credentials, Http, OpenAiError};
 use fleet_core::{
@@ -9,21 +9,7 @@ use fleet_core::{
 };
 use fleet_kit::Blobs;
 use futures_util::StreamExt as _;
-use serde::Serialize;
-use serde_json::Value;
-
-#[derive(Serialize)]
-struct Request {
-    #[serde(flatten)]
-    base: api::Request,
-    context_management: [ContextManagement; 1],
-}
-
-#[derive(Serialize)]
-struct ContextManagement {
-    r#type: &'static str,
-    compact_threshold: u32,
-}
+use serde_json::{Value, json};
 
 pub async fn compact<H, C, B>(
     client: &Client<H, C>,
@@ -31,7 +17,7 @@ pub async fn compact<H, C, B>(
     mut request: api::Request,
     provenance: ModelProvenance,
     instructions: Option<&str>,
-    scope: ErrorScope,
+    scope: RequestScope,
 ) -> Result<ModelCompactionResponse, OpenAiError>
 where
     H: Http + Sync,
@@ -40,21 +26,24 @@ where
     B::Error: Send + Sync,
 {
     let references = images::resolve(&mut request.input, blobs).await?;
-    let response = client
-        .compact(
-            &api::CompactRequest {
-                model: &request.model,
-                input: &request.input,
-                instructions: instructions.or(request.instructions.as_deref()),
-                previous_response_id: request.previous_response_id.as_deref(),
-            },
-            scope,
-        )
-        .await;
-    let mut response = match response {
-        Ok(response) => response,
-        Err(error) if error.is_unsupported_route() => stream(client, request, scope).await?,
-        Err(error) => return Err(error),
+    let mut response = if scope.chatgpt_session.is_some() {
+        if let Some(instructions) = instructions {
+            request.input.push(input::developer(instructions));
+        }
+        request.input.push(json!({ "type": "compaction_trigger" }));
+        stream(client, &request, scope).await?
+    } else {
+        client
+            .compact(
+                &api::CompactRequest {
+                    model: &request.model,
+                    input: &request.input,
+                    instructions: instructions.or(request.instructions.as_deref()),
+                    previous_response_id: request.previous_response_id.as_deref(),
+                },
+                scope,
+            )
+            .await?
     };
     if response.output.is_empty() {
         return Err(invalid("compaction returned no context"));
@@ -82,34 +71,24 @@ where
 
 async fn stream<H: Http + Sync, C: Credentials + Sync>(
     client: &Client<H, C>,
-    mut request: api::Request,
-    scope: ErrorScope,
+    request: &api::Request,
+    scope: RequestScope,
 ) -> Result<api::CompactResponse, OpenAiError> {
-    if scope.continuation {
-        return Err(OpenAiError::new(
-            ModelsErrorKind::InvalidContinuation,
-            "streaming compaction requires the full input",
-        ));
-    }
-    request.store = false;
-    let request = Request {
-        base: request,
-        context_management: [ContextManagement {
-            r#type: "compaction",
-            compact_threshold: 1024,
-        }],
-    };
-    let mut events = client.events(&request, scope).await?;
+    let mut events = client.events(request, scope).await?;
+    let mut checkpoint = None;
     while let Some(event) = events.next().await {
         match event? {
             api::Event::OutputAdded {
                 output_index: 0,
                 item,
-            } if item.get("type").and_then(Value::as_str) == Some("compaction") => {}
+            } if checkpoint.is_none()
+                && item.get("type").and_then(Value::as_str) == Some("compaction") => {}
             api::Event::OutputDone {
                 output_index: 0,
                 item,
-            } if item.get("type").and_then(Value::as_str) == Some("compaction") => {
+            } if checkpoint.is_none()
+                && item.get("type").and_then(Value::as_str) == Some("compaction") =>
+            {
                 if item
                     .get("status")
                     .is_some_and(|status| !status.is_null() && status != "completed")
@@ -123,24 +102,24 @@ async fn stream<H: Http + Sync, C: Credentials + Sync>(
                 {
                     return Err(invalid("compaction has no encrypted content"));
                 }
+                checkpoint = Some(item);
+            }
+            api::Event::Completed { response } if response.error.is_none() => {
+                let item =
+                    checkpoint.ok_or_else(|| invalid("compaction returned no checkpoint"))?;
+                let usage = response
+                    .usage
+                    .ok_or_else(|| invalid("compaction returned no token usage"))?;
                 return Ok(api::CompactResponse {
                     output: vec![item],
-                    usage: api::Usage {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        input_tokens_details: api::InputTokensDetails::default(),
-                    },
+                    usage,
                 });
             }
             api::Event::Unknown => {}
-            _ => {
-                return Err(invalid(
-                    "compaction did not return a checkpoint before other output",
-                ));
-            }
+            _ => return Err(invalid("unexpected output during compaction")),
         }
     }
-    Err(invalid("compaction ended before completing a checkpoint"))
+    Err(invalid("compaction stream ended before completion"))
 }
 
 const fn invalid(message: &'static str) -> OpenAiError {

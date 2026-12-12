@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn encode(
+    prompt: Option<&str>,
     input: &[ModelInput],
     provenance: &ModelProvenance,
     names: &ToolNames,
@@ -14,6 +15,7 @@ pub fn encode(
     let mut items = Vec::new();
     let mut detached = BTreeSet::new();
 
+    let mut prompt_index = 0;
     for input in input {
         match input {
             ModelInput::User(_, content) => items.push(encode_user(content)),
@@ -41,6 +43,7 @@ pub fn encode(
                             )
                         })?;
                     items.extend(state.output);
+                    prompt_index = items.len();
                 } else if let Some(content) = &compaction.content {
                     items.push(json!({
                         "type": "message",
@@ -57,7 +60,18 @@ pub fn encode(
         }
     }
 
+    if let Some(prompt) = prompt {
+        items.insert(prompt_index, developer(prompt));
+    }
     Ok(items)
+}
+
+pub fn developer(content: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": content,
+    })
 }
 
 fn encode_result(result: &ToolResult) -> Value {
