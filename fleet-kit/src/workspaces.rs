@@ -224,6 +224,21 @@ pub trait Workspaces {
         is_retry: bool,
         command: &WorkspaceCommand,
     ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
+
+    /// Requests termination of the command after dropping its execution.
+    ///
+    /// Use the original workspace and command ID. Repeated requests and requests for an
+    /// absent command succeed. Cancellation cannot undo effects or guarantee that programs
+    /// that left the command's process group stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the provider cannot request termination.
+    fn cancel(
+        &self,
+        context: &WorkspaceContext,
+        id: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// The kind of error returned by a workspace provider.
@@ -301,6 +316,14 @@ macro_rules! impl_workspaces_for_pointer {
                 command: &WorkspaceCommand,
             ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send {
                 (**self).exec(context, is_retry, command)
+            }
+
+            fn cancel(
+                &self,
+                context: &WorkspaceContext,
+                id: &str,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                (**self).cancel(context, id)
             }
         }
     };

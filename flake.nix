@@ -194,6 +194,7 @@
         test = craneLib.cargoTest (
           workspace
           // {
+            nativeBuildInputs = workspace.nativeBuildInputs ++ [ pkgs.util-linux ];
             SSL_CERT_FILE = certificates;
             FLEET_TEST_WASM = testComponents;
           }

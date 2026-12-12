@@ -1,6 +1,9 @@
 mod background;
 
-use crate::{Config, Error, Events, Tool, ToolContext, ToolOutput, WorkspaceBinding, types};
+use crate::{
+    Config, Error, Events, Recovery, Tool, ToolContext, ToolOutput, ToolsError, WorkspaceBinding,
+    WorkspacesErrorKind, call_state, types, workspace_access,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,6 +16,99 @@ struct Input {
     cwd: Option<String>,
     timeout_ms: Option<u64>,
     background_after_ms: Option<u64>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Execution {
+    binding: Option<Binding>,
+    log: Option<String>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Binding {
+    workspace: String,
+    config: String,
+    id: [u64; 2],
+    directory: Option<String>,
+}
+
+impl Binding {
+    fn open(self, context: &ToolContext) -> WorkspaceBinding {
+        let [high, low] = self.id;
+        WorkspaceBinding {
+            context: types::WorkspaceContext {
+                workspace: types::Configured {
+                    name: self.workspace,
+                    config: self.config,
+                },
+                agent_id: context.agent_id,
+                id: types::WorkspaceId { high, low },
+            },
+            directory: self.directory,
+        }
+    }
+}
+
+async fn checkpoint(workspace: &WorkspaceBinding, log: Option<String>) -> Result<(), Error> {
+    let execution = Execution {
+        binding: Some(Binding {
+            workspace: workspace.context.workspace.name.clone(),
+            config: workspace.context.workspace.config.clone(),
+            id: [workspace.context.id.high, workspace.context.id.low],
+            directory: workspace.directory.clone(),
+        }),
+        log,
+    };
+    call_state::checkpoint(serde_json::to_vec(&execution).expect("execution serializes"))
+        .await
+        .map_err(|error| Error::Tools(checkpoint_error(&error)))
+}
+
+fn id(context: &ToolContext) -> String {
+    format!(
+        "{:016x}{:016x}:{}",
+        context.agent_id.high, context.agent_id.low, context.call_id,
+    )
+}
+
+async fn saved() -> Result<Option<Execution>, ToolsError> {
+    let Some(bytes) = call_state::get()
+        .await
+        .map_err(|error| checkpoint_error(&error))?
+    else {
+        return Ok(None);
+    };
+    if bytes.starts_with(b"/tmp/fleet-bash-") {
+        return Ok(Some(Execution {
+            binding: None,
+            log: Some(String::from_utf8_lossy(&bytes).into_owned()),
+        }));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| ToolsError {
+            recovery: Recovery::Never,
+            message: format!("invalid Bash checkpoint: {error}"),
+        })
+}
+
+pub async fn interrupt(context: &ToolContext) -> Result<Option<String>, ToolsError> {
+    let Some(execution) = saved().await? else {
+        return Ok(None);
+    };
+    if let Some(binding) = execution.binding {
+        workspace_access::cancel(binding.open(context), id(context))
+            .await
+            .map_err(crate::service_error)?;
+    }
+    Ok(execution.log)
+}
+
+fn checkpoint_error(error: &types::ToolAccessError) -> ToolsError {
+    ToolsError {
+        recovery: error.recovery,
+        message: format!("failed to access Bash checkpoint: {}", error.message),
+    }
 }
 
 pub fn metadata() -> Tool {
@@ -50,10 +146,9 @@ pub fn metadata() -> Tool {
 
 pub async fn execute(
     context: &ToolContext,
+    is_retry: bool,
     config: &Config,
     workspace: WorkspaceBinding,
-    is_retry: bool,
-    resumed: bool,
     input: &str,
     writer: &mut Events,
 ) -> Result<ToolOutput, Error> {
@@ -69,10 +164,7 @@ pub async fn execute(
         )));
     }
     let shell = config.shell.as_deref().unwrap_or("bash");
-    let id = format!(
-        "{:016x}{:016x}:{}",
-        context.agent_id.high, context.agent_id.low, context.call_id,
-    );
+    let id = id(context);
     let task = match input.background_after_ms {
         Some(delay) => Some(background::Task::bind(&id, delay).await?),
         None => None,
@@ -97,13 +189,37 @@ pub async fn execute(
         timeout_ms: timeout,
         output_limit: config.output_limit.unwrap_or(65_536),
     };
-    if let Some(task) = task {
-        return task
-            .execute(workspace, command, is_retry, resumed, writer)
-            .await;
+    let (workspace, resumed) =
+        if is_retry && let Some(saved) = saved().await.map_err(Error::Tools)? {
+            let workspace = saved
+                .binding
+                .map_or(workspace, |binding| binding.open(context));
+            (workspace, saved.log.is_some())
+        } else {
+            checkpoint(&workspace, None).await?;
+            (workspace, false)
+        };
+    let result = if let Some(task) = task {
+        task.execute(workspace, command, is_retry, resumed, writer)
+            .await
+    } else {
+        workspace_access::exec(workspace, is_retry, command)
+            .await
+            .map(|output| render(&output, None))
+            .map_err(Error::Workspace)
+    };
+    match result {
+        Err(Error::Workspace(error))
+            if matches!(error.kind, WorkspacesErrorKind::UnsafeToRetry) =>
+        {
+            let log = saved()
+                .await
+                .map_err(Error::Tools)?
+                .and_then(|execution| execution.log);
+            Ok(crate::interrupted(log.as_deref()))
+        }
+        result => result,
     }
-    let result = crate::workspace_access::exec(workspace, is_retry, command).await?;
-    Ok(render(&result, None))
 }
 
 fn render(result: &types::WorkspaceOutput, log: Option<&str>) -> ToolOutput {

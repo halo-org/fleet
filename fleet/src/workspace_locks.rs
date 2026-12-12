@@ -206,6 +206,11 @@ impl<W: Workspaces + Sync> Workspaces for LockingWorkspaces<W> {
         self.use_environment(context).await;
         self.workspaces.exec(context, is_retry, command).await
     }
+
+    async fn cancel(&self, context: &WorkspaceContext, id: &str) -> Result<(), W::Error> {
+        self.use_environment(context).await;
+        self.workspaces.cancel(context, id).await
+    }
 }
 
 impl<W: WorkspaceResolvers + Sync> WorkspaceResolvers for LockingWorkspaces<W> {

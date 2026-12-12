@@ -101,6 +101,35 @@ impl WasmWorkspaces {
             .map_err(WasmError::from_workspace)
     }
 
+    pub(crate) async fn cancel(
+        &self,
+        name: &str,
+        context: &WorkspaceContext,
+        id: &str,
+    ) -> Result<(), WasmError> {
+        let mut store = self.store();
+        let instance = self
+            .instance
+            .instantiate_async(&mut store)
+            .await
+            .map_err(WasmError::runtime)?;
+        store
+            .run_concurrent(async |accessor| {
+                instance
+                    .fleet_providers_workspaces()
+                    .call_cancel(
+                        accessor,
+                        types::WorkspaceContext::new(name, context),
+                        id.into(),
+                    )
+                    .await
+            })
+            .await
+            .flatten()
+            .map_err(WasmError::runtime)?
+            .map_err(WasmError::from_workspace)
+    }
+
     pub(crate) async fn read(
         &self,
         name: &str,

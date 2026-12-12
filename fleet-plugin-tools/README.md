@@ -50,8 +50,13 @@ and removes the files for commands that finished in the foreground. Background
 logs are not size limited or removed by the plugin. Interrupted calls can also
 leave files behind. With output redirected to a file, the command finishes when
 its shell exits. The result does not wait for later output from processes the
-shell leaves running. The workspace provider still controls cancellation,
-timeouts and retries.
+shell leaves running.
+
+Before dispatch, Bash checkpoints the workspace it opened. On cancellation it asks
+that provider to stop the original command, even if the role now selects another
+workspace. The PID is informational and is never used for cancellation. The
+provider determines which descendants stop. Cancellation cannot undo effects.
+Commands started with an older plugin have no saved workspace to cancel against.
 
 ## Build
 

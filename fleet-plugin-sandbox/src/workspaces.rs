@@ -93,6 +93,14 @@ impl Guest for Sandbox {
         workspace(&context)?;
         Ok(simulate(&command))
     }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "sandbox commands run no programs"
+    )]
+    async fn cancel(_: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
+        Ok(())
+    }
 }
 
 fn workspace(context: &WorkspaceContext) -> Result<String, WorkspacesError> {

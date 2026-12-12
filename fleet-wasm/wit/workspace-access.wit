@@ -50,6 +50,10 @@ interface workspace-access {
     /// Cancellation and retry follow the workspaces contract.
     exec: async func(binding: workspace-binding, is-retry: bool, command: workspace-command)
         -> result<workspace-output, workspaces-error>;
+
+    /// Requests termination after dropping exec. Use the original binding and command ID.
+    /// Repeated requests and requests for an absent command succeed.
+    cancel: async func(binding: workspace-binding, id: string) -> result<_, workspaces-error>;
 }
 
 world workspace-resolver-provider {
