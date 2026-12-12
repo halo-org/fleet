@@ -711,6 +711,7 @@ mod tests {
             output: 1,
             cache_read: 0,
             cache_write: 0,
+            context: None,
         };
         let output = data::ToolOutput {
             content: Vec::new(),

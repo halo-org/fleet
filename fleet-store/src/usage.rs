@@ -141,6 +141,7 @@ mod tests {
                             output: 1,
                             cache_read: 4,
                             cache_write: 2,
+                            context: None,
                         },
                     )?;
                 }

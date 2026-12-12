@@ -460,6 +460,7 @@ mod tests {
                     "output_tokens": 3,
                     "input_tokens_details": {
                         "cached_tokens": 4,
+                        "cache_write_tokens": 2,
                     },
                 },
             },
@@ -846,10 +847,11 @@ mod tests {
                         ModelOutput::Text("Done.".into())
                     ],
                     usage: ModelUsage {
-                        input: 8,
+                        input: 16,
                         output: 6,
-                        cache_read: 4,
-                        cache_write: 0
+                        cache_read: 8,
+                        cache_write: 4,
+                        context: 11,
                     },
                     provenance: models.provenance(&context),
                     continuation_token: None,
@@ -1570,6 +1572,7 @@ mod tests {
         assert_eq!(response.output, vec![ModelOutput::Text("Done.".into())]);
         assert_eq!(response.usage.input, 8);
         assert_eq!(response.usage.output, 3);
+        assert_eq!(response.usage.context, 11);
     }
 
     #[test]
@@ -1894,6 +1897,7 @@ mod tests {
                 output: 0,
                 cache_read: 0,
                 cache_write: 0,
+                context: 0,
             }
         );
         let requests = http.requests();

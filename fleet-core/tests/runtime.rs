@@ -206,6 +206,7 @@ fn run_defers_compaction_after_an_interrupt_until_a_message_arrives() {
                 output: 1,
                 cache_read: 0,
                 cache_write: 0,
+                context: u32::MAX,
             },
             provenance: ModelProvenance {
                 provider_id: "provider".into(),
@@ -292,6 +293,7 @@ fn run_interrupts_a_turn_without_its_async_tool_calls() {
                 output: 1,
                 cache_read: 0,
                 cache_write: 0,
+                context: 2,
             },
             provenance: ModelProvenance {
                 provider_id: "provider".into(),
@@ -455,6 +457,7 @@ fn run_stalls_agents_on_tool_errors_until_they_are_resumed() {
                 output: 1,
                 cache_read: 0,
                 cache_write: 0,
+                context: 2,
             },
             provenance: ModelProvenance {
                 provider_id: "provider".into(),
@@ -619,6 +622,7 @@ fn run_answers_direct_calls_to_hidden_tools_as_unknown() {
                 output: 1,
                 cache_read: 0,
                 cache_write: 0,
+                context: 2,
             },
             provenance: ModelProvenance {
                 provider_id: "provider".into(),
@@ -1356,6 +1360,7 @@ fn run_resumes_detached_tool_calls_from_compactions() {
                 output: 1,
                 cache_read: 0,
                 cache_write: 0,
+                context: u32::MAX,
             },
             provenance: ModelProvenance {
                 provider_id: "provider".into(),
@@ -2197,6 +2202,7 @@ async fn start_turn(
             output: 1,
             cache_read: 0,
             cache_write: 0,
+            context: 2,
         },
         provenance: ModelProvenance {
             provider_id: "provider".into(),

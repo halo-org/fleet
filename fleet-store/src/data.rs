@@ -96,6 +96,9 @@ pub struct ModelUsage {
     pub output: u32,
     pub cache_read: u32,
     pub cache_write: u32,
+    /// Absent in records written before context size was tracked separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +528,7 @@ impl From<fleet_core::ModelUsage> for ModelUsage {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            context: Some(value.context),
         }
     }
 }
@@ -536,6 +540,9 @@ impl From<ModelUsage> for fleet_core::ModelUsage {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            context: value
+                .context
+                .unwrap_or_else(|| value.input.saturating_add(value.output)),
         }
     }
 }
@@ -1067,6 +1074,20 @@ const fn is_client(origin: &MessageOrigin) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn old_usage_records_infer_context_from_input_and_output() {
+        let stored: ModelUsage = serde_json::from_value(json!({
+            "input": 100,
+            "output": 20,
+            "cache_read": 80,
+            "cache_write": 0,
+        }))
+        .unwrap();
+
+        let usage = fleet_core::ModelUsage::from(stored);
+        assert_eq!(usage.context, 120);
+    }
 
     #[test]
     fn tool_output_stores_absent_as_null_and_null_as_omitted() {

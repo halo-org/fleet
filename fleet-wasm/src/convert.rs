@@ -301,6 +301,7 @@ impl From<&ModelUsage> for types::ModelUsage {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            context: value.context,
         }
     }
 }
@@ -312,6 +313,7 @@ impl From<types::ModelUsage> for ModelUsage {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            context: value.context,
         }
     }
 }

@@ -51,9 +51,7 @@ where
         for index in 0.. {
             match self.get(index).await?.map(|event| &event.payload) {
                 Some(EventPayload::ModelResponse(response)) => {
-                    return Ok(Some(
-                        response.usage.input.saturating_add(response.usage.output),
-                    ));
+                    return Ok(Some(response.usage.context));
                 }
                 Some(EventPayload::Compaction(_)) | None => break,
                 Some(
@@ -85,6 +83,7 @@ mod tests {
         output: 20,
         cache_read: 50,
         cache_write: 25,
+        context: 120,
     };
 
     fn input(cursor: u128) -> Event {
@@ -372,6 +371,7 @@ mod tests {
             ModelUsage {
                 input: 200,
                 output: 40,
+                context: 240,
                 ..USAGE
             },
         );
@@ -384,6 +384,19 @@ mod tests {
             let token_count = event_log.last_token_count().await.unwrap();
             assert_eq!(token_count, Some(USAGE.input + USAGE.output));
         });
+    }
+
+    #[test]
+    fn last_token_count_prefers_context_size_to_total_usage() {
+        let usage = ModelUsage {
+            context: 70,
+            ..USAGE
+        };
+        let event = model_response(1, vec![], usage);
+        let mut event_log = EventLog::new(stream::iter([Ok::<_, fmt::Error>(event)]));
+
+        let count = futures_executor::block_on(event_log.last_token_count()).unwrap();
+        assert_eq!(count, Some(70));
     }
 
     #[test]

@@ -285,6 +285,7 @@ mod tests {
         output: 20,
         cache_read: 0,
         cache_write: 0,
+        context: 120,
     };
 
     fn context() -> ModelContext {

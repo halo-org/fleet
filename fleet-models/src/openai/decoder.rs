@@ -35,7 +35,7 @@ pub struct Decoder<'a> {
     offset: u32,
     last_phase: Option<api::Phase>,
     has_tool_call: bool,
-    output_tokens: u32,
+    usage: ModelUsage,
 }
 
 impl<'a> Decoder<'a> {
@@ -56,7 +56,13 @@ impl<'a> Decoder<'a> {
             offset: 0,
             last_phase: None,
             has_tool_call: false,
-            output_tokens: 0,
+            usage: ModelUsage {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context: 0,
+            },
         }
     }
 
@@ -303,12 +309,15 @@ impl<'a> Decoder<'a> {
             return Err(protocol("model response stopped before completion"));
         }
 
-        let mut usage: ModelUsage = response
+        let usage: ModelUsage = response
             .usage
             .ok_or_else(|| protocol("model response has no token usage"))?
             .into();
-        self.output_tokens = self.output_tokens.saturating_add(usage.output);
-        usage.output = self.output_tokens;
+        self.usage.context = usage.context;
+        self.usage.input = self.usage.input.saturating_add(usage.input);
+        self.usage.output = self.usage.output.saturating_add(usage.output);
+        self.usage.cache_read = self.usage.cache_read.saturating_add(usage.cache_read);
+        self.usage.cache_write = self.usage.cache_write.saturating_add(usage.cache_write);
 
         if !self.has_tool_call && (incomplete || self.last_phase == Some(api::Phase::Commentary)) {
             return Ok(Step::Continue);
@@ -327,7 +336,7 @@ impl<'a> Decoder<'a> {
         Ok(Step::Chunk(ModelResponseChunk::ResponseEnd(
             ModelResponse {
                 output: core::mem::take(&mut self.output).into_values().collect(),
-                usage,
+                usage: self.usage,
                 provenance: self.provenance.clone(),
                 continuation_token,
             },

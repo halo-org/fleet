@@ -288,6 +288,7 @@ mod tests {
         output: 1,
         cache_read: 0,
         cache_write: 0,
+        context: 2,
     };
 
     /// Records the input of each request and compacts input to all but its oldest item.

@@ -63,6 +63,7 @@ async fn agent(store: &Store) {
             output: 1,
             cache_read: 0,
             cache_write: 0,
+            context: 2,
         },
         provenance: ModelProvenance {
             provider_id: "provider".into(),
