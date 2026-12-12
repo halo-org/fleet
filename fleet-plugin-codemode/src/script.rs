@@ -98,36 +98,64 @@ enum End {
     Stopped(String),
 }
 
+/// A run of a script that has ended.
+pub struct Run<T> {
+    /// The value the script returned as its caller reads it, or the error that ended the run.
+    pub result: Result<T, String>,
+    /// The lines the script logged.
+    pub log: Vec<String>,
+    /// The images of the results the script received, in the order of their calls.
+    pub images: Vec<BlobId>,
+    /// The keys of the tool calls the run made.
+    pub keys: Vec<String>,
+}
+
 /// Runs code as the body of an async function and returns its log, result and images.
-///
-/// Tool calls run concurrently, and their results are delivered in the order the script made
-/// them. After each result, the script runs until it waits again. The calls a script makes
-/// therefore depend only on the script and the results, so a retried run makes the same calls
-/// with the same keys, and tool access replays the calls that completed.
 #[expect(
     clippy::future_not_send,
     reason = "QuickJS values are not Send and the export does not need it"
 )]
-pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
+pub async fn execute(code: &str) -> Result<ToolOutput, ToolsError> {
+    let run = run(code, &[], "", returned).await?;
+    let (text, is_error) = match run.result {
+        Ok(text) => (text, false),
+        Err(text) => (Some(text), true),
+    };
+    Ok(output(run.log, text, run.images, is_error))
+}
+
+/// Runs code as the body of an async function with globals given as JSON, and reads the value
+/// it returns.
+///
+/// Tool calls run concurrently, and their results are delivered in the order the script made
+/// them. After each result, the script runs until it waits again. The calls a script makes
+/// therefore depend only on the script, its globals and the results. Each call is keyed by the
+/// prefix and its position, so a retried run makes the same calls with the same keys, and tool
+/// access replays the calls that completed.
+#[expect(
+    clippy::future_not_send,
+    reason = "QuickJS values are not Send and the export does not need it"
+)]
+pub async fn run<T>(
+    code: &str,
+    globals: &[(&str, &str)],
+    prefix: &str,
+    read: impl for<'js> FnOnce(&Ctx<'js>, Value<'js>) -> Result<T, String>,
+) -> Result<Run<T>, ToolsError> {
     let tools = match tool_access::list().await {
         Ok(tools) => tools,
         Err(error) => {
-            let text = stopped(error)?;
-            return Ok(output(Vec::new(), Some(text.into()), Vec::new(), true));
+            return Ok(Run {
+                result: Err(stopped(error)?.into()),
+                log: Vec::new(),
+                images: Vec::new(),
+                keys: Vec::new(),
+            });
         }
     };
     let entries = tools.into_iter().map(Entry::new).collect();
-    let runtime = Runtime::new().map_err(|error| engine_error(&error))?;
-    runtime.set_memory_limit(MEMORY_LIMIT);
-    runtime.set_max_stack_size(STACK_LIMIT);
     let interrupts = Rc::new(Cell::new(0_u32));
-    runtime.set_interrupt_handler(Some(Box::new({
-        let interrupts = Rc::clone(&interrupts);
-        move || {
-            interrupts.set(interrupts.get().saturating_add(1));
-            interrupts.get() > INTERRUPT_LIMIT
-        }
-    })));
+    let runtime = limited(&interrupts).map_err(|error| engine_error(&error))?;
     let context = Context::custom::<Intrinsics>(&runtime).map_err(|error| engine_error(&error))?;
     let calls = Rc::new(RefCell::new(VecDeque::new()));
     let console = with(&context, |ctx| {
@@ -147,8 +175,8 @@ pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
     })?;
     let mut running = FuturesOrdered::new();
     let mut images = Vec::new();
-    let mut keys = 0_u64;
-    let end = match with(&context, |ctx| evaluate(&ctx, code)) {
+    let mut keys = Vec::new();
+    let end = match with(&context, |ctx| evaluate(&ctx, code, globals)) {
         Err(end) => end,
         Ok(promise) => loop {
             if let Some(end) = with(&context, |ctx| settled(&ctx, &promise)) {
@@ -160,8 +188,8 @@ pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
             while running.len() < CALL_LIMIT
                 && let Some(call) = calls.borrow_mut().pop_front()
             {
-                let key = keys.to_string();
-                keys = keys.saturating_add(1);
+                let key = format!("{prefix}{}", keys.len());
+                keys.push(key.clone());
                 running.push_back(async move {
                     let result = tool_access::call(key, call.tool, call.input).await;
                     (call.pending, result)
@@ -191,22 +219,42 @@ pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
     };
     drop(running);
     runtime.set_memory_limit(MEMORY_LIMIT.saturating_mul(2));
-    let (text, is_error) = with(&context, |ctx| match end {
-        End::Returned(value) => returned(&ctx, value),
-        End::Threw(value) => (
-            Some(format!("Uncaught {}", thrown(&ctx, &console, value))),
-            true,
-        ),
-        End::Stopped(text) => (Some(text), true),
+    let result = with(&context, |ctx| match end {
+        End::Returned(value) => value
+            .restore(&ctx)
+            .map_err(|error| error.to_string())
+            .and_then(|value| read(&ctx, value)),
+        End::Threw(value) => Err(format!("Uncaught {}", thrown(&ctx, &console, value))),
+        End::Stopped(text) => Err(text),
     });
-    let (text, is_error) = if interrupts.get() > INTERRUPT_LIMIT {
-        (Some(TOO_LONG.into()), true)
+    let result = if interrupts.get() > INTERRUPT_LIMIT {
+        Err(TOO_LONG.into())
     } else {
-        (text, is_error)
+        result
     };
     runtime.set_memory_limit(0);
     let log = with(&context, |ctx| lines(&ctx, &console));
-    Ok(output(log, text, images, is_error))
+    Ok(Run {
+        result,
+        log,
+        images,
+        keys,
+    })
+}
+
+/// Returns a runtime with the limits of a run, which counts its checks for interruption.
+fn limited(interrupts: &Rc<Cell<u32>>) -> rquickjs::Result<Runtime> {
+    let runtime = Runtime::new()?;
+    runtime.set_memory_limit(MEMORY_LIMIT);
+    runtime.set_max_stack_size(STACK_LIMIT);
+    runtime.set_interrupt_handler(Some(Box::new({
+        let interrupts = Rc::clone(interrupts);
+        move || {
+            interrupts.set(interrupts.get().saturating_add(1));
+            interrupts.get() > INTERRUPT_LIMIT
+        }
+    })));
+    Ok(runtime)
 }
 
 /// Defines the script's globals and returns its console.
@@ -254,8 +302,18 @@ fn install(
     })
 }
 
-/// Starts the script's function and returns its promise, or how the run ended if it cannot.
-fn evaluate(ctx: &Ctx<'_>, code: &str) -> Result<Persistent<Promise<'static>>, End> {
+/// Defines globals from their JSON and starts the script's function, returning its promise or
+/// how the run ended if it cannot start.
+fn evaluate(
+    ctx: &Ctx<'_>,
+    code: &str,
+    globals: &[(&str, &str)],
+) -> Result<Persistent<Promise<'static>>, End> {
+    for (name, json) in globals {
+        ctx.json_parse(*json)
+            .and_then(|value| ctx.globals().set(*name, value))
+            .map_err(|error| failure(ctx, error))?;
+    }
     let code = format!("(async () => {{{code}\n}})()");
     eval::<Promise>(ctx, "code", code)
         .map(|promise| Persistent::save(ctx, promise))
@@ -420,37 +478,35 @@ fn deliver(
     }
 }
 
-/// Returns the text of a returned value, and whether it is an error.
-fn returned(ctx: &Ctx<'_>, value: Persistent<Value<'static>>) -> (Option<String>, bool) {
-    let value = match value.restore(ctx) {
-        Ok(value) => value,
-        Err(error) => return (Some(error.to_string()), true),
-    };
+/// Returns the text of a returned value, as it is for a string and otherwise as JSON.
+pub fn returned<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Option<String>, String> {
     if let Some(text) = value.as_string() {
-        return match text.to_string_lossy() {
-            Ok(text) => (Some(text), false),
-            Err(error) => (Some(error.to_string()), true),
-        };
+        return text
+            .to_string_lossy()
+            .map(Some)
+            .map_err(|error| error.to_string());
     }
+    json(ctx, value)
+}
+
+/// Returns the JSON of a returned value, or none for a value that JSON leaves out.
+pub fn json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Option<String>, String> {
     match ctx
         .json_stringify(value)
         .and_then(|json| json.map(|json| json.to_string()).transpose())
     {
-        Ok(json) => (json, false),
+        Ok(json) => Ok(json),
         Err(Error::Exception) => {
             let error = ctx.catch();
             let message = error
                 .as_exception()
                 .and_then(Exception::message)
                 .unwrap_or_default();
-            (
-                Some(format!(
-                    "The returned value cannot be converted to JSON: {message}"
-                )),
-                true,
-            )
+            Err(format!(
+                "The returned value cannot be converted to JSON: {message}"
+            ))
         }
-        Err(error) => (Some(error.to_string()), true),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -536,7 +592,7 @@ fn stopped(error: ToolAccessError) -> Result<&'static str, ToolsError> {
 }
 
 /// Returns an output with the log and text as one text block, followed by the images.
-fn output(
+pub fn output(
     log: Vec<String>,
     text: Option<String>,
     images: Vec<BlobId>,

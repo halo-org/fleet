@@ -1585,7 +1585,9 @@ limit is rejected. Plugins that export setup must be rebuilt, since its required
 `tool-access`. Other plugins that do not import the interface need no rebuild.
 
 The [code mode plugin](../fleet-plugin-codemode) provides `execute`, which runs JavaScript that
-calls the tools of the role through this interface.
+calls the tools of the role through this interface, and `loop`, which runs such a script
+repeatedly and suspends between runs. A `loop` called through this interface fails before its first
+run.
 
 ## Stalled agents
 
