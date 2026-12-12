@@ -8,7 +8,8 @@ mod files;
 pub(crate) use self::{
     bindings::{
         exports::fleet::providers::tools::{
-            Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError, ToolsErrorKind,
+            Guest, MaxAge, Recovery, ToolDetach, ToolEvent, ToolList, Toolkit, ToolsError,
+            ToolsErrorKind,
         },
         fleet::providers::{
             blobs::{self, BlobsError, BlobsErrorKind},
@@ -31,6 +32,8 @@ enum Error {
     Input(String),
     Workspace(WorkspacesError),
     Blobs(BlobsError),
+    Tools(ToolsError),
+    Interrupted,
 }
 
 impl Guest for Tools {
@@ -50,73 +53,94 @@ impl Guest for Tools {
     async fn execute(
         context: ToolContext,
         is_retry: bool,
-        _resume: Option<String>,
+        resume: Option<String>,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
-        output_stream(async move {
-            if !matches!(
-                context.tool.name.as_str(),
-                "bash" | "read" | "write" | "edit"
-            ) {
-                return Ok(error_output("The tool is not available."));
-            }
-            let config = Config::load(&context)?;
-            let workspace = match workspace_access::open().await {
-                Ok(workspace) => workspace,
-                Err(error) => match error.kind {
-                    WorkspacesErrorKind::NotFound | WorkspacesErrorKind::InvalidConfiguration => {
-                        return Ok(error_output(format!(
-                            "No workspace is available for this agent, so tools that require a workspace cannot run.\n\nDetails: {}",
-                            error.message
-                        )));
-                    }
-                    _ => return Err(service_error(error)),
-                },
-            };
-            let result = match context.tool.name.as_str() {
-                "bash" => bash::execute(&context, &config, workspace, is_retry, &input).await,
-                "read" => files::read(&context, &config, workspace, &input).await,
-                "write" => files::write(workspace, is_retry, &input).await,
-                "edit" => files::edit(&config, workspace, is_retry, &input).await,
-                _ => return Ok(error_output("The tool is not available.")),
-            };
-            match result {
-                Ok(output) => Ok(output),
-                Err(Error::Input(message)) => Ok(error_output(message)),
-                Err(Error::Workspace(error)) => match error.kind {
-                    WorkspacesErrorKind::UnsafeToRetry => Err(service_error(error)),
-                    _ => Ok(error_output(error.message)),
-                },
-                Err(Error::Blobs(error)) => Err(ToolsError {
-                    kind: ToolsErrorKind::Other,
-                    recovery: Recovery::Unknown,
-                    message: format!("failed to access blob: {}", error.message),
-                }),
-            }
-        })
+        let (mut writer, reader) = bindings::wit_stream::new();
+        drop(wit_bindgen::spawn_local(async move {
+            let output = execute(&context, is_retry, resume, &input, &mut writer).await;
+            drop(writer.write_one(output.map(ToolEvent::Output)).await);
+        }));
+        reader
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn interrupted_output(
         _context: ToolContext,
-        _resume: Option<String>,
+        resume: Option<String>,
         _input: String,
     ) -> Result<ToolOutput, ToolsError> {
-        Ok(error_output(
-            "The tool call was interrupted. Its effects may have already occurred.",
-        ))
+        let mut message =
+            String::from("The tool call was interrupted. Its effects may have already occurred.");
+        if let Some(path) = resume {
+            message.push_str("\nOutput: ");
+            message.push_str(&path);
+        }
+        Ok(error_output(message))
     }
 }
 
-/// Streams the output of an execution that does not detach.
-fn output_stream(
-    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
-) -> StreamReader<Result<ToolEvent, ToolsError>> {
-    let (mut writer, reader) = bindings::wit_stream::new();
-    drop(wit_bindgen::spawn_local(async move {
-        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
-    }));
-    reader
+type Events = wit_bindgen::StreamWriter<Result<ToolEvent, ToolsError>>;
+
+async fn execute(
+    context: &ToolContext,
+    is_retry: bool,
+    resume: Option<String>,
+    input: &str,
+    writer: &mut Events,
+) -> Result<ToolOutput, ToolsError> {
+    if !matches!(
+        context.tool.name.as_str(),
+        "bash" | "read" | "write" | "edit"
+    ) {
+        return Ok(error_output("The tool is not available."));
+    }
+    let config = Config::load(context)?;
+    let workspace = match workspace_access::open().await {
+        Ok(workspace) => workspace,
+        Err(error) => match error.kind {
+            WorkspacesErrorKind::NotFound | WorkspacesErrorKind::InvalidConfiguration => {
+                return Ok(error_output(format!(
+                    "No workspace is available for this agent, so tools that require a workspace cannot run.\n\nDetails: {}",
+                    error.message
+                )));
+            }
+            _ => return Err(service_error(error)),
+        },
+    };
+    let result = match context.tool.name.as_str() {
+        "bash" => {
+            bash::execute(
+                context,
+                &config,
+                workspace,
+                is_retry,
+                resume.is_some(),
+                input,
+                writer,
+            )
+            .await
+        }
+        "read" => files::read(context, &config, workspace, input).await,
+        "write" => files::write(workspace, is_retry, input).await,
+        "edit" => files::edit(&config, workspace, is_retry, input).await,
+        _ => return Ok(error_output("The tool is not available.")),
+    };
+    match result {
+        Ok(output) => Ok(output),
+        Err(Error::Input(message)) => Ok(error_output(message)),
+        Err(Error::Workspace(error)) => match error.kind {
+            WorkspacesErrorKind::UnsafeToRetry => Err(service_error(error)),
+            _ => Ok(error_output(error.message)),
+        },
+        Err(Error::Blobs(error)) => Err(ToolsError {
+            kind: ToolsErrorKind::Other,
+            recovery: Recovery::Unknown,
+            message: format!("failed to access blob: {}", error.message),
+        }),
+        Err(Error::Tools(error)) => Err(error),
+        Err(Error::Interrupted) => Ok(error_output("The tool call was interrupted.")),
+    }
 }
 
 impl From<serde_json::Error> for Error {

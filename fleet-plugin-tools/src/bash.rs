@@ -1,4 +1,6 @@
-use crate::{Config, Error, Tool, ToolContext, ToolOutput, WorkspaceBinding, types};
+mod background;
+
+use crate::{Config, Error, Events, Tool, ToolContext, ToolOutput, WorkspaceBinding, types};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -10,6 +12,7 @@ struct Input {
     command: String,
     cwd: Option<String>,
     timeout_ms: Option<u64>,
+    background_after_ms: Option<u64>,
 }
 
 pub fn metadata() -> Tool {
@@ -31,7 +34,12 @@ pub fn metadata() -> Tool {
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Timeout in milliseconds, up to the configured limit.",
+                    "description": "Maximum execution time in milliseconds, including time in the background, up to the configured limit.",
+                },
+                "background_after_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "How long to wait in milliseconds before continuing the command as a background task. Set to 0 to background immediately. You'll receive the result when it finishes. By default, wait for completion.",
                 },
             },
             "required": ["command"],
@@ -45,7 +53,9 @@ pub async fn execute(
     config: &Config,
     workspace: WorkspaceBinding,
     is_retry: bool,
+    resumed: bool,
     input: &str,
+    writer: &mut Events,
 ) -> Result<ToolOutput, Error> {
     let input: Input = serde_json::from_str(input)?;
     if let Some(cwd) = &input.cwd {
@@ -59,47 +69,66 @@ pub async fn execute(
         )));
     }
     let shell = config.shell.as_deref().unwrap_or("bash");
-    let command = types::WorkspaceCommand {
-        id: format!(
-            "{:016x}{:016x}:{}",
-            context.agent_id.high, context.agent_id.low, context.call_id,
-        ),
-        program: shell.into(),
-        args: vec![
+    let id = format!(
+        "{:016x}{:016x}:{}",
+        context.agent_id.high, context.agent_id.low, context.call_id,
+    );
+    let task = match input.background_after_ms {
+        Some(delay) => Some(background::Task::bind(&id, delay).await?),
+        None => None,
+    };
+    let args = match &task {
+        Some(task) => task.args(shell, input.command),
+        None => vec![
             "-c".into(),
             MERGE_STDERR.into(),
             shell.into(),
             "-c".into(),
             input.command,
         ],
+    };
+    let command = types::WorkspaceCommand {
+        id,
+        program: shell.into(),
+        args,
         env: Vec::new(),
         cwd: input.cwd,
         stdin: Vec::new(),
         timeout_ms: timeout,
         output_limit: config.output_limit.unwrap_or(65_536),
     };
+    if let Some(task) = task {
+        return task
+            .execute(workspace, command, is_retry, resumed, writer)
+            .await;
+    }
     let result = crate::workspace_access::exec(workspace, is_retry, command).await?;
-    Ok(render(&result))
+    Ok(render(&result, None))
 }
 
-fn render(result: &types::WorkspaceOutput) -> ToolOutput {
+fn render(result: &types::WorkspaceOutput, log: Option<&str>) -> ToolOutput {
     let mut text = String::new();
     push_output(&mut text, &result.stdout);
     push_output(&mut text, &result.stderr);
-    match result.exit {
-        types::WorkspaceExit::Code(0) => {}
-        types::WorkspaceExit::Code(code) => {
-            push_line(&mut text, &format!("[exit status {code}]"));
-        }
-        types::WorkspaceExit::Terminated => push_line(&mut text, "[terminated]"),
-        types::WorkspaceExit::TimedOut => push_line(&mut text, "[timed out]"),
-    }
+    push_exit(&mut text, result.exit);
     if text.is_empty() {
         text.push_str("The command completed with no output.");
+    }
+    if let Some(path) = log {
+        push_line(&mut text, &format!("Output: {path}"));
     }
     ToolOutput {
         is_error: !matches!(result.exit, types::WorkspaceExit::Code(0)),
         ..crate::success_output(text)
+    }
+}
+
+fn push_exit(text: &mut String, exit: types::WorkspaceExit) {
+    match exit {
+        types::WorkspaceExit::Code(0) => {}
+        types::WorkspaceExit::Code(code) => push_line(text, &format!("[exit status {code}]")),
+        types::WorkspaceExit::Terminated => push_line(text, "[terminated]"),
+        types::WorkspaceExit::TimedOut => push_line(text, "[timed out]"),
     }
 }
 
@@ -163,7 +192,7 @@ mod tests {
             },
         };
 
-        let output = render(&result);
+        let output = render(&result, None);
         let ContentBlock::Text(text) = output.content.first().unwrap() else {
             panic!("expected text output");
         };

@@ -754,6 +754,7 @@ dependencies = [
 name = "fleet-plugin-tools"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "serde",
  "serde_json",
  "sha2",
