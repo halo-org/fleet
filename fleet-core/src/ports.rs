@@ -341,7 +341,8 @@ pub trait RuntimeStore {
     ///
     /// Atomically appends the provided tool results and an
     /// [`Interrupted`](crate::TurnEnd::Interrupted) turn end, clears the interrupt intent, and
-    /// parks the agent at the turn end.
+    /// parks the agent at the turn end. Each result consumes its call's pending messages
+    /// immediately before that result, as in [`append_tool_result`](Self::append_tool_result).
     ///
     /// # Errors
     ///
@@ -600,6 +601,11 @@ pub trait RuntimeStore {
     /// The first committed result for a tool call wins. Existing results are never replaced.
     /// Committing a result clears the call's interrupt intent.
     ///
+    /// Atomically with the result, consumes all pending messages on this agent whose
+    /// [origin](crate::MessageOrigin::ToolCall) is this call. Appends them as
+    /// [inputs](crate::EventPayload::Input) in the store's current queue order immediately before
+    /// the result, regardless of mode. Other messages stay pending. This does not clear a stall.
+    ///
     /// # Errors
     ///
     /// Returns errors with the following error kinds:
@@ -662,8 +668,9 @@ pub trait ClientStore {
     /// Interrupts an agent with an optional message.
     ///
     /// Sets the agent's interrupt intent and, if provided, adds the message to its pending messages
-    /// atomically. Existing pending messages are preserved. Pending messages are consumed after the
-    /// runtime settles the interrupt. Interrupting an agent clears a stall.
+    /// atomically. Existing pending messages are preserved. Except for messages consumed with
+    /// tool results, they wait until the runtime settles the interrupt. Interrupting an agent
+    /// clears a stall.
     ///
     /// Synchronous tool calls are interrupted with the turn. When `include_async_tool_calls` is
     /// true, so are async tool calls that are unresolved when the interrupt settles, including
@@ -675,7 +682,7 @@ pub trait ClientStore {
     /// Returns errors with the following error kinds:
     ///
     /// - [`Conflict`](ClientStoreErrorKind::Conflict) when the provided message ID is already in
-    ///   use for the agent.
+    ///   use for the agent or the message comes from a resolved tool call.
     /// - [`IdempotencyConflict`](ClientStoreErrorKind::IdempotencyConflict) when the key was used
     ///   with a different method or arguments.
     /// - [`AgentNotFound`](ClientStoreErrorKind::AgentNotFound) when the agent does not exist.
@@ -714,15 +721,15 @@ pub trait ClientStore {
 
     /// Sends a message to an agent.
     ///
-    /// The message remains pending until the runtime consumes it according to its mode. Sending a
-    /// message clears a stall.
+    /// The runtime consumes the message according to its mode or with its originating tool call's
+    /// result, whichever comes first. Sending a message clears a stall.
     ///
     /// # Errors
     ///
     /// Returns errors with the following error kinds:
     ///
     /// - [`Conflict`](ClientStoreErrorKind::Conflict) when the message ID is already in use for the
-    ///   agent.
+    ///   agent or the message comes from a resolved tool call.
     /// - [`IdempotencyConflict`](ClientStoreErrorKind::IdempotencyConflict) when the key was used
     ///   with a different method or arguments.
     /// - [`AgentNotFound`](ClientStoreErrorKind::AgentNotFound) when the agent does not exist.
