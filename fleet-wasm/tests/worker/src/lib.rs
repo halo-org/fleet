@@ -29,7 +29,7 @@ mod component {
             agents::{self, AgentsErrorKind, MessageId},
             blobs, call_state, configuration, tool_access,
             types::{
-                BlobId, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
+                ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
                 ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
             },
             workers::{self, Connection, Listener},
@@ -356,16 +356,8 @@ mod component {
         Ok(ToolEvent::Suspended(until))
     }
 
-    /// Creates an image whose ID is derived from the call ID and returns it.
-    async fn image(context: &ToolContext) -> Result<ToolOutput, ToolsError> {
-        let low = context
-            .call_id
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            });
-        let id = BlobId { high: 1, low };
-        blobs::put(id, "image/png".into(), IMAGE.to_vec())
+    async fn image() -> Result<ToolOutput, ToolsError> {
+        let (id, _) = blobs::put("image/png".into(), IMAGE.to_vec())
             .await
             .map_err(|error| ToolsError {
                 recovery: Recovery::Unknown,
@@ -453,7 +445,7 @@ mod component {
                         }
                         return;
                     }
-                    "image" => image(&context).await,
+                    "image" => image().await,
                     "suspend" => {
                         let event = suspend(&context, is_retry, &input).await;
                         drop(writer.write_one(event).await);

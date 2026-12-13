@@ -16,6 +16,7 @@ fleet-kit = { workspace = true, optional = true }
 futures-channel = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["std"] }
 image = { workspace = true, optional = true }
+getrandom.workspace = true
 sha2.workspace = true
 redb = { workspace = true, features = ["std"] }
 saphyr-parser = { workspace = true, optional = true }

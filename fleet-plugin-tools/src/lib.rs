@@ -14,8 +14,8 @@ pub(crate) use self::{
             blobs::{self, BlobsError, BlobsErrorKind},
             call_state,
             types::{
-                self, AgentId, BlobId, ContentBlock, Tool, ToolContext, ToolOutput,
-                WorkspacesError, WorkspacesErrorKind,
+                self, BlobId, ContentBlock, Tool, ToolContext, ToolOutput, WorkspacesError,
+                WorkspacesErrorKind,
             },
             workspace_access::{self, WorkspaceBinding},
         },
@@ -112,7 +112,7 @@ async fn execute(
     };
     let result = match context.tool.name.as_str() {
         "bash" => bash::execute(context, is_retry, &config, workspace, input, writer).await,
-        "read" => files::read(context, &config, workspace, input).await,
+        "read" => files::read(&config, workspace, input).await,
         "write" => files::write(workspace, is_retry, input).await,
         "edit" => files::edit(&config, workspace, is_retry, input).await,
         _ => return Ok(error_output("The tool is not available.")),

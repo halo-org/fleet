@@ -22,7 +22,7 @@ pub(crate) use self::{
             blobs::{self, BlobsErrorKind},
             call_state,
             tool_calls::{self, ToolCallsErrorKind},
-            types::{AgentId, BlobId, ContentBlock, Tool, ToolContext, ToolOutput},
+            types::{ContentBlock, Tool, ToolContext, ToolOutput},
         },
     },
     config::Config,
@@ -32,7 +32,6 @@ use core::time::Duration;
 use fleet_core::Timestamp;
 use http::StatusCode;
 use serde_json::{Map, Value};
-use sha2::{Digest as _, Sha256};
 use wit_bindgen::{StreamReader, StreamWriter};
 
 struct Mcp;
@@ -136,7 +135,7 @@ async fn execute(
         (id, Duration::ZERO, None)
     } else {
         let task = match call(&config, context, is_retry, input).await? {
-            Called::Output(output) => return store(context.agent_id, output).await,
+            Called::Output(output) => return store(output).await,
             Called::Task(task) => task,
         };
         if let Err(error) = tool_calls::bind(task.id.clone()).await {
@@ -182,7 +181,7 @@ async fn execute(
             &error,
         )
     })?;
-    store(context.agent_id, output).await
+    store(output).await
 }
 
 /// Sends a call, which may return a task.
@@ -269,15 +268,14 @@ fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit
 /// Stores the output's images as blobs.
 ///
 /// Images Fleet cannot store or does not recognize as images become a note in their place.
-async fn store(agent_id: AgentId, output: Output) -> Result<ToolOutput, ToolsError> {
+async fn store(output: Output) -> Result<ToolOutput, ToolsError> {
     let mut content = Vec::with_capacity(output.content.len());
     for block in output.content {
         content.push(match block {
             Block::Text(text) => ContentBlock::Text(text),
             Block::Image { media_type, data } => {
-                let id = blob_id(agent_id, &media_type, &data);
-                match blobs::put(id, media_type.clone(), data).await {
-                    Ok(metadata) if metadata.image.is_some() => ContentBlock::Image(id),
+                match blobs::put(media_type.clone(), data).await {
+                    Ok((id, metadata)) if metadata.image.is_some() => ContentBlock::Image(id),
                     Ok(_) => ContentBlock::Text(format!(
                         "An image of type {media_type} was omitted because Fleet does not support its format."
                     )),
@@ -313,22 +311,6 @@ async fn store(agent_id: AgentId, output: Output) -> Result<ToolOutput, ToolsErr
         structured_content: output.structured_content,
         is_error: output.is_error,
     })
-}
-
-/// Returns a blob ID derived from the agent and the image, so a repeated image is stored once.
-fn blob_id(agent_id: AgentId, media_type: &str, content: &[u8]) -> BlobId {
-    let digest = Sha256::new()
-        .chain_update(agent_id.high.to_be_bytes())
-        .chain_update(agent_id.low.to_be_bytes())
-        .chain_update(media_type)
-        .chain_update([0])
-        .chain_update(content)
-        .finalize();
-    let id = u128::from_be_bytes(*digest.first_chunk().expect("digest has 16 bytes"));
-    BlobId {
-        high: u64::try_from(id >> 64).expect("high bits fit in u64"),
-        low: u64::try_from(id & u128::from(u64::MAX)).expect("low bits fit in u64"),
-    }
 }
 
 const fn rejected(message: String) -> ToolsError {

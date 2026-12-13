@@ -1124,79 +1124,7 @@ fn nested_calls_send_as_the_driving_call() {
 
 #[cfg(feature = "blobs")]
 #[test]
-fn queued_images_require_the_callers_grant() {
-    use fleet_kit::Blobs as _;
-    futures_executor::block_on(async {
-        let store = Store::memory().unwrap();
-        root(&store).await;
-        let access = store.agent_access(1.into()).for_call("drive".into());
-        let child = access
-            .create("child", &role(), &JsonObject::new())
-            .await
-            .unwrap();
-        let image = include_bytes!("fixtures/image.png");
-        store.put(1.into(), "image/png", image).await.unwrap();
-        let content = [ContentBlock::Image(1.into())];
-        let error = access.send("image", child, &content).await.unwrap_err();
-        assert_matches!(error, StoreError::BlobDenied);
-        store
-            .send_message(
-                "attach",
-                1.into(),
-                &Message {
-                    id: 2.into(),
-                    origin: MessageOrigin::Client,
-                    mode: MessageMode::Queue,
-                    content: content.to_vec(),
-                },
-            )
-            .await
-            .unwrap();
-        access.send("image", child, &content).await.unwrap();
-        let bytes = store.agent_blobs(child).read(1.into(), 1000).await.unwrap();
-        assert_eq!(bytes, image);
-    });
-}
-
-#[cfg(feature = "blobs")]
-#[test]
-fn edited_images_require_the_callers_grant() {
-    use fleet_kit::Blobs as _;
-    futures_executor::block_on(async {
-        let store = Store::memory().unwrap();
-        root(&store).await;
-        let access = store.agent_access(1.into()).for_call("drive".into());
-        let tick = access.send("tick", 1.into(), &[]).await.unwrap();
-        let image = include_bytes!("fixtures/image.png");
-        store.put(1.into(), "image/png", image).await.unwrap();
-        let content = [ContentBlock::Image(1.into())];
-
-        let denied = access.edit("image", tick, &content).await.unwrap_err();
-        store
-            .send_message(
-                "attach",
-                1.into(),
-                &Message {
-                    content: content.to_vec(),
-                    ..person(2)
-                },
-            )
-            .await
-            .unwrap();
-        access.edit("image", tick, &content).await.unwrap();
-
-        assert_matches!(denied, StoreError::BlobDenied);
-        let messages = store.messages(1.into(), None).await.unwrap().value;
-        assert_matches!(
-            messages.last().unwrap(),
-            MessageRecord::Pending { message, .. } if message.content == content
-        );
-    });
-}
-
-#[cfg(feature = "blobs")]
-#[test]
-fn calls_can_use_images_held_by_their_agents() {
+fn calls_can_attach_images_from_another_agent_by_id() {
     use fleet_kit::Blobs as _;
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
@@ -1211,42 +1139,20 @@ fn calls_can_use_images_held_by_their_agents() {
             .await
             .unwrap();
         let image = include_bytes!("fixtures/image.png");
-        store
+        let (id, _) = store
             .agent_blobs(first)
-            .put(1.into(), "image/png", image)
+            .put("image/png", image)
             .await
             .unwrap();
-
-        let error = store
-            .agent_blobs(1.into())
-            .read(1.into(), 1000)
-            .await
-            .unwrap_err();
-        assert_matches!(error, StoreError::BlobDenied);
-        let error = store
-            .agent_blobs(1.into())
-            .for_call("other".into())
-            .read(1.into(), 1000)
-            .await
-            .unwrap_err();
-        assert_matches!(error, StoreError::BlobDenied);
-        let drive = store.agent_blobs(1.into()).for_call("drive".into());
-        assert_eq!(drive.read(1.into(), 1000).await.unwrap(), image);
-
-        let content = [ContentBlock::Image(1.into())];
+        let content = [ContentBlock::Image(id)];
         access.send("image", second, &content).await.unwrap();
-        let bytes = store
-            .agent_blobs(second)
-            .read(1.into(), 1000)
-            .await
-            .unwrap();
-        assert_eq!(bytes, image);
-
-        store
-            .interrupt_agent("interrupt", 1.into(), true, None)
-            .await
-            .unwrap();
-        store.reconcile_agent_scopes().await.unwrap();
-        assert_eq!(drive.read(1.into(), 1000).await.unwrap(), image);
+        let tick = access.send("tick", 1.into(), &[]).await.unwrap();
+        access.edit("edit", tick, &content).await.unwrap();
+        let messages = store.messages(1.into(), None).await.unwrap().value;
+        assert_matches!(messages.last().unwrap(), MessageRecord::Pending { message, .. } if message.content == content);
+        assert_eq!(
+            store.agent_blobs(second).read(id, 1000).await.unwrap(),
+            image
+        );
     });
 }

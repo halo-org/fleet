@@ -24,7 +24,6 @@ pub(crate) use self::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
 use wit_bindgen::StreamReader;
 
 const IMAGE_COUNT_LIMIT: usize = 20;
@@ -58,18 +57,16 @@ impl Guest for Agents {
             metadata(
                 "oneshot_agent",
                 "Delegate to agent",
-                "Runs a task in a new agent and returns its final response. The agent finishes \
-                 when this call ends. Images it mentions by reference are returned with the \
-                 response.",
+                "Runs a task in a new agent and returns its final text response. The agent \
+                 finishes when this call ends.",
                 false,
             ),
             metadata(
                 "oneshot_agent_async",
                 "Delegate to agent in background",
-                "Runs a task in a new agent and continues without waiting. Its final response \
-                 arrives as this call's result. The agent finishes when this call ends. Images \
-                 it mentions by reference are returned with the response. Name the task to \
-                 wait for or cancel it with other tools.",
+                "Runs a task in a new agent and continues without waiting. Its final text \
+                 response arrives as this call's result. The agent finishes when this call ends. \
+                 Name the task to wait for or cancel it with other tools.",
                 true,
             ),
         ];
@@ -170,9 +167,9 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
     let mut prompt = vec![ContentBlock::Text(input.prompt)];
     let mut size = 0_u64;
     for reference in &input.images {
-        let image = match reference.parse() {
-            Ok(id) => image_size(id).await?.map(|size| (id, size)),
-            Err(_) => None,
+        let image = match fleet_kit::parse_blob_uri(reference) {
+            Some(id) => image_size(id.into()).await?.map(|size| (id, size)),
+            None => None,
         };
         let Some((id, image_size)) = image else {
             return Err(Error::Input(format!(
@@ -180,7 +177,7 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
             )));
         };
         size = size.saturating_add(image_size);
-        prompt.push(ContentBlock::Image(blob_id(id)));
+        prompt.push(ContentBlock::Image(blob_id(id.into())));
     }
     if size > IMAGE_SIZE_LIMIT {
         return Err(Error::Input("Attach at most 40 MiB of images.".into()));
@@ -252,35 +249,11 @@ async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutp
             return Ok(error_output("The agent was interrupted before finishing."));
         }
     };
-    let mut content = images(&text).await?;
-    content.insert(0, ContentBlock::Text(text));
     Ok(ToolOutput {
-        content,
+        content: vec![ContentBlock::Text(text)],
         structured_content: None,
         is_error: false,
     })
-}
-
-async fn images(text: &str) -> Result<Vec<ContentBlock>, Error> {
-    let mut images = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut size = 0_u64;
-    for reference in text.split(|c: char| !c.is_ascii_digit()) {
-        let Ok(id) = reference.parse() else {
-            continue;
-        };
-        if !seen.insert(id) {
-            continue;
-        }
-        if let Some(image_size) = image_size(id).await? {
-            size = size.saturating_add(image_size);
-            if images.len() == IMAGE_COUNT_LIMIT || size > IMAGE_SIZE_LIMIT {
-                break;
-            }
-            images.push(ContentBlock::Image(blob_id(id)));
-        }
-    }
-    Ok(images)
 }
 
 async fn image_size(id: u128) -> Result<Option<u64>, Error> {
@@ -385,7 +358,7 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
                 "type": "string",
             },
             "maxItems": IMAGE_COUNT_LIMIT,
-            "description": "Image references to attach after the prompt.",
+            "description": "Image URIs (fleet://blob/<decimal>) to attach after the prompt.",
         },
         "title": {
             "type": "string",

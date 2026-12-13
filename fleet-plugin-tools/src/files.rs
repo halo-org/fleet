@@ -1,10 +1,9 @@
 use crate::{
-    AgentId, BlobId, BlobsErrorKind, Config, ContentBlock, Error, Tool, ToolContext, ToolOutput,
-    WorkspaceBinding, blobs, types,
+    BlobId, BlobsErrorKind, Config, ContentBlock, Error, Tool, ToolOutput, WorkspaceBinding, blobs,
+    types,
 };
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 const BLOB_LIMIT: u64 = 10 * 1024 * 1024;
 
@@ -73,7 +72,7 @@ pub fn metadata() -> [Tool; 3] {
                     },
                     "blob": {
                         "type": "string",
-                        "description": "A blob reference to write instead of content, such as an image reference.",
+                        "description": "A fleet://blob/<decimal> URI to write instead of content.",
                     },
                 },
                 "required": ["path"],
@@ -119,7 +118,6 @@ pub fn metadata() -> [Tool; 3] {
 }
 
 pub async fn read(
-    context: &ToolContext,
     config: &Config,
     workspace: WorkspaceBinding,
     input: &str,
@@ -130,8 +128,7 @@ pub async fn read(
     let bytes =
         crate::workspace_access::read(workspace, input.path.clone(), limit.max(BLOB_LIMIT)).await?;
     if let Some(media_type) = image_type(&bytes) {
-        let id = blob_id(context.agent_id, media_type, &bytes);
-        let info = blobs::put(id, media_type.into(), bytes).await?;
+        let (id, info) = blobs::put(media_type.into(), bytes).await?;
         let description = match info.image {
             Some(image) => format!(
                 "{}: {media_type} image, {}x{} pixels.",
@@ -235,12 +232,12 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 async fn read_blob(reference: &str) -> Result<Vec<u8>, Error> {
-    let id = reference.parse().map_err(|_| {
+    let id = fleet_kit::parse_blob_uri(reference).ok_or_else(|| {
         Error::Input(format!(
-            "Blob reference {reference} is not a decimal blob ID."
+            "Blob reference {reference} must be a fleet://blob/<decimal> URI."
         ))
     })?;
-    blobs::read(to_blob_id(id), BLOB_LIMIT)
+    blobs::read(to_blob_id(id.into()), BLOB_LIMIT)
         .await
         .map_err(|error| match error.kind {
             BlobsErrorKind::NotFound | BlobsErrorKind::Denied => {
@@ -251,19 +248,6 @@ async fn read_blob(reference: &str) -> Result<Vec<u8>, Error> {
             )),
             _ => Error::Blobs(error),
         })
-}
-
-fn blob_id(agent_id: AgentId, media_type: &str, content: &[u8]) -> BlobId {
-    let digest = Sha256::new()
-        .chain_update(agent_id.high.to_be_bytes())
-        .chain_update(agent_id.low.to_be_bytes())
-        .chain_update(media_type)
-        .chain_update([0])
-        .chain_update(content)
-        .finalize();
-    to_blob_id(u128::from_be_bytes(
-        *digest.first_chunk().expect("digest has 16 bytes"),
-    ))
 }
 
 fn to_blob_id(id: u128) -> BlobId {
@@ -339,18 +323,6 @@ mod tests {
         ] {
             assert_eq!(image_type(bytes), media_type);
         }
-    }
-
-    #[test]
-    fn blob_id_is_stable_within_an_agent() {
-        let id = |low, media_type| {
-            let id = blob_id(AgentId { high: 1, low }, media_type, b"image");
-            (id.high, id.low)
-        };
-
-        assert_eq!(id(2, "image/png"), id(2, "image/png"));
-        assert_ne!(id(2, "image/png"), id(3, "image/png"));
-        assert_ne!(id(2, "image/png"), id(2, "image/gif"));
     }
 
     #[test]

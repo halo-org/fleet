@@ -138,8 +138,7 @@ pub fn edit(
     content: Vec<data::ContentBlock>,
 ) -> Result<(), StoreError> {
     let mut record = pending(records, agent.agent.id, id)?;
-    let ids = crate::blob_records::validate(records, crate::blob_records::content_ids(&content))?;
-    crate::blob_records::grant(records, agent.agent.id, &ids)?;
+    crate::blob_records::attach(records, agent.agent.id, &content)?;
     record.message.as_mut().expect("message is pending").content = content;
     save(records, agent, record)
 }

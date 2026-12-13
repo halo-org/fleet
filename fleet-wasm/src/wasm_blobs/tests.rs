@@ -1,9 +1,8 @@
-use super::{BlobId, ContentBlock, WasmBlobs, WasmState, blobs};
+use super::{ContentBlock, WasmBlobs, WasmState, blobs};
 use crate::WasmEnvironment;
 use core::assert_matches;
 use fleet_core::ClientStore as _;
 use fleet_core::{Agent, Configured, JsonObject};
-use fleet_kit::Blobs as _;
 use fleet_store::Store as BlobStore;
 use wasmtime::{Config, Engine, Store, component::HasSelf};
 
@@ -29,7 +28,12 @@ fn state(blobs: Option<WasmBlobs>) -> Store<WasmState> {
 fn model_host_reads_existing_blobs_but_cannot_write() {
     runtime().block_on(async {
         let blobs = BlobStore::memory().unwrap();
-        blobs.put(1.into(), "image/png", IMAGE).await.unwrap();
+        blobs
+            .create_upload(1, "image/png", IMAGE.len() as u64)
+            .await
+            .unwrap();
+        blobs.append_upload(1, 0, IMAGE).await.unwrap();
+        let id = blobs.complete_upload(1).await.unwrap();
         let host = WasmBlobs::new(blobs);
         let mut store = state(Some(host.for_model()));
 
@@ -37,7 +41,7 @@ fn model_host_reads_existing_blobs_but_cannot_write() {
             .run_concurrent(async |accessor| {
                 let bytes = <HasSelf<WasmState> as blobs::HostWithStore<WasmState>>::read(
                     accessor,
-                    BlobId::from(1).into(),
+                    id.into(),
                     1024,
                 )
                 .await
@@ -46,7 +50,6 @@ fn model_host_reads_existing_blobs_but_cannot_write() {
 
                 let error = <HasSelf<WasmState> as blobs::HostWithStore<WasmState>>::put(
                     accessor,
-                    BlobId::from(1).into(),
                     "image/png".into(),
                     IMAGE.to_vec(),
                 )
@@ -80,24 +83,21 @@ fn tool_host_uses_agent_authority_and_validates_output_references() {
                 .await
                 .unwrap();
         }
-        let host = WasmBlobs::new(blobs.clone())
-            .with_agents(move |id, call| blobs.agent_blobs(id).for_call(call));
+        let host = WasmBlobs::new(blobs.clone()).with_agents(move |id, _| blobs.agent_blobs(id));
         let first = host.for_call(1.into(), "read".into()).unwrap();
-        first
+        let (id, _) = first
             .provider
-            .put(3.into(), "image/png".into(), IMAGE.to_vec())
+            .put("image/png".into(), IMAGE.to_vec())
             .await
             .unwrap();
-        let content = [ContentBlock::Image(3.into())];
+        let content = [ContentBlock::Image(id.into())];
 
         first.validate_content(&content).await.unwrap();
 
-        let error = host
-            .for_call(2.into(), "read".into())
+        host.for_call(2.into(), "read".into())
             .unwrap()
             .validate_content(&content)
             .await
-            .unwrap_err();
-        assert_matches!(error.kind, blobs::BlobsErrorKind::Denied);
+            .unwrap();
     });
 }

@@ -75,15 +75,22 @@ fn uploads_publish_only_after_completion_and_return_safe_image_responses() {
                 .is_empty()
         );
 
+        let mut path = String::new();
         for _ in 0..2 {
             let response = call(&fleet, "POST", "/uploads/1/complete", json!({})).await;
             assert_eq!(response.status(), StatusCode::OK);
             let body: Value =
                 serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
-            assert_eq!(body, json!({"blob_id": "1"}));
+            let id = body["blob_id"].as_str().unwrap();
+            assert_ne!(id, "1");
+            let url = format!("/blobs/{id}");
+            if !path.is_empty() {
+                assert_eq!(path, url);
+            }
+            path = url;
         }
-        let response = call(&fleet, "GET", "/blobs/1", json!({})).await;
+        let response = call(&fleet, "GET", &path, json!({})).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
         assert_eq!(response.headers()["x-content-type-options"], "nosniff");
@@ -102,8 +109,8 @@ fn uploads_publish_only_after_completion_and_return_safe_image_responses() {
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            call(&fleet, "GET", "/blobs/1", json!({})).await.status(),
-            StatusCode::OK
+            call(&fleet, "GET", &path, json!({})).await.status(),
+            StatusCode::NOT_FOUND
         );
     });
 }

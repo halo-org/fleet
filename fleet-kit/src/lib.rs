@@ -30,7 +30,9 @@ pub use self::{
         AuthenticationKind, AuthenticationMethod, Connection, Credential, Credentials, OAuthClient,
         OAuthConfig, OAuthEndpoints, OAuthRegisteredClient, OAuthRegistration, OAuthServer,
     },
-    blobs::{BlobMetadata, Blobs, BlobsErrorKind, ImageDimensions, NoBlobs},
+    blobs::{
+        BlobMetadata, Blobs, BlobsErrorKind, ImageDimensions, NoBlobs, blob_uri, parse_blob_uri,
+    },
     extensions::Extension,
     ports::{Queries, QueriesErrorKind},
     registry::{Registry, RegistryErrorKind},

@@ -4,8 +4,8 @@
 
 use core::assert_matches;
 use fleet_core::{
-    Agent, ClientStore as _, Configured, ContentBlock, EventPayload, JsonObject, Message,
-    MessageMode, MessageOrigin, RuntimeStore as _,
+    Agent, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload, JsonObject,
+    Message, MessageMode, MessageOrigin, ModelInput, ModelUsage, RuntimeStore as _,
 };
 use fleet_kit::{Blobs as _, ImageDimensions};
 use fleet_store::{Store, StoreError};
@@ -41,7 +41,11 @@ fn blobs_are_immutable_and_reads_are_bounded() {
     let store = Store::memory().unwrap();
 
     futures_executor::block_on(async {
-        let metadata = store.put(1.into(), "image/png", IMAGE).await.unwrap();
+        store.create_agent("one", &agent(1), None).await.unwrap();
+        store.create_agent("two", &agent(2), None).await.unwrap();
+        let first = store.agent_blobs(1.into());
+        let second = store.agent_blobs(2.into());
+        let (id, metadata) = first.put("image/png", IMAGE).await.unwrap();
         assert_eq!(metadata.size, IMAGE.len() as u64);
         assert_eq!(
             metadata.image,
@@ -50,26 +54,19 @@ fn blobs_are_immutable_and_reads_are_bounded() {
                 height: 1
             })
         );
-        assert_eq!(
-            store.put(1.into(), "image/png", IMAGE).await.unwrap(),
-            metadata
-        );
-        assert_eq!(store.get(1.into()).await.unwrap(), Some(metadata.clone()));
-        assert_eq!(store.read(1.into(), metadata.size).await.unwrap(), IMAGE);
-
-        let error = store.read(1.into(), metadata.size - 1).await.unwrap_err();
+        let retry = first.put("image/png", IMAGE).await.unwrap();
+        let other = second.put("image/png", IMAGE).await.unwrap();
+        let binary = first.put("application/octet-stream", IMAGE).await.unwrap();
+        assert_eq!(retry, (id, metadata.clone()));
+        assert_ne!(other.0, id);
+        assert_ne!(binary.0, id);
+        assert_eq!(store.get(id).await.unwrap(), Some(metadata.clone()));
+        assert_eq!(second.read(id, metadata.size).await.unwrap(), IMAGE);
+        let error = store.read(id, metadata.size - 1).await.unwrap_err();
         assert_matches!(error, StoreError::BlobTooLarge);
-        let error = store
-            .put(1.into(), "text/plain", b"different")
-            .await
-            .unwrap_err();
-        assert_matches!(error, StoreError::BlobConflict);
-        let error = store.put(2.into(), "image/jpeg", IMAGE).await.unwrap_err();
+        let error = first.put("image/jpeg", IMAGE).await.unwrap_err();
         assert_matches!(error, StoreError::InvalidBlob);
-        let error = store
-            .put(2.into(), "image/png", b"not an image")
-            .await
-            .unwrap_err();
+        let error = first.put("image/png", b"not an image").await.unwrap_err();
         assert_matches!(error, StoreError::InvalidBlob);
         assert_eq!(store.get(2.into()).await.unwrap(), None);
     });
@@ -122,9 +119,10 @@ fn upload_offsets_and_publication_are_atomic() {
             .append_upload(1, split as u64, &IMAGE[split..])
             .await
             .unwrap();
-        assert_eq!(store.complete_upload(1).await.unwrap(), 1.into());
-        assert_eq!(store.complete_upload(1).await.unwrap(), 1.into());
-        assert_eq!(store.upload(1).await.unwrap().blob, Some(1.into()));
+        let id = store.complete_upload(1).await.unwrap();
+        assert_ne!(id, 1.into());
+        assert_eq!(store.complete_upload(1).await.unwrap(), id);
+        assert_eq!(store.upload(1).await.unwrap().blob, Some(id));
         assert_matches!(
             store
                 .append_upload(1, IMAGE.len() as u64, b"x")
@@ -132,12 +130,16 @@ fn upload_offsets_and_publication_are_atomic() {
                 .unwrap_err(),
             StoreError::UploadConflict
         );
+        store
+            .create_agent("create", &agent(1), Some(&message(id.into())))
+            .await
+            .unwrap();
         store.delete_upload(1).await.unwrap();
         assert_matches!(
             store.upload(1).await.unwrap_err(),
             StoreError::UploadNotFound
         );
-        assert_eq!(store.read(1.into(), u64::MAX).await.unwrap(), IMAGE);
+        assert_eq!(store.read(id, u64::MAX).await.unwrap(), IMAGE);
     });
 }
 
@@ -164,76 +166,65 @@ fn invalid_images_never_become_readable_blobs() {
 }
 
 #[test]
-fn messages_validate_references_and_grant_agent_access() {
+fn first_successful_attachment_owns_the_blob_even_when_shared() {
     let store = Store::memory().unwrap();
-    let agent = agent(1);
-    let message = message(10);
-
     futures_executor::block_on(async {
-        assert_matches!(
-            store
-                .create_agent("create", &agent, Some(&message))
-                .await
-                .unwrap_err(),
-            StoreError::BlobNotFound
-        );
-        assert_eq!(store.agent(agent.id).await.unwrap(), None);
-        store.put(10.into(), "image/png", IMAGE).await.unwrap();
         store
-            .create_agent("create", &agent, Some(&message))
+            .create_upload(1, "image/png", IMAGE.len() as u64)
+            .await
+            .unwrap();
+        store.append_upload(1, 0, IMAGE).await.unwrap();
+        let id = store.complete_upload(1).await.unwrap();
+        let message = message(id.into());
+        let mut invalid = message.clone();
+        invalid.content.push(ContentBlock::Image(10.into()));
+        let error = store
+            .create_agent("bad", &agent(1), Some(&invalid))
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::BlobNotFound);
+        assert_eq!(store.agent(1.into()).await.unwrap(), None);
+        store
+            .create_agent("owner", &agent(2), Some(&message))
             .await
             .unwrap();
         store
-            .create_agent("other", &self::agent(2), None)
+            .create_agent("other", &agent(1), Some(&message))
             .await
             .unwrap();
-
-        assert_eq!(
-            store
-                .agent_blobs(agent.id)
-                .read(10.into(), u64::MAX)
-                .await
-                .unwrap(),
-            IMAGE
-        );
+        store.delete_agent(2.into()).await.unwrap();
+        assert_eq!(store.get(id).await.unwrap(), None);
         assert_matches!(
-            store
-                .agent_blobs(2.into())
-                .read(10.into(), u64::MAX)
-                .await
-                .unwrap_err(),
-            StoreError::BlobDenied
+            store.complete_upload(1).await.unwrap_err(),
+            StoreError::UploadNotFound
         );
-        assert_matches!(
-            store
-                .agent_blobs(2.into())
-                .put(10.into(), "image/png", IMAGE)
-                .await
-                .unwrap_err(),
-            StoreError::BlobDenied
-        );
+        store.consume_messages(1.into(), None, true).await.unwrap();
+        let compaction = Compaction {
+            last_event: 0.into(),
+            input: vec![ModelInput::User(
+                MessageOrigin::Client,
+                message.content.clone(),
+            )],
+            pending_tool_calls: Vec::new(),
+            usage: ModelUsage {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context: 0,
+            },
+        };
         store
-            .agent_blobs(2.into())
-            .put(11.into(), "image/png", IMAGE)
+            .append_compaction(1.into(), 0.into(), &compaction)
             .await
             .unwrap();
-        assert_eq!(
-            store
-                .agent_blobs(2.into())
-                .read(11.into(), u64::MAX)
-                .await
-                .unwrap(),
-            IMAGE
-        );
-
-        store.consume_messages(agent.id, None, true).await.unwrap();
-        let events = store
-            .events(agent.id, 0.into(), None)
-            .try_collect::<Vec<_>>()
+        let event = core::pin::pin!(store.events(1.into(), 0.into(), None))
+            .try_next()
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(
-            events[0].payload,
+            event.payload,
             EventPayload::Input(message.id, message.origin, message.content)
         );
     });
@@ -260,18 +251,18 @@ fn uploads_resume_after_reopening_the_database() {
                 .unwrap();
             store.append_upload(1, 0, &IMAGE[..split]).await.unwrap();
         }
-        {
+        let id = {
             let store = Store::open(&path).unwrap();
             assert_eq!(store.upload(1).await.unwrap().offset, split as u64);
             store
                 .append_upload(1, split as u64, &IMAGE[split..])
                 .await
                 .unwrap();
-            store.complete_upload(1).await.unwrap();
-        }
+            store.complete_upload(1).await.unwrap()
+        };
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.complete_upload(1).await.unwrap(), 1.into());
-        assert_eq!(store.read(1.into(), u64::MAX).await.unwrap(), IMAGE);
+        assert_eq!(store.complete_upload(1).await.unwrap(), id);
+        assert_eq!(store.read(id, u64::MAX).await.unwrap(), IMAGE);
     });
 
     std::fs::remove_file(path).unwrap();

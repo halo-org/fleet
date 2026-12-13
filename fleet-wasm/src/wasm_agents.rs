@@ -237,7 +237,7 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         id: types::AgentId,
         content: Vec<types::ContentBlock>,
     ) -> Result<agents::MessageId, agents::AgentsError> {
-        host(store)?
+        message_host(store, &content)?
             .send(
                 key,
                 id.into(),
@@ -252,7 +252,7 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         message: agents::MessageId,
         content: Vec<types::ContentBlock>,
     ) -> Result<(), agents::AgentsError> {
-        host(store)?
+        message_host(store, &content)?
             .edit(
                 key,
                 message.into(),
@@ -268,6 +268,29 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
     ) -> Result<(), agents::AgentsError> {
         host(store)?.withdraw(key, message.into()).await
     }
+}
+
+fn message_host(
+    store: &Accessor<WasmState, HasSelf<WasmState>>,
+    content: &[types::ContentBlock],
+) -> Result<Arc<dyn AgentsObject>, agents::AgentsError> {
+    let host = host(store)?;
+    if content
+        .iter()
+        .any(|item| matches!(item, types::ContentBlock::Image(_)))
+    {
+        store.with(|mut access| {
+            let state = access.get();
+            state.blobs().ok_or_else(|| agents::AgentsError {
+                kind: agents::AgentsErrorKind::AccessDenied,
+                message: state.unavailable(
+                    WasmCapability::Blobs,
+                    "image attachments require blob access",
+                ),
+            })
+        })?;
+    }
+    Ok(host)
 }
 
 fn host(

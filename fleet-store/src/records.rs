@@ -347,11 +347,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         if self.get::<MessageRecord>(&message_key)?.is_some() {
             return Err(StoreError::Conflict("message ID already exists"));
         }
-        let ids = crate::blob_records::validate(
-            self,
-            crate::blob_records::content_ids(&message.content),
-        )?;
-        crate::blob_records::grant(self, id, &ids)?;
+        crate::blob_records::attach(self, id, &message.content)?;
         let before = crate::messages::arrival(self, id, message)?;
         let position = crate::messages::place(self, agent, message.id, before)?;
         agent.pending_messages = agent
@@ -490,23 +486,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         agent: &mut AgentRecord,
         payload: data::EventPayload,
     ) -> Result<u128, StoreError> {
-        let ids = match &payload {
-            data::EventPayload::Input(_, content, _) => {
-                crate::blob_records::validate(self, crate::blob_records::content_ids(content))?
-            }
-            data::EventPayload::ToolCallDetached(_, data::ToolDetach { output })
-            | data::EventPayload::ToolResult(data::ToolResult { output, .. }) => {
-                crate::blob_records::validate(
-                    self,
-                    crate::blob_records::content_ids(&output.content),
-                )?
-            }
-            data::EventPayload::Compaction(compaction) => {
-                crate::blob_records::validate_input(self, &compaction.input)?
-            }
-            data::EventPayload::ModelResponse(_) | data::EventPayload::TurnEnd(_) => Vec::new(),
-        };
-        crate::blob_records::grant(self, agent.agent.id, &ids)?;
+        crate::blob_records::record_event(self, agent.agent.id, &payload)?;
         let cursor = agent.latest_event.map_or(0, |cursor| {
             cursor
                 .checked_add(1)
@@ -658,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_14() {
+    fn opening_marks_format_6_databases_as_format_15() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -681,7 +661,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(14)));
+        assert_eq!(formats, (Some(6), Some(15)));
     }
 
     #[test]

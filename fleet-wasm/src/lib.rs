@@ -22,9 +22,9 @@
 //! requests are denied unless they target an approved [`WasmOrigin`].
 //! The process capability runs host programs outside the WASI sandbox, either any
 //! program or only the exact commands listed in [`WasmProcessAccess`].
-//! Blob imports delegate through [`WasmBlobs`]. Model calls can
-//! read only their input's blob references and cannot write. Tool access is supplied by an
-//! agent-scoped factory. A plugin must declare the `fleet:providers/blobs` import to use it.
+//! Blob imports delegate through [`WasmBlobs`]. Model calls have read-only access by ID.
+//! An agent-scoped factory supplies tool access. A plugin must declare the
+//! `fleet:providers/blobs` import to use it.
 //! Metadata lookups receive no blob capability. Role imports delegate to an agent-scoped
 //! [`fleet_kit::RoleStore`] through [`WasmRoles`] and are available only to tool calls.
 //! Skill imports delegate to an agent-scoped [`WasmSkillStore`] through [`WasmSkills`] and are

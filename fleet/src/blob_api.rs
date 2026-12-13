@@ -265,7 +265,7 @@ pub const fn error_details(error: &StoreError) -> (StatusCode, &'static str, &'s
             "invalid_image",
             "Invalid, unsupported, or oversized image",
         ),
-        StoreError::BlobConflict | StoreError::UploadConflict => (
+        StoreError::UploadConflict => (
             StatusCode::CONFLICT,
             "conflict",
             "Upload offset or content conflicts with stored state",

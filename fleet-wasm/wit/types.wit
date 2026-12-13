@@ -338,7 +338,7 @@ interface types {
 
     // === Content ===
 
-    /// The ID of an immutable blob. It is not an authorization token.
+    /// The ID of an immutable blob. Treat it as a read capability within Fleet.
     record blob-id {
         high: u64,
         low: u64,

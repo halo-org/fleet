@@ -3,7 +3,7 @@ use crate::{
     blob_records::{self, Metadata},
     records::{self, Records},
 };
-use fleet_core::{AgentId, BlobId, ToolCallId};
+use fleet_core::{AgentId, BlobId};
 use fleet_kit::{BlobMetadata, Blobs, BlobsErrorKind, ImageDimensions};
 use image::{ImageFormat, ImageReader, Limits};
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -18,11 +18,10 @@ mod tests;
 pub const MAX_BLOB_BYTES: u64 = 10 * 1024 * 1024;
 /// The maximum size of an individual resumable upload chunk.
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
-const UPLOAD_LIFETIME: u64 = 24 * 60 * 60 * 1000;
 const MAX_UPLOADS: usize = 64;
 const MAX_STAGING_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A resumable upload. Its ID is not a readable blob until completion succeeds.
+/// A resumable upload. Its ID is separate from the resulting blob ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upload {
     /// The caller-assigned upload identity, retained across retries.
@@ -45,8 +44,7 @@ struct UploadRecord {
     size: u64,
     offset: u64,
     expires_at: u64,
-    complete: bool,
-    generation: u128,
+    blob: Option<u128>,
 }
 
 impl UploadRecord {
@@ -57,7 +55,7 @@ impl UploadRecord {
             size: self.size,
             offset: self.offset,
             expires_at: self.expires_at,
-            blob: self.complete.then(|| id.into()),
+            blob: self.blob.map(Into::into),
         }
     }
 }
@@ -130,27 +128,15 @@ fn metadata(value: &Metadata) -> BlobMetadata {
 
 fn publish(
     transaction: &redb::WriteTransaction,
-    id: u128,
+    records: &mut Records<redb::Table<'_, &[u8], &[u8]>>,
     info: &Metadata,
     content: &[u8],
-) -> Result<(), StoreError> {
-    let mut records = Records(transaction.open_table(records::RECORDS)?);
-    let key = records::key(blob_records::METADATA, id, &[]);
-    if let Some(previous) = records.get::<Metadata>(&key)? {
-        if previous != *info {
-            return Err(StoreError::BlobConflict);
-        }
-        let table = transaction.open_table(blob_records::BYTES)?;
-        if table.get(id)?.is_none_or(|value| value.value() != content) {
-            return Err(StoreError::InvalidBlob);
-        }
-    } else {
-        transaction
-            .open_table(blob_records::BYTES)?
-            .insert(id, content)?;
-        records.put(&key, info)?;
-    }
-    Ok(())
+) -> Result<u128, StoreError> {
+    let mut table = transaction.open_table(blob_records::BYTES)?;
+    let id = blob_records::new_id(records, &table)?;
+    table.insert(id, content)?;
+    records.put(&records::key(blob_records::METADATA, id, &[]), info)?;
+    Ok(id)
 }
 
 impl Blobs for Store {
@@ -161,8 +147,7 @@ impl Blobs for Store {
             .call(move |worker| {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
-                Ok(records
-                    .get::<Metadata>(&records::key(blob_records::METADATA, id.into(), &[]))?
+                Ok(blob_records::lookup(&records, id.into())?
                     .as_ref()
                     .map(metadata))
             })
@@ -174,9 +159,8 @@ impl Blobs for Store {
             .call(move |worker| {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
-                let info = records
-                    .get::<Metadata>(&records::key(blob_records::METADATA, id.into(), &[]))?
-                    .ok_or(StoreError::BlobNotFound)?;
+                let info =
+                    blob_records::lookup(&records, id.into())?.ok_or(StoreError::BlobNotFound)?;
                 if info.size > limit.min(MAX_BLOB_BYTES) {
                     return Err(StoreError::BlobTooLarge);
                 }
@@ -192,91 +176,38 @@ impl Blobs for Store {
             .await
     }
 
-    async fn put(
+    fn put(
         &self,
-        id: BlobId,
-        media_type: &str,
-        content: &[u8],
-    ) -> Result<BlobMetadata, StoreError> {
-        if content.is_empty()
-            || u64::try_from(content.len()).map_err(|_| StoreError::BlobTooLarge)? > MAX_BLOB_BYTES
-        {
-            return Err(StoreError::BlobTooLarge);
-        }
-        let media_type = media_type.to_owned();
-        let content = content.to_vec();
-        self.worker()
-            .call(move |worker| {
-                let info = inspect(&media_type, &content)?;
-                let transaction = worker.database.begin_write()?;
-                publish(&transaction, id.into(), &info, &content)?;
-                transaction.commit()?;
-                Ok(metadata(&info))
-            })
-            .await
+        _media_type: &str,
+        _content: &[u8],
+    ) -> impl Future<Output = Result<(BlobId, BlobMetadata), StoreError>> + Send {
+        core::future::ready(Err(StoreError::BlobDenied))
     }
 }
 
-/// Blob access restricted to an agent's published attachments and newly created blobs.
-///
-/// Images enter a conversation only as content, and content may carry an image only if its
-/// author can read it.
+/// Blob access with writes owned by one agent.
 #[derive(Clone)]
 pub struct AgentBlobs {
     store: Store,
     agent_id: AgentId,
-    call: Option<ToolCallId>,
-}
-
-impl AgentBlobs {
-    /// Extends read access to blobs held by agents this tool call created.
-    #[must_use]
-    pub fn for_call(mut self, call: ToolCallId) -> Self {
-        self.call = Some(call);
-        self
-    }
-
-    async fn check(&self, id: BlobId) -> Result<(), StoreError> {
-        let agent = self.agent_id;
-        let call = self.call.clone();
-        self.store
-            .worker()
-            .call(move |worker| {
-                let transaction = worker.database.begin_read()?;
-                let records = Records(transaction.open_table(records::RECORDS)?);
-                if !blob_records::readable(
-                    &records,
-                    agent.into(),
-                    call.as_ref().map(AsRef::as_ref),
-                    id.into(),
-                )? {
-                    return Err(StoreError::BlobDenied);
-                }
-                Ok(())
-            })
-            .await
-    }
 }
 
 impl Blobs for AgentBlobs {
     type Error = StoreError;
 
     async fn get(&self, id: BlobId) -> Result<Option<BlobMetadata>, StoreError> {
-        self.check(id).await?;
         self.store.get(id).await
     }
 
     async fn read(&self, id: BlobId, limit: u64) -> Result<Vec<u8>, StoreError> {
-        self.check(id).await?;
         self.store.read(id, limit).await
     }
 
     async fn put(
         &self,
-        id: BlobId,
         media_type: &str,
         content: &[u8],
-    ) -> Result<BlobMetadata, StoreError> {
+    ) -> Result<(BlobId, BlobMetadata), StoreError> {
         if content.is_empty()
             || u64::try_from(content.len()).map_err(|_| StoreError::BlobTooLarge)? > MAX_BLOB_BYTES
         {
@@ -290,29 +221,22 @@ impl Blobs for AgentBlobs {
             .call(move |worker| {
                 let info = inspect(&media_type, &content)?;
                 let transaction = worker.database.begin_write()?;
-                {
-                    let records = Records(transaction.open_table(records::RECORDS)?);
-                    records.agent(agent_id.into())?;
-                    if records
-                        .get::<Metadata>(&records::key(blob_records::METADATA, id.into(), &[]))?
-                        .is_some()
-                        && records.get::<bool>(&records::key(
-                            blob_records::GRANT,
-                            agent_id.into(),
-                            &u128::from(id).to_be_bytes(),
-                        ))? != Some(true)
-                    {
-                        return Err(StoreError::BlobDenied);
+                let mut records = Records(transaction.open_table(records::RECORDS)?);
+                let owner = agent_id.into();
+                records.agent(owner)?;
+                let key = blob_records::dedup_key(owner, &info);
+                if let Some(id) = records.get::<u128>(&key)? {
+                    let table = transaction.open_table(blob_records::BYTES)?;
+                    if table.get(id)?.is_none_or(|value| value.value() != content) {
+                        return Err(StoreError::InvalidBlob);
                     }
+                    return Ok((id.into(), metadata(&info)));
                 }
-                publish(&transaction, id.into(), &info, &content)?;
-                blob_records::grant(
-                    &mut Records(transaction.open_table(records::RECORDS)?),
-                    agent_id.into(),
-                    &[id.into()],
-                )?;
+                let id = publish(&transaction, &mut records, &info, &content)?;
+                blob_records::own(&mut records, owner, id, &info)?;
+                drop(records);
                 transaction.commit()?;
-                Ok(metadata(&info))
+                Ok((id.into(), metadata(&info)))
             })
             .await
     }
@@ -348,13 +272,12 @@ fn remove_chunks(table: &mut redb::Table<'_, &[u8], &[u8]>, id: u128) -> Result<
 }
 
 impl Store {
-    /// Restricts blob access to the given agent.
+    /// Assigns ownership of new blobs to the given agent.
     #[must_use]
     pub fn agent_blobs(&self, agent_id: AgentId) -> AgentBlobs {
         AgentBlobs {
             store: self.clone(),
             agent_id,
-            call: None,
         }
     }
 
@@ -397,13 +320,13 @@ impl Store {
                             ))
                         })
                         .collect::<Result<Vec<_>, StoreError>>()?;
-                    let mut count = 0_usize;
-                    let mut reserved = 0_u64;
+                    let mut index = Records(transaction.open_table(records::RECORDS)?);
+                    let (mut count, mut reserved) = blob_records::expire(&transaction, &mut index)?;
                     for (key, record) in records {
                         if record.expires_at <= now {
                             table.remove(key)?;
                             remove_chunks(&mut chunks, key)?;
-                        } else if !record.complete {
+                        } else if record.blob.is_none() {
                             count = count.saturating_add(1);
                             reserved = reserved.saturating_add(record.size);
                         }
@@ -419,20 +342,12 @@ impl Store {
                         {
                             return Err(StoreError::BlobTooLarge);
                         }
-                        let mut records = Records(transaction.open_table(records::RECORDS)?);
-                        let generation = records
-                            .get::<u128>(&[blob_records::UPLOAD_SEQUENCE])?
-                            .unwrap_or(0)
-                            .checked_add(1)
-                            .ok_or(StoreError::UploadConflict)?;
-                        records.put(&[blob_records::UPLOAD_SEQUENCE], &generation)?;
                         let record = UploadRecord {
                             media_type,
                             size,
                             offset: 0,
-                            expires_at: now.saturating_add(UPLOAD_LIFETIME),
-                            complete: false,
-                            generation,
+                            expires_at: now.saturating_add(blob_records::UPLOAD_LIFETIME),
+                            blob: None,
                         };
                         table.insert(id, serde_json::to_vec(&record)?.as_slice())?;
                         record.public(id)
@@ -479,7 +394,7 @@ impl Store {
                 let result = {
                     let mut table = transaction.open_table(blob_records::UPLOADS)?;
                     let mut record = upload(&table, id)?;
-                    if record.complete || record.offset != offset {
+                    if record.blob.is_some() || record.offset != offset {
                         return Err(StoreError::UploadConflict);
                     }
                     let end = offset
@@ -509,13 +424,12 @@ impl Store {
     ///
     /// Returns an error for incomplete, invalid, expired, or conflicting uploads.
     pub async fn complete_upload(&self, id: u128) -> Result<BlobId, StoreError> {
-        let pending = self
-            .worker()
+        self.worker()
             .call(move |worker| {
-                let transaction = worker.database.begin_read()?;
-                let record = upload(&transaction.open_table(blob_records::UPLOADS)?, id)?;
-                if record.complete {
-                    return Ok(None);
+                let transaction = worker.database.begin_write()?;
+                let mut record = upload(&transaction.open_table(blob_records::UPLOADS)?, id)?;
+                if let Some(blob) = record.blob {
+                    return Ok(blob.into());
                 }
                 if record.offset != record.size {
                     return Err(StoreError::UploadConflict);
@@ -537,34 +451,24 @@ impl Store {
                     return Err(StoreError::InvalidBlob);
                 }
                 let info = inspect(&record.media_type, &bytes)?;
-                Ok(Some((record, bytes, info)))
+                drop(table);
+                let blob = {
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    let mut table = transaction.open_table(blob_records::UPLOADS)?;
+                    let blob = publish(&transaction, &mut records, &info, &bytes)?;
+                    blob_records::stage(&mut records, blob, info.size, record.expires_at)?;
+                    record.blob = Some(blob);
+                    table.insert(id, serde_json::to_vec(&record)?.as_slice())?;
+                    remove_chunks(&mut transaction.open_table(blob_records::CHUNKS)?, id)?;
+                    blob
+                };
+                transaction.commit()?;
+                Ok(blob.into())
             })
-            .await?;
-        if let Some((snapshot, bytes, info)) = pending {
-            self.worker()
-                .call(move |worker| {
-                    let transaction = worker.database.begin_write()?;
-                    {
-                        let mut table = transaction.open_table(blob_records::UPLOADS)?;
-                        let mut record = upload(&table, id)?;
-                        if record.generation != snapshot.generation || record.offset != record.size
-                        {
-                            return Err(StoreError::UploadConflict);
-                        }
-                        publish(&transaction, id, &info, &bytes)?;
-                        record.complete = true;
-                        table.insert(id, serde_json::to_vec(&record)?.as_slice())?;
-                        remove_chunks(&mut transaction.open_table(blob_records::CHUNKS)?, id)?;
-                    }
-                    transaction.commit()?;
-                    Ok(())
-                })
-                .await?;
-        }
-        Ok(id.into())
+            .await
     }
 
-    /// Discards an upload session and its staging bytes, but never its completed blob.
+    /// Discards an upload session and its staging bytes, but never a claimed blob.
     ///
     /// # Errors
     ///
@@ -573,7 +477,14 @@ impl Store {
         self.worker()
             .call(move |worker| {
                 let transaction = worker.database.begin_write()?;
-                transaction.open_table(blob_records::UPLOADS)?.remove(id)?;
+                let mut table = transaction.open_table(blob_records::UPLOADS)?;
+                if let Some(value) = table.remove(id)? {
+                    let record: UploadRecord = serde_json::from_slice(value.value())?;
+                    if let Some(blob) = record.blob {
+                        blob_records::discard(&transaction, blob)?;
+                    }
+                }
+                drop(table);
                 remove_chunks(&mut transaction.open_table(blob_records::CHUNKS)?, id)?;
                 transaction.commit()?;
                 Ok(())
@@ -589,7 +500,6 @@ impl fleet_core::Error<BlobsErrorKind> for StoreError {
             Self::BlobDenied | Self::AgentNotFound => BlobsErrorKind::Denied,
             Self::BlobTooLarge => BlobsErrorKind::TooLarge,
             Self::InvalidBlob | Self::Encoding(_) => BlobsErrorKind::InvalidData,
-            Self::BlobConflict => BlobsErrorKind::Conflict,
             _ => BlobsErrorKind::Other,
         }
     }

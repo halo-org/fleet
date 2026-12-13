@@ -2250,20 +2250,22 @@ mod tests {
     #[test]
     fn compact_preserves_image_references_for_replay() {
         use base64::Engine as _;
-        use fleet_kit::Blobs as _;
 
         let image = include_bytes!("../../fleet-store/tests/fixtures/image.png");
         let data_url = format!(
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(image)
         );
+        let blobs = fleet_store::Store::memory().unwrap();
+        let id = super::images::tests::upload(&blobs, image);
+        let uri = fleet_kit::blob_uri(id);
         let retained = Value::Array(vec![
             json!({
                 "type": "message",
                 "role": "user",
                 "content": [{
                     "type": "input_text",
-                    "text": "Image reference: 1",
+                    "text": format!("Image reference: {uri} (Markdown: ![alt](URI) or [link](URI))"),
                 }, {
                     "type": "input_image",
                     "image_url": data_url,
@@ -2284,14 +2286,12 @@ mod tests {
             ),
             response(&[message("Red and green.", None)], false),
         ]);
-        let blobs = fleet_store::Store::memory().unwrap();
-        let models = models(http.clone()).with_blobs(blobs.clone());
+        let models = models(http.clone()).with_blobs(blobs);
         let context = context();
-        let message = ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Image(1.into())]);
+        let message = ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Image(id)]);
         let input = vec![message; 21];
 
         futures_executor::block_on(async {
-            blobs.put(1.into(), "image/png", image).await.unwrap();
             let compacted = models.compact(&context, None, &input, None).await.unwrap();
             let ModelInput::Compaction(_, state) = &compacted.input[0] else {
                 panic!("expected compaction");
@@ -2312,8 +2312,8 @@ mod tests {
     }
 
     #[test]
-    fn missing_images_fail_before_sending_a_model_request() {
-        let http = TestHttp::default();
+    fn missing_images_do_not_block_inference() {
+        let http = TestHttp::new([response(&[message("OK", None)], false)]);
         let models = models(http.clone()).with_blobs(fleet_store::Store::memory().unwrap());
         let context = context();
         let input = [ModelInput::User(
@@ -2321,15 +2321,17 @@ mod tests {
             vec![ContentBlock::Image(1.into())],
         )];
 
-        let error = futures_executor::block_on(
+        futures_executor::block_on(
             models
                 .generate(&context, None, &input)
                 .try_collect::<Vec<_>>(),
         )
-        .unwrap_err();
-
-        assert_eq!(error.kind(), ModelsErrorKind::Other);
-        assert!(http.requests().is_empty());
+        .unwrap();
+        let request: Value = serde_json::from_slice(http.requests()[0].body()).unwrap();
+        assert_eq!(
+            request["input"][0]["content"][1]["text"],
+            "[Image no longer available.]"
+        );
     }
 
     #[test]
@@ -2363,11 +2365,11 @@ mod tests {
                     },
                     {
                         "type": "input_text",
-                        "text": "Image reference: 1",
+                        "text": "Image reference: fleet://blob/1 (Markdown: ![alt](URI) or [link](URI))",
                     },
                     {
                         "type": "input_image",
-                        "image_url": "fleet-blob:1",
+                        "image_url": "fleet://blob/1",
                     },
                 ],
             }])

@@ -1,12 +1,12 @@
 use crate::{
     Store, StoreError, data,
     records::{self, Records, ToolCallRecord},
-    tool_access_records::{self, len},
+    tool_access_records::{self, Receipt, len},
 };
 use fleet_core::{AgentId, JsonObject, ToolCall, ToolCallId, ToolKey, ToolOutput};
 use fleet_kit::ToolAccessErrorKind;
 use redb::ReadableDatabase as _;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 /// Receipts and state of the calls a caller makes through tool access within a driving call.
@@ -36,16 +36,6 @@ pub enum ToolAccessReceipt {
     Started,
     /// The call's output.
     Completed(ToolOutput),
-}
-
-#[derive(Serialize, Deserialize)]
-struct Receipt {
-    request: [u8; 32],
-    generation: u64,
-    output: Option<data::ToolOutput>,
-    /// The key, tool and input needed to interrupt an unfinished invocation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending: Option<data::ToolCall>,
 }
 
 /// The generation of a receipt, read without its output.

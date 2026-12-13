@@ -1,4 +1,4 @@
-/// Access to immutable blobs. IDs do not confer authorization.
+/// Access to immutable blobs. An ID permits reads through this capability.
 interface blobs {
     use types.{blob-id};
 
@@ -33,10 +33,10 @@ interface blobs {
     /// Reads the complete blob. The host may enforce a smaller limit.
     read: async func(id: blob-id, limit: u64) -> result<list<u8>, blobs-error>;
 
-    /// Publishes immutable content. Identical retries succeed; conflicting writes fail.
+    /// Publishes immutable content. Returns the same ID on identical retries by this owner.
     /// Model calls receive read-only access. Tool writes are scoped by the host.
-    put: async func(id: blob-id, media-type: string, content: list<u8>)
-        -> result<blob-metadata, blobs-error>;
+    put: async func(media-type: string, content: list<u8>)
+        -> result<tuple<blob-id, blob-metadata>, blobs-error>;
 }
 
 world blob-host {

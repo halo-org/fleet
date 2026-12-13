@@ -11,7 +11,8 @@ each aliased by its name.
   WebP files up to 10 MiB are detected by their contents and returned as images.
   Each image is stored as a blob for the agent. Rereading the same file reuses it.
 - `write` creates or replaces a file with UTF-8 `content` or the bytes of a readable
-  `blob` reference, creating parent directories as needed.
+  `blob` URI such as `fleet://blob/123`, creating parent directories as needed.
+  Bare IDs are not accepted.
 - `edit` applies sequential exact replacements. Each match must be unique, including
   overlapping matches. All edits are prepared before writing. The write checks the
   original contents to detect intervening changes.

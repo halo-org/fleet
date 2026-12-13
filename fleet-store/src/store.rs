@@ -35,14 +35,14 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Format 5 to 13 databases are upgraded transactionally to format 14, which stores private
+    /// Formats 5 through 14 are upgraded transactionally to format 15, which assigns new
+    /// random blob IDs and a single owner to each held blob. Format 14 stored private
     /// checkpoints separately from tool call records. Earlier upgrades recorded detached
     /// and suspended tool calls, gave child agents a state instead of an inbox section, indexed
     /// and counted them by the call that created them, indexed those that are stalled or have
     /// stalled descendants, recorded where messages came from and kept receipts of changes to
     /// pending messages. Earlier messages came from clients. Format 5 databases also gain indexes
-    /// of the agents holding each blob and the request receipts of each agent. Older binaries
-    /// cannot reopen an upgraded database.
+    /// of each agent's request receipts. Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -69,11 +69,10 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(14) => {}
-                None => records.put(&[], &14_u32)?,
-                Some(format @ 5..=13) => {
+                Some(15) => {}
+                None => records.put(&[], &15_u32)?,
+                Some(format @ 5..=14) => {
                     if format == 5 {
-                        crate::blob_records::index_holders(&mut records)?;
                         records.index_requests()?;
                     }
                     if format <= 7 {
@@ -85,11 +84,15 @@ impl Store {
                     } else if format == 9 {
                         crate::agents::index_stalled(&mut records)?;
                     }
-                    crate::tool_access_records::migrate_checkpoints(&mut records)?;
-                    records.put(&[], &14_u32)?;
+                    if format < 14 {
+                        crate::tool_access_records::migrate_checkpoints(&mut records)?;
+                    }
+                    crate::blob_records::migrate(&transaction, &mut records)?;
+                    records.put(&[], &15_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
+            crate::blob_records::expire(&transaction, &mut records)?;
             crate::agents::expire(&mut records, crate::agents::now_millis())?;
             crate::stalls::expire(&mut records, crate::agents::now_millis())?;
             crate::suspensions::wake(&mut records, crate::agents::now_millis())?;

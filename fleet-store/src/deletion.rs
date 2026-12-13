@@ -10,8 +10,9 @@ use fleet_core::AgentId;
 use redb::{ReadableTable, Table, WriteTransaction};
 use std::collections::BTreeSet;
 
-const AGENT_RECORDS: [u8; 14] = [
+const AGENT_RECORDS: [u8; 15] = [
     records::AGENT,
+    crate::blob_records::DEDUP,
     records::EVENT,
     records::MESSAGE,
     records::QUEUE,
@@ -28,7 +29,7 @@ const AGENT_RECORDS: [u8; 14] = [
 ];
 
 impl Store {
-    /// Deletes a root agent, its descendants and the blobs no other agent holds.
+    /// Deletes a root agent, its descendants and their owned blobs.
     ///
     /// Their history and pending work are removed in one transaction. Client receipts keep only a
     /// fingerprint of their request, and the agents' IDs cannot be reused. Each agent's workspace
@@ -123,7 +124,7 @@ fn delete(
         release_records::schedule_deleted(records, now, id, agent.revision, agent.agent.role)?;
     }
     crate::agents::delete(records, agents)?;
-    crate::blob_records::revoke(transaction, records, agents)?;
+    crate::blob_records::delete(transaction, records, agents)?;
     let mut receipts = transaction.open_table(REQUESTS)?;
     let mut scopes = transaction.open_table(SCOPES)?;
     for &id in agents {
@@ -166,6 +167,7 @@ fn delete(
 mod tests {
     use super::*;
     use crate::{blob_records, role_records};
+    use core::assert_matches;
     use fleet_core::{
         Agent, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
         MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
@@ -269,23 +271,28 @@ mod tests {
             .unwrap()
     }
 
+    async fn upload(store: &Store, id: u128) -> u128 {
+        store
+            .create_upload(id, "image/png", IMAGE.len() as u64)
+            .await
+            .unwrap();
+        store.append_upload(id, 0, IMAGE).await.unwrap();
+        store.complete_upload(id).await.unwrap().into()
+    }
+
     #[test]
-    fn deleting_a_tree_removes_its_rows_and_the_blobs_only_it_holds() {
+    fn deleting_a_tree_removes_its_rows_and_owned_blobs() {
         futures_executor::block_on(async {
             let store = Store::memory().unwrap();
-            store.put(1.into(), "image/png", IMAGE).await.unwrap();
+            let shared = upload(&store, 1).await;
             store
-                .create_agent("survivor", &agent(9), Some(&message(&[1])))
+                .create_agent("survivor", &agent(9), Some(&message(&[shared])))
                 .await
                 .unwrap();
             let before = rows(&store).await;
-
-            let size = u64::try_from(IMAGE.len()).unwrap();
-            store.create_upload(2, "image/png", size).await.unwrap();
-            store.append_upload(2, 0, IMAGE).await.unwrap();
-            store.complete_upload(2).await.unwrap();
+            let owned = upload(&store, 2).await;
             store
-                .create_agent("root", &agent(1), Some(&message(&[1, 2])))
+                .create_agent("root", &agent(1), Some(&message(&[shared, owned])))
                 .await
                 .unwrap();
             drive(&store, 1.into()).await;
@@ -295,7 +302,7 @@ mod tests {
                 .await
                 .unwrap();
             access
-                .send("send", child, &message(&[2]).content)
+                .send("send", child, &message(&[owned]).content)
                 .await
                 .unwrap();
             drive(&store, child).await;
@@ -309,7 +316,7 @@ mod tests {
                 .unwrap();
             store
                 .agent_blobs(grandchild)
-                .put(3.into(), "image/png", IMAGE)
+                .put("image/png", IMAGE)
                 .await
                 .unwrap();
             let state = store.agent_state(grandchild).await.unwrap().unwrap();
@@ -358,10 +365,13 @@ mod tests {
 
             let tree = tree.map(u128::from);
             let deleted = |table: &str, key: &[u8]| {
-                let counter = key == [13] || key == [15];
+                let counter = key == [13];
                 let tombstone = matches!((key.first(), key.len()), (Some(14), 17) | (Some(16), 33))
                     && tree.contains(&u128::from_be_bytes(*key.last_chunk().unwrap()));
-                let fingerprint = key.first() == Some(&records::FINGERPRINT);
+                let fingerprint = matches!(
+                    key.first(),
+                    Some(&records::FINGERPRINT | &blob_records::DELETED)
+                );
                 let release =
                     key.starts_with(&[release_records::RELEASE, release_records::DELETED]);
                 table == "records" && (counter || tombstone || fingerprint || release)
@@ -413,47 +423,90 @@ mod tests {
     }
 
     #[test]
-    fn upgrading_from_format_5_indexes_grants_and_receipts() {
+    fn upgrading_rotates_shared_ids_and_assigns_one_owner() {
         let path = std::env::temp_dir().join(format!(
             "fleet-deletion-upgrade-{}.redb",
             std::process::id()
         ));
         futures_executor::block_on(async {
-            {
+            let old = {
                 let store = Store::open(&path).unwrap();
-                store.put(1.into(), "image/png", IMAGE).await.unwrap();
-                store.put(2.into(), "image/png", IMAGE).await.unwrap();
+                let old = upload(&store, 1).await;
+                let orphan = upload(&store, 2).await;
                 store
-                    .create_agent("survivor", &agent(9), Some(&message(&[1])))
+                    .create_agent("survivor", &agent(9), Some(&message(&[old])))
                     .await
                     .unwrap();
                 store
-                    .create_agent("root", &agent(1), Some(&message(&[1, 2])))
+                    .create_agent("root", &agent(1), Some(&message(&[old])))
                     .await
                     .unwrap();
+                store.consume_messages(1.into(), None, true).await.unwrap();
                 store
                     .worker()
-                    .call(|worker| {
+                    .call(move |worker| {
                         let transaction = worker.database.begin_write()?;
                         {
                             let mut records = Records(transaction.open_table(records::RECORDS)?);
-                            let indexes = [blob_records::HOLDER].as_slice()
-                                ..[records::AGENT_REQUEST + 1].as_slice();
-                            records.0.retain_in(indexes, |_, _| false)?;
+                            for owner in [1, 9] {
+                                records.put(&records::key(14, owner, &old.to_be_bytes()), &true)?;
+                            }
+                            for kind in [records::AGENT_REQUEST, 32, blob_records::DEDUP, 34] {
+                                records.0.retain_in(
+                                    [kind].as_slice()..[kind + 1].as_slice(),
+                                    |_, _| false,
+                                )?;
+                            }
                             records.put(&[], &5_u32)?;
+                            let mut uploads = transaction.open_table(blob_records::UPLOADS)?;
+                            uploads.remove(1)?;
+                            uploads.remove(2)?;
+                            for id in [old, orphan] {
+                                uploads.insert(id, br#"{"complete":true}"#.as_slice())?;
+                            }
                         }
                         transaction.commit()?;
                         Ok(())
                     })
                     .await
                     .unwrap();
-            }
+                old
+            };
             let store = Store::open(&path).unwrap();
-
+            assert_eq!(store.get(old.into()).await.unwrap(), None);
+            let tables = rows(&store).await;
+            assert_eq!(
+                tables
+                    .keys()
+                    .filter(|(name, _)| name == "blob_bytes")
+                    .count(),
+                1
+            );
+            assert!(!tables.keys().any(|(name, _)| name == "uploads"));
+            let (id, _) = store
+                .agent_blobs(1.into())
+                .put("image/png", IMAGE)
+                .await
+                .unwrap();
+            assert_ne!(id, old.into());
+            assert_eq!(store.read(id, 1024).await.unwrap(), IMAGE);
+            for agent in [1, 9] {
+                use futures_util::TryStreamExt as _;
+                if agent == 9 {
+                    store
+                        .consume_messages(agent.into(), None, true)
+                        .await
+                        .unwrap();
+                }
+                let event = core::pin::pin!(store.events(agent.into(), 0.into(), None))
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_matches!(event.payload, fleet_core::EventPayload::Input(_, _, content) if content == [ContentBlock::Image(id)]);
+            }
             store.delete_agent(1.into()).await.unwrap();
-
-            assert!(store.get(1.into()).await.unwrap().is_some());
-            assert_eq!(store.get(2.into()).await.unwrap(), None);
+            assert_eq!(store.get(id).await.unwrap(), None);
             let receipt = records::key(records::REQUEST, 0, b"root");
             assert!(
                 !rows(&store)
@@ -462,26 +515,5 @@ mod tests {
             );
         });
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn deleting_keeps_unfinished_uploads_that_reuse_a_blob_id() {
-        futures_executor::block_on(async {
-            let store = Store::memory().unwrap();
-            store.put(1.into(), "image/png", IMAGE).await.unwrap();
-            store
-                .create_agent("root", &agent(1), Some(&message(&[1])))
-                .await
-                .unwrap();
-            let size = u64::try_from(IMAGE.len()).unwrap();
-            store.create_upload(1, "image/png", size).await.unwrap();
-            store.append_upload(1, 0, IMAGE).await.unwrap();
-
-            store.delete_agent(1.into()).await.unwrap();
-
-            assert_eq!(store.get(1.into()).await.unwrap(), None);
-            assert_eq!(store.complete_upload(1).await.unwrap(), 1.into());
-            assert_eq!(store.read(1.into(), u64::MAX).await.unwrap(), IMAGE);
-        });
     }
 }

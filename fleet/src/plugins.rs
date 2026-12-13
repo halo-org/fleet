@@ -644,13 +644,9 @@ pub fn capabilities_for(
         })
     });
     let blob_store = fleet.blob_store().clone();
-    let blob_calls = nested_calls.clone();
     Ok(WasmCapabilities {
         blobs: capabilities.blobs.then(|| {
-            WasmBlobs::new(blob_store.clone()).with_agents(move |id, call| {
-                let scope = blob_calls.scope(id, call);
-                blob_store.agent_blobs(id).for_call(scope.call)
-            })
+            WasmBlobs::new(blob_store.clone()).with_agents(move |id, _| blob_store.agent_blobs(id))
         }),
         http,
         filesystem: capabilities

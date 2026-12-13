@@ -12,8 +12,8 @@ pub enum StoreError {
     BlobTooLarge,
     /// The blob is invalid or corrupt.
     InvalidBlob,
-    /// An immutable blob ID was reused with different content.
-    BlobConflict,
+    /// The operating system could not generate a blob ID.
+    Random(getrandom::Error),
     /// The upload is absent or expired.
     UploadNotFound,
     /// The upload offset or state does not match the request.
@@ -63,7 +63,7 @@ impl fmt::Display for StoreError {
             Self::BlobDenied => f.write_str("blob access denied"),
             Self::BlobTooLarge => f.write_str("blob or upload limit exceeded"),
             Self::InvalidBlob => f.write_str("invalid or corrupt blob"),
-            Self::BlobConflict => f.write_str("blob ID already names different content"),
+            Self::Random(_) => f.write_str("could not generate blob ID"),
             Self::UploadNotFound => f.write_str("upload not found or expired"),
             Self::UploadConflict => f.write_str("upload offset or state changed"),
             Self::PreconditionFailed => f.write_str("resource changed"),
@@ -94,6 +94,7 @@ impl core::error::Error for StoreError {
             Self::Database(error) => Some(error),
             Self::Encoding(error) => Some(error),
             Self::Io(error) => Some(error),
+            Self::Random(error) => Some(error),
             _ => None,
         }
     }

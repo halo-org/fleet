@@ -5,7 +5,7 @@ use redb::ReadableTableMetadata as _;
 const IMAGE: &[u8] = include_bytes!("../../tests/fixtures/image.png");
 
 #[test]
-fn expired_sessions_are_reclaimed_without_removing_published_blobs() {
+fn expired_uploads_and_unclaimed_blobs_are_reclaimed() {
     let store = Store::memory().unwrap();
 
     futures_executor::block_on(async {
@@ -16,12 +16,18 @@ fn expired_sessions_are_reclaimed_without_removing_published_blobs() {
                 .unwrap();
             store.append_upload(id, 0, IMAGE).await.unwrap();
         }
-        store.complete_upload(2).await.unwrap();
+        let id = store.complete_upload(2).await.unwrap();
         store
             .worker()
-            .call(|worker| {
+            .call(move |worker| {
                 let transaction = worker.database.begin_write()?;
                 {
+                    blob_records::stage(
+                        &mut Records(transaction.open_table(records::RECORDS)?),
+                        id.into(),
+                        IMAGE.len() as u64,
+                        0,
+                    )?;
                     let mut table = transaction.open_table(blob_records::UPLOADS)?;
                     for id in [1, 2] {
                         let mut record = upload(&table, id)?;
@@ -39,21 +45,27 @@ fn expired_sessions_are_reclaimed_without_removing_published_blobs() {
             store.upload(1).await.unwrap_err(),
             StoreError::UploadNotFound
         );
+        assert_eq!(store.get(id).await.unwrap(), None);
+        assert_matches!(
+            store.read(id, u64::MAX).await.unwrap_err(),
+            StoreError::BlobNotFound
+        );
         store
             .create_upload(3, "image/png", IMAGE.len() as u64)
             .await
             .unwrap();
-        let chunks = store
+        let (chunks, blobs) = store
             .worker()
             .call(|worker| {
                 let transaction = worker.database.begin_read()?;
-                Ok(transaction.open_table(blob_records::CHUNKS)?.len()?)
+                Ok((
+                    transaction.open_table(blob_records::CHUNKS)?.len()?,
+                    transaction.open_table(blob_records::BYTES)?.len()?,
+                ))
             })
             .await
             .unwrap();
-        assert_eq!(chunks, 0);
-        assert_eq!(store.get(1.into()).await.unwrap(), None);
-        assert_eq!(store.read(2.into(), u64::MAX).await.unwrap(), IMAGE);
+        assert_eq!((chunks, blobs), (0, 0));
     });
 }
 
@@ -62,14 +74,19 @@ fn reads_detect_corruption_without_returning_partial_content() {
     let store = Store::memory().unwrap();
 
     futures_executor::block_on(async {
-        store.put(1.into(), "image/png", IMAGE).await.unwrap();
+        store
+            .create_upload(1, "image/png", IMAGE.len() as u64)
+            .await
+            .unwrap();
+        store.append_upload(1, 0, IMAGE).await.unwrap();
+        let id = store.complete_upload(1).await.unwrap();
         store
             .worker()
-            .call(|worker| {
+            .call(move |worker| {
                 let transaction = worker.database.begin_write()?;
                 transaction
                     .open_table(blob_records::BYTES)?
-                    .insert(1, b"corrupt".as_slice())?;
+                    .insert(u128::from(id), b"corrupt".as_slice())?;
                 transaction.commit()?;
                 Ok(())
             })
@@ -77,11 +94,7 @@ fn reads_detect_corruption_without_returning_partial_content() {
             .unwrap();
 
         assert_matches!(
-            store.read(1.into(), u64::MAX).await.unwrap_err(),
-            StoreError::InvalidBlob
-        );
-        assert_matches!(
-            store.put(1.into(), "image/png", IMAGE).await.unwrap_err(),
+            store.read(id, u64::MAX).await.unwrap_err(),
             StoreError::InvalidBlob
         );
     });

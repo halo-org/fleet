@@ -804,7 +804,7 @@ impl Fleet {
             .await
     }
 
-    /// Deletes a root agent with its subagents, history and the blobs only they hold.
+    /// Deletes a root agent with its subagents, history and the blobs they own.
     ///
     /// Their workspaces are released afterwards. Deleting an absent agent succeeds.
     pub async fn delete_agent(&self, agent: AgentId) -> Result<(), FleetError> {
