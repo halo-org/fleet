@@ -556,10 +556,13 @@ fn tool_results_keep_stalls_and_wake_nothing() {
         stall_until(&store, id, &reason(), Some(Timestamp::from(1_000)))
             .await
             .unwrap();
+        let access = store.agent_access(id).for_call("drive".into());
+        access.send("tick", id, &[]).await.unwrap();
         store.append_tool_result(id, &result).await.unwrap();
 
         assert_eq!(wakes.next().await.unwrap().unwrap(), Wake::Idle);
-        assert!(store.agent_state(id).await.unwrap().unwrap().is_stalled);
+        let state = store.agent_state(id).await.unwrap().unwrap();
+        assert!(state.is_stalled && !state.has_pending_messages);
         assert_eq!(store.next_stall_deadline().await.unwrap(), Some(1_000));
     });
 }

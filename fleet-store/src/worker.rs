@@ -233,6 +233,20 @@ pub fn append_tool_result(
     if call.resolved_at.is_some() {
         return Err(StoreError::Conflict("tool call is already resolved"));
     }
+    if agent.pending_messages != 0 {
+        let mut messages = Vec::new();
+        for record in crate::messages::queue(records, agent.agent.id)? {
+            let record = record?;
+            let message = record.message.as_ref().expect("queued message is pending");
+            if matches!(&message.origin, data::MessageOrigin::ToolCall(id) if id == &result.call_id)
+            {
+                messages.push(record);
+            }
+        }
+        for record in messages {
+            crate::messages::consume(records, agent, record)?;
+        }
+    }
     let call_id = result.call_id.clone();
     let cursor = records.append_event(agent, data::EventPayload::ToolResult(result))?;
     call.resolved_at = Some(cursor);

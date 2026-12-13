@@ -1601,13 +1601,13 @@ fn tool_calls_send_messages_to_their_agent() {
         let script = json!({
             "steps": [
                 { "tool_calls": [{ "tool": "message", "input": { "steps": steps } }] },
-                { "text": "Sent." },
                 { "text": "Received." },
             ],
         });
 
-        start(fleet, "notifier", &script).await;
-        let result = events(fleet, "1").await.swap_remove(2);
+        let turn = start(fleet, "notifier", &script).await;
+        let history = events(fleet, "1").await;
+        let result = &history[3];
         let text = result["output"]["content"][0]["text"].as_str().unwrap();
         let results: Value = serde_json::from_str(text).unwrap();
         let tick = results[0].as_str().unwrap();
@@ -1616,14 +1616,11 @@ fn tool_calls_send_messages_to_their_agent() {
             .await
             .unwrap();
 
+        assert_eq!(end, turn);
         assert_eq!(end.payload, TurnEnd::Completed);
         assert_eq!(results.as_array().unwrap()[2..], [Value::Null, Value::Null]);
-        let input = events(fleet, "1")
-            .await
-            .into_iter()
-            .rfind(|event| event["type"] == "input");
         assert_eq!(
-            input.unwrap(),
+            history[2],
             json!({
                 "type": "input",
                 "message_id": tick,
@@ -2115,10 +2112,10 @@ fn code_can_change_its_own_pending_messages() {
             json!([id.to_string(), true, true, true, false, false])
         );
         assert_eq!(
-            history[5],
+            history[2],
             json!({
                 "type": "input", "message_id": id.to_string(),
-                "origin": { "type": "tool_call", "call_id": history[2]["call_id"] },
+                "origin": { "type": "tool_call", "call_id": history[3]["call_id"] },
                 "content": [{ "type": "text", "text": "changed" }],
             })
         );
@@ -2165,9 +2162,10 @@ fn code_stops_if_a_retry_would_send_a_different_message() {
         fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
         let history = events(fleet, "1").await;
 
-        assert_eq!(history[2]["output"]["is_error"], true);
+        assert_eq!(history[2]["content"][0]["text"], "first");
+        assert_eq!(history[3]["output"]["is_error"], true);
         assert_eq!(
-            history[2]["output"]["content"][0]["text"],
+            history[3]["output"]["content"][0]["text"],
             "The run could not be resumed because its calls changed. Some calls may already have taken effect."
         );
     });
@@ -2207,19 +2205,14 @@ fn code_replays_deadlines_and_messages_after_a_stall() {
         .unwrap();
         let history = events(fleet, "1").await;
         assert_eq!(history[2]["type"], "tool_call_detached");
-        let result = history
-            .iter()
-            .find(|event| {
+        let [input, result] = history
+            .array_windows()
+            .find(|[_, event]| {
                 event["type"] == "tool_result" && event["call_id"] == history[2]["call_id"]
             })
             .unwrap();
-        let id = result["output"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .parse::<u128>()
-            .unwrap();
-        fleet.wait_for_turn_end(1.into(), id.into()).await.unwrap();
-        let history = events(fleet, "1").await;
+        assert_eq!(input["type"], "input");
+        assert_eq!(input["message_id"], result["output"]["content"][0]["text"]);
         assert_eq!(
             history
                 .iter()

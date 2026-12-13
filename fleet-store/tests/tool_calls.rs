@@ -569,7 +569,7 @@ fn state_reports_detached_calls_as_async() {
 fn state_counts_messages_since_the_driving_call() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
-        agent(&store, &[]).await;
+        agent(&store, &["task"]).await;
         let access = store.tool_call_access(1.into(), "drive".into());
 
         let state = access.state(None, &[], &BTreeMap::new()).await.unwrap();
@@ -579,8 +579,12 @@ fn state_counts_messages_since_the_driving_call() {
             .send_message("steer", 1.into(), &message(2, MessageMode::Steer))
             .await
             .unwrap();
+        let queued = Message {
+            origin: MessageOrigin::ToolCall("task".into()),
+            ..message(3, MessageMode::Queue)
+        };
         store
-            .send_message("queue", 1.into(), &message(3, MessageMode::Queue))
+            .send_message("queue", 1.into(), &queued)
             .await
             .unwrap();
         let latest = store
@@ -602,6 +606,12 @@ fn state_counts_messages_since_the_driving_call() {
                 queued: 1,
             }
         );
+        store
+            .append_tool_result(1.into(), &result("task"))
+            .await
+            .unwrap();
+        let after = access.state(None, &[], &BTreeMap::new()).await.unwrap();
+        assert_eq!(after.messages, state.messages);
     });
 }
 

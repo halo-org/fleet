@@ -406,9 +406,10 @@ fn append_compaction_validates_calls_at_its_boundary() {
     let message = message(1, MessageMode::Steer);
     let call = tool_call("async", true);
     let response = response(vec![ModelOutput::ToolCall(call.clone())]);
+    let tick = from_call(2, "async");
     let compaction = Compaction {
-        last_event: 1.into(),
-        input: vec![],
+        last_event: 2.into(),
+        input: vec![ModelInput::User(tick.origin.clone(), tick.content.clone())],
         pending_tool_calls: vec![call],
         usage: response.usage,
     };
@@ -423,17 +424,18 @@ fn append_compaction_validates_calls_at_its_boundary() {
             .append_model_response(agent.id, 0.into(), false, &response)
             .await
             .unwrap();
+        store.send_message("tick", agent.id, &tick).await.unwrap();
         store
             .append_tool_result(agent.id, &tool_result("async"))
             .await
             .unwrap();
-        store.park(agent.id, Some(2.into())).await.unwrap();
+        store.park(agent.id, Some(3.into())).await.unwrap();
         store
-            .append_compaction(agent.id, 2.into(), &compaction)
+            .append_compaction(agent.id, 3.into(), &compaction)
             .await
             .unwrap();
         let state = store.agent_state(agent.id).await.unwrap().unwrap();
-        assert_eq!(state.latest_event, Some(3.into()));
+        assert_eq!(state.latest_event, Some(4.into()));
         assert_eq!(state.parked_at, state.latest_event);
 
         let invalid = Compaction {
@@ -441,10 +443,97 @@ fn append_compaction_validates_calls_at_its_boundary() {
             ..compaction
         };
         let error = store
-            .append_compaction(agent.id, 3.into(), &invalid)
+            .append_compaction(agent.id, 4.into(), &invalid)
             .await
             .unwrap_err();
         assert_matches!(error, StoreError::Conflict(_));
+    });
+}
+
+#[test]
+fn detached_result_consumes_only_its_pending_messages_in_queue_order() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let id = agent.id;
+    let calls = response(vec![
+        ModelOutput::ToolCall(tool_call("task", false)),
+        ModelOutput::ToolCall(tool_call("other", true)),
+    ]);
+    let mut result = tool_result("task");
+    result.output.is_error = true;
+    let edited = vec![ContentBlock::Text("tick 5".into())];
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1, MessageMode::Queue)))
+            .await
+            .unwrap();
+        store.consume_messages(id, None, true).await.unwrap();
+        store
+            .append_model_response(id, 0.into(), false, &calls)
+            .await
+            .unwrap();
+        store
+            .detach_tool_call(id, &"task".into(), &tool_result("task").output)
+            .await
+            .unwrap();
+        for message in [
+            from_call(2, "task"),
+            from_call(3, "other"),
+            message(4, MessageMode::Queue),
+            from_call(5, "task"),
+            from_call(6, "task"),
+            message(7, MessageMode::Steer),
+        ] {
+            store
+                .send_message(&format!("send {}", message.id), id, &message)
+                .await
+                .unwrap();
+        }
+        store
+            .move_message("move", id, 5.into(), Some(2.into()))
+            .await
+            .unwrap();
+        store
+            .edit_message("edit", id, 2.into(), &edited)
+            .await
+            .unwrap();
+        store
+            .withdraw_message("withdraw", id, 6.into())
+            .await
+            .unwrap();
+
+        store.append_tool_result(id, &result).await.unwrap();
+        let events = store
+            .events(id, 5.into(), Some(2.into()))
+            .map_ok(|event| event.payload)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let origin = MessageOrigin::ToolCall("task".into());
+        assert_eq!(
+            events,
+            [
+                EventPayload::ToolResult(result),
+                EventPayload::Input(2.into(), origin.clone(), edited),
+                EventPayload::Input(5.into(), origin, from_call(5, "task").content),
+            ]
+        );
+        store
+            .send_message("send 2", id, &from_call(2, "task"))
+            .await
+            .unwrap();
+        let late = store
+            .send_message("late", id, &from_call(8, "task"))
+            .await
+            .unwrap_err();
+        assert_matches!(late, StoreError::Conflict(_));
+        let edit = store
+            .edit_message("late edit", id, 2.into(), &[])
+            .await
+            .unwrap_err();
+        assert_matches!(edit, StoreError::MessageNotPending);
+        assert_eq!(message_ids(&consume_all(&store, id).await), [7, 4, 3]);
     });
 }
 
@@ -914,6 +1003,13 @@ fn settle_interrupt_requires_all_pending_results() {
             .append_model_response(agent.id, 0.into(), false, &response)
             .await
             .unwrap();
+        let b = from_call(2, "b");
+        let a = Message {
+            mode: MessageMode::Steer,
+            ..from_call(3, "a")
+        };
+        store.send_message("b", agent.id, &b).await.unwrap();
+        store.send_message("a", agent.id, &a).await.unwrap();
         store
             .interrupt_agent("interrupt", agent.id, true, None)
             .await
@@ -941,16 +1037,24 @@ fn settle_interrupt_requires_all_pending_results() {
             .unwrap();
         let state = store.agent_state(agent.id).await.unwrap().unwrap();
         assert!(!state.interrupt_intent);
-        assert_eq!(state.latest_event, Some(4.into()));
+        assert!(!state.has_pending_messages);
+        assert_eq!(state.latest_event, Some(6.into()));
         assert_eq!(state.parked_at, state.latest_event);
         let events = store
-            .events(agent.id, 4.into(), Some(3.into()))
+            .events(agent.id, 6.into(), Some(1.into()))
+            .map_ok(|event| event.payload)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
         assert_eq!(
-            events[0].payload,
-            EventPayload::TurnEnd(TurnEnd::Interrupted)
+            events,
+            [
+                EventPayload::TurnEnd(TurnEnd::Interrupted),
+                EventPayload::ToolResult(tool_result("b")),
+                EventPayload::Input(b.id, b.origin, b.content),
+                EventPayload::ToolResult(tool_result("a")),
+                EventPayload::Input(a.id, a.origin, a.content),
+            ]
         );
     });
 }

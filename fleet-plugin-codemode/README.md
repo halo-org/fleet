@@ -54,8 +54,8 @@ filesystem. Besides the standard built-in objects, they can use:
   tool call or put it in the background.
 - `const id = await agent.send(text)` queues a string for the calling agent and returns an opaque
   string ID. This is [queued input from the driving call](../fleet/README.md#messages-from-tool-calls),
-  not steering. It can start a new turn but does not clear a stall. Pending messages stay queued
-  when the call ends, even on cancellation.
+  not steering. It can start a new turn but does not clear a stall. Messages still pending when
+  the call ends are consumed in queue order immediately before its result, even on cancellation.
 - `await agent.edit(id, text)` replaces the message's text without changing its place in the queue.
   `await agent.withdraw(id)` removes it. Both return `true` on success and `false` if the message
   is no longer pending or does not exist. Only pending messages sent by this driving call can be

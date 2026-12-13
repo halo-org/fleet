@@ -6,9 +6,9 @@ use core::{
 use fastrand::Rng;
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, ClientStoreErrorKind, Compaction, Event, EventCursor,
-    EventPayload, Message, MessageId, MessageMode, ModelOutput, ModelResponse, ModelResponseChunk,
-    RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp, ToolCallId,
-    ToolOutput, ToolResult, TurnEnd, Wake,
+    EventPayload, Message, MessageId, MessageMode, MessageOrigin, ModelOutput, ModelResponse,
+    ModelResponseChunk, RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp,
+    ToolCallId, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use futures_util::{Stream, StreamExt as _, future, stream};
 use std::{
@@ -932,7 +932,7 @@ impl State {
         agent_record.wake_owner = wake_owner;
 
         if let Some(message) = message {
-            agent_record.push_pending_message(message.clone());
+            agent_record.push_pending_message(message.clone())?;
         }
 
         self.agents.insert(agent.id, agent_record);
@@ -958,11 +958,7 @@ impl State {
             .ok_or_else(|| ClientError::agent_not_found("agent does not exist"))?;
 
         if let Some(message) = message {
-            if agent.message_ids.contains(&message.id) {
-                return Err(ClientError::conflict("message ID already exists"));
-            }
-
-            agent.push_pending_message(message.clone());
+            agent.push_pending_message(message.clone())?;
         }
 
         if !agent.interrupt_intent {
@@ -1015,11 +1011,7 @@ impl State {
             .get_mut(&agent_id)
             .ok_or_else(|| ClientError::agent_not_found("agent does not exist"))?;
 
-        if agent.message_ids.contains(&message.id) {
-            return Err(ClientError::conflict("message ID already exists"));
-        }
-
-        agent.push_pending_message(message.clone());
+        agent.push_pending_message(message.clone())?;
         agent.clear_stall();
 
         if let Some(owner) = agent.wake_owner {
@@ -1163,25 +1155,10 @@ impl State {
                 .any(|message| message.mode == MessageMode::Steer);
         let mut queued_consumed = false;
 
-        let messages = agent
-            .pending_messages
-            .extract_if(.., |message| match message.mode {
-                MessageMode::Steer => true,
-                MessageMode::Queue => allow_queued && !mem::replace(&mut queued_consumed, true),
-            })
-            .collect::<Vec<_>>();
-
-        let consumed = !messages.is_empty();
-
-        for message in messages {
-            agent.append_event(EventPayload::Input(
-                message.id,
-                message.origin,
-                message.content,
-            ));
-        }
-
-        Ok(consumed)
+        Ok(agent.consume_messages(|message| match message.mode {
+            MessageMode::Steer => true,
+            MessageMode::Queue => allow_queued && !mem::replace(&mut queued_consumed, true),
+        }))
     }
 
     fn publish_model_response_chunk(
@@ -1746,9 +1723,34 @@ impl AgentRecord {
             .expect("tokens never overflow");
     }
 
-    fn push_pending_message(&mut self, message: Message) {
-        assert!(self.message_ids.insert(message.id), "message ID is new");
+    fn push_pending_message(&mut self, message: Message) -> Result<(), ClientError> {
+        if let MessageOrigin::ToolCall(id) = &message.origin
+            && self.tool_call_ids.contains(id)
+            && !self.unresolved_tool_calls.contains_key(id)
+        {
+            return Err(ClientError::conflict("tool call is already resolved"));
+        }
+        if !self.message_ids.insert(message.id) {
+            return Err(ClientError::conflict("message ID already exists"));
+        }
         self.pending_messages.push(message);
+        Ok(())
+    }
+
+    fn consume_messages(&mut self, mut select: impl FnMut(&Message) -> bool) -> bool {
+        let messages = self
+            .pending_messages
+            .extract_if(.., |message| select(message))
+            .collect::<Vec<_>>();
+        let consumed = !messages.is_empty();
+        for message in messages {
+            self.append_event(EventPayload::Input(
+                message.id,
+                message.origin,
+                message.content,
+            ));
+        }
+        consumed
     }
 
     fn append_event(&mut self, payload: EventPayload) {
@@ -1764,6 +1766,9 @@ impl AgentRecord {
             .expect("tool call is unresolved");
         self.tool_call_interrupt_intents.remove(&result.call_id);
 
+        self.consume_messages(|message| {
+            matches!(&message.origin, MessageOrigin::ToolCall(id) if id == &result.call_id)
+        });
         self.append_event(EventPayload::ToolResult(result.clone()));
     }
 }
@@ -1978,8 +1983,8 @@ mod tests {
         task::Context,
     };
     use fleet_core::{
-        Configured, ContentBlock, Error as _, JsonObject, MessageOrigin, ModelCompaction,
-        ModelInput, ModelProvenance, ModelUsage, ToolCall, ToolKey, ToolOutput,
+        Configured, ContentBlock, Error as _, JsonObject, ModelCompaction, ModelInput,
+        ModelProvenance, ModelUsage, ToolCall, ToolKey, ToolOutput,
     };
     use futures_util::{
         FutureExt as _,
@@ -2537,6 +2542,61 @@ mod tests {
 
         assert_eq!(store.snapshot(), previous);
         assert!(store.state.lock().unwrap().idempotency_keys.is_empty());
+    }
+
+    #[test]
+    fn results_consume_only_their_own_pending_messages() {
+        let scheduler = Scheduler::new(0);
+        let store = populated_store(&scheduler);
+        let id = AgentId::from(0);
+        let tick = |n, call: &str| Message {
+            origin: MessageOrigin::ToolCall(call.into()),
+            mode: MessageMode::Queue,
+            ..message(n)
+        };
+        for message in [tick(5, "a"), tick(4, "b"), tick(3, "a")] {
+            store
+                .mutate(|state| state.send_message(id, &message))
+                .unwrap();
+        }
+
+        store
+            .mutate(|state| state.append_tool_result(id, &tool_result("a")))
+            .unwrap();
+        let late = store
+            .mutate(|state| state.interrupt_agent(id, true, Some(&tick(6, "a"))))
+            .unwrap_err();
+        assert_eq!(late.kind(), ClientStoreErrorKind::Conflict);
+        assert!(!store.snapshot()[&id].interrupt_intent);
+        store
+            .mutate(|state| state.interrupt_agent(id, true, None))
+            .unwrap();
+        store
+            .mutate(|state| state.settle_interrupt(id, Some(4.into()), &[tool_result("b")]))
+            .unwrap();
+
+        let snapshot = store.snapshot();
+        let agent = &snapshot[&id];
+        let events = agent
+            .events
+            .iter()
+            .skip(2)
+            .map(|event| &event.payload)
+            .collect::<Vec<_>>();
+        let input =
+            |message: Message| EventPayload::Input(message.id, message.origin, message.content);
+        assert_eq!(
+            events,
+            [
+                &input(tick(5, "a")),
+                &input(tick(3, "a")),
+                &EventPayload::ToolResult(tool_result("a")),
+                &input(tick(4, "b")),
+                &EventPayload::ToolResult(tool_result("b")),
+                &EventPayload::TurnEnd(TurnEnd::Interrupted),
+            ]
+        );
+        assert_eq!(agent.pending_messages, [message(1), message(2)]);
     }
 
     #[test]

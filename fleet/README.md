@@ -1344,8 +1344,9 @@ pending ones with their current content and position, `{"status":"consumed","id"
 consumed and `{"status":"deleted","id":"12"}` once withdrawn. Positions are not consecutive and
 change when the queue is reordered, so order messages by them rather than counting.
 
-Steering messages are consumed together at the soonest point, in queue order. Otherwise each turn
-consumes the first queued message. A queued message from a client is placed after the last
+Steering messages are consumed together at the soonest point, in queue order. Otherwise the next
+turn takes the first queued message. [Messages from a tool call](#messages-from-tool-calls) can
+also be consumed with its result. A queued message from a client is placed after the last
 pending queued message from a client and before the queued messages from tool calls that follow
 it, so what a person queues comes before what tool calls queue. Other messages, including steering
 messages and those from tool calls, go at the end of the queue. Placing a message before others
@@ -1390,8 +1391,13 @@ watches for, by sending it a message through the [agents capability](#subagents)
 calling agent's own ID queues a message that comes from the driving call, with the origin
 `{"type":"tool_call","call_id":"call_1"}`. It goes at the end of the queue, after a person's
 queued messages, and wakes the agent as any pending message does, so an idle agent starts a turn
-for it. Each turn still consumes one queued message. Retrying `send` with the same key returns the
-same message ID without sending it again.
+for it. Retrying `send` with the same key returns the same message ID without sending it again.
+
+While the call runs, its messages follow the usual [queue rules](#pending-messages). When Fleet
+records the call's final result, it consumes all messages still pending from that call on its own
+agent. Their input events come in current queue order immediately before the result, in the same
+transaction. They can pass other messages and need no turns of their own. This holds on success,
+error and cancellation, including when an interrupt ends the turn. Detaching is not a final result.
 
 While its message is pending, the call that sent it can replace the content with `edit` or
 withdraw the message with `withdraw`. Content is checked as for `send`, including its images. A
@@ -1404,13 +1410,16 @@ those of other calls return `access-denied`, though a client can change the [pen
 messages](#pending-messages) of an agent it can send messages to. Whether a tool replaces, extends
 or adds to its pending messages is up to the tool.
 
-A message from a tool call does not wake a stalled agent or clear its [stall](#stalled-agents). It
-stays pending, and the agent consumes it once the stall clears. Access closes once the driving call is absent,
-resolved or being interrupted, and then new operations return `scope-closed`. Messages still
-pending stay queued, unlike the input queued for agents the call created, since they describe
-things that happened. A tool called through [tool access](#tool-access) sends messages as the
-outermost driving call, which can change them. The messages count in tool call state and hold
-back notifications like any other queued message.
+Neither sending a message from a tool call nor consuming it with the result wakes a stalled agent
+or clears its [stall](#stalled-agents). Access closes once the driving call is absent, resolved or
+being interrupted, and then new operations return `scope-closed`. Closing a [subagent](#subagents)
+still withdraws its pending input. A tool called through [tool access](#tool-access) sends messages
+as the outermost driving call, which can change them. The messages count in tool call state and
+hold back notifications like any other queued message.
+
+The ordering guarantee applies to results recorded by this version of Fleet. Before upgrading,
+let agents consume any pending messages from calls that already have results. Fleet does not
+rewrite history or discard these messages on upgrade, so they can still arrive after the result.
 
 Receipts of these operations survive restarts, and the database format is unchanged. Plugins that
 import `fleet:providers/agents@0.0.0` must be rebuilt against the updated WIT files, since the
@@ -1544,8 +1553,9 @@ with the same call. A completed handle stays completed,
 even when a later call reuses it, unless a call in the context binds it. A change to the role or
 tools can still leave it out while an unbound call declares it. Waits on these conditions do not
 depend on timing. Waiting for input suits synchronous waits: a steering message is consumed once
-the wait returns, while queued messages still wait for the turn to end. For calls made before
-this version of Fleet, messages consumed before upgrading are not counted.
+the wait returns, while queued messages wait for the turn to end unless consumed with a tool
+result. For calls made before this version of Fleet, messages consumed before upgrading are not
+counted.
 
 Bindings survive restarts and do not change with the agent's role or its tools. Calls made before
 this version of Fleet lose the handles their tools declared. Finished calls keep none, and running

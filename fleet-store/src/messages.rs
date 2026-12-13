@@ -150,13 +150,40 @@ pub fn withdraw(
     id: u128,
 ) -> Result<(), StoreError> {
     let mut record = pending(records, agent.agent.id, id)?;
+    record.message = None;
+    record.deleted = true;
+    remove_pending(records, agent, record)
+}
+
+/// Appends a pending message to the event log at the agent's revision.
+pub fn consume(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    agent: &mut AgentRecord,
+    mut record: MessageRecord,
+) -> Result<(), StoreError> {
+    let message = record.message.take().expect("queued message is pending");
+    let consumed = match message.mode {
+        data::MessageMode::Steer => &mut agent.consumed_messages.steering,
+        data::MessageMode::Queue => &mut agent.consumed_messages.queued,
+    };
+    *consumed = consumed
+        .checked_add(1)
+        .expect("message count does not overflow");
+    let input = data::EventPayload::Input(record.id, message.content, message.origin);
+    record.input_cursor = Some(records.append_event(agent, input)?);
+    remove_pending(records, agent, record)
+}
+
+fn remove_pending(
+    records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
+    agent: &mut AgentRecord,
+    record: MessageRecord,
+) -> Result<(), StoreError> {
     records.remove(&records::key(
         records::QUEUE,
         agent.agent.id,
         &record.position.to_be_bytes(),
     ))?;
-    record.message = None;
-    record.deleted = true;
     agent.pending_messages = agent
         .pending_messages
         .checked_sub(1)
@@ -209,17 +236,8 @@ pub fn arrival<T: ReadableTable<&'static [u8], &'static [u8]>>(
         return Ok(None);
     }
     let mut before = None;
-    for id in records
-        .prefix::<u128>(&records::key(records::QUEUE, agent_id, &[]))?
-        .rev()
-    {
-        let record = records
-            .get::<MessageRecord>(&records::key(
-                records::MESSAGE,
-                agent_id,
-                &id?.to_be_bytes(),
-            ))?
-            .expect("queued message exists");
+    for record in queue(records, agent_id)?.rev() {
+        let record = record?;
         let message = record.message.expect("queued message is pending");
         match (message.mode, message.origin) {
             (data::MessageMode::Queue, data::MessageOrigin::Client) => break,
@@ -286,6 +304,19 @@ pub fn place(
     };
     records.put(&queue_key(position), &id)?;
     Ok(position)
+}
+
+/// Returns pending messages in queue order.
+pub fn queue<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    agent_id: u128,
+) -> Result<impl DoubleEndedIterator<Item = Result<MessageRecord, StoreError>>, StoreError> {
+    Ok(records
+        .prefix::<u128>(&records::key(records::QUEUE, agent_id, &[]))?
+        .map(move |id| {
+            let key = records::key(records::MESSAGE, agent_id, &id?.to_be_bytes());
+            Ok(records.get(&key)?.expect("queued message exists"))
+        }))
 }
 
 /// Returns a pending message.
