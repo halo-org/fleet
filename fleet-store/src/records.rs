@@ -347,6 +347,13 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         if self.get::<MessageRecord>(&message_key)?.is_some() {
             return Err(StoreError::Conflict("message ID already exists"));
         }
+        if let data::MessageOrigin::ToolCall(call) = &message.origin
+            && self
+                .get::<ToolCallRecord>(&key(TOOL_CALL, id, call.as_bytes()))?
+                .is_some_and(|call| call.resolved_at.is_some())
+        {
+            return Err(StoreError::Conflict("tool call is already resolved"));
+        }
         crate::blob_records::attach(self, id, &message.content)?;
         let before = crate::messages::arrival(self, id, message)?;
         let position = crate::messages::place(self, agent, message.id, before)?;

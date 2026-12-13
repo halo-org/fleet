@@ -1,6 +1,6 @@
 use crate::{
     Listeners, StoreError, Topic, WorkerHandle, data,
-    records::{self, AgentRecord, EventRecord, MessageRecord, Records, Request, ToolCallRecord},
+    records::{self, AgentRecord, EventRecord, Records, Request, ToolCallRecord},
 };
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message,
@@ -867,17 +867,10 @@ impl RuntimeStore for Store {
                     if agent.interrupt_intent {
                         return Err(StoreError::Conflict("agent has an interrupt intent"));
                     }
-                    let ids = records
-                        .prefix::<u128>(&records::key(records::QUEUE, agent.agent.id, &[]))?
-                        .collect::<Result<Vec<_>, _>>()?;
                     let mut messages = Vec::new();
                     let mut queued = None;
-                    for id in ids {
-                        let message_key =
-                            records::key(records::MESSAGE, agent.agent.id, &id.to_be_bytes());
-                        let record = records
-                            .get::<MessageRecord>(&message_key)?
-                            .expect("queued message exists");
+                    for record in crate::messages::queue(records, agent.agent.id)? {
+                        let record = record?;
                         let message = record.message.as_ref().expect("queued message is pending");
 
                         match message.mode {
@@ -892,41 +885,8 @@ impl RuntimeStore for Store {
                         messages.extend(queued);
                     }
                     let consumed = !messages.is_empty();
-                    for mut record in messages {
-                        let id = record.id;
-                        let message_key =
-                            records::key(records::MESSAGE, agent.agent.id, &id.to_be_bytes());
-                        let message = record.message.take().expect("queued message is pending");
-                        let consumed = match message.mode {
-                            data::MessageMode::Steer => &mut agent.consumed_messages.steering,
-                            data::MessageMode::Queue => &mut agent.consumed_messages.queued,
-                        };
-                        *consumed = consumed
-                            .checked_add(1)
-                            .expect("message count does not overflow");
-                        let cursor = records.append_event(
-                            agent,
-                            data::EventPayload::Input(id, message.content, message.origin),
-                        )?;
-                        records.change(
-                            agent.agent.id,
-                            records::MESSAGE,
-                            &id.to_be_bytes(),
-                            Some(record.revision),
-                            agent.revision,
-                        )?;
-                        record.revision = agent.revision;
-                        record.input_cursor = Some(cursor);
-                        records.put(&message_key, &record)?;
-                        records.remove(&records::key(
-                            records::QUEUE,
-                            agent.agent.id,
-                            &record.position.to_be_bytes(),
-                        ))?;
-                        agent.pending_messages = agent
-                            .pending_messages
-                            .checked_sub(1)
-                            .expect("message is pending");
+                    for record in messages {
+                        crate::messages::consume(records, agent, record)?;
                     }
                     Ok(consumed)
                 })

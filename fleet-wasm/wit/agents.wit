@@ -153,8 +153,9 @@ interface agents {
     /// Queues a message to the caller's own agent or an agent created by the driving tool call.
     ///
     /// A message to the caller's own agent comes from the driving call. It is placed after a
-    /// person's queued messages, wakes the agent unless it is stalled, does not clear the stall and
-    /// stays queued when the driving call ends.
+    /// person's queued messages and wakes the agent unless it is stalled. Messages still pending
+    /// when the call resolves are consumed in queue order immediately before its result, even on
+    /// cancellation. Neither sending nor consuming them clears a stall.
     ///
     /// A created agent's execution lasts until the driving call ends, not until a response or
     /// parent turn ends. Closing the driving call withdraws its agents' pending input and

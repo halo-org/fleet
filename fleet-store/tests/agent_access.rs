@@ -919,7 +919,7 @@ fn waiting_skips_unsolicited_turns_and_preserves_interruptions() {
 fn restart_recovers_closed_scopes_and_operation_receipts() {
     let path = std::env::temp_dir().join(format!("fleet-scopes-{}.redb", std::process::id()));
     futures_executor::block_on(async {
-        let (child, message) = {
+        let (child, message, kept) = {
             let store = Store::open(&path).unwrap();
             root(&store).await;
             let access = store.agent_access(1.into()).for_call("drive".into());
@@ -933,14 +933,14 @@ fn restart_recovers_closed_scopes_and_operation_receipts() {
                 .unwrap();
             assert_ne!(child, other);
             let message = access.send("queued", child, &[]).await.unwrap();
-            access.send("kept", 1.into(), &[]).await.unwrap();
+            let kept = access.send("kept", 1.into(), &[]).await.unwrap();
             let dropped = access.send("dropped", 1.into(), &[]).await.unwrap();
             access.withdraw("withdraw", dropped).await.unwrap();
             store
                 .append_tool_result(1.into(), &result("drive"))
                 .await
                 .unwrap();
-            (child, message)
+            (child, message, kept)
         };
         let store = Store::open(&path).unwrap();
         let remaining = store.reconcile_agent_scopes().await.unwrap();
@@ -962,13 +962,11 @@ fn restart_recovers_closed_scopes_and_operation_receipts() {
             .await
             .unwrap_err();
         assert_matches!(error, StoreError::IdempotencyConflict);
-        let kept = access.send("kept", 1.into(), &[]).await.unwrap();
+        let repeated = access.send("kept", 1.into(), &[]).await.unwrap();
         let dropped = access.send("dropped", 1.into(), &[]).await.unwrap();
         access.withdraw("withdraw", dropped).await.unwrap();
-        assert_eq!(
-            pending(&store, 1.into()).await,
-            [(kept, MessageOrigin::ToolCall("drive".into()))]
-        );
+        assert_eq!(repeated, kept);
+        assert_eq!(pending(&store, 1.into()).await, []);
     });
     std::fs::remove_file(path).unwrap();
 }
@@ -991,6 +989,17 @@ fn calls_queue_messages_to_their_own_agent_after_a_persons() {
             .send_message("person", 1.into(), &person(2))
             .await
             .unwrap();
+        assert_eq!(
+            pending(&store, 1.into()).await,
+            [
+                (2.into(), MessageOrigin::Client),
+                (tick, MessageOrigin::ToolCall("drive".into())),
+            ]
+        );
+        let revision = store.messages(1.into(), None).await.unwrap().revision;
+        let mut changes = pin!(store.updates(1.into(), revision));
+        assert!(changes.as_mut().now_or_never().is_none());
+
         store
             .append_tool_result(1.into(), &result("drive"))
             .await
@@ -1002,12 +1011,19 @@ fn calls_queue_messages_to_their_own_agent_after_a_persons() {
         assert_eq!(repeated, tick);
         assert_eq!(remaining, 0);
         assert_matches!(late, StoreError::ScopeClosed);
+        let changes = ready(changes.as_mut());
+        assert_eq!(changes.messages, [MessageRecord::Consumed(tick)]);
+        assert_eq!(changes.events.len(), 2);
+        assert_eq!(
+            changes.tool_calls,
+            [ToolCallRecord::Resolved {
+                id: "drive".into(),
+                subagents: 0,
+            }]
+        );
         assert_eq!(
             pending(&store, 1.into()).await,
-            [
-                (2.into(), MessageOrigin::Client),
-                (tick, MessageOrigin::ToolCall("drive".into())),
-            ]
+            [(2.into(), MessageOrigin::Client)]
         );
     });
 }
@@ -1096,7 +1112,6 @@ fn calls_change_only_their_own_messages_while_open() {
             [
                 (2.into(), MessageOrigin::Client),
                 (theirs, MessageOrigin::ToolCall("other".into())),
-                (kept, MessageOrigin::ToolCall("drive".into())),
             ]
         );
     });
