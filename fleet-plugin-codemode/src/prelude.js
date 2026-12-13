@@ -1,6 +1,5 @@
-// Defines console and makes the clock and random numbers throw. Takes the most UTF-16 code units
-// the log may hold, and returns the log's lines and the function that formats values as text.
-((limit) => {
+// Defines the script globals and returns the log and the function that formats values as text.
+((limit, enqueue) => {
   const { construct } = Reflect;
   const unavailable = (what) => () => {
     throw new Error(`${what} not available because a run must be reproducible.`);
@@ -19,6 +18,29 @@
   const lines = [];
   let length = 0;
   const { stringify } = JSON;
+  const { isInteger } = Number;
+  globalThis.sleep = async (ms) => {
+    if (!isInteger(ms) || ms < 0 || ms > 4294967295) {
+      throw new RangeError("sleep takes an integer from 0 to 4294967295 milliseconds.");
+    }
+    return enqueue(ms);
+  };
+  const message = (text) => {
+    if (typeof text !== "string") throw new TypeError("Message text must be a string.");
+    return text;
+  };
+  const id = (value) => {
+    if (typeof value !== "string") throw new TypeError("A message ID must be a string.");
+    return value;
+  };
+  globalThis.agent = {
+    send: async (text) => enqueue(stringify({ __proto__: null, send: message(text) })),
+    edit: async (value, text) => enqueue(stringify({
+      __proto__: null, edit: { __proto__: null, id: id(value), text: message(text) },
+    })),
+    withdraw: async (value) => enqueue(stringify({ __proto__: null, withdraw: id(value) })),
+  };
+
   const { toString } = Object.prototype;
   const format = (value) => {
     if (typeof value === "string") {

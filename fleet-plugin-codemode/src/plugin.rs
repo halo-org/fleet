@@ -1,11 +1,19 @@
-use crate::bindings::{
-    self,
-    exports::fleet::providers::{
-        setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
-        tools::{self, MaxAge, ToolEvent, ToolList, ToolsError},
+use crate::{
+    bindings::{
+        self,
+        exports::fleet::providers::{
+            setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
+            tools::{self, MaxAge, ToolEvent, ToolList, ToolsError},
+        },
+        fleet::providers::{
+            tool_calls::{self, ToolCallsErrorKind},
+            types::{AgentId, ContentBlock, Recovery, Tool, ToolContext, ToolOutput},
+        },
     },
-    fleet::providers::types::{ContentBlock, Tool, ToolContext, ToolOutput},
+    replay::{self, Replay},
 };
+use core::pin::pin;
+use futures_util::future::{self, Either};
 use serde::Deserialize;
 use serde_json::json;
 use wit_bindgen::StreamReader;
@@ -22,6 +30,12 @@ tool through its `path` with one object and await it, as in \
 structured content if it has any, otherwise its text, or null. A failed call throws an `Error` \
 with the tool's message. Start independent calls together and await them with `Promise.all`.
 
+`await sleep(ms)` waits for a nonnegative integer number of milliseconds. With agents access, \
+`const id = await agent.send(text)` queues text for your own agent and returns a string ID. \
+`await agent.edit(id, text)` and `await agent.withdraw(id)` change your pending message and \
+return false if it is no longer pending, true on success. Concurrent results are delivered in \
+call order.
+
 The value the code returns comes back after the lines logged with `console.log`, as JSON \
 unless it is a string. Return only the data the answer needs. The current time and random \
 numbers are not available.";
@@ -32,6 +46,8 @@ struct CodeMode;
 #[serde(deny_unknown_fields)]
 struct Input {
     code: String,
+    task: Option<String>,
+    background_after_ms: Option<u32>,
 }
 
 impl tools::Guest for CodeMode {
@@ -49,13 +65,32 @@ impl tools::Guest for CodeMode {
                         "description": "JavaScript statements to run as the body of an async \
                                         function.",
                     },
+                    "task": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "A name for waiting on or cancelling this task, unique among \
+                                        running tasks. Supply only with background_after_ms.",
+                    },
+                    "background_after_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "How long to wait in milliseconds before continuing in the \
+                                        background. Set to 0 to background immediately. Requires task. \
+                                        You'll receive the result when it finishes. By default, wait \
+                                        for completion.",
+                    },
                 },
                 "required": ["code"],
                 "additionalProperties": false,
             })
             .to_string(),
             output_schema: None,
-            extensions: json!({ "fleet.title": "Run JavaScript" }).to_string(),
+            extensions: json!({
+                "fleet.title": "Run JavaScript",
+                "fleet.task_handle": "task",
+            })
+            .to_string(),
         };
         Ok(ToolList {
             tools: vec![tool],
@@ -66,16 +101,16 @@ impl tools::Guest for CodeMode {
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn execute(
-        _context: ToolContext,
-        _is_retry: bool,
+        context: ToolContext,
+        is_retry: bool,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
-        output_stream(async move {
-            match serde_json::from_str::<Input>(&input) {
-                Ok(input) => crate::script::run(&input.code).await,
-                Err(error) => Ok(error_output(error.to_string())),
-            }
-        })
+        let (mut writer, reader) = bindings::wit_stream::new();
+        drop(wit_bindgen::spawn_local(async move {
+            let output = execute(context.agent_id, is_retry, &input, &mut writer).await;
+            drop(writer.write_one(output.map(ToolEvent::Output)).await);
+        }));
+        reader
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
@@ -84,15 +119,67 @@ impl tools::Guest for CodeMode {
     }
 }
 
-/// Streams the output of an execution that does not detach.
-fn output_stream(
-    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
-) -> StreamReader<Result<ToolEvent, ToolsError>> {
-    let (mut writer, reader) = bindings::wit_stream::new();
-    drop(wit_bindgen::spawn_local(async move {
-        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
-    }));
-    reader
+#[expect(
+    clippy::future_not_send,
+    reason = "QuickJS values are not Send and the export does not need it"
+)]
+async fn execute(
+    agent: AgentId,
+    is_retry: bool,
+    input: &str,
+    writer: &mut wit_bindgen::StreamWriter<Result<ToolEvent, ToolsError>>,
+) -> Result<ToolOutput, ToolsError> {
+    let input = match serde_json::from_str::<Input>(input) {
+        Ok(input) => input,
+        Err(error) => return Ok(error_output(error.to_string())),
+    };
+    let mut replay = if is_retry {
+        Replay::load().await?
+    } else {
+        Replay::default()
+    };
+    let (task, delay) = match (input.task, input.background_after_ms) {
+        (None, None) => return crate::script::run(&input.code, agent, replay).await,
+        (Some(task), Some(delay)) if !task.trim().is_empty() => (task, delay),
+        _ => {
+            return Ok(error_output(
+                "Supply a nonblank task and background_after_ms together, or omit both.".into(),
+            ));
+        }
+    };
+    if let Err(error) = tool_calls::bind(task.clone()).await {
+        return match error.kind {
+            ToolCallsErrorKind::HandleInUse => Ok(error_output(format!(
+                "Another running call already uses the task name {task}. Choose a different name."
+            ))),
+            ToolCallsErrorKind::ScopeClosed => {
+                Ok(error_output("The script was interrupted.".into()))
+            }
+            ToolCallsErrorKind::Conflict | ToolCallsErrorKind::Other => Err(ToolsError {
+                recovery: Recovery::Unknown,
+                message: format!("failed to bind task {task}: {}", error.message),
+            }),
+        };
+    }
+    let deadline = match replay.detach_at(delay).await {
+        Ok(deadline) => deadline,
+        Err(error) => return Ok(error_output(error.stopped()?.into())),
+    };
+    let run = pin!(crate::script::run(&input.code, agent, replay));
+    match future::select(pin!(replay::wait(deadline)), run).await {
+        Either::Right((result, _)) => result,
+        Either::Left(((), run)) => {
+            let output = ToolOutput {
+                content: vec![ContentBlock::Text(format!(
+                    "Running in the background as task {task}."
+                ))],
+                structured_content: None,
+                is_error: false,
+            };
+            drop(writer.write_one(Ok(ToolEvent::Detached(output))).await);
+            run.await
+        }
+    }
 }
 
 fn error_output(text: String) -> ToolOutput {
@@ -132,7 +219,7 @@ impl setup::Guest for CodeMode {
 /// The clock `QuickJS` reads, which is fixed so that runs are reproducible.
 ///
 /// Scripts cannot read it. `QuickJS` also seeds its hashing from it. Defining it here keeps the
-/// component from importing a clock.
+/// engine's clock independent of the host clocks used for timers.
 #[unsafe(no_mangle)]
 pub const extern "C" fn __rquickjs_host_now_us() -> f64 {
     0.0

@@ -5,12 +5,37 @@ tools of the agent's role as async functions through [tool access](../fleet/READ
 so a model can chain calls and process their results without returning each result to its
 context. The plugin embeds [QuickJS](https://github.com/quickjs-ng/quickjs) through
 [rquickjs](https://github.com/DelSkayn/rquickjs). It needs tool access, and blob access to return
-the images of the tools it calls. It does not need process, filesystem or HTTP access.
+the images of the tools it calls. Messaging also needs agents access. It does not need process,
+filesystem or HTTP access.
+
+## Background tasks
+
+`execute` waits for the result by default. To let it [detach](../fleet/README.md#detached-tool-calls),
+supply both `task`, a nonblank name unique among running tasks, and `background_after_ms`, an
+integer from 0 to 4294967295. As in Bash, `null` counts as omitted for optional inputs.
+The call binds the name before running any code. A name in use
+returns an error without starting. Zero detaches immediately, even for a short script. A positive
+delay lets the call finish in the foreground if it completes in time. The timer runs alongside
+the script but cannot preempt synchronous JavaScript.
+
+```json
+{
+  "task": "check-build",
+  "background_after_ms": 0,
+  "code": "await sleep(60000); return await tools.read({ path: 'build.log' });"
+}
+```
+
+The model sees `Running in the background as task check-build.` and receives the result later.
+Give the role the [tasks plugin](../fleet-plugin-tasks) to `wait` for or `cancel` the call with
+`{ "tasks": ["check-build"] }`. Cancelling stops the script, including during sleep, but does
+not undo its effects. Interrupting just the turn leaves a detached call running. Through tool
+access a nested `execute` binds the outermost call and the caller still waits for its result.
 
 ## Scripts
 
 The input's `code` is the body of an async function, so it can use `await` and `return`. It is
-plain JavaScript in strict mode, not TypeScript. Scripts have no modules, timers, network or
+plain JavaScript in strict mode, not TypeScript. Scripts have no modules, `setTimeout`, network or
 filesystem. Besides the standard built-in objects, they can use:
 
 - `tools`, with a function for each tool of the role, hidden or not, listed when the run starts. A
@@ -24,6 +49,18 @@ filesystem. Besides the standard built-in objects, they can use:
   many their description contains, then by path. An empty query matches every tool.
 - `console.log`, `console.info`, `console.warn` and `console.error`, which each add a line to the
   log.
+- `await sleep(ms)` waits for an integer from 0 to 4294967295 milliseconds and returns `undefined`.
+  The VM stays live, including local variables and outstanding calls. This does not suspend the
+  tool call or put it in the background.
+- `const id = await agent.send(text)` queues a string for the calling agent and returns an opaque
+  string ID. This is [queued input from the driving call](../fleet/README.md#messages-from-tool-calls),
+  not steering. It can start a new turn but does not clear a stall. Pending messages stay queued
+  when the call ends, even on cancellation.
+- `await agent.edit(id, text)` replaces the message's text without changing its place in the queue.
+  `await agent.withdraw(id)` removes it. Both return `true` on success and `false` if the message
+  is no longer pending or does not exist. Only pending messages sent by this driving call can be
+  changed. Invalid arguments and denied access reject the promise, including when the provider
+  lacks agents access.
 
 `Date.now()`, `new Date()` without arguments, `Date()` and `Math.random()` throw, since a run must
 be reproducible. Other uses of `Date` work.
@@ -42,26 +79,43 @@ the order of the calls that returned them.
 
 When a tool fails with an error rather than an output, or the role's tools cannot be listed, the
 script stops without a chance to catch it, and `execute` fails with the same error and recovery.
-Fleet then retries the call or stalls the agent.
+Fleet then retries the call or stalls the agent. Host failures accessing checkpoints or the
+messaging service also fail the call rather than returning a script result.
 
 ## Replay and ordering
 
-Calls run concurrently, but their results reach the script one at a time, in the order the
-script made the calls. After each result, the script runs until it waits again. A run therefore
-makes the same calls in the same order when the role lists the same tools and the calls return
-the same results, and each call is keyed by its position. When Fleet retries `execute`, the
+Tools and sleeps can run concurrently. Message changes run in call order. All three share one
+queue and their results reach the script one at a time, in the order the script made the calls.
+After each result, the script runs until it waits again. A run therefore makes the same calls
+in the same order when the role lists the same tools and the calls return the same results.
+Tool keys still count only tool calls, not sleeps or messages. When Fleet retries `execute`, the
 script runs again from the start, tool access returns the stored outputs of the calls that
 completed, and the script continues past the call that failed. A call that was still running
 when an attempt failed runs again as a retry, so a tool that is unsafe to retry returns an
 error output to the script. `Promise.race` settles with the call made first, not the one
-that finishes first.
+that finishes first. In particular, racing a tool against `sleep` is not a timeout.
+
+The plugin records absolute deadlines for positive detach delays and sleeps in private
+[call state](../fleet/README.md#call-state). A retry waits only the remaining time, including
+after a restart. It repeats a due detach before replaying the script. Fleet counts only the
+first detach. Clock changes can affect the remaining time. Message changes use stable operation
+keys based on the operation's position so a retry between the effect and the checkpoint does not
+repeat the effect. The checkpoint keeps a digest of each message request and the result,
+including `false` and rejections, for replay.
 
 If a retried run makes a different call under the key of a call an earlier attempt made, as can
 happen after a change to the role, the run stops with an error saying that some calls may already
 have taken effect. A retried run that diverges only after the calls of earlier attempts makes new
-calls instead. If the outputs of a run's calls exceed `tool_access_budget_bytes`, it stops with an
-error suggesting smaller runs. Calls whose results have not reached the script when its function
-settles are cancelled, though they may already have taken effect.
+calls instead. Calls whose results have not reached the script when its function settles are
+cancelled, though they may already have taken effect.
+
+Keep runs bounded. Replay starts at the beginning, not at the last sleep. The checkpoint grows
+with the operations and is rewritten in full. It shares `tool_access_budget_bytes` (64 MiB by
+default) with all nested tool receipts. An oversized checkpoint or a new tool call over budget
+ends the run with an error. No receipts are forgotten to make room. Fleet removes call state and
+tool access receipts when the driving call resolves. Messaging receipts are separate, retain
+request content and outlive the call. A long-running script can therefore cost increasing time
+and storage even with a small JavaScript heap.
 
 ## Limits
 
@@ -73,8 +127,10 @@ settles are cancelled, though they may already have taken effect.
 - Computation: QuickJS checks for interruption every 10,000 function calls, loop iterations or
   regular expression steps, and a run may be checked 5,000 times. That allows about ten seconds
   of typical array and string processing, and less for tight loops. Time spent waiting for tools
-  does not count. Built-in functions that do much work in one call, such as sorting a large
-  array, are counted as one step.
+  does not count. A message result or short sleep costs one check. A sleep of at least one
+  second refreshes the budget when delivered, at most once per second of recorded deadlines,
+  including on replay. `sleep(0)` never refreshes it. Built-in functions that do much work in
+  one call, such as sorting a large array, are counted as one step.
 
 Exceeding a limit ends the script with an error, as an uncaught exception or `The script
 computed for too long.`
@@ -118,7 +174,10 @@ Then create the provider with `PUT /providers/codemode`:
 ```
 
 The plugin's [setup](../fleet/README.md#setup) schema describes no provider config, and its
-requirements are blob and tool access.
+requirements are blob and tool access. Sleeping and binding a task need no additional grants.
+To allow messaging, explicitly add `"agents": true` to `capabilities`. This grants the provider
+[agents access](../fleet/README.md#subagents), not just messaging. The only agent operations
+exposed directly to JavaScript are the three methods above.
 
 Give the role `execute` and hide the tools that scripts should call instead, here a tool and the
 toolkit of an [MCP](../fleet-plugin-mcp) provider named `linear`:
