@@ -2032,8 +2032,10 @@ fn code_rejects_invalid_arguments_and_unapproved_messages() {
             const errors = await Promise.all([
                 sleep(-1), sleep(0.5), sleep(Infinity), sleep(2**32), sleep("1"),
                 agent.send(1), agent.edit(1, "text"), agent.send("😄".slice(0, 1)), agent.withdraw("bad"),
+                agent.consumed(1), agent.consumed("01"), agent.consumed("340282366920938463463374607431768211456"),
             ].map(p => p.catch(e => e.name)));
-            return [...errors, await agent.send("hi").catch(e => e.message)];
+            return [...errors, await agent.send("hi").catch(e => e.message),
+                    await agent.consumed("1").catch(e => e.message)];
         "#;
 
         let outputs = run_code(fleet, &[code]).await;
@@ -2052,6 +2054,10 @@ fn code_rejects_invalid_arguments_and_unapproved_messages() {
                 "TypeError",
                 "TypeError",
                 "Error",
+                "TypeError",
+                "Error",
+                "Error",
+                "this provider was not granted agents",
                 "this provider was not granted agents",
             ])
         );
@@ -2122,6 +2128,123 @@ fn code_can_change_its_own_pending_messages() {
     });
 }
 
+#[test]
+fn code_waits_for_its_message_without_blocking_a_nested_withdrawal() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        enable_code_messages(fleet).await;
+        let code = r#"
+            const id = await agent.send("pending");
+            const order = [];
+            await Promise.all([
+                agent.consumed(id).then(value => order.push(value)),
+                tools.execute({ code: `return await agent.withdraw(${JSON.stringify(id)})` })
+                    .then(value => order.push(value)),
+            ]);
+            return [...order, await agent.consumed(id),
+                    await agent.consumed("1").catch(e => e.message),
+                    await agent.consumed("2").catch(e => e.message)];
+        "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+        let results: Value =
+            serde_json::from_str(outputs[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+
+        assert_eq!(
+            results,
+            json!([
+                false,
+                "true",
+                false,
+                "message access denied",
+                "message access denied"
+            ])
+        );
+    });
+}
+
+#[test]
+fn interrupting_code_stops_the_wait_and_consumes_the_message() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        enable_code_messages(fleet).await;
+        let code = r#"
+            const id = await agent.send("tick");
+            await Promise.all([agent.consumed(id), tools.execute({
+                code: `return await agent.edit(${JSON.stringify(id)}, "waiting")`,
+            })]);
+        "#;
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        let agent = json!({ "id": "1", "role": "coder", "message": message(1, &script) });
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mut revision = fleet_kit::Revision::default();
+        let id = loop {
+            let updates = fleet.updates(1.into(), revision).await.unwrap();
+            revision = updates.revision;
+            if let [fleet_kit::MessageRecord::Pending { message, .. }] = updates.messages.as_slice()
+                && message.content == [ContentBlock::Text("waiting".into())]
+            {
+                break message.id;
+            }
+        };
+
+        fleet
+            .interrupt_agent("stop".into(), 1.into(), false, None)
+            .await
+            .unwrap();
+        let turn = fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+        let end = fleet.wait_for_turn_end(1.into(), id).await.unwrap();
+        let history = events(fleet, "1").await;
+
+        assert_eq!(turn.payload, TurnEnd::Interrupted);
+        assert_eq!(end, turn);
+        assert_eq!(history[2]["message_id"], id.to_string());
+        assert_eq!(history[2]["content"][0]["text"], "waiting");
+        assert_eq!(
+            history[3]["output"]["content"][0]["text"],
+            "The script was interrupted."
+        );
+    });
+}
+
+#[test]
+fn background_code_waits_for_queued_input() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        enable_code_messages(fleet).await;
+        let code = r#"
+            const id = await agent.send("tick");
+            return [await agent.consumed(id), await agent.consumed(id)];
+        "#;
+        let script = json!({ "steps": [
+            { "tool_calls": [{ "tool": "execute", "input": {
+                "code": code, "task": "watch", "background_after_ms": 0,
+            } }] },
+            { "text": "Ready." },
+        ] });
+
+        start(fleet, "coder", &script).await;
+        let mut revision = fleet_kit::Revision::default();
+        let output = 'wait: loop {
+            let updates = fleet.updates(1.into(), revision).await.unwrap();
+            revision = updates.revision;
+            for record in updates.events {
+                if let fleet_kit::EventRecord::Settled(event) = record
+                    && let fleet_core::EventPayload::ToolResult(result) = event.payload
+                {
+                    break 'wait result.output;
+                }
+            }
+        };
+
+        assert_eq!(json_text(&output), json!([true, true]));
+        let history = events(fleet, "1").await;
+        assert_eq!(history[5]["type"], "input");
+        assert_eq!(history[5]["content"][0]["text"], "tick");
+    });
+}
+
 /// Runs a script until calling the unapproved registry provider stalls the agent.
 async fn stall_code(fleet: &Fleet, script: &Value) {
     let (status, _) = put_provider(fleet, "guarded", None, &json!({ "plugin": "registry" })).await;
@@ -2138,6 +2261,39 @@ async fn stall_code(fleet: &Fleet, script: &Value) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[test]
+fn code_replays_completed_consumption_and_restarts_pending_waits() {
+    run_config(codemode_config(), async |fleet, _| {
+        let code = r#"
+            const id = await agent.send("once");
+            const [done] = await Promise.all([agent.consumed(id), agent.withdraw(id)]);
+            const next = await agent.send("pending");
+            const [, retried] = await Promise.all([
+                tools.providers({}), agent.consumed(next).catch(e => e.message),
+            ]);
+            return [done, retried];
+        "#;
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        stall_code(fleet, &script).await;
+        let approved = json!({ "plugin": "registry", "capabilities": { "registry": "read" } });
+        replace_provider(fleet, "guarded", &approved).await;
+        let revoked =
+            json!({ "plugin": "codemode", "capabilities": { "blobs": true, "tool_access": true } });
+        replace_provider(fleet, "codemode", &revoked).await;
+
+        let (status, _) = call(fleet, "POST", "/agents/1/resumes", Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+        let history = events(fleet, "1").await;
+
+        assert_eq!(history[2]["content"][0]["text"], "pending");
+        assert_eq!(
+            history[3]["output"]["content"][0]["text"],
+            r#"[false,"this provider was not granted agents"]"#
+        );
+    });
 }
 
 #[test]

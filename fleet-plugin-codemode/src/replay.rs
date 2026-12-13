@@ -1,7 +1,7 @@
 use crate::bindings::{
     exports::fleet::providers::tools::ToolsError,
     fleet::providers::{
-        agents::{self, AgentsErrorKind, MessageId},
+        agents::{self, AgentsError, AgentsErrorKind, MessageId},
         call_state, tool_access,
         types::{
             AgentId, ContentBlock, Recovery, ToolAccessError, ToolAccessErrorKind, ToolKey,
@@ -14,26 +14,27 @@ use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// A change to the calling agent's queue requested by the prelude.
+/// An operation on the calling agent's queue requested by the prelude.
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Message {
     Send(String),
     Edit { id: String, text: String },
     Withdraw(String),
+    Consumed(String),
 }
 
 /// A script operation, before assigning its position in the run.
 pub enum Request {
     Tool(ToolKey, String),
     Sleep(u32),
-    Message { change: Message, digest: String },
+    Message { action: Message, digest: String },
 }
 
 impl Request {
     pub fn message(input: &str) -> serde_json::Result<Self> {
         Ok(Self::Message {
-            change: serde_json::from_str(input)?,
+            action: serde_json::from_str(input)?,
             digest: format!("{:x}", Sha256::digest(input)),
         })
     }
@@ -54,8 +55,14 @@ pub struct Replay {
 #[derive(Deserialize, Serialize)]
 enum Step {
     Tool,
-    Sleep { ms: u32, until: u64 },
-    Message { digest: String, result: Reply },
+    Sleep {
+        ms: u32,
+        until: u64,
+    },
+    Message {
+        digest: String,
+        result: Option<Reply>,
+    },
 }
 
 /// A promise result that can be replayed without calling the host.
@@ -63,6 +70,7 @@ enum Step {
 pub enum Reply {
     Sent(String),
     Changed(bool),
+    Consumed(bool),
     Rejected(String),
 }
 
@@ -71,6 +79,7 @@ pub enum Started {
     Tool(String, ToolKey, String),
     Sleep { ms: u32, until: u64 },
     Message(Reply),
+    Wait { position: usize, id: MessageId },
 }
 
 /// The result to deliver when an operation reaches the front of the queue.
@@ -78,6 +87,7 @@ pub enum Response {
     Tool(ToolOutput),
     Slept { ms: u32, until: u64 },
     Reply(Reply),
+    Wait { position: usize, reply: Reply },
 }
 
 /// An error the script cannot catch.
@@ -190,21 +200,44 @@ impl Replay {
                 Request::Message { digest, .. },
                 Some(Step::Message {
                     digest: previous,
-                    result,
+                    result: Some(result),
                 }),
             ) if digest == *previous => Ok(Started::Message(result.clone())),
-            (Request::Message { change, digest }, None) => {
-                let result = message(agent, format!("code {position}"), change).await?;
-                self.steps.resize_with(position, || Step::Tool);
-                self.steps.push(Step::Message {
+            (
+                Request::Message {
+                    action: Message::Consumed(text),
                     digest,
-                    result: result.clone(),
-                });
+                },
+                Some(Step::Message {
+                    digest: previous,
+                    result: None,
+                }),
+            ) if digest == *previous => {
+                let id = message_id(&text).ok_or(CONFLICT)?;
+                Ok(Started::Wait { position, id })
+            }
+            (Request::Message { action, digest }, None) => {
+                let (started, result) = message(agent, position, action).await?;
+                self.steps.resize_with(position, || Step::Tool);
+                self.steps.push(Step::Message { digest, result });
                 self.save().await?;
-                Ok(Started::Message(result))
+                Ok(started)
             }
             _ => Err(CONFLICT),
         }
+    }
+
+    /// Checkpoints consumption waits in delivery order, before the script can act on them.
+    pub async fn complete(&mut self, response: Result<Response, Error>) -> Result<Response, Error> {
+        let response = response?;
+        if let Response::Wait { position, reply } = &response {
+            let Some(Step::Message { result, .. }) = self.steps.get_mut(*position) else {
+                return Err(CONFLICT);
+            };
+            *result = Some(reply.clone());
+            self.save().await?;
+        }
+        Ok(response)
     }
 }
 
@@ -223,13 +256,30 @@ impl Started {
                 Ok(Response::Slept { ms, until })
             }
             Self::Message(result) => Ok(Response::Reply(result)),
+            Self::Wait { position, id } => {
+                let reply = match agents::consumed(id).await {
+                    Ok(consumed) => Reply::Consumed(consumed),
+                    Err(error) if error.kind == AgentsErrorKind::ScopeClosed => {
+                        return Err(Error::Stopped("The script was interrupted."));
+                    }
+                    Err(error) => message_error(error, "wait for message consumption")?,
+                };
+                Ok(Response::Wait { position, reply })
+            }
         }
     }
 }
 
-async fn message(agent: AgentId, key: String, action: Message) -> Result<Reply, Error> {
+/// Starts a message operation and returns its checkpoint result, absent for a pending wait.
+async fn message(
+    agent: AgentId,
+    position: usize,
+    action: Message,
+) -> Result<(Started, Option<Reply>), Error> {
+    let key = format!("code {position}");
+    let ready = |reply: Reply| (Started::Message(reply.clone()), Some(reply));
+    let invalid = || ready(Reply::Rejected("Invalid message ID.".into()));
     let content = |text| vec![ContentBlock::Text(text)];
-    let invalid = || Reply::Rejected("Invalid message ID.".into());
     let result = match action {
         Message::Send(text) => agents::send(key, agent, content(text)).await.map(|id| {
             let value = (u128::from(id.high) << 64) | u128::from(id.low);
@@ -251,22 +301,33 @@ async fn message(agent: AgentId, key: String, action: Message) -> Result<Reply, 
                 .await
                 .map(|()| Reply::Changed(true))
         }
+        Message::Consumed(text) => {
+            let Some(id) = message_id(&text) else {
+                return Ok(invalid());
+            };
+            return Ok((Started::Wait { position, id }, None));
+        }
     };
-    match result {
-        Ok(reply) => Ok(reply),
-        Err(error) => match error.kind {
-            AgentsErrorKind::NotPending => Ok(Reply::Changed(false)),
-            AgentsErrorKind::AccessDenied
-            | AgentsErrorKind::AgentNotFound
-            | AgentsErrorKind::MessageNotFound => Ok(Reply::Rejected(error.message)),
-            AgentsErrorKind::Conflict => Err(CONFLICT),
-            AgentsErrorKind::ScopeClosed | AgentsErrorKind::Other => {
-                Err(Error::Failed(ToolsError {
-                    recovery: Recovery::Unknown,
-                    message: format!("failed to change an agent message: {}", error.message),
-                }))
-            }
-        },
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(error) if error.kind == AgentsErrorKind::NotPending => Reply::Changed(false),
+        Err(error) => message_error(error, "change an agent message")?,
+    };
+    Ok(ready(reply))
+}
+
+fn message_error(error: AgentsError, operation: &str) -> Result<Reply, Error> {
+    match error.kind {
+        AgentsErrorKind::AccessDenied
+        | AgentsErrorKind::AgentNotFound
+        | AgentsErrorKind::MessageNotFound => Ok(Reply::Rejected(error.message)),
+        AgentsErrorKind::Conflict => Err(CONFLICT),
+        AgentsErrorKind::NotPending | AgentsErrorKind::ScopeClosed | AgentsErrorKind::Other => {
+            Err(Error::Failed(ToolsError {
+                recovery: Recovery::Unknown,
+                message: format!("failed to {operation}: {}", error.message),
+            }))
+        }
     }
 }
 

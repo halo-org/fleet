@@ -491,6 +491,12 @@ mod tests {
                     MessageId::from(1).into(),
                 )
                 .await,
+                <Host as agents::HostWithStore<WasmState>>::consumed(
+                    accessor,
+                    MessageId::from(1).into(),
+                )
+                .await
+                .map(drop),
             ] {
                 let error = error.unwrap_err();
                 assert_matches!(error.kind, agents::AgentsErrorKind::AccessDenied);

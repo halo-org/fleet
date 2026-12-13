@@ -33,8 +33,12 @@ with the tool's message. Start independent calls together and await them with `P
 `await sleep(ms)` waits for a nonnegative integer number of milliseconds. With agents access, \
 `const id = await agent.send(text)` queues text for your own agent and returns a string ID. \
 `await agent.edit(id, text)` and `await agent.withdraw(id)` change your pending message and \
-return false if it is no longer pending, true on success. Concurrent results are delivered in \
-call order.
+return false if it is no longer pending, true on success. `await agent.consumed(id)` waits for \
+your message to enter the conversation as input (true) or be withdrawn (false), not for a \
+response or turn end. Use IDs from this call's own sends. Invalid or unauthorized IDs reject. \
+Only wait in a background task that leaves the agent free to take queued input. Blocking the \
+turn or using `tasks.wait` on that task can deadlock. Concurrent results are delivered in call \
+order, so racing a wait against `sleep` is not a timeout.
 
 The value the code returns comes back after the lines logged with `console.log`, as JSON \
 unless it is a string. Return only the data the answer needs. The current time and random \

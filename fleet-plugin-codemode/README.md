@@ -61,6 +61,19 @@ filesystem. Besides the standard built-in objects, they can use:
   is no longer pending or does not exist. Only pending messages sent by this driving call can be
   changed. Invalid arguments and denied access reject the promise, including when the provider
   lacks agents access.
+- `await agent.consumed(id)` waits while the message is pending. It returns `true` once the
+  agent commits it to the conversation as input, **not** when the agent responds or the turn
+  ends. It returns `false` if the message was withdrawn. Both results hold on later waits. Only
+  messages this driving call sent to its own agent qualify, including through nested tools.
+  Invalid IDs, unknown IDs, other senders' messages and missing agents access reject the promise.
+
+**Avoid deadlock.** Use `consumed` for backpressure in a background task, for example to wait
+before sending another update. The agent has to finish its current turn to take queued input.
+A synchronous `execute` blocking that turn, or `tasks.wait` on the task that is waiting for
+consumption, can prevent that from ever happening. Detach the driving call and let the agent
+finish the turn. A stall can also leave the wait pending indefinitely. Cancelling the task stops
+its wait without withdrawing the message. If still pending, the message is consumed immediately
+before the task's result.
 
 `Date.now()`, `new Date()` without arguments, `Date()` and `Math.random()` throw, since a run must
 be reproducible. Other uses of `Date` work.
@@ -84,8 +97,10 @@ messaging service also fail the call rather than returning a script result.
 
 ## Replay and ordering
 
-Tools and sleeps can run concurrently. Message changes run in call order. All three share one
-queue and their results reach the script one at a time, in the order the script made the calls.
+Tools, sleeps and consumption waits can run concurrently. Message changes run in call order.
+A pending wait does not prevent a concurrent withdrawal within the 64-call limit. All results
+reach the script one at a time in call order. A later result cannot reach JavaScript until the
+wait settles, so do not rely on that result to decide whether to withdraw.
 After each result, the script runs until it waits again. A run therefore makes the same calls
 in the same order when the role lists the same tools and the calls return the same results.
 Tool keys still count only tool calls, not sleeps or messages. When Fleet retries `execute`, the
@@ -101,7 +116,8 @@ after a restart. It repeats a due detach before replaying the script. Fleet coun
 first detach. Clock changes can affect the remaining time. Message changes use stable operation
 keys based on the operation's position so a retry between the effect and the checkpoint does not
 repeat the effect. The checkpoint keeps a digest of each message request and the result,
-including `false` and rejections, for replay.
+including `false` and rejections, for replay. A retry repeats a consumption wait if its result
+was not yet checkpointed, checking the durable message state again.
 
 If a retried run makes a different call under the key of a call an earlier attempt made, as can
 happen after a change to the role, the run stops with an error saying that some calls may already
@@ -177,7 +193,7 @@ The plugin's [setup](../fleet/README.md#setup) schema describes no provider conf
 requirements are blob and tool access. Sleeping and binding a task need no additional grants.
 To allow messaging, explicitly add `"agents": true` to `capabilities`. This grants the provider
 [agents access](../fleet/README.md#subagents), not just messaging. The only agent operations
-exposed directly to JavaScript are the three methods above.
+exposed directly to JavaScript are the four methods above.
 
 Give the role `execute` and hide the tools that scripts should call instead, here a tool and the
 toolkit of an [MCP](../fleet-plugin-mcp) provider named `linear`:

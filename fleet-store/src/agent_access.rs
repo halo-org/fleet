@@ -1,5 +1,6 @@
 use crate::{
     Store, StoreError, Topic, data,
+    listeners::Notified,
     records::{self, AgentRecord, MessageChange, Records, Request, ToolCallRecord},
     scope_records::{REQUESTS, SCOPES},
 };
@@ -11,6 +12,7 @@ use fleet_kit::{
     AgentParent, Agents, AgentsErrorKind, EventQuery, EventRecord, Extension as _, Queries as _,
     TurnEndEvent,
 };
+use futures_util::future;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -37,6 +39,12 @@ enum OwnMessage {
     Send(data::Message),
     Edit(u128, Vec<data::ContentBlock>),
     Withdraw(u128),
+}
+
+enum Consumption {
+    Pending(Vec<Notified>),
+    Consumed,
+    Withdrawn,
 }
 
 impl Store {
@@ -85,7 +93,7 @@ impl Store {
                         .collect::<Result<Vec<_>, StoreError>>()?;
                     for (id, mut scope) in entries {
                         if !scope.closing
-                            && scope_open(&records, &scopes, scope.agent, &scope.call)?
+                            && open_scope(&records, &scopes, scope.agent, &scope.call)?.is_some()
                         {
                             continue;
                         }
@@ -225,7 +233,7 @@ impl AgentAccess {
                     }
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     let mut scopes = transaction.open_table(SCOPES)?;
-                    if !scope_open(&records, &scopes, owner, &call)? {
+                    if open_scope(&records, &scopes, owner, &call)?.is_none() {
                         return Err(StoreError::ScopeClosed);
                     }
                     if let Request::SendMessage(..) = &request {
@@ -294,7 +302,9 @@ impl AgentAccess {
                     }
                 }
                 let wake = worker.mutate_in(owner, |transaction, records, agent| {
-                    if !scope_open(records, &transaction.open_table(SCOPES)?, owner, &call)? {
+                    if open_scope(records, &transaction.open_table(SCOPES)?, owner, &call)?
+                        .is_none()
+                    {
                         return Err(StoreError::ScopeClosed);
                     }
                     if let OwnMessage::Edit(message, _) | OwnMessage::Withdraw(message) = &change {
@@ -450,6 +460,55 @@ impl Agents for AgentAccess {
         self.mutate_own(self.key(key)?, OwnMessage::Withdraw(message.into()))
             .await
     }
+
+    async fn consumed(&self, message: MessageId) -> Result<bool, StoreError> {
+        let owner = u128::from(self.agent);
+        let call = self.call.as_ref().ok_or(StoreError::ScopeClosed)?;
+        let message = u128::from(message);
+        loop {
+            let call = call.to_string();
+            let state = self
+                .store
+                .worker()
+                .call(move |worker| {
+                    let transaction = worker.database.begin_read()?;
+                    let records = Records(transaction.open_table(records::RECORDS)?);
+                    let scopes = transaction.open_table(SCOPES)?;
+                    let scope = open_scope(&records, &scopes, owner, &call)?
+                        .ok_or(StoreError::ScopeClosed)?;
+                    let key = records::key(records::MESSAGE, owner, &message.to_be_bytes());
+                    let record = records
+                        .get::<records::MessageRecord>(&key)?
+                        .ok_or(StoreError::MessageDenied)?;
+                    if let Some(pending) = record.message {
+                        if pending.origin != data::MessageOrigin::ToolCall(call) {
+                            return Err(StoreError::MessageDenied);
+                        }
+                        let changes = scope
+                            .into_iter()
+                            .map(|id| worker.listeners.listen(Topic::Agent(id)))
+                            .collect();
+                        return Ok(Consumption::Pending(changes));
+                    }
+                    if record.sender.as_deref() != Some(&call) {
+                        return Err(StoreError::MessageDenied);
+                    }
+                    if record.input_cursor.is_some() {
+                        Ok(Consumption::Consumed)
+                    } else if record.deleted {
+                        Ok(Consumption::Withdrawn)
+                    } else {
+                        Err(StoreError::UnsupportedFormat)
+                    }
+                })
+                .await?;
+            match state {
+                Consumption::Consumed => return Ok(true),
+                Consumption::Withdrawn => return Ok(false),
+                Consumption::Pending(changes) => drop(future::select_all(changes).await),
+            }
+        }
+    }
 }
 
 impl OwnMessage {
@@ -512,12 +571,13 @@ fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     }
 }
 
-fn scope_open<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+/// Returns the agents whose calls keep the scope open, or none if it has closed.
+fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
     mut agent: u128,
     call: &str,
-) -> Result<bool, StoreError> {
+) -> Result<Option<BTreeSet<u128>>, StoreError> {
     let mut call = call.to_owned();
     let mut visited = BTreeSet::new();
     loop {
@@ -526,20 +586,22 @@ fn scope_open<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
             .get::<ToolCallRecord>(&records::key(records::TOOL_CALL, agent, call.as_bytes()))?
             .filter(|record| record.resolved_at.is_none())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if record.interrupts_tool_call(&call_record) {
-            return Ok(false);
+            return Ok(None);
         }
         if !visited.insert(agent) {
             return Err(StoreError::UnsupportedFormat);
         }
         let Some(scope) = scopes.get(agent)? else {
-            return Ok(crate::metadata::agent_parent(&record.agent.extensions).is_none());
+            return Ok(crate::metadata::agent_parent(&record.agent.extensions)
+                .is_none()
+                .then_some(visited));
         };
         let scope: Scope = serde_json::from_slice(scope.value())?;
         if scope.closing {
-            return Ok(false);
+            return Ok(None);
         }
         agent = scope.agent;
         call = scope.call;

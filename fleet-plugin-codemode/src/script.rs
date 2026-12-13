@@ -158,7 +158,7 @@ pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolO
             let Some((pending, result)) = running.next().await else {
                 break End::Stopped("The script waited for a promise that never settles.".into());
             };
-            let result = match result {
+            let result = match replay.complete(result).await {
                 Ok(result) => result,
                 Err(error) => break End::Stopped(error.stopped()?.into()),
             };
@@ -175,7 +175,7 @@ pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolO
                     refreshed = *until;
                     interrupts.set(0);
                 }
-                Response::Slept { .. } | Response::Reply(_) => {
+                Response::Slept { .. } | Response::Reply(_) | Response::Wait { .. } => {
                     interrupts.set(interrupts.get().saturating_add(1));
                 }
             }
@@ -433,9 +433,11 @@ fn failure(ctx: &Ctx<'_>, error: Error) -> End {
 fn deliver(ctx: &Ctx<'_>, pending: Pending, result: Response) -> rquickjs::Result<()> {
     let value = match result {
         Response::Slept { .. } => Ok(Ok(Value::new_undefined(ctx.clone()))),
-        Response::Reply(Reply::Sent(id)) => Ok(id.into_js(ctx)),
-        Response::Reply(Reply::Changed(changed)) => Ok(changed.into_js(ctx)),
-        Response::Reply(Reply::Rejected(message)) => Err(message),
+        Response::Reply(reply) | Response::Wait { reply, .. } => match reply {
+            Reply::Sent(id) => Ok(id.into_js(ctx)),
+            Reply::Changed(value) | Reply::Consumed(value) => Ok(value.into_js(ctx)),
+            Reply::Rejected(message) => Err(message),
+        },
         Response::Tool(output) => {
             let text = output
                 .content
