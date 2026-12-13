@@ -40,7 +40,7 @@ pub enum StoreError {
     MessageNotFound,
     /// The message was consumed or withdrawn or does not exist.
     MessageNotPending,
-    /// The caller cannot change the message.
+    /// The caller cannot access the message.
     MessageDenied,
     /// The requested revision is ahead of the agent.
     InvalidRevision,

@@ -85,6 +85,17 @@ pub trait Agents {
         key: &str,
         message: MessageId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Waits for a message this driving call sent to the caller to leave the queue.
+    ///
+    /// Returns true when committed as input, without waiting for a response, or false if
+    /// withdrawn. Unknown IDs and other senders' messages return
+    /// [`AccessDenied`](AgentsErrorKind::AccessDenied). Closing the scope ends the wait with
+    /// [`ScopeClosed`](AgentsErrorKind::ScopeClosed).
+    fn consumed(
+        &self,
+        message: MessageId,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }
 
 /// The kind of error returned by agent access.
@@ -96,7 +107,7 @@ pub enum AgentsErrorKind {
     MessageNotFound,
     /// The message was consumed or withdrawn or does not exist.
     NotPending,
-    /// The caller cannot access the agent or change the message.
+    /// The caller cannot access the agent or message.
     AccessDenied,
     /// The driving call is absent or closing.
     ScopeClosed,

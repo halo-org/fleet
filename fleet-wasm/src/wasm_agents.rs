@@ -56,6 +56,7 @@ trait AgentsObject: Send + Sync {
         key: String,
         message: MessageId,
     ) -> BoxFuture<'_, Result<(), agents::AgentsError>>;
+    fn consumed(&self, message: MessageId) -> BoxFuture<'_, Result<bool, agents::AgentsError>>;
 }
 
 impl WasmAgents {
@@ -187,6 +188,14 @@ impl<A: Agents + Send + Sync> AgentsObject for A {
                 .map_err(|source| error(&source))
         })
     }
+
+    fn consumed(&self, message: MessageId) -> BoxFuture<'_, Result<bool, agents::AgentsError>> {
+        Box::pin(async move {
+            Agents::consumed(self, message)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
 }
 
 impl agents::Host for WasmState {}
@@ -267,6 +276,13 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         message: agents::MessageId,
     ) -> Result<(), agents::AgentsError> {
         host(store)?.withdraw(key, message.into()).await
+    }
+
+    async fn consumed(
+        store: &Accessor<WasmState, Self>,
+        message: agents::MessageId,
+    ) -> Result<bool, agents::AgentsError> {
+        host(store)?.consumed(message.into()).await
     }
 }
 

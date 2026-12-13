@@ -710,12 +710,17 @@ fn closure_withdraws_input_and_fences_late_nested_work() {
             .await
             .unwrap();
         let pending = nested.send("queued", grandchild, &[]).await.unwrap();
+        let own = nested.send("own", child, &[]).await.unwrap();
+        let mut wait = pin!(nested.consumed(own));
+        assert!(wait.as_mut().now_or_never().is_none());
 
         let revision = store.messages(grandchild, None).await.unwrap().revision;
         store
             .interrupt_agent("stop", 1.into(), true, None)
             .await
             .unwrap();
+        let error = wait.await.unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
         let error = nested
             .create("late", &role(), &JsonObject::new())
             .await
@@ -1118,6 +1123,88 @@ fn calls_change_only_their_own_messages_while_open() {
 }
 
 #[test]
+fn consumption_waits_for_input_or_withdrawal_and_survives_restart() {
+    let path = std::env::temp_dir().join(format!("fleet-consumed-{}.redb", std::process::id()));
+    futures_executor::block_on(async {
+        let (first, second) = {
+            let store = Store::open(&path).unwrap();
+            root(&store).await;
+            let access = store.agent_access(1.into()).for_call("drive".into());
+            let first = access.send("first", 1.into(), &[]).await.unwrap();
+            let second = access.send("second", 1.into(), &[]).await.unwrap();
+            let mut consumed = pin!(access.consumed(first));
+            let mut withdrawn = pin!(access.consumed(second));
+            assert!(consumed.as_mut().now_or_never().is_none());
+            assert!(withdrawn.as_mut().now_or_never().is_none());
+
+            access.edit("edit", first, &[]).await.unwrap();
+            assert!(consumed.as_mut().now_or_never().is_none());
+            consume(&store, 1.into()).await;
+            assert!(consumed.await.unwrap());
+            assert!(withdrawn.as_mut().now_or_never().is_none());
+            store
+                .withdraw_message("remove", 1.into(), second)
+                .await
+                .unwrap();
+            assert!(!withdrawn.await.unwrap());
+            (first, second)
+        };
+        let store = Store::open(&path).unwrap();
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        assert!(access.consumed(first).await.unwrap());
+        assert!(!access.consumed(second).await.unwrap());
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn consumption_requires_the_sender_and_an_open_scope() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let drive = store.agent_access(1.into()).for_call("drive".into());
+        let other = store.agent_access(1.into()).for_call("other".into());
+        let child = drive
+            .create("child", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let queued = drive.send("child message", child, &[]).await.unwrap();
+        let first = other.send("first", 1.into(), &[]).await.unwrap();
+        let second = other.send("second", 1.into(), &[]).await.unwrap();
+        let own = drive.send("own", 1.into(), &[]).await.unwrap();
+
+        for id in [1.into(), 99.into(), queued, first] {
+            let error = drive.consumed(id).await.unwrap_err();
+            assert_matches!(error, StoreError::MessageDenied);
+        }
+        consume(&store, 1.into()).await;
+        other.withdraw("remove", second).await.unwrap();
+        for id in [first, second] {
+            let error = drive.consumed(id).await.unwrap_err();
+            assert_matches!(error, StoreError::MessageDenied);
+        }
+        let error = store
+            .agent_access(1.into())
+            .consumed(own)
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
+
+        let mut wait = pin!(drive.consumed(own));
+        assert!(wait.as_mut().now_or_never().is_none());
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        let error = wait.await.unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
+        assert_eq!(pending(&store, 1.into()).await, []);
+        let error = other.consumed(own).await.unwrap_err();
+        assert_matches!(error, StoreError::MessageDenied);
+    });
+}
+
+#[test]
 fn nested_calls_send_as_the_driving_call() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
@@ -1134,6 +1221,9 @@ fn nested_calls_send_as_the_driving_call() {
             pending(&store, 1.into()).await,
             [(inner, MessageOrigin::ToolCall("drive".into()))]
         );
+        assert!(!nested.consumed(outer).await.unwrap());
+        consume(&store, 1.into()).await;
+        assert!(drive.consumed(inner).await.unwrap());
     });
 }
 

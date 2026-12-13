@@ -113,7 +113,7 @@ interface agents {
         message-not-found,
         /// The message was consumed or withdrawn or does not exist.
         not-pending,
-        /// Access to this agent or change to this message is not allowed.
+        /// Access to this agent or message is not allowed.
         access-denied,
         /// The driving call is absent or closing.
         scope-closed,
@@ -178,6 +178,13 @@ interface agents {
     ///
     /// The message is never consumed. Errors are as for `edit`.
     withdraw: async func(key: string, message: message-id) -> result<_, agents-error>;
+
+    /// Waits for a message the driving call sent to the caller's own agent.
+    ///
+    /// Returns true when committed as input, without waiting for a response, or false if
+    /// withdrawn. Unknown IDs and other senders' messages return `access-denied`.
+    /// Closing the scope ends the wait with `scope-closed`.
+    consumed: async func(message: message-id) -> result<bool, agents-error>;
 }
 
 /// A host that provides agents.

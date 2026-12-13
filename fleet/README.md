@@ -1410,20 +1410,29 @@ those of other calls return `access-denied`, though a client can change the [pen
 messages](#pending-messages) of an agent it can send messages to. Whether a tool replaces, extends
 or adds to its pending messages is up to the tool.
 
+`consumed` waits for a message this driving call sent to its own agent. It returns `true` once
+committed as input, without waiting for a response or turn end, or `false` if withdrawn. Unknown
+IDs and other senders' messages both return `access-denied`. So do messages that left the queue
+before the store retained their sender. **Waiting can deadlock** if the call blocks the turn
+that must finish before the agent can take queued input, including if the agent uses `tasks.wait`
+on the waiting call. Leave the agent free to finish its turn.
+
 Neither sending a message from a tool call nor consuming it with the result wakes a stalled agent
 or clears its [stall](#stalled-agents). Access closes once the driving call is absent, resolved or
-being interrupted, and then new operations return `scope-closed`. Closing a [subagent](#subagents)
-still withdraws its pending input. A tool called through [tool access](#tool-access) sends messages
-as the outermost driving call, which can change them. The messages count in tool call state and
-hold back notifications like any other queued message.
+being interrupted. New operations and pending `consumed` waits then return `scope-closed`, even
+if Fleet consumes the message with the result. Closing a [subagent](#subagents) still withdraws
+its pending input. A tool called through [tool access](#tool-access) sends messages as the
+outermost driving call, which can change them. The messages count in tool call state and hold
+back notifications like any other queued message.
 
 The ordering guarantee applies to results recorded by this version of Fleet. Before upgrading,
 let agents consume any pending messages from calls that already have results. Fleet does not
 rewrite history or discard these messages on upgrade, so they can still arrive after the result.
 
-Receipts of these operations survive restarts, and the database format is unchanged. Plugins that
-import `fleet:providers/agents@0.0.0` must be rebuilt against the updated WIT files, since the
-interface gained `edit`, `withdraw` and the `not-pending` error kind.
+Receipts of these operations survive restarts. Message records retain the sending call after
+consumption or withdrawal without a database migration. Rebuild plugins that import
+`fleet:providers/agents@0.0.0` against the updated WIT files. The interface gained `edit`,
+`withdraw`, `consumed` and the `not-pending` error kind.
 
 ## Call state
 

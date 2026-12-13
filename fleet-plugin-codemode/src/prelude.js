@@ -39,6 +39,7 @@
       __proto__: null, edit: { __proto__: null, id: id(value), text: message(text) },
     })),
     withdraw: async (value) => enqueue(stringify({ __proto__: null, withdraw: id(value) })),
+    consumed: async (value) => enqueue(stringify({ __proto__: null, consumed: id(value) })),
   };
 
   const { toString } = Object.prototype;

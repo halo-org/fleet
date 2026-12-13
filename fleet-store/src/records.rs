@@ -98,11 +98,25 @@ pub struct EventRecord {
 pub struct MessageRecord {
     pub id: u128,
     pub message: Option<data::Message>,
+    /// The driving call after the message leaves the queue. Absent in earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     pub position: u128,
     pub input_cursor: Option<u128>,
     #[serde(default)]
     pub deleted: bool,
     pub revision: u128,
+}
+
+impl MessageRecord {
+    /// Removes the pending message, keeping its sender for consumption waits.
+    pub fn take_message(&mut self) -> data::Message {
+        let message = self.message.take().expect("message is pending");
+        if let data::MessageOrigin::ToolCall(call) = &message.origin {
+            self.sender = Some(call.clone());
+        }
+        message
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -366,6 +380,7 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
             &MessageRecord {
                 id: message.id,
                 message: Some(message.clone()),
+                sender: None,
                 position,
                 input_cursor: None,
                 deleted: false,

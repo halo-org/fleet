@@ -150,7 +150,7 @@ pub fn withdraw(
     id: u128,
 ) -> Result<(), StoreError> {
     let mut record = pending(records, agent.agent.id, id)?;
-    record.message = None;
+    record.take_message();
     record.deleted = true;
     remove_pending(records, agent, record)
 }
@@ -161,7 +161,7 @@ pub fn consume(
     agent: &mut AgentRecord,
     mut record: MessageRecord,
 ) -> Result<(), StoreError> {
-    let message = record.message.take().expect("queued message is pending");
+    let message = record.take_message();
     let consumed = match message.mode {
         data::MessageMode::Steer => &mut agent.consumed_messages.steering,
         data::MessageMode::Queue => &mut agent.consumed_messages.queued,
