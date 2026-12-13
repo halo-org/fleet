@@ -10,10 +10,9 @@ name.
 ## Calls and responses
 
 Supply `role`, `prompt` and optional `parameters`, `images` and `title`. `images`
-lists up to 20 image references the caller can read, attached after the prompt.
-The result is the agent's response text. Any decimal number in that text that names
-an image the call can read is returned after it as an image, up to 20 images and
-40 MiB. The agent finishes when the call ends, and only that call can message it.
+lists up to 20 `fleet://blob/<decimal>` URIs (40 MiB total) to attach after the prompt.
+The result is the agent's response text. References in it are just text.
+The agent finishes when the call ends, and only that call can message it.
 
 Both tools wait for the first turn end **after the queued message is consumed**.
 An earlier unsolicited response does not satisfy the wait. An interruption is

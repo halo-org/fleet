@@ -257,7 +257,6 @@ mod tests {
                     .map(drop),
                 <Host as blobs::HostWithStore<WasmState>>::put(
                     accessor,
-                    blob(),
                     "text/plain".into(),
                     Vec::new(),
                 )

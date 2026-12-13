@@ -1170,7 +1170,6 @@ impl ApiError {
                 | fleet_store::StoreError::InvalidBlob
                 | fleet_store::StoreError::BlobTooLarge
                 | fleet_store::StoreError::BlobDenied
-                | fleet_store::StoreError::BlobConflict
                 | fleet_store::StoreError::UploadNotFound
                 | fleet_store::StoreError::UploadConflict),
             )) => crate::blob_api::error_details(error),

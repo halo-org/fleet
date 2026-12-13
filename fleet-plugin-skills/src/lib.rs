@@ -14,8 +14,8 @@ pub(crate) use self::{
             blobs::{self, BlobsError, BlobsErrorKind},
             skills::{self, SkillPrecondition, SkillVersion, SkillsError, SkillsErrorKind},
             types::{
-                self, AgentId, BlobId, ContentBlock, Tool, ToolContext, ToolOutput,
-                WorkspacesError, WorkspacesErrorKind,
+                self, ContentBlock, Tool, ToolContext, ToolOutput, WorkspacesError,
+                WorkspacesErrorKind,
             },
             workspace_access::{self, WorkspaceBinding},
         },
@@ -61,7 +61,7 @@ impl Guest for Skills {
         output_stream(async move {
             let config = Config::load(&context)?;
             let result = match context.tool.name.as_str() {
-                "skill" => crate::load::skill(&context, &config, &input).await,
+                "skill" => crate::load::skill(&config, &input).await,
                 "list_skills" => crate::load::list(&config, &input).await,
                 "copy_skill" => crate::load::copy(&config, &input).await,
                 "save_skill" => crate::write::save(&context, &config, is_retry, &input).await,

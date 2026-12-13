@@ -1,6 +1,6 @@
 use crate::OpenAiError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use fleet_core::{BlobId, ModelsErrorKind};
+use fleet_core::{BlobId, Error as _, ModelsErrorKind};
 use fleet_kit::{Blobs, BlobsErrorKind};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -9,29 +9,34 @@ const MAX_IMAGES: usize = 1_500;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_REQUEST_BYTES: u64 = 40 * 1024 * 1024;
 
-fn images(values: &mut [Value]) -> Vec<&mut Value> {
-    fn visit<'a>(value: &'a mut Value, images: &mut Vec<&'a mut Value>) {
-        if value.get("type").and_then(Value::as_str) == Some("input_image") {
-            images.push(value);
-            return;
-        }
-        match value {
-            Value::Object(object) => {
-                for value in object.values_mut() {
-                    visit(value, images);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    visit(value, images);
-                }
-            }
-            _ => {}
-        }
-    }
+pub fn label(uri: &str) -> String {
+    format!("Image reference: {uri} (Markdown: ![alt](URI) or [link](URI))")
+}
+
+/// Only image parts carry pixels. Provider tool payloads and text are not attachments.
+fn images(values: &mut [Value]) -> Vec<(Option<&str>, &mut Value)> {
     let mut images = Vec::new();
-    for value in values {
-        visit(value, &mut images);
+    for item in values {
+        let field = match item.get("type").and_then(Value::as_str) {
+            Some("input_image") => {
+                images.push((None, item));
+                continue;
+            }
+            Some("message") => "content",
+            Some("function_call_output") => "output",
+            _ => continue,
+        };
+        let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut previous = None;
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("input_image") {
+                images.push((previous.take(), part));
+            } else {
+                previous = part.get("text").and_then(Value::as_str);
+            }
+        }
     }
     images
 }
@@ -46,7 +51,7 @@ fn image_url(image: &mut Value) -> Result<&mut String, OpenAiError> {
 pub async fn resolve<B: Blobs + Sync>(
     values: &mut [Value],
     blobs: &B,
-) -> Result<BTreeMap<String, String>, OpenAiError>
+) -> Result<BTreeMap<String, Vec<String>>, OpenAiError>
 where
     B::Error: Send + Sync,
 {
@@ -54,19 +59,22 @@ where
     let mut omitted = images.len();
     let mut remaining = MAX_REQUEST_BYTES;
     let mut loaded = BTreeMap::new();
-    for (index, image) in images.iter_mut().enumerate().rev().take(MAX_IMAGES) {
+    for (index, (_, image)) in images.iter_mut().enumerate().rev().take(MAX_IMAGES) {
         if remaining == 0 {
             break;
         }
         let url = image_url(image)?;
         let (size, data) = match loaded.entry(url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let Some(blob) = load(blobs, url, remaining).await? else {
-                    break;
-                };
-                entry.insert(blob)
-            }
+            Entry::Vacant(entry) => match load(blobs, url, remaining).await? {
+                Image::Loaded(size, data) => entry.insert((size, data)),
+                Image::OverBudget => break,
+                Image::Missing => {
+                    **image = json!({"type": "input_text", "text": "[Image no longer available.]"});
+                    omitted = index;
+                    continue;
+                }
+            },
         };
         let Some(rest) = remaining.checked_sub(*size) else {
             break;
@@ -75,35 +83,44 @@ where
         url.clone_from(data);
         omitted = index;
     }
-    for image in images.into_iter().take(omitted) {
+    for (_, image) in images.into_iter().take(omitted) {
         *image = json!({
             "type": "input_text",
             "text": "[Image omitted to fit the request.]",
         });
     }
-    Ok(loaded
-        .into_iter()
-        .map(|(reference, (_, data))| (data, reference))
-        .collect())
+    let mut references = BTreeMap::new();
+    for (reference, (_, data)) in loaded {
+        references
+            .entry(data)
+            .or_insert_with(Vec::new)
+            .push(reference);
+    }
+    Ok(references)
 }
 
-async fn load<B: Blobs + Sync>(
-    blobs: &B,
-    url: &str,
-    remaining: u64,
-) -> Result<Option<(u64, String)>, OpenAiError>
+enum Image {
+    Loaded(u64, String),
+    Missing,
+    OverBudget,
+}
+
+async fn load<B: Blobs + Sync>(blobs: &B, url: &str, remaining: u64) -> Result<Image, OpenAiError>
 where
     B::Error: Send + Sync,
 {
-    let id = url
-        .strip_prefix("fleet-blob:")
-        .and_then(|id| id.parse::<u128>().ok())
-        .ok_or_else(|| invalid("image has no durable blob reference"))?;
-    let info = blobs
-        .get(id.into())
-        .await
-        .map_err(|error| blob_error(id.into(), error))?
-        .ok_or_else(|| blob_error(id.into(), BlobsErrorKind::NotFound))?;
+    let id = fleet_kit::parse_blob_uri(url).ok_or_else(|| {
+        OpenAiError::new(
+            ModelsErrorKind::InvalidCompaction,
+            "image has no durable blob reference",
+        )
+    })?;
+    let info = match blobs.get(id).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return Ok(Image::Missing),
+        Err(error) if error.kind() == BlobsErrorKind::NotFound => return Ok(Image::Missing),
+        Err(error) => return Err(blob_error(id, error)),
+    };
     if info.image.is_none()
         || !matches!(
             info.media_type.as_str(),
@@ -116,27 +133,28 @@ where
         return Err(invalid("image input exceeds request limits"));
     }
     if info.size > remaining {
-        return Ok(None);
+        return Ok(Image::OverBudget);
     }
-    let bytes = blobs
-        .read(id.into(), MAX_IMAGE_BYTES)
-        .await
-        .map_err(|error| blob_error(id.into(), error))?;
+    let bytes = match blobs.read(id, MAX_IMAGE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == BlobsErrorKind::NotFound => return Ok(Image::Missing),
+        Err(error) => return Err(blob_error(id, error)),
+    };
     if u64::try_from(bytes.len()).ok() != Some(info.size) {
         return Err(invalid("image blob size changed"));
     }
     let data = format!("data:{};base64,{}", info.media_type, STANDARD.encode(bytes));
-    Ok(Some((info.size, data)))
+    Ok(Image::Loaded(info.size, data))
 }
 
 pub fn retain(
     values: &mut [Value],
-    references: &BTreeMap<String, String>,
+    references: &BTreeMap<String, Vec<String>>,
     continuation: bool,
 ) -> Result<(), OpenAiError> {
-    for image in images(values) {
+    for (previous, image) in images(values) {
         let url = image_url(image)?;
-        let reference = references.get(url).ok_or_else(|| {
+        let candidates = references.get(url).ok_or_else(|| {
             OpenAiError::new(
                 if continuation {
                     ModelsErrorKind::InvalidContinuation
@@ -146,7 +164,17 @@ pub fn retain(
                 "compaction retained an image without a durable blob reference",
             )
         })?;
-        url.clone_from(reference);
+        // Different owners can send identical bytes. Never substitute another owner's ID.
+        if let [reference] = candidates.as_slice() {
+            url.clone_from(reference);
+        } else if let Some(reference) = candidates
+            .iter()
+            .find(|uri| previous.is_some_and(|text| text == label(uri)))
+        {
+            url.clone_from(reference);
+        } else {
+            *image = json!({"type": "input_text", "text": "[Image omitted: ambiguous reference.]"});
+        }
     }
     Ok(())
 }
@@ -163,9 +191,22 @@ fn blob_error(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use fleet_core::Error as _;
+
+    pub(in crate::openai) fn upload(store: &fleet_store::Store, bytes: &[u8]) -> BlobId {
+        futures_executor::block_on(async {
+            store
+                .create_upload(1, "image/png", bytes.len() as u64)
+                .await
+                .unwrap();
+            for chunk in bytes.chunks(1024 * 1024) {
+                let offset = store.upload(1).await.unwrap().offset;
+                store.append_upload(1, offset, chunk).await.unwrap();
+            }
+            store.complete_upload(1).await.unwrap()
+        })
+    }
 
     #[test]
     fn compaction_rejects_unresolved_images_and_requests_full_replay_when_possible() {
@@ -191,6 +232,44 @@ mod tests {
     }
 
     #[test]
+    fn legacy_compacted_images_request_replay_but_text_never_loads_pixels() {
+        let mut input = [json!({
+            "type": "input_text",
+            "text": "![plot](fleet://blob/1)",
+        })];
+        let before = input.clone();
+        let mut legacy = [json!({
+            "type": "input_image",
+            "image_url": "fleet-blob:1",
+        })];
+        futures_executor::block_on(async {
+            resolve(&mut input, &fleet_kit::NoBlobs).await.unwrap();
+            let error = resolve(&mut legacy, &fleet_kit::NoBlobs).await.unwrap_err();
+            assert_eq!(error.kind(), ModelsErrorKind::InvalidCompaction);
+        });
+        assert_eq!(input, before);
+    }
+
+    #[test]
+    fn compaction_keeps_distinct_references_to_identical_bytes() {
+        let refs = BTreeMap::from([(
+            "data".into(),
+            vec!["fleet://blob/1".into(), "fleet://blob/2".into()],
+        )]);
+        let mut output = [json!({
+            "type": "message",
+            "content": [
+                {"type": "input_text", "text": label("fleet://blob/2")},
+                {"type": "input_image", "image_url": "data"},
+                {"type": "input_image", "image_url": "data"},
+            ],
+        })];
+        retain(&mut output, &refs, false).unwrap();
+        assert_eq!(output[0]["content"][1]["image_url"], "fleet://blob/2");
+        assert_eq!(output[0]["content"][2]["type"], "input_text");
+    }
+
+    #[test]
     fn blob_errors_preserve_the_source() {
         use core::error::Error as _;
 
@@ -206,10 +285,11 @@ mod tests {
     fn only_the_newest_images_are_loaded() {
         let image = include_bytes!("../../../fleet-store/tests/fixtures/image.png");
         let blobs = fleet_store::Store::memory().unwrap();
+        let uri = fleet_kit::blob_uri(upload(&blobs, image));
         let output = vec![
             json!({
                 "type": "input_image",
-                "image_url": "fleet-blob:2",
+                "image_url": uri,
             });
             1_500
         ];
@@ -219,10 +299,10 @@ mod tests {
                 "role": "user",
                 "content": [{
                     "type": "input_text",
-                    "text": "Image reference: 1",
+                    "text": "Image reference: fleet://blob/1",
                 }, {
                     "type": "input_image",
-                    "image_url": "fleet-blob:1",
+                    "image_url": "fleet://blob/1",
                 }],
             }),
             json!({
@@ -233,11 +313,13 @@ mod tests {
         ];
 
         futures_executor::block_on(async {
-            blobs.put(2.into(), "image/png", image).await.unwrap();
             resolve(&mut input, &blobs).await.unwrap();
         });
 
-        assert_eq!(input[0]["content"][0]["text"], "Image reference: 1");
+        assert_eq!(
+            input[0]["content"][0]["text"],
+            "Image reference: fleet://blob/1"
+        );
         assert_eq!(
             input[0]["content"][1],
             json!({
@@ -258,16 +340,16 @@ mod tests {
         let mut image = include_bytes!("../../../fleet-store/tests/fixtures/image.png").to_vec();
         image.resize(3 * 1024 * 1024, 0);
         let blobs = fleet_store::Store::memory().unwrap();
+        let uri = fleet_kit::blob_uri(upload(&blobs, &image));
         let mut input = vec![
             json!({
                 "type": "input_image",
-                "image_url": "fleet-blob:1",
+                "image_url": uri,
             });
             14
         ];
 
         futures_executor::block_on(async {
-            blobs.put(1.into(), "image/png", &image).await.unwrap();
             resolve(&mut input, &blobs).await.unwrap();
         });
 

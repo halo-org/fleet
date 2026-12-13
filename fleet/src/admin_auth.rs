@@ -256,6 +256,19 @@ mod tests {
     }
 
     #[test]
+    fn blob_access_requires_authentication_and_has_no_listing() {
+        for path in ["/blobs/1", "/uploads/1"] {
+            assert_eq!(call(get(path), "").0, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                call(get(path).method("HEAD"), "").0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let list = get("/blobs").header(header::COOKIE, COOKIE);
+        assert_eq!(call(list, "").0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
     fn unknown_paths_need_a_token() {
         assert_eq!(call(get("/session/"), "").0, StatusCode::UNAUTHORIZED);
         assert_eq!(call(get("/health/"), "").0, StatusCode::UNAUTHORIZED);

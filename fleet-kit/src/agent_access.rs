@@ -55,8 +55,8 @@ pub trait Agents {
     ///
     /// A child's execution lasts until the driving call ends, not until a response or parent turn
     /// ends. A message to the caller comes from the driving call, does not clear a stall and
-    /// stays queued when the call ends. Images must be readable by the caller or an agent created
-    /// by this call. Another call's agent returns [`AccessDenied`](AgentsErrorKind::AccessDenied).
+    /// stays queued when the call ends. Attachments must name existing images.
+    /// Another call's agent returns [`AccessDenied`](AgentsErrorKind::AccessDenied).
     fn send(
         &self,
         key: &str,

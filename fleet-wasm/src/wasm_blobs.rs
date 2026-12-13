@@ -31,10 +31,9 @@ trait BlobsObject: Send + Sync {
     fn read(&self, id: BlobId, limit: u64) -> BoxFuture<'_, Result<Vec<u8>, blobs::BlobsError>>;
     fn put(
         &self,
-        id: BlobId,
         media_type: String,
         content: Vec<u8>,
-    ) -> BoxFuture<'_, Result<blobs::BlobMetadata, blobs::BlobsError>>;
+    ) -> BoxFuture<'_, Result<(types::BlobId, blobs::BlobMetadata), blobs::BlobsError>>;
 }
 
 impl WasmBlobs {
@@ -150,14 +149,13 @@ impl<B: Blobs + Send + Sync> BlobsObject for B {
 
     fn put(
         &self,
-        id: BlobId,
         media_type: String,
         content: Vec<u8>,
-    ) -> BoxFuture<'_, Result<blobs::BlobMetadata, blobs::BlobsError>> {
+    ) -> BoxFuture<'_, Result<(types::BlobId, blobs::BlobMetadata), blobs::BlobsError>> {
         Box::pin(async move {
-            Blobs::put(self, id, &media_type, &content)
+            Blobs::put(self, &media_type, &content)
                 .await
-                .map(metadata)
+                .map(|(id, info)| (id.into(), metadata(info)))
                 .map_err(|source| error(&source))
         })
     }
@@ -187,10 +185,9 @@ impl blobs::HostWithStore<WasmState> for HasSelf<WasmState> {
 
     async fn put(
         store: &Accessor<WasmState, Self>,
-        id: types::BlobId,
         media_type: String,
         content: Vec<u8>,
-    ) -> Result<blobs::BlobMetadata, blobs::BlobsError> {
+    ) -> Result<(types::BlobId, blobs::BlobMetadata), blobs::BlobsError> {
         let host = host(store)?;
         if !host.writable {
             return Err(error(&BlobsErrorKind::Denied));
@@ -198,7 +195,7 @@ impl blobs::HostWithStore<WasmState> for HasSelf<WasmState> {
         if content.len() > 10 * 1024 * 1024 {
             return Err(error(&BlobsErrorKind::TooLarge));
         }
-        host.provider.put(id.into(), media_type, content).await
+        host.provider.put(media_type, content).await
     }
 }
 

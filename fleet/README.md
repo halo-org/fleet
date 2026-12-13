@@ -1697,10 +1697,9 @@ One transaction removes the agents' records, events, messages, tool calls, stall
 scopes from `fleet.db`, but keeps [token usage](#token-usage) totals. Client idempotency receipts of
 requests about them are replaced by a SHA-256 fingerprint, so a retry still succeeds without effect
 and a reused key still conflicts. Receipts of requests their tool calls made are removed. The
-transaction also deletes the images only these agents hold. An agent holds an image that appears in
-its messages, events or compactions, or that a tool created for it. Images another agent also holds
-are kept, as are completed uploads never attached to an agent. Indexes keep image and receipt
-cleanup proportional to what the deleted agents hold rather than to the database.
+transaction deletes each blob owned by these agents, even when other agents have attached it.
+Their messages and history keep the reference, not a copy. A tombstone with only the ID lets
+Fleet distinguish a deleted attachment during replay from an invalid new attachment.
 
 In-flight model requests and tool calls, including async ones, are dropped. A dropped tool call
 may still have had external effects. The transaction replaces the agents' pending workspace
@@ -1726,10 +1725,39 @@ bytes can remain in `fleet.db` until the pages are reused.
 
 Messages and tool results can contain `{"type":"image","blob_id":"123"}` blocks alongside
 text. Blob IDs, like agent IDs, are decimal strings. Image bytes are immutable and stored in
-separate raw tables in `fleet.db`; events contain references, not base64 payloads. The database
-uses format 14. Fleet upgrades formats 5 through 13 on open, moving pending calls' resume
-values into their checkpoints. If a custom tool has both a resume value and a tool access
-checkpoint, finish its call before upgrading. Fleet refuses to overwrite either value.
+separate raw tables in `fleet.db`; events contain references, not base64 payloads. The host
+assigns cryptographically random 128-bit IDs. Anyone with the ID and blob access in this Fleet
+can read the blob. Treat IDs as sensitive. There is no listing endpoint.
+
+Models see `fleet://blob/123`. Use `![chart](fleet://blob/123)` for an inline image or
+`[file](fleet://blob/123)` for a link. A bare URI stays text. Only explicit attachments send
+pixels to a model. `write.blob` and the delegation tools' `images` accept only canonical
+`fleet://blob/<decimal>` URIs, not IDs, signs, padding, queries or fragments. Delegation
+returns text without interpreting it as an image list.
+
+### Upgrading to format 15
+
+Stop Fleet and back up `fleet.db` before upgrading. Finish active tools and send pending drafts
+first. Allow space for a second copy of the blob data during the transaction. Opening formats
+5 through 14 upgrades them atomically. Older binaries cannot open the result. To roll back,
+restore the backup with its matching binary and plugins.
+
+- The upgrade rotates **all** old IDs. It rewrites typed image blocks in messages, events,
+  compaction inputs and nested tool results. Old IDs are not aliases. With several holders,
+  the old schema cannot identify the creator. The holder with the lowest numeric agent ID
+  becomes the sole owner. **Blobs with no holder are discarded**, including completed but
+  unattached uploads. They cannot be recovered by their old IDs.
+- Incomplete uploads can resume. Old completion receipts are dropped so a guessable upload
+  ID cannot reveal a new blob ID. Reload clients to refresh history. Reattach draft images.
+- Request receipts keep the original input for idempotency. Fleet does not search text, tool
+  arguments, private checkpoints or opaque provider state for IDs. Old references there may
+  stop working. The OpenAI adapter reports old image URLs in compactions as incompatible so
+  Fleet can rebuild from available history. A provider's remote context may still contain old
+  labels or previously sent pixels. Deletion cannot recall those bytes.
+
+Formats before 14 also move pending calls' resume values into their checkpoints. If a custom
+tool has both a resume value and a tool access checkpoint, finish its call before upgrading.
+Fleet refuses to overwrite either value.
 Earlier upgrades recorded detached and suspended tool calls, gave child agents a state,
 indexed and counted them by the call that created them, indexed those on stalled branches,
 recorded where messages came from and kept receipts of changes to pending messages. Messages
@@ -1737,8 +1765,7 @@ without an origin came from clients. In a format 5, 6 or 7 database, children wh
 become `ended`, keeping the time they entered their previous section. In a format 5 to 8
 database, calls made before the upgrade are counted, and calls that created agents change, so
 subscriptions report their counts. Indexing stalled branches changes no summaries or revisions.
-A format 5 database also gains indexes of the agents holding each blob and the request receipts
-of each agent. Older Fleet binaries cannot open it afterwards.
+A format 5 database also gains an index of each agent's request receipts.
 
 Image uploads accept PNG, JPEG, GIF, and WebP, up to 10 MiB per image. The server validates the
 actual format and decodes with resource limits (8,192 pixels per edge and 32 million pixels).
@@ -1747,10 +1774,8 @@ that every model can consume that much image context. Images are not resized or 
 
 ### Resumable HTTP uploads
 
-Uploads use the same trusted API boundary as other Fleet operations. There are no signed URLs
-or new user-authentication mechanisms. Keep the API on loopback or behind an authenticated
-proxy; do not expose it directly to untrusted clients. The web proxy also rejects cross-origin
-requests.
+Uploads and blob reads require Fleet's usual Bearer token or session cookie. Blob IDs are
+not signed public URLs. The web proxy also rejects cross-origin requests.
 
 1. `POST /uploads` with JSON `{"id":"123","media_type":"image/png","size":12345}`.
    Allocate a random 128-bit ID and reuse it when retrying. Matching creation retries succeed.
@@ -1759,16 +1784,17 @@ requests.
    header, and at most 1 MiB of raw bytes. The offset advances atomically. A mismatched offset
    returns 409 without modifying the upload. After an uncertain response, HEAD before resending.
 4. `POST /uploads/123/complete` with JSON `{}` validates and publishes the image, returning
-   `{"blob_id":"123"}`. Completion is idempotent. Until this succeeds, the upload is not readable
-   as a blob and cannot be attached to a message.
-5. `GET /blobs/123` retrieves the original bytes; HEAD returns their media type and length.
+   `{"blob_id":"456"}`. Completion is idempotent. Always use the returned blob ID, not the
+   upload ID. Before completion the image cannot be read or attached.
+5. `GET /blobs/456` retrieves the original bytes; HEAD returns their media type and length.
 
-`DELETE /uploads/123` discards staging data or a completion receipt, never a published blob.
-Sessions survive server restarts and expire after 24 hours. Expired sessions are reclaimed when
-new uploads are created. The store permits 64 unfinished sessions and reserves at most 256 MiB
-for their declared lengths. Published blobs are retained until every agent holding them is
-[deleted](#deleting-agents). Blobs no agent holds are not collected. This is a Fleet upload
-protocol, not a tus-compatible endpoint.
+A completed upload is staged until the first attachment claims it in the same transaction
+as the message or tool output. Further attachments do not transfer or share ownership.
+`DELETE /uploads/123` discards the session and **any unclaimed image**. It cannot delete a
+claimed image. Do not cancel uploads needed for retries. Sessions and unclaimed images expire
+24 hours after session creation. Expired staged bytes become unreadable
+and are reclaimed at open or on a new upload. Incomplete and unclaimed uploads together are
+limited to 64 and 256 MiB. This is not a tus-compatible endpoint.
 
 ### Plugin access
 
@@ -1776,21 +1802,23 @@ Approve `"blobs": true` in a provider's `capabilities` and have its component im
 `fleet:providers/blobs@0.0.0`. The host supplies metadata, bounded reads, and immutable writes.
 Model generation and compaction get read-only access to the configured blob provider, including
 older blobs that are no longer in the current input. Compaction does not revoke access.
-Tools get access to the executing agent's attachments and can create new blobs. They can also
-read blobs held by agents their call created, so delegation tools can return a child's images.
-Images enter a conversation only as content, and content may carry an image only if its author
-can read it. A model plugin must not assume any particular attachment tool exists. No filesystem
-paths or tools are injected.
+Tools can read by ID and create blobs owned by the executing agent. The host assigns the ID.
+`put(media-type, content)` returns `(blob-id, blob-metadata)`. Retrying with the same owner,
+media type and bytes returns the same ID, not another agent's ID. The Rust `fleet_kit::Blobs`
+port follows the same contract. `Store` itself is read-only; use `Store::agent_blobs` to write.
 
-Native model providers use `OpenAiModels::with_blobs(...)`. WASM model plugins can implement the
-`fleet_kit::Blobs` interface using their generated blob-import bindings. Blob failures use the
-existing model error and retry handling. Images also carry a model-visible reference so
-independently configured tools can accept the same identity.
+Rebuild components that import `put`. The old caller-ID signature is not supported. The WIT
+`blob-id`, `get`, `read` and error types are unchanged for read-only importers. Do not assume
+an old component imports only what its source uses. Check the compiled imports.
 
-The OpenAI adapter replaces retained image data URLs with blob references before storing
-compaction. Those references remain inside its provider-specific state.
-
-Rebuild existing provider components against the updated WIT files before using this version.
+Native model providers use `OpenAiModels::with_blobs(...)`. The OpenAI adapter stores durable
+references rather than data URLs in compactions. For out-of-tree adapters including Claude,
+regenerate bindings and update any `Blobs` implementation (deny `put` for models). Use
+`fleet_kit::blob_uri` for labels and include the Markdown hint. Resolve only typed images,
+including on replay. Replace an absent image or a read racing deletion (`not-found`) with a
+short note; propagate permission, corruption and storage errors. Reject incompatible old
+compactions with the normal provider error. Test generation, compaction and replay after owner
+deletion before switching over. Claude is not built or tested in this repository.
 
 ## Notifications
 

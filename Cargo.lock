@@ -670,7 +670,6 @@ dependencies = [
  "http",
  "serde",
  "serde_json",
- "sha2",
  "wit-bindgen",
 ]
 
@@ -725,7 +724,6 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2",
  "wit-bindgen",
 ]
 
@@ -755,6 +753,7 @@ dependencies = [
 name = "fleet-plugin-tools"
 version = "0.0.0"
 dependencies = [
+ "fleet-kit",
  "futures-util",
  "serde",
  "serde_json",
@@ -781,6 +780,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "futures-util",
+ "getrandom 0.4.3",
  "image",
  "redb",
  "saphyr-parser",

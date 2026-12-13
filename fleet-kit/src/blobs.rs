@@ -2,6 +2,22 @@ use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
 use fleet_core::BlobId;
 
+/// Formats a model-facing blob reference.
+#[must_use]
+pub fn blob_uri(id: BlobId) -> String {
+    alloc::format!("fleet://blob/{id}")
+}
+
+/// Parses a canonical blob URI, not a bare ID.
+#[must_use]
+pub fn parse_blob_uri(value: &str) -> Option<BlobId> {
+    let decimal = value.strip_prefix("fleet://blob/")?;
+    if decimal.starts_with('+') || (decimal.starts_with('0') && decimal.len() > 1) {
+        return None;
+    }
+    decimal.parse::<u128>().ok().map(Into::into)
+}
+
 /// The metadata of an immutable blob.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlobMetadata {
@@ -25,8 +41,7 @@ pub struct ImageDimensions {
 /// Provides access to immutable blobs.
 ///
 /// Implementations control access. Writes must complete before their references are published.
-/// Blobs referenced by retained history must remain available, including after compaction.
-/// Models see each image's ID as a decimal reference, and tools accept references in that form.
+/// Model-facing references use [`blob_uri`]. An image may become unavailable if its owner is deleted.
 pub trait Blobs {
     /// The error type returned by this provider.
     type Error: fleet_core::Error<BlobsErrorKind> + 'static;
@@ -56,23 +71,18 @@ pub trait Blobs {
         limit: u64,
     ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
 
-    /// Publishes a blob under the given ID.
+    /// Publishes immutable content and returns the assigned ID and metadata.
     ///
-    /// Repeating the same write succeeds. An existing ID must never be assigned different bytes
-    /// or metadata. If the future is dropped, retry with the same ID.
+    /// Retry with the same media type and bytes. Within an owner this returns the same ID.
     ///
     /// # Errors
     ///
-    /// Returns [`Conflict`](BlobsErrorKind::Conflict) when the ID already names different content,
-    /// [`InvalidData`](BlobsErrorKind::InvalidData) for invalid content, and
-    /// [`TooLarge`](BlobsErrorKind::TooLarge) when a limit is exceeded.
-    /// Returns other errors when access or storage fails.
+    /// Returns an error for denied writes, invalid content, exceeded limits or storage failures.
     fn put(
         &self,
-        id: BlobId,
         media_type: &str,
         content: &[u8],
-    ) -> impl Future<Output = Result<BlobMetadata, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(BlobId, BlobMetadata), Self::Error>> + Send;
 }
 
 /// The kind of error returned by a blob provider.
@@ -119,11 +129,10 @@ macro_rules! impl_blobs_for_pointer {
 
             fn put(
                 &self,
-                id: BlobId,
                 media_type: &str,
                 content: &[u8],
-            ) -> impl Future<Output = Result<BlobMetadata, Self::Error>> + Send {
-                (**self).put(id, media_type, content)
+            ) -> impl Future<Output = Result<(BlobId, BlobMetadata), Self::Error>> + Send {
+                (**self).put(media_type, content)
             }
         }
     };
@@ -176,10 +185,36 @@ impl Blobs for NoBlobs {
 
     fn put(
         &self,
-        _id: BlobId,
         _media_type: &str,
         _content: &[u8],
-    ) -> impl Future<Output = Result<BlobMetadata, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<(BlobId, BlobMetadata), Self::Error>> + Send {
         core::future::ready(Err(BlobsErrorKind::Denied))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_canonical_blob_uris_round_trip() {
+        for id in [0, 123, u128::MAX] {
+            let uri = blob_uri(id.into());
+            assert_eq!(parse_blob_uri(&uri), Some(id.into()));
+        }
+        for value in [
+            "1",
+            "fleet-blob:1",
+            "fleet://blob/",
+            "fleet://blob/+1",
+            "fleet://blob/01",
+            "fleet://blob/1#x",
+            "fleet://blob/1?x",
+            "fleet://blob/1/",
+            "fleet://blob/1\n",
+            "fleet://blob/340282366920938463463374607431768211456",
+        ] {
+            assert_eq!(parse_blob_uri(value), None);
+        }
     }
 }

@@ -117,6 +117,10 @@ Automatic compaction requires at least 1,024 input tokens. Usage is unavailable
 on this path and recorded as zero. Fleet retains the checkpoint in its history
 and sends it in place of the compacted input.
 
+Explicit images carry `fleet://blob/<decimal>` references and a Markdown hint.
+A reference in text alone never loads pixels. A deleted image becomes a note
+in the request. Other blob failures still propagate.
+
 Images are read through the host's blob capability. Filesystem and process
 access are not required. Generation and compaction include the newest images
 that fit within 1,500 images and 40 MiB of image data before base64 encoding.

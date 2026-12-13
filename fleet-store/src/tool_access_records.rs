@@ -6,7 +6,7 @@
 //! caller's generation as eight big-endian bytes.
 
 use crate::{
-    Store, StoreError,
+    Store, StoreError, data,
     records::{self, Records},
 };
 use fleet_core::{AgentId, ToolCallId};
@@ -14,6 +14,16 @@ use redb::{ReadableDatabase as _, ReadableTable as _, Table};
 
 /// A receipt, state or size of tool access within a driving call, keyed by the agent.
 pub const TOOL_ACCESS: u8 = 26;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Receipt {
+    pub request: [u8; 32],
+    pub generation: u64,
+    pub output: Option<data::ToolOutput>,
+    /// The key, tool and input needed to interrupt an unfinished invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<data::ToolCall>,
+}
 
 impl Store {
     /// Returns a pending tool call's private checkpoint, including during interruption.

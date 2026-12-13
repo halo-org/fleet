@@ -2,23 +2,37 @@ use crate::{
     StoreError, data,
     records::{self, Records},
 };
-use redb::{ReadableTable, TableDefinition};
+use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+mod migration;
+pub use migration::migrate;
 
 pub const BYTES: TableDefinition<u128, &[u8]> = TableDefinition::new("blob_bytes");
 pub const UPLOADS: TableDefinition<u128, &[u8]> = TableDefinition::new("uploads");
 pub const CHUNKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("upload_chunks");
-pub const METADATA: u8 = 13;
-pub const GRANT: u8 = 14;
 #[cfg(feature = "blobs")]
-pub const UPLOAD_SEQUENCE: u8 = 15;
-/// An agent holding a blob, keyed by the blob.
-pub const HOLDER: u8 = 23;
+pub const UPLOAD_LIFETIME: u64 = 24 * 60 * 60 * 1000;
+pub const METADATA: u8 = 13;
+const OWNED: u8 = 32;
+pub const DEDUP: u8 = 33;
+const STAGED: u8 = 34;
+/// A bare ID distinguishes deleted images in replay from fabricated references.
+pub const DELETED: u8 = 35;
+
+type Index<'a> = Records<Table<'a, &'static [u8], &'static [u8]>>;
 
 #[derive(Deserialize)]
 struct UploadState {
-    complete: bool,
+    blob: Option<u128>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Staged {
+    id: u128,
+    size: u64,
+    expires_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,172 +43,233 @@ pub struct Metadata {
     pub digest: [u8; 32],
 }
 
-pub fn content_ids(content: &[data::ContentBlock]) -> impl Iterator<Item = u128> + '_ {
-    content.iter().filter_map(|block| match block {
-        data::ContentBlock::Text(_) => None,
-        data::ContentBlock::Image(id) => Some(*id),
-    })
-}
-
-pub fn validate_input<T: ReadableTable<&'static [u8], &'static [u8]>>(
-    records: &Records<T>,
-    input: &[data::ModelInput],
-) -> Result<Vec<u128>, StoreError> {
-    let mut ids = Vec::new();
-    for item in input {
-        match item {
-            data::ModelInput::User(content) | data::ModelInput::UserFromToolCall(_, content) => {
-                ids.extend(validate(records, content_ids(content))?);
-            }
-            data::ModelInput::ToolCallDetached(result) | data::ModelInput::ToolResult(result) => {
-                ids.extend(validate(records, content_ids(&result.output.content))?);
-            }
-            data::ModelInput::Assistant(..) | data::ModelInput::Compaction(..) => {}
-        }
-    }
-    Ok(ids)
-}
-
-pub fn validate<T: ReadableTable<&'static [u8], &'static [u8]>>(
-    records: &Records<T>,
-    ids: impl Iterator<Item = u128>,
-) -> Result<Vec<u128>, StoreError> {
-    let mut result = Vec::new();
-    let mut size = 0_u64;
-    for id in ids {
-        let metadata = records
-            .get::<Metadata>(&records::key(METADATA, id, &[]))?
-            .ok_or(StoreError::BlobNotFound)?;
-        if metadata.image.is_none() {
-            return Err(StoreError::InvalidBlob);
-        }
-        size = size
-            .checked_add(metadata.size)
-            .ok_or(StoreError::BlobTooLarge)?;
-        if result.len() >= 20 || size > 40 * 1024 * 1024 {
-            return Err(StoreError::BlobTooLarge);
-        }
-        result.push(id);
-    }
-    Ok(result)
-}
-
-pub fn grant(
-    records: &mut Records<redb::Table<'_, &[u8], &[u8]>>,
-    agent_id: u128,
-    ids: &[u128],
-) -> Result<(), StoreError> {
-    for id in ids {
-        records.put(&records::key(GRANT, agent_id, &id.to_be_bytes()), &true)?;
-        records.put(&records::key(HOLDER, *id, &agent_id.to_be_bytes()), &())?;
-    }
-    Ok(())
-}
-
-/// Indexes the holders of blobs granted before format 6.
-pub fn index_holders(
-    records: &mut Records<redb::Table<'_, &[u8], &[u8]>>,
-) -> Result<(), StoreError> {
-    let mut grants = Vec::new();
-    for entry in records
-        .0
-        .range([GRANT].as_slice()..[GRANT + 1].as_slice())?
-    {
-        if let Some(grant) = grant_key(entry?.0.value()) {
-            grants.push(grant);
-        }
-    }
-    for (agent, id) in grants {
-        records.put(&records::key(HOLDER, id, &agent.to_be_bytes()), &())?;
-    }
-    Ok(())
-}
-
-/// Removes the agents' grants and the blobs no other agent holds.
-pub fn revoke(
-    transaction: &redb::WriteTransaction,
-    records: &mut Records<redb::Table<'_, &[u8], &[u8]>>,
-    agents: &BTreeSet<u128>,
-) -> Result<(), StoreError> {
-    let mut revoked = BTreeSet::new();
-    for &agent in agents {
-        let prefix = records::key(GRANT, agent, &[]);
-        let mut ids = Vec::new();
-        for entry in records
-            .0
-            .range(prefix.as_slice()..records::prefix_end(&prefix).as_slice())?
+pub fn new_id(
+    records: &Index<'_>,
+    bytes: &impl ReadableTable<u128, &'static [u8]>,
+) -> Result<u128, StoreError> {
+    loop {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(StoreError::Random)?;
+        let id = u128::from_be_bytes(random);
+        if bytes.get(id)?.is_none()
+            && records
+                .get::<()>(&records::key(DELETED, id, &[]))?
+                .is_none()
         {
-            if let Some((_, id)) = grant_key(entry?.0.value()) {
-                ids.push(id);
-            }
+            return Ok(id);
         }
-        for id in ids {
-            records.remove(&records::key(GRANT, agent, &id.to_be_bytes()))?;
-            records.remove(&records::key(HOLDER, id, &agent.to_be_bytes()))?;
-            revoked.insert(id);
+    }
+}
+
+pub fn dedup_key(owner: u128, info: &Metadata) -> Vec<u8> {
+    let mut key = records::key(DEDUP, owner, &info.digest);
+    key.extend_from_slice(info.media_type.as_bytes());
+    key
+}
+
+pub fn own(
+    records: &mut Index<'_>,
+    owner: u128,
+    id: u128,
+    info: &Metadata,
+) -> Result<(), StoreError> {
+    records.put(&records::key(OWNED, owner, &id.to_be_bytes()), &id)?;
+    let key = dedup_key(owner, info);
+    if records.get::<u128>(&key)?.is_none() {
+        records.put(&key, &id)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "blobs")]
+pub fn stage(
+    records: &mut Index<'_>,
+    id: u128,
+    size: u64,
+    expires_at: u64,
+) -> Result<(), StoreError> {
+    records.put(
+        &records::key(STAGED, id, &[]),
+        &Staged {
+            id,
+            size,
+            expires_at,
+        },
+    )
+}
+
+#[cfg(feature = "blobs")]
+pub fn discard(transaction: &WriteTransaction, id: u128) -> Result<(), StoreError> {
+    let mut records = Records(transaction.open_table(records::RECORDS)?);
+    let key = records::key(STAGED, id, &[]);
+    if records.get::<Staged>(&key)?.is_some() {
+        records.remove(&key)?;
+        records.remove(&records::key(METADATA, id, &[]))?;
+        transaction.open_table(BYTES)?.remove(id)?;
+    }
+    Ok(())
+}
+
+pub fn expire(
+    transaction: &WriteTransaction,
+    records: &mut Index<'_>,
+) -> Result<(usize, u64), StoreError> {
+    let now = crate::agents::now_millis();
+    let mut count = 0_usize;
+    let mut reserved = 0_u64;
+    let mut expired = Vec::new();
+    for entry in records.prefix::<Staged>(&[STAGED])? {
+        let entry = entry?;
+        if entry.expires_at <= now {
+            expired.push(entry.id);
+        } else {
+            count = count.saturating_add(1);
+            reserved = reserved.saturating_add(entry.size);
         }
     }
     let mut bytes = transaction.open_table(BYTES)?;
-    let mut uploads = transaction.open_table(UPLOADS)?;
-    for id in revoked {
-        let prefix = records::key(HOLDER, id, &[]);
-        let end = records::prefix_end(&prefix);
-        if records
-            .0
-            .range(prefix.as_slice()..end.as_slice())?
-            .next()
-            .transpose()?
-            .is_some()
-        {
-            continue;
-        }
+    for id in expired {
+        records.remove(&records::key(STAGED, id, &[]))?;
         records.remove(&records::key(METADATA, id, &[]))?;
         bytes.remove(id)?;
-        let upload = uploads
-            .get(id)?
-            .map(|upload| serde_json::from_slice::<UploadState>(upload.value()))
-            .transpose()?;
-        if upload.is_some_and(|upload| upload.complete) {
+    }
+    Ok((count, reserved))
+}
+
+#[cfg(feature = "blobs")]
+pub fn lookup<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    id: u128,
+) -> Result<Option<Metadata>, StoreError> {
+    if records
+        .get::<Staged>(&records::key(STAGED, id, &[]))?
+        .is_some_and(|s| s.expires_at <= crate::agents::now_millis())
+    {
+        return Ok(None);
+    }
+    records.get(&records::key(METADATA, id, &[]))
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Message,
+    ToolOutput,
+    Compaction,
+}
+
+pub fn attach(
+    records: &mut Index<'_>,
+    agent: u128,
+    content: &[data::ContentBlock],
+) -> Result<(), StoreError> {
+    validate(records, agent, content, Source::Message)
+}
+
+fn validate(
+    records: &mut Index<'_>,
+    agent: u128,
+    content: &[data::ContentBlock],
+    source: Source,
+) -> Result<(), StoreError> {
+    let mut size = 0_u64;
+    let mut count = 0_u32;
+    for block in content {
+        let data::ContentBlock::Image(id) = *block else {
+            continue;
+        };
+        let Some(metadata) = records.get::<Metadata>(&records::key(METADATA, id, &[]))? else {
+            if !matches!(source, Source::Message)
+                && records
+                    .get::<()>(&records::key(DELETED, id, &[]))?
+                    .is_some()
+            {
+                continue;
+            }
+            return Err(StoreError::BlobNotFound);
+        };
+        if metadata.image.is_none() {
+            return Err(StoreError::InvalidBlob);
+        }
+        count = count.saturating_add(1);
+        size = size.saturating_add(metadata.size);
+        if count > 20 || size > 40 * 1024 * 1024 {
+            return Err(StoreError::BlobTooLarge);
+        }
+        let key = records::key(STAGED, id, &[]);
+        if let Some(staged) = records.get::<Staged>(&key)? {
+            if matches!(source, Source::Compaction)
+                || staged.expires_at <= crate::agents::now_millis()
+            {
+                return Err(StoreError::BlobNotFound);
+            }
+            records.remove(&key)?;
+            own(records, agent, id, &metadata)?;
+        }
+    }
+    Ok(())
+}
+
+/// Queued input and compactions replay existing attachments, even after their owner was deleted.
+pub fn record_event(
+    records: &mut Index<'_>,
+    agent: u128,
+    payload: &data::EventPayload,
+) -> Result<(), StoreError> {
+    match payload {
+        data::EventPayload::ToolCallDetached(_, data::ToolDetach { output })
+        | data::EventPayload::ToolResult(data::ToolResult { output, .. }) => {
+            validate(records, agent, &output.content, Source::ToolOutput)
+        }
+        data::EventPayload::Compaction(compaction) => {
+            for input in &compaction.input {
+                let content = match input {
+                    data::ModelInput::User(content)
+                    | data::ModelInput::UserFromToolCall(_, content) => content,
+                    data::ModelInput::ToolCallDetached(result)
+                    | data::ModelInput::ToolResult(result) => &result.output.content,
+                    _ => continue,
+                };
+                validate(records, agent, content, Source::Compaction)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn delete(
+    transaction: &WriteTransaction,
+    records: &mut Index<'_>,
+    agents: &BTreeSet<u128>,
+) -> Result<(), StoreError> {
+    let mut deleted = BTreeSet::new();
+    let mut bytes = transaction.open_table(BYTES)?;
+    for &agent in agents {
+        let prefix = records::key(OWNED, agent, &[]);
+        let ids = records
+            .prefix::<u128>(&prefix)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            records.remove(&records::key(OWNED, agent, &id.to_be_bytes()))?;
+            records.remove(&records::key(METADATA, id, &[]))?;
+            bytes.remove(id)?;
+            records.put(&records::key(DELETED, id, &[]), &())?;
+            deleted.insert(id);
+        }
+    }
+    if !deleted.is_empty() {
+        let mut uploads = transaction.open_table(UPLOADS)?;
+        let mut receipts = Vec::new();
+        for entry in uploads.iter()? {
+            let (key, value) = entry?;
+            let upload: UploadState = serde_json::from_slice(value.value())?;
+            if upload.blob.is_some_and(|id| deleted.contains(&id)) {
+                receipts.push(key.value());
+            }
+        }
+        for id in receipts {
             uploads.remove(id)?;
         }
     }
     Ok(())
-}
-
-fn grant_key(key: &[u8]) -> Option<(u128, u128)> {
-    let (agent, id) = key.strip_prefix(&[GRANT])?.split_first_chunk()?;
-    Some((
-        u128::from_be_bytes(*agent),
-        u128::from_be_bytes(id.try_into().ok()?),
-    ))
-}
-
-#[cfg(any(feature = "blobs", feature = "subagents"))]
-pub fn readable<T: ReadableTable<&'static [u8], &'static [u8]>>(
-    records: &Records<T>,
-    agent: u128,
-    call: Option<&str>,
-    id: u128,
-) -> Result<bool, StoreError> {
-    let granted = |agent: u128| {
-        records
-            .get::<bool>(&records::key(GRANT, agent, &id.to_be_bytes()))
-            .map(|grant| grant == Some(true))
-    };
-    if granted(agent)? {
-        return Ok(true);
-    }
-    let Some(call) = call else {
-        return Ok(false);
-    };
-    for child in crate::agents::children(records, agent)? {
-        let child = child?;
-        if granted(child)?
-            && crate::metadata::agent_parent(&records.agent(child)?.agent.extensions)
-                == Some((agent, call))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

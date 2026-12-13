@@ -106,13 +106,14 @@ fn encode_content(content: &[ContentBlock]) -> Vec<Value> {
                 "text": text,
             })),
             ContentBlock::Image(id) => {
+                let uri = fleet_kit::blob_uri(*id);
                 encoded.push(json!({
                     "type": "input_text",
-                    "text": format!("Image reference: {id}"),
+                    "text": super::images::label(&uri),
                 }));
                 encoded.push(json!({
                     "type": "input_image",
-                    "image_url": format!("fleet-blob:{id}"),
+                    "image_url": uri,
                 }));
             }
         }

@@ -228,14 +228,13 @@ impl AgentAccess {
                     if !scope_open(&records, &scopes, owner, &call)? {
                         return Err(StoreError::ScopeClosed);
                     }
-                    if let Request::SendMessage(_, message) = &request {
+                    if let Request::SendMessage(..) = &request {
                         let agent = records.agent(id)?;
                         if crate::metadata::agent_parent(&agent.agent.extensions)
                             != Some((owner, call.as_str()))
                         {
                             return Err(StoreError::AgentDenied);
                         }
-                        readable(&records, owner, &call, &message.content)?;
                     }
                     let (agent, wake, ancestors, caller) =
                         crate::store::apply_agent_request(&mut records, &request)?;
@@ -308,12 +307,10 @@ impl AgentAccess {
                     }
                     let wake = match &change {
                         OwnMessage::Send(message) => {
-                            readable(records, owner, &call, &message.content)?;
                             records.push_message(agent, message)?;
                             agent.stalled.is_none().then_some(agent.interrupt_intent)
                         }
                         OwnMessage::Edit(message, content) => {
-                            readable(records, owner, &call, content)?;
                             crate::messages::edit(records, agent, *message, content.clone())?;
                             None
                         }
@@ -482,20 +479,6 @@ fn withdraw_messages(
         .collect::<Result<Vec<_>, _>>()?;
     for message in messages {
         crate::messages::withdraw(records, agent, message)?;
-    }
-    Ok(())
-}
-
-fn readable<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
-    records: &Records<T>,
-    agent: u128,
-    call: &str,
-    content: &[data::ContentBlock],
-) -> Result<(), StoreError> {
-    for blob in crate::blob_records::content_ids(content) {
-        if !crate::blob_records::readable(records, agent, Some(call), blob)? {
-            return Err(StoreError::BlobDenied);
-        }
     }
     Ok(())
 }

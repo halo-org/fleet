@@ -4,7 +4,7 @@
 
 mod common;
 
-use core::{convert::Infallible, future::ready, pin::pin, time::Duration};
+use core::{assert_matches, convert::Infallible, future::ready, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _,
     JsonObject, Message, MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse,
@@ -268,7 +268,7 @@ fn providers(
                 roles: Some(WasmRoles::new(move |_| role_store.clone()).read_only()),
                 blobs: Some(
                     WasmBlobs::new(store.clone())
-                        .with_agents(move |id, call| blob_store.agent_blobs(id).for_call(call)),
+                        .with_agents(move |id, _| blob_store.agent_blobs(id)),
                 ),
                 tool_calls: Some(WasmToolCalls::new(|_, _| Handles)),
                 ..WasmCapabilities::default()
@@ -302,7 +302,7 @@ fn providers(
                 })),
                 blobs: Some(
                     WasmBlobs::new(store.clone())
-                        .with_agents(move |id, call| blob_store.agent_blobs(id).for_call(call)),
+                        .with_agents(move |id, _| blob_store.agent_blobs(id)),
                 ),
                 ..WasmCapabilities::default()
             },
@@ -623,7 +623,7 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
 }
 
 #[test]
-fn delegation_forwards_and_returns_images() {
+fn delegation_attaches_only_explicit_images_and_returns_text() {
     let wasm = Wasm::new().unwrap();
     let (agents_component, tools_component) = components(&wasm);
     tokio::runtime::Builder::new_current_thread()
@@ -634,20 +634,12 @@ fn delegation_forwards_and_returns_images() {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let store = Store::memory().unwrap();
                 start(&store).await;
-                store.put(1.into(), "image/png", IMAGE).await.unwrap();
-                store
-                    .send_message(
-                        "attach",
-                        1.into(),
-                        &Message {
-                            id: 2.into(),
-                            origin: MessageOrigin::Client,
-                            mode: MessageMode::Queue,
-                            content: vec![ContentBlock::Image(1.into())],
-                        },
-                    )
+                let (id, _) = store
+                    .agent_blobs(1.into())
+                    .put("image/png", IMAGE)
                     .await
                     .unwrap();
+                let uri = fleet_kit::blob_uri(id);
                 let reads = Arc::new(Mutex::new(Vec::new()));
                 let writes = Arc::new(Mutex::new(Vec::new()));
                 let (registry, tools_registry) = providers(
@@ -662,16 +654,26 @@ fn delegation_forwards_and_returns_images() {
                 let input = object(json!({
                     "role": "child",
                     "prompt": "Crop the image",
-                    "images": ["1"],
+                    "images": [uri],
                 }));
-                let text = "Cropped as image reference 2, not 3.";
+                let text = format!("Cropped: ![result]({uri}). Also {id}.");
 
                 let (output, ()) = futures_util::future::join(
                     tool_output(registry.execute(&context, false, &input)),
                     async {
                         let child = queued_child(&store).await;
+                        let messages = store.messages(child, None).await.unwrap().value;
+                        assert_matches!(messages.as_slice(), [fleet_kit::MessageRecord::Pending { message, .. }]
+                            if message.content == [ContentBlock::Text("Crop the image".into()), ContentBlock::Image(id)]);
                         let context = self::context(child, "tools:write", "write");
-                        let input = object(json!({ "path": "image.png", "blob": "1" }));
+                        let bare = object(json!({ "path": "image.png", "blob": id.to_string() }));
+                        assert!(
+                            tool_output(tools_registry.execute(&context, false, &bare))
+                                .await
+                                .unwrap()
+                                .is_error
+                        );
+                        let input = object(json!({ "path": "image.png", "blob": uri }));
                         let events = tools_registry.execute(&context, false, &input);
                         let output = tool_output(events).await.unwrap();
                         assert!(!output.is_error);
@@ -686,18 +688,13 @@ fn delegation_forwards_and_returns_images() {
                                 create_parents: true,
                             }
                         );
-                        store
-                            .agent_blobs(child)
-                            .put(2.into(), "image/png", IMAGE)
-                            .await
-                            .unwrap();
                         store.consume_messages(child, None, true).await.unwrap();
                         store
                             .append_model_response(
                                 child,
                                 0.into(),
                                 true,
-                                &response(vec![ModelOutput::Text(text.into())]),
+                                &response(vec![ModelOutput::Text(text.clone())]),
                             )
                             .await
                             .unwrap();
@@ -705,13 +702,7 @@ fn delegation_forwards_and_returns_images() {
                 )
                 .await;
 
-                assert_eq!(
-                    output.unwrap().content,
-                    [
-                        ContentBlock::Text(text.into()),
-                        ContentBlock::Image(2.into())
-                    ]
-                );
+                assert_eq!(output.unwrap().content, [ContentBlock::Text(text)]);
             })
             .await
             .unwrap();
@@ -729,9 +720,9 @@ fn delegation_rejects_unavailable_images() {
         .block_on(async {
             let store = Store::memory().unwrap();
             start(&store).await;
-            store
+            let (id, _) = store
                 .agent_blobs(1.into())
-                .put(1.into(), "text/plain", b"text")
+                .put("text/plain", b"text")
                 .await
                 .unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
@@ -746,7 +737,17 @@ fn delegation_rejects_unavailable_images() {
             );
             let context = self::context(1.into(), "renamed:oneshot_agent", "drive");
 
-            for reference in ["1", "2", "image"] {
+            let (image, _) = store
+                .agent_blobs(1.into())
+                .put("image/png", IMAGE)
+                .await
+                .unwrap();
+            for reference in [
+                &image.to_string(),
+                "fleet://blob/2",
+                "image",
+                &fleet_kit::blob_uri(id),
+            ] {
                 let input = object(json!({
                     "role": "child",
                     "prompt": "Crop the image",

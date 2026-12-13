@@ -17,15 +17,15 @@ impl Blobs for HostBlobs {
         blobs::read(id.into(), limit).await
     }
 
-    async fn put(
+    fn put(
         &self,
-        id: BlobId,
-        media_type: &str,
-        content: &[u8],
-    ) -> Result<BlobMetadata, Self::Error> {
-        blobs::put(id.into(), media_type.into(), content.to_vec())
-            .await
-            .map(Into::into)
+        _media_type: &str,
+        _content: &[u8],
+    ) -> impl Future<Output = Result<(BlobId, BlobMetadata), Self::Error>> + Send {
+        core::future::ready(Err(blobs::BlobsError {
+            kind: blobs::BlobsErrorKind::Denied,
+            message: "model blob access is read-only".into(),
+        }))
     }
 }
 

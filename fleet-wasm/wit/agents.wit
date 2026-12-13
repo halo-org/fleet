@@ -160,7 +160,7 @@ interface agents {
     /// parent turn ends. Closing the driving call withdraws its agents' pending input and
     /// interrupts their remaining work.
     ///
-    /// Images must be readable by the caller or an agent created by the driving call.
+    /// Images require the blobs capability and must name existing images.
     send: async func(key: string, id: agent-id, content: list<content-block>)
         -> result<message-id, agents-error>;
 

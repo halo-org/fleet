@@ -16,8 +16,8 @@ use core::{
     time::Duration,
 };
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolCallId, ToolContext, ToolEvent,
-    ToolOutput, Tools,
+    Agent, ClientStore as _, Configured, ConfiguredTool, ContentBlock, JsonObject, ToolCallId,
+    ToolContext, ToolEvent, ToolOutput, Tools,
 };
 use fleet_kit::{
     Blobs as _, Credential, Credentials, Revision, ToolCalls, ToolCallsErrorKind, ToolCallsState,
@@ -536,7 +536,8 @@ fn run_with(
                 http: vec![url.trim_end_matches("/mcp").parse().unwrap()],
                 credentials: Some(WasmCredentials::new(credentials.clone())),
                 blobs: Some(
-                    WasmBlobs::new(store.clone()).with_agents(move |_, _| blob_store.clone()),
+                    WasmBlobs::new(store.clone())
+                        .with_agents(move |id, _| blob_store.agent_blobs(id)),
                 ),
                 tool_calls: Some(tool_calls),
                 call_state: Some(common::call_state()),
@@ -745,6 +746,21 @@ fn arguments_are_mirrored_into_headers_from_the_latest_definition() {
 #[test]
 fn recognized_images_are_stored_as_blobs() {
     run(async |registry, _, _, store| {
+        store
+            .create_agent(
+                "create",
+                &Agent {
+                    id: 1.into(),
+                    role: Configured {
+                        name: "assistant".into(),
+                        config: JsonObject::new(),
+                    },
+                    extensions: JsonObject::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let output = call(registry, "image", json!({})).await.unwrap();
 
         let [ContentBlock::Image(id), ContentBlock::Text(note)] = output.content.as_slice() else {

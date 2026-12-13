@@ -5,8 +5,8 @@
 //!
 //! The `blobs` feature implements `fleet_kit::Blobs` and resumable image uploads. Payloads
 //! are raw values in separate tables, not embedded in event JSON. Published blobs are immutable
-//! and retained until the agents holding them are deleted. Image-reference validation and agent
-//! grants are maintained with all feature sets.
+//! and retained until their owner is deleted. Image validation and ownership are maintained
+//! with all feature sets.
 //!
 //! Stall deadlines are maintained with all feature sets. Hosts must run `Store::expire_stalls`
 //! once `Store::next_stall_deadline` passes, rereading it after `Store::stall_deadline_changed`.

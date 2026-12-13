@@ -1,10 +1,9 @@
 use crate::{
-    AgentId, BlobId, Config, ContentBlock, Error, SKILL_FILE, Tool, ToolContext, ToolOutput, blobs,
-    skills, types, workspace_access,
+    Config, ContentBlock, Error, SKILL_FILE, Tool, ToolOutput, blobs, skills, types,
+    workspace_access,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,11 +86,7 @@ pub fn metadata() -> [Tool; 3] {
     ]
 }
 
-pub async fn skill(
-    context: &ToolContext,
-    config: &Config,
-    input: &str,
-) -> Result<ToolOutput, Error> {
+pub async fn skill(config: &Config, input: &str) -> Result<ToolOutput, Error> {
     let input: SkillInput = serde_json::from_str(input)?;
     let skill = crate::available(config, &input.name).await?;
     let path = input.path.as_deref().unwrap_or(SKILL_FILE);
@@ -113,8 +108,7 @@ pub async fn skill(
         return Ok(crate::success_output(sections.join("\n\n")));
     }
     if let Some(media_type) = image_type(&bytes) {
-        let id = blob_id(context.agent_id, media_type, &bytes);
-        let info = blobs::put(id, media_type.into(), bytes).await?;
+        let (id, info) = blobs::put(media_type.into(), bytes).await?;
         let description = info.image.map_or_else(
             || format!("{path}: {media_type} image."),
             |image| {
@@ -238,21 +232,6 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else {
         None
-    }
-}
-
-fn blob_id(agent_id: AgentId, media_type: &str, content: &[u8]) -> BlobId {
-    let digest = Sha256::new()
-        .chain_update(agent_id.high.to_be_bytes())
-        .chain_update(agent_id.low.to_be_bytes())
-        .chain_update(media_type)
-        .chain_update([0])
-        .chain_update(content)
-        .finalize();
-    let id = u128::from_be_bytes(*digest.first_chunk().expect("digest has 16 bytes"));
-    BlobId {
-        high: u64::try_from(id >> 64).expect("high bits fit in u64"),
-        low: u64::try_from(id & u128::from(u64::MAX)).expect("low bits fit in u64"),
     }
 }
 
