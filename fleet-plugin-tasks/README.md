@@ -2,6 +2,7 @@
 
 Provides `wait` and `cancel` for an agent's tasks: its tool calls that bind a task
 handle, such as [background Bash commands](../fleet-plugin-tools#background-commands),
+named `execute` calls in [code mode](../fleet-plugin-codemode#background-tasks),
 `oneshot_agent_async` calls in the [agents plugin](../fleet-plugin-agents) and calls
 that an [MCP](../fleet-plugin-mcp#tasks) server runs as tasks. The plugin needs
 tool call access. It does not need process, filesystem or HTTP access. Its

@@ -3,13 +3,11 @@ use crate::{
         exports::fleet::providers::tools::ToolsError,
         fleet::providers::{
             tool_access,
-            types::{
-                BlobId, ContentBlock, Recovery, ToolAccessError, ToolAccessErrorKind, ToolKey,
-                ToolOutput,
-            },
+            types::{AgentId, BlobId, ContentBlock, Recovery, ToolKey, ToolOutput},
         },
     },
     catalog::{self, Entry},
+    replay::{self, Replay, Reply, Request, Response},
 };
 use core::{
     cell::{Cell, RefCell},
@@ -38,13 +36,13 @@ const MEMORY_LIMIT: usize = 64 << 20;
 /// The most UTF-16 code units the log may hold.
 const LOG_LIMIT: u32 = 1 << 20;
 
-/// The most tool calls that may run at once, which bounds the results held until delivery.
+/// The most operations in flight, which bounds the results held until delivery.
 const CALL_LIMIT: usize = 64;
 
 /// The most stack the engine may use, which ends deep recursion before the host's stack runs out.
 const STACK_LIMIT: usize = 16 << 10;
 
-/// How many times the engine may check for interruption in a run, which bounds its computation.
+/// The computation budget in interrupt checks, replenished after a long sleep.
 const INTERRUPT_LIMIT: u32 = 5_000;
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -67,20 +65,18 @@ type Intrinsics = (
     rquickjs::context::intrinsic::Promise,
 );
 
-/// A tool call the script made that has not been sent.
+/// An operation the script requested that has not started.
 struct Call {
-    tool: ToolKey,
-    input: String,
+    request: Request,
     pending: Pending,
 }
 
-/// The promise of a tool call that has not been delivered.
+/// The promise of an operation whose result has not been delivered.
 ///
-/// It holds the call's input as a JavaScript string, so that the engine's memory limit counts the
-/// inputs of calls in flight.
+/// Holds the input in the engine so its memory limit counts the inputs of calls in flight.
 struct Pending {
     #[expect(dead_code, reason = "held for the engine's memory limit")]
-    input: Persistent<rquickjs::String<'static>>,
+    input: Persistent<Value<'static>>,
     resolve: Persistent<Function<'static>>,
     reject: Persistent<Function<'static>>,
 }
@@ -103,34 +99,24 @@ enum End {
 
 /// Runs code as the body of an async function and returns its log, result and images.
 ///
-/// Tool calls run concurrently, and their results are delivered in the order the script made
-/// them. After each result, the script runs until it waits again. The calls a script makes
-/// therefore depend only on the script and the results, so a retried run makes the same calls
-/// with the same keys, and tool access replays the calls that completed.
+/// Tool calls, sleeps and messages share a delivery queue. After each result, the script runs
+/// until it waits again. Delivering in call order lets a retry reproduce the same operations
+/// with the same keys, even when replay is faster than the first run.
 #[expect(
     clippy::future_not_send,
     reason = "QuickJS values are not Send and the export does not need it"
 )]
-pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
+pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolOutput, ToolsError> {
     let tools = match tool_access::list().await {
         Ok(tools) => tools,
         Err(error) => {
-            let text = stopped(error)?;
+            let text = replay::Error::from(error).stopped()?;
             return Ok(output(Vec::new(), Some(text.into()), Vec::new(), true));
         }
     };
     let entries = tools.into_iter().map(Entry::new).collect();
-    let runtime = Runtime::new().map_err(|error| engine_error(&error))?;
-    runtime.set_memory_limit(MEMORY_LIMIT);
-    runtime.set_max_stack_size(STACK_LIMIT);
     let interrupts = Rc::new(Cell::new(0_u32));
-    runtime.set_interrupt_handler(Some(Box::new({
-        let interrupts = Rc::clone(&interrupts);
-        move || {
-            interrupts.set(interrupts.get().saturating_add(1));
-            interrupts.get() > INTERRUPT_LIMIT
-        }
-    })));
+    let runtime = engine(Rc::clone(&interrupts))?;
     let context = Context::custom::<Intrinsics>(&runtime).map_err(|error| engine_error(&error))?;
     let calls = Rc::new(RefCell::new(VecDeque::new()));
     let console = with(&context, |ctx| {
@@ -149,40 +135,50 @@ pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
     })?;
     let mut running = FuturesOrdered::new();
     let mut images = Vec::new();
-    let mut keys = 0_u64;
+    let mut refreshed = 0_u64;
     let end = match with(&context, |ctx| evaluate(&ctx, code)) {
         Err(end) => end,
-        Ok(promise) => loop {
+        Ok(promise) => 'run: loop {
             if let Some(end) = with(&context, |ctx| settled(&ctx, &promise)) {
                 break end;
             }
             if interrupts.get() > INTERRUPT_LIMIT {
                 break End::Stopped(TOO_LONG.into());
             }
-            while running.len() < CALL_LIMIT
-                && let Some(call) = calls.borrow_mut().pop_front()
-            {
-                let key = keys.to_string();
-                keys = keys.saturating_add(1);
-                running.push_back(async move {
-                    let result = tool_access::call(key, call.tool, call.input).await;
-                    (call.pending, result)
-                });
+            while running.len() < CALL_LIMIT {
+                let Some(call) = calls.borrow_mut().pop_front() else {
+                    break;
+                };
+                let started = match replay.start(agent, call.request).await {
+                    Ok(started) => started,
+                    Err(error) => break 'run End::Stopped(error.stopped()?.into()),
+                };
+                running.push_back(async move { (call.pending, started.finish().await) });
             }
             let Some((pending, result)) = running.next().await else {
                 break End::Stopped("The script waited for a promise that never settles.".into());
             };
             let result = match result {
-                Ok(output) => {
+                Ok(result) => result,
+                Err(error) => break End::Stopped(error.stopped()?.into()),
+            };
+            match &result {
+                Response::Tool(output) => {
                     images.extend(output.content.iter().filter_map(|block| match block {
                         ContentBlock::Image(id) => Some(*id),
                         ContentBlock::Text(_) => None,
                     }));
-                    Ok(output)
                 }
-                Err(error) if error.kind == ToolAccessErrorKind::ToolNotFound => Err(error.message),
-                Err(error) => break End::Stopped(stopped(error)?.into()),
-            };
+                Response::Slept { ms, until }
+                    if *ms >= 1_000 && until.saturating_sub(refreshed) >= 1_000_000_000 =>
+                {
+                    refreshed = *until;
+                    interrupts.set(0);
+                }
+                Response::Slept { .. } | Response::Reply(_) => {
+                    interrupts.set(interrupts.get().saturating_add(1));
+                }
+            }
             let delivered = with(&context, |ctx| {
                 deliver(&ctx, pending, result).map_err(|error| failure(&ctx, error))
             });
@@ -211,6 +207,18 @@ pub async fn run(code: &str) -> Result<ToolOutput, ToolsError> {
     Ok(output(log, text, images, is_error))
 }
 
+/// Creates the engine with the run's memory, stack and computation limits.
+fn engine(interrupts: Rc<Cell<u32>>) -> Result<Runtime, ToolsError> {
+    let runtime = Runtime::new().map_err(|error| engine_error(&error))?;
+    runtime.set_memory_limit(MEMORY_LIMIT);
+    runtime.set_max_stack_size(STACK_LIMIT);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        interrupts.set(interrupts.get().saturating_add(1));
+        interrupts.get() > INTERRUPT_LIMIT
+    })));
+    Ok(runtime)
+}
+
 /// Defines the script's globals and returns its console.
 ///
 /// A toolkit whose alias is also the alias of a tool puts its tools on that tool's function.
@@ -219,7 +227,8 @@ fn install(
     calls: &Rc<RefCell<VecDeque<Call>>>,
     mut entries: Vec<Entry>,
 ) -> rquickjs::Result<Console> {
-    let prelude: Object = eval::<Function>(ctx, "prelude", PRELUDE)?.call((LOG_LIMIT,))?;
+    let enqueue = action(ctx, Rc::downgrade(calls))?;
+    let prelude: Object = eval::<Function>(ctx, "prelude", PRELUDE)?.call((LOG_LIMIT, enqueue))?;
     entries.sort_by_key(|entry| matches!(entry.tool.key, ToolKey::Toolkit(_)));
     let tools = Object::new(ctx.clone())?;
     tools.set_prototype(None)?;
@@ -316,22 +325,53 @@ fn tool<'js>(
                     &format!("A tool takes one object as its input: {error}"),
                 ));
             }
-            let Some(calls) = calls.upgrade() else {
-                return Err(Exception::throw_internal(&ctx, "The run has ended."));
-            };
-            let (promise, resolve, reject) = ctx.promise()?;
-            calls.borrow_mut().push_back(Call {
-                tool: tool.clone(),
-                input,
-                pending: Pending {
-                    input: Persistent::save(&ctx, json),
-                    resolve: Persistent::save(&ctx, resolve),
-                    reject: Persistent::save(&ctx, reject),
-                },
-            });
-            Ok(promise)
+            enqueue(
+                &ctx,
+                &calls,
+                json.into_value(),
+                Request::Tool(tool.clone(), input),
+            )
         },
     )
+}
+
+/// Returns the prelude's callback for a sleep duration or a message request encoded as JSON.
+fn action<'js>(
+    ctx: &Ctx<'js>,
+    calls: Weak<RefCell<VecDeque<Call>>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, input: Value<'js>| {
+        let request = if let Some(json) = input.as_string() {
+            Request::message(&json.to_string()?).map_err(|_| {
+                Exception::throw_type(&ctx, "Invalid Unicode in message text or ID.")
+            })?
+        } else {
+            Request::Sleep(u32::from_js(&ctx, input.clone())?)
+        };
+        enqueue(&ctx, &calls, input, request)
+    })
+}
+
+/// Queues a request and returns the promise that receives its result.
+fn enqueue<'js>(
+    ctx: &Ctx<'js>,
+    calls: &Weak<RefCell<VecDeque<Call>>>,
+    input: Value<'js>,
+    request: Request,
+) -> rquickjs::Result<Promise<'js>> {
+    let Some(calls) = calls.upgrade() else {
+        return Err(Exception::throw_internal(ctx, "The run has ended."));
+    };
+    let (promise, resolve, reject) = ctx.promise()?;
+    calls.borrow_mut().push_back(Call {
+        request,
+        pending: Pending {
+            input: Persistent::save(ctx, input),
+            resolve: Persistent::save(ctx, resolve),
+            reject: Persistent::save(ctx, reject),
+        },
+    });
+    Ok(promise)
 }
 
 /// Returns `search(query, limit)`, which describes the tools matching a query.
@@ -389,28 +429,30 @@ fn failure(ctx: &Ctx<'_>, error: Error) -> End {
     }
 }
 
-/// Resolves a call's promise with the tool's result, or rejects it with an `Error`.
-fn deliver(
-    ctx: &Ctx<'_>,
-    pending: Pending,
-    result: Result<ToolOutput, String>,
-) -> rquickjs::Result<()> {
-    let value = result.and_then(|output| {
-        let text = output
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.as_str()),
-                ContentBlock::Image(_) => None,
-            })
-            .collect::<Vec<_>>();
-        match (output.is_error, output.structured_content) {
-            (true, _) => Err(text.join("\n")),
-            (false, Some(json)) => Ok(ctx.json_parse(json)),
-            (false, None) if text.is_empty() => Ok(Ok(Value::new_null(ctx.clone()))),
-            (false, None) => Ok(text.join("\n").into_js(ctx)),
+/// Resolves an operation's promise with its result or rejects it with an `Error`.
+fn deliver(ctx: &Ctx<'_>, pending: Pending, result: Response) -> rquickjs::Result<()> {
+    let value = match result {
+        Response::Slept { .. } => Ok(Ok(Value::new_undefined(ctx.clone()))),
+        Response::Reply(Reply::Sent(id)) => Ok(id.into_js(ctx)),
+        Response::Reply(Reply::Changed(changed)) => Ok(changed.into_js(ctx)),
+        Response::Reply(Reply::Rejected(message)) => Err(message),
+        Response::Tool(output) => {
+            let text = output
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.as_str()),
+                    ContentBlock::Image(_) => None,
+                })
+                .collect::<Vec<_>>();
+            match (output.is_error, output.structured_content) {
+                (true, _) => Err(text.join("\n")),
+                (false, Some(json)) => Ok(ctx.json_parse(json)),
+                (false, None) if text.is_empty() => Ok(Ok(Value::new_null(ctx.clone()))),
+                (false, None) => Ok(text.join("\n").into_js(ctx)),
+            }
         }
-    });
+    };
     match value {
         Ok(Ok(value)) => pending.resolve.restore(ctx)?.call((value,)),
         Ok(Err(Error::Exception)) => pending.reject.restore(ctx)?.call((ctx.catch(),)),
@@ -511,29 +553,6 @@ fn lines(ctx: &Ctx<'_>, console: &Console) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_else(|error| vec![error.to_string()])
-}
-
-/// Returns the message for a run that tool access stopped.
-///
-/// A run whose calls exceeded the budget or changed since an earlier attempt returns an error to
-/// the model. Other errors fail the call with their recovery, so that it is retried.
-fn stopped(error: ToolAccessError) -> Result<&'static str, ToolsError> {
-    match error.kind {
-        ToolAccessErrorKind::BudgetExceeded => Ok(
-            "The script's tool calls returned more data than a single run may keep. Split the \
-             work into smaller runs.",
-        ),
-        ToolAccessErrorKind::Conflict => Ok(
-            "The run could not be resumed because its tool calls changed. Some calls may \
-             already have taken effect.",
-        ),
-        ToolAccessErrorKind::ToolNotFound
-        | ToolAccessErrorKind::ScopeClosed
-        | ToolAccessErrorKind::Other => Err(ToolsError {
-            recovery: error.recovery,
-            message: error.message,
-        }),
-    }
 }
 
 /// Returns an output with the log and text as one text block, followed by the images.

@@ -1739,6 +1739,8 @@ fn code_calls_hidden_tools_and_toolkits() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(preview["requirements"]["blobs"], true);
         assert_eq!(preview["requirements"]["tool_access"], true);
+        assert_eq!(preview["requirements"]["agents"], false);
+        assert_eq!(preview["requirements"]["tool_calls"], false);
         put_coder(
             fleet,
             &[("echo", "fixture:echo"), ("image", "fixture:image")],
@@ -1890,6 +1892,345 @@ fn code_is_retried_after_provider_errors_and_replays_its_calls() {
 }
 
 #[test]
+fn code_waits_in_place_and_detaches_only_if_still_running() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[("echo", "fixture:echo")]).await;
+        let code = r#"
+            const order = [];
+            await Promise.all([
+                sleep(300).then(() => order.push("first")),
+                tools.echo({}).then(() => order.push("tool")),
+                sleep(0).then(() => order.push("last")),
+            ]);
+            return order;
+        "#;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": {
+                    "code": "return 'fast'", "task": "fast", "background_after_ms": 10000,
+                } }] },
+                { "tool_calls": [
+                    { "tool": "execute", "input": {
+                        "code": code, "task": "slow", "background_after_ms": 30,
+                    } },
+                    { "tool": "tasks__wait", "input": { "tasks": ["slow", "fast"] } },
+                ] },
+                { "text": "Done." },
+            ],
+        });
+
+        let before = std::time::Instant::now();
+        start(fleet, "coder", &script).await;
+        let history = events(fleet, "1").await;
+
+        assert!(before.elapsed() >= Duration::from_millis(300));
+        assert_eq!(history[2]["output"]["content"][0]["text"], "fast");
+        assert_eq!(history[4]["type"], "tool_call_detached");
+        assert_eq!(
+            history[4]["output"]["content"][0]["text"],
+            "Running in the background as task slow."
+        );
+        assert_eq!(
+            history[5]["output"]["content"][0]["text"],
+            r#"["first","tool","last"]"#
+        );
+        assert_eq!(
+            history[6]["output"]["content"][0]["text"],
+            "Finished: fast, slow."
+        );
+    });
+}
+
+#[test]
+fn code_binds_before_detaching_and_cancels_while_asleep() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let task = |code: &str, delay: u32| {
+            json!({ "tool_calls": [{ "tool": "execute", "input": {
+                "code": code, "task": "timer", "background_after_ms": delay,
+            } }] })
+        };
+        let script = json!({
+            "steps": [
+                task("await sleep(60000)", 50),
+                task("throw 'did run'", 0),
+                { "tool_calls": [{ "tool": "tasks__cancel", "input": { "tasks": ["timer"] } }] },
+                task("return 'done'", 0),
+                { "tool_calls": [{ "tool": "tasks__wait", "input": { "tasks": ["timer"] } }] },
+                { "text": "Done." },
+            ],
+        });
+
+        start(fleet, "coder", &script).await;
+        let history = events(fleet, "1").await;
+        let outputs = history
+            .iter()
+            .filter_map(|event| event["output"]["content"][0]["text"].as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            outputs,
+            [
+                "Running in the background as task timer.",
+                "Another running call already uses the task name timer. Choose a different name.",
+                "The script was interrupted.",
+                "Stopped: timer.",
+                "Running in the background as task timer.",
+                "done",
+                "Finished: timer.",
+            ]
+        );
+    });
+}
+
+#[test]
+fn code_requires_a_task_and_delay_together() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let invalid = |mut input: Value| {
+            input["code"] = "return 1".into();
+            json!({ "tool": "execute", "input": input })
+        };
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": {
+                    "code": "return 'foreground'", "task": null, "background_after_ms": null,
+                } }] },
+                { "tool_calls": [
+                    invalid(json!({ "task": "timer" })),
+                    invalid(json!({ "background_after_ms": 0 })),
+                    invalid(json!({ "task": "  ", "background_after_ms": 0 })),
+                    invalid(json!({ "task": "timer", "background_after_ms": -1 })),
+                    invalid(json!({ "task": "timer", "background_after_ms": 0.5 })),
+                    invalid(json!({ "task": "timer", "background_after_ms": null })),
+                ] },
+                { "text": "Done." },
+            ],
+        });
+
+        start(fleet, "coder", &script).await;
+        let history = events(fleet, "1").await;
+
+        assert_eq!(history[2]["output"]["content"][0]["text"], "foreground");
+        assert!(
+            !history
+                .iter()
+                .any(|event| event["type"] == "tool_call_detached")
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event["output"]["is_error"] == true)
+                .count(),
+            6
+        );
+    });
+}
+
+#[test]
+fn code_rejects_invalid_arguments_and_unapproved_messages() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let code = r#"
+            const errors = await Promise.all([
+                sleep(-1), sleep(0.5), sleep(Infinity), sleep(2**32), sleep("1"),
+                agent.send(1), agent.edit(1, "text"), agent.send("😄".slice(0, 1)), agent.withdraw("bad"),
+            ].map(p => p.catch(e => e.name)));
+            return [...errors, await agent.send("hi").catch(e => e.message)];
+        "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+
+        let errors: Value =
+            serde_json::from_str(outputs[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            errors,
+            json!([
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "Error",
+                "this provider was not granted agents",
+            ])
+        );
+    });
+}
+
+#[test]
+fn code_gets_a_fresh_compute_budget_after_a_long_sleep() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let code = r#"
+            for (let i = 0; i < 6000; i++) {
+                await sleep(i === 3000 ? 1000 : 0);
+            }
+            return "done";
+        "#;
+
+        let outputs = run_code(fleet, &[code, "for (;;) await sleep(0)"]).await;
+
+        assert_eq!(outputs[0]["content"][0]["text"], "done");
+        assert_eq!(
+            outputs[1]["content"][0]["text"],
+            "The script computed for too long."
+        );
+    });
+}
+
+async fn enable_code_messages(fleet: &Fleet) {
+    let provider = json!({
+        "plugin": "codemode",
+        "capabilities": { "blobs": true, "tool_access": true, "agents": true },
+    });
+    replace_provider(fleet, "codemode", &provider).await;
+}
+
+#[test]
+fn code_can_change_its_own_pending_messages() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        enable_code_messages(fleet).await;
+        let code = r#"
+            const [a, b] = await Promise.all([agent.send("first"), agent.send("second")]);
+            const results = await Promise.all([
+                agent.edit(a, "changed"), agent.withdraw(b), agent.edit(b, "too late"), agent.withdraw(b),
+            ]);
+            return [a, a !== b, ...results];
+        "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+        let results: Value =
+            serde_json::from_str(outputs[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let id = results[0].as_str().unwrap().parse::<u128>().unwrap();
+        fleet.wait_for_turn_end(1.into(), id.into()).await.unwrap();
+        let history = events(fleet, "1").await;
+
+        assert_eq!(
+            results,
+            json!([id.to_string(), true, true, true, false, false])
+        );
+        assert_eq!(
+            history[5],
+            json!({
+                "type": "input", "message_id": id.to_string(),
+                "origin": { "type": "tool_call", "call_id": history[2]["call_id"] },
+                "content": [{ "type": "text", "text": "changed" }],
+            })
+        );
+    });
+}
+
+/// Runs a script until calling the unapproved registry provider stalls the agent.
+async fn stall_code(fleet: &Fleet, script: &Value) {
+    let (status, _) = put_provider(fleet, "guarded", None, &json!({ "plugin": "registry" })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    put_coder(fleet, &[("providers", "guarded:list_providers")]).await;
+    enable_code_messages(fleet).await;
+    let agent = json!({ "id": "1", "role": "coder", "message": message(1, script) });
+    let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    loop {
+        let (_, activity) = call(fleet, "GET", "/agents/1/activity", None).await;
+        if !activity["stalled"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn code_stops_if_a_retry_would_send_a_different_message() {
+    run_config(codemode_config(), async |fleet, _| {
+        let code = r#"
+            await agent.send(tools.providers ? "first" : "changed");
+            await tools.providers({});
+        "#;
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        stall_code(fleet, &script).await;
+        let (_, current) = call(fleet, "GET", "/roles/coder", None).await;
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "execute": { "name": "codemode:execute" } },
+        });
+        let (status, _) = put(fleet, "/roles/coder", current["version"].as_str(), &role).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = call(fleet, "POST", "/agents/1/resumes", Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+        let history = events(fleet, "1").await;
+
+        assert_eq!(history[2]["output"]["is_error"], true);
+        assert_eq!(
+            history[2]["output"]["content"][0]["text"],
+            "The run could not be resumed because its calls changed. Some calls may already have taken effect."
+        );
+    });
+}
+
+#[test]
+fn code_replays_deadlines_and_messages_after_a_stall() {
+    run_config(codemode_config(), async |fleet, _| {
+        let code = r#"
+            const id = await agent.send("only once");
+            await Promise.all([tools.providers({}), sleep(3000), sleep(2000)]);
+            return id;
+        "#;
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": {
+                    "code": code, "task": "report", "background_after_ms": 2000,
+                } }] },
+                { "tool_calls": [{ "tool": "tasks__wait", "input": { "tasks": ["report"] } }] },
+                { "text": "Done." },
+            ],
+        });
+        stall_code(fleet, &script).await;
+        let approved = json!({ "plugin": "registry", "capabilities": { "registry": "read" } });
+        replace_provider(fleet, "guarded", &approved).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(events(fleet, "1").await.len(), 2);
+
+        let (status, _) = call(fleet, "POST", "/agents/1/resumes", Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fleet.wait_for_turn_end(1.into(), 1.into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let history = events(fleet, "1").await;
+        assert_eq!(history[2]["type"], "tool_call_detached");
+        let result = history
+            .iter()
+            .find(|event| {
+                event["type"] == "tool_result" && event["call_id"] == history[2]["call_id"]
+            })
+            .unwrap();
+        let id = result["output"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        fleet.wait_for_turn_end(1.into(), id.into()).await.unwrap();
+        let history = events(fleet, "1").await;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event["type"] == "input")
+                .count(),
+            2
+        );
+    });
+}
+
+#[test]
 fn code_catches_failed_and_unknown_tools() {
     run_config(codemode_config(), async |fleet, _| {
         put_coder(
@@ -2002,17 +2343,20 @@ fn code_that_exceeds_the_tool_access_budget_fails() {
     run_config(config, async |fleet, _| {
         put_coder(fleet, &[("echo", "fixture:echo")]).await;
 
-        let outputs = run_code(fleet, &["for (;;) await tools.echo({})"]).await;
+        let outputs = run_code(
+            fleet,
+            &["for (;;) await tools.echo({})", "await sleep(1000)"],
+        )
+        .await;
 
+        assert!(outputs.iter().all(|output| output["is_error"] == true));
         assert_eq!(
-            outputs,
-            [json!({
-                "content": [{
-                    "type": "text",
-                    "text": "The script's tool calls returned more data than a single run may keep. Split the work into smaller runs.",
-                }],
-                "is_error": true,
-            })]
+            outputs[0]["content"][0]["text"],
+            "The script's tool calls returned more data than a single run may keep. Split the work into smaller runs."
+        );
+        assert_eq!(
+            outputs[1]["content"][0]["text"],
+            "The script needs more checkpoint space than a single run may keep. Split the work into smaller runs."
         );
     });
 }
@@ -5412,7 +5756,7 @@ async fn put_coder(fleet: &Fleet, tools: &[(&str, &str)]) {
     let role = json!({
         "model": { "name": "sandbox:scripted" },
         "tools": role_tools,
-        "toolkits": { "kit": hidden("fixture:kit") },
+        "toolkits": { "kit": hidden("fixture:kit"), "tasks": { "name": "tasks:default" } },
         "workspace": { "name": "sandbox:default" },
     });
     let (status, _) = put(fleet, "/roles/coder", None, &role).await;

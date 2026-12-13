@@ -1604,7 +1604,9 @@ stores its output even if that exceeds the limit. A checkpoint whose state alone
 limit is rejected. Plugins using tool access must read state through `call-state.get`.
 
 The [code mode plugin](../fleet-plugin-codemode) provides `execute`, which runs JavaScript that
-calls the tools of the role through this interface.
+calls the tools of the role through this interface. Scripts can sleep and, with agents access,
+message their own agent. Give `execute` a `task` name and `background_after_ms` to let the call
+continue in the background.
 
 ## Stalled agents
 
