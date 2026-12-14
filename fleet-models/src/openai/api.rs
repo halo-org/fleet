@@ -200,6 +200,14 @@ impl ApiError {
             Some("invalid_encrypted_content" | "invalid_compaction") if has_compaction => {
                 ModelsErrorKind::InvalidCompaction
             }
+            None | Some("validation_error")
+                if has_continuation
+                    && self.message.as_deref().is_some_and(|message| {
+                        message.starts_with("No tool call found for function call output")
+                    }) =>
+            {
+                ModelsErrorKind::InvalidContinuation
+            }
             _ if has_continuation && self.param.as_deref() == Some("previous_response_id") => {
                 ModelsErrorKind::InvalidContinuation
             }

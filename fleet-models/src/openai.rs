@@ -197,7 +197,13 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         } else {
             (None, prompt.map(str::to_owned))
         };
-        let input = input::encode(developer, input, &self.provenance(context), &names)?;
+        let input = input::encode(
+            developer,
+            continuation,
+            input,
+            &self.provenance(context),
+            &names,
+        )?;
         let tools = context
             .tools
             .iter()
@@ -1837,6 +1843,189 @@ mod tests {
         assert_eq!(compact["instructions"], "Keep the important facts.");
         assert_eq!(generate["input"], output);
         assert_eq!(generate["instructions"], "Be helpful.");
+    }
+
+    fn result(id: &str, text: &str) -> ToolResult {
+        ToolResult {
+            call_id: id.into(),
+            output: ToolOutput {
+                content: vec![ContentBlock::Text(text.into())],
+                structured_content: None,
+                is_error: false,
+            },
+        }
+    }
+
+    #[test]
+    fn chatgpt_replays_results_of_calls_replaced_by_a_checkpoint() {
+        let checkpoint = json!({
+            "type": "compaction",
+            "encrypted_content": "saved context",
+        });
+        let http = TestHttp::new([
+            response(core::slice::from_ref(&checkpoint), false),
+            response(&[message("Done.", None)], false),
+            response(core::slice::from_ref(&checkpoint), false),
+        ]);
+        let models = models(http.clone()).with_chatgpt();
+        let context = context();
+        let call = |id: &str, is_async| {
+            ModelOutput::ToolCall(ToolCall {
+                id: id.into(),
+                tool: ToolKey::Tool("build".into()),
+                is_async,
+                input: JsonObject::new(),
+            })
+        };
+        let input = [
+            ModelInput::Assistant(
+                models.provenance(&context),
+                vec![call("detached", false), call("async", true)],
+            ),
+            ModelInput::ToolCallDetached(result("detached", "Building.")),
+        ];
+
+        futures_executor::block_on(async {
+            let mut compacted = models
+                .compact(&context, None, &input, None)
+                .await
+                .unwrap()
+                .input;
+            compacted.extend([
+                ModelInput::User(
+                    MessageOrigin::ToolCall("detached".into()),
+                    vec![ContentBlock::Text("Progress.".into())],
+                ),
+                ModelInput::ToolResult(result("detached", "Built.")),
+                ModelInput::Assistant(models.provenance(&context), vec![call("new", false)]),
+                ModelInput::ToolResult(result("async", "Also built.")),
+                ModelInput::ToolResult(result("new", "New build.")),
+            ]);
+            models
+                .generate(&context, None, &compacted)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            models
+                .compact(&context, None, &compacted, None)
+                .await
+                .unwrap();
+        });
+
+        let requests = http.requests();
+        let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
+        assert_eq!(compact["input"][3]["type"], "function_call_output");
+        assert_eq!(compact["input"][3]["call_id"], "detached");
+        for request in &requests[1..] {
+            let request: Value = serde_json::from_slice(request.body()).unwrap();
+            let input = &request["input"];
+            assert_eq!(input[0], checkpoint);
+            assert_eq!(input[1]["role"], "developer");
+            assert_eq!(input[2]["content"][0]["text"], "Progress.");
+            for (index, text) in [(3, "Built."), (5, "Also built.")] {
+                assert_eq!(input[index]["type"], "message");
+                assert_eq!(input[index]["role"], "user");
+                assert_eq!(
+                    input[index]["content"],
+                    json!([
+                        { "type": "input_text", "text": "[Result of a tool call made before compaction]" },
+                        { "type": "input_text", "text": text },
+                    ])
+                );
+            }
+            assert_eq!(input[4]["type"], "function_call");
+            assert_eq!(input[6]["type"], "function_call_output");
+            assert_eq!(input[6]["call_id"], "new");
+        }
+    }
+
+    #[test]
+    fn request_matches_calls_in_a_saved_compaction_window() {
+        let models = models(TestHttp::default());
+        let context = context();
+        let output = json!([
+            { "type": "function_call", "call_id": "first" },
+            { "type": "function_call", "call_id": "second" },
+            { "type": "function_call_output", "call_id": "first", "output": "Working." },
+            { "type": "compaction", "encrypted_content": "saved context" },
+        ]);
+        let mut first = result("first", "Done.");
+        first.output.content.push(ContentBlock::Image(1.into()));
+        let input = [
+            ModelInput::Compaction(
+                models.provenance(&context),
+                ModelCompaction {
+                    content: None,
+                    redacted_content: Some(json!({ "version": 1, "output": output }).to_string()),
+                    attestation: None,
+                },
+            ),
+            ModelInput::ToolResult(first),
+            ModelInput::User(
+                MessageOrigin::ToolCall("second".into()),
+                vec![ContentBlock::Text("Progress.".into())],
+            ),
+            ModelInput::ToolResult(result("second", "Ready.")),
+        ];
+
+        let (request, _) = models.request(&context, None, &input).unwrap();
+
+        assert_eq!(&request.input[..4], output.as_array().unwrap());
+        assert_eq!(request.input[4]["role"], "user");
+        assert_eq!(
+            request.input[4]["content"][3]["image_url"],
+            "fleet://blob/1"
+        );
+        assert_eq!(request.input[5]["role"], "user");
+        assert_eq!(request.input[6]["type"], "function_call_output");
+        assert_eq!(request.input[6]["call_id"], "second");
+    }
+
+    #[test]
+    fn missing_tool_calls_only_invalidate_a_stored_continuation() {
+        let missing = "No tool call found for function call output with call_id call_build.";
+        let invalid = ModelsErrorKind::InvalidContinuation;
+        let other = ModelsErrorKind::Other;
+        let validation = Some("validation_error");
+        let context = context();
+        let input = [ModelInput::ToolResult(result("call_build", "Built."))];
+        for (code, message, previous, kind) in [
+            (None, missing, Some("resp_previous"), invalid),
+            (validation, missing, Some("resp_previous"), invalid),
+            (validation, "Invalid input.", Some("resp_previous"), other),
+            (validation, missing, None, other),
+        ] {
+            let error = json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "param": "input",
+                    "code": code,
+                    "message": message,
+                },
+            });
+            let http = TestHttp::new([json_response(StatusCode::BAD_REQUEST, &error)]);
+            let config = OpenAiConfig {
+                store: true,
+                ..Default::default()
+            };
+            let models = OpenAiModels::new(http.clone(), HeaderMap::new(), config).unwrap();
+            let continuation = previous.map(|token| ModelContinuation {
+                token: token.into(),
+                provenance: models.provenance(&context),
+            });
+
+            let error = futures_executor::block_on(
+                models
+                    .generate(&context, continuation.as_ref(), &input)
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), kind);
+            let request: Value = serde_json::from_slice(http.requests()[0].body()).unwrap();
+            assert_eq!(request["previous_response_id"].as_str(), previous);
+            assert_eq!(request["input"][0]["type"], "function_call_output");
+        }
     }
 
     #[test]

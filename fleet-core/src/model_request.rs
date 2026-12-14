@@ -627,6 +627,71 @@ mod tests {
     }
 
     #[test]
+    fn recover_replays_a_result_whose_detach_was_compacted() {
+        let compacted = Event {
+            cursor: 3.into(),
+            payload: EventPayload::Compaction(Compaction {
+                last_event: 2.into(),
+                input: vec![compacted_input("summary")],
+                pending_tool_calls: vec![ToolCall {
+                    id: "call".into(),
+                    tool: ToolKey::Tool("build".into()),
+                    is_async: true,
+                    input: JsonObject::new(),
+                }],
+                usage: USAGE,
+            }),
+        };
+        let events = [
+            Event {
+                cursor: 5.into(),
+                payload: EventPayload::ToolResult(tool_result("Built")),
+            },
+            model_response(4, "after compaction"),
+            compacted,
+            Event {
+                cursor: 2.into(),
+                payload: EventPayload::ToolCallDetached(
+                    "call".into(),
+                    tool_result("Building").output,
+                ),
+            },
+            tool_call(1, false, "before compaction"),
+        ];
+        let mut log = EventLog::new(stream::iter(events.map(Ok::<_, fmt::Error>)));
+
+        futures_executor::block_on(async {
+            let mut request = ModelRequest::prepare(&mut log, context(), 4096, false)
+                .await
+                .unwrap();
+            let result = ModelInput::ToolResult(tool_result("Built"));
+            assert_eq!(request.continuation().unwrap().token, "after compaction");
+            assert_eq!(request.input(), core::slice::from_ref(&result));
+
+            let recovered = request
+                .recover(ModelsErrorKind::InvalidContinuation)
+                .await
+                .unwrap();
+            assert!(recovered);
+            assert_eq!(request.continuation(), None);
+            assert_eq!(
+                request.input(),
+                [
+                    compacted_input("summary"),
+                    ModelInput::Assistant(provenance(), vec![]),
+                    result,
+                ]
+            );
+            assert!(!request.should_compact());
+            let repeated = request
+                .recover(ModelsErrorKind::InvalidContinuation)
+                .await
+                .unwrap();
+            assert!(!repeated);
+        });
+    }
+
+    #[test]
     fn recover_rebuilds_without_compaction() {
         let event_a = input(1, "original input");
         let event_b = model_response(2, "continuation");
