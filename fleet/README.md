@@ -1310,9 +1310,10 @@ must be rebuilt against the updated WIT files.
 Models see a message from a tool call as user content between a text block
 `<task_message task="slack-prs">` and a text block `</task_message>`, naming the
 [task handles](#tool-calls) the call holds. The late result of a
-[detached call](#detached-tool-calls) is shown the same way in a `task_result` element. Several
-handles are sorted and separated by commas, as in `task="build, lint"`, and a call with
-none is not named, as in `<task_message>`. Handles escape `&`, `"` and `<` as `&amp;`, `&quot;`
+[detached call](#detached-tool-calls) is shown the same way in a `task_result` element
+unless a compaction replaced the detach. Several handles are sorted and separated by commas,
+as in `task="build, lint"`. A call with none is not named, as in `<task_message>`.
+Handles escape `&`, `"` and `<` as `&amp;`, `&quot;`
 and `&lt;`. Fleet reads the handles when it makes each request, so a call that binds another
 handle after sending a message changes how later requests show it. Model providers receive
 both as user input from the call, with the elements in its content, and send it as other user

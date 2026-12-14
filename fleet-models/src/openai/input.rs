@@ -1,36 +1,49 @@
 use super::api;
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
-    ContentBlock, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind, ToolResult,
+    ContentBlock, ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind,
+    ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn encode(
     prompt: Option<&str>,
+    continuation: Option<&ModelContinuation>,
     input: &[ModelInput],
     provenance: &ModelProvenance,
     names: &ToolNames,
 ) -> Result<Vec<Value>, OpenAiError> {
     let mut items = Vec::new();
     let mut detached = BTreeSet::new();
+    let mut pending = BTreeSet::new();
+    let mut compacted = false;
 
     let mut prompt_index = 0;
     for input in input {
         match input {
             ModelInput::User(_, content) => items.push(encode_user(content)),
             ModelInput::Assistant(source, output) => {
-                items.extend(encode_output(output, source == provenance, names)?);
-            }
-            ModelInput::ToolCallDetached(result) => {
-                detached.insert(&result.call_id);
-                items.push(encode_result(result));
+                let output = encode_output(output, source == provenance, names)?;
+                track_calls(&mut pending, &output);
+                items.extend(output);
             }
             ModelInput::ToolResult(result) if detached.contains(&result.call_id) => {
                 items.push(encode_late_result(result));
             }
-            ModelInput::ToolResult(result) => items.push(encode_result(result)),
+            ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result) => {
+                if matches!(input, ModelInput::ToolCallDetached(_)) {
+                    detached.insert(&result.call_id);
+                }
+                let matched = pending.remove(result.call_id.as_ref());
+                if compacted && continuation.is_none() && !matched {
+                    items.push(encode_compacted_result(result));
+                } else {
+                    items.push(encode_result(result));
+                }
+            }
             ModelInput::Compaction(source, compaction) => {
+                compacted = true;
                 if let Some(redacted) = &compaction.redacted_content {
                     let state = (source == provenance)
                         .then(|| serde_json::from_str::<api::Compaction>(redacted).ok())
@@ -42,6 +55,7 @@ pub fn encode(
                                 "compaction is incompatible with this model",
                             )
                         })?;
+                    track_calls(&mut pending, &state.output);
                     items.extend(state.output);
                     prompt_index = items.len();
                 } else if let Some(content) = &compaction.content {
@@ -72,6 +86,33 @@ pub fn developer(content: &str) -> Value {
         "role": "developer",
         "content": content,
     })
+}
+
+/// Tracks unanswered functions in both replayed responses and retained compaction items.
+fn track_calls(pending: &mut BTreeSet<String>, items: &[Value]) {
+    for item in items {
+        let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+            continue;
+        };
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                pending.insert(id.to_owned());
+            }
+            Some("function_call_output") => {
+                pending.remove(id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Labels a result whose call or detach was replaced by compaction.
+fn encode_compacted_result(result: &ToolResult) -> Value {
+    let mut content = vec![ContentBlock::Text(
+        "[Result of a tool call made before compaction]".into(),
+    )];
+    content.extend_from_slice(&result.output.content);
+    encode_user(&content)
 }
 
 fn encode_result(result: &ToolResult) -> Value {

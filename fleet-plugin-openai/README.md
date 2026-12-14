@@ -115,7 +115,11 @@ unsupported capability, the plugin requests automatic compaction instead. It
 stops at the first complete encrypted checkpoint, before generation continues.
 Automatic compaction requires at least 1,024 input tokens. Usage is unavailable
 on this path and recorded as zero. Fleet retains the checkpoint in its history
-and sends it in place of the compacted input.
+and sends it in place of the compacted input. A background call can finish after
+its call or detach was replaced by a checkpoint. If the request no longer has
+an unanswered function call for that result, the plugin sends its content in
+place as a user message labeled as a tool result. The checkpoint does not give
+the plugin the task handles to name it.
 
 Explicit images carry `fleet://blob/<decimal>` references and a Markdown hint.
 A reference in text alone never loads pixels. A deleted image becomes a note
