@@ -1,18 +1,22 @@
 use crate::{
-    Event, EventLog, EventPayload, ModelContext, ModelContinuation, ModelInput, ModelOutput,
-    ModelsErrorKind, ToolCallId, ToolResult,
+    ContentBlock, Event, EventLog, EventPayload, MessageOrigin, ModelContext, ModelContinuation,
+    ModelInput, ModelOutput, ModelsErrorKind, ToolCallId, ToolResult,
 };
-use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 use core::pin::Pin;
 use futures_util::TryStream;
 
 pub struct ModelRequest<'log, S> {
     event_log: &'log mut EventLog<S>,
     context: ModelContext,
-    #[expect(dead_code, reason = "will be used by reduce_input in the future")]
     context_window: u32,
     continuation: Option<ModelContinuation>,
     input: Vec<ModelInput>,
+    compacted_len: usize,
     should_compact: bool,
     include_continuation: bool,
     include_compaction: bool,
@@ -57,11 +61,87 @@ impl<S> ModelRequest<'_, S> {
         }
     }
 
+    /// Trims tool text first, then removes the oldest quarter of messages by last activity.
+    /// Keeps the latest client request and treats the previous compaction as one unit.
     fn reduce_input(&mut self) -> bool {
-        // TODO: Implement this to remove most likely stale input first until we reach an estimated
-        // target token count.
-        self.input = core::mem::take(&mut self.input);
-        false
+        if self.trim_tool_output() {
+            return true;
+        }
+
+        let mut calls = BTreeMap::new();
+        let mut messages = 0_usize;
+        let mut latest_client = None;
+        let mut groups = Vec::with_capacity(self.input.len());
+        groups.resize(self.compacted_len, None);
+        for (index, item) in self.input.iter().enumerate().skip(self.compacted_len) {
+            match item {
+                ModelInput::User(MessageOrigin::Client, _) => latest_client = Some(index),
+                ModelInput::Assistant(_, output) => {
+                    for block in output {
+                        if let ModelOutput::ToolCall(call) = block {
+                            calls.insert(&call.id, index);
+                        }
+                    }
+                }
+                ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result) => {
+                    groups.push(calls.get(&result.call_id).copied());
+                    continue;
+                }
+                ModelInput::User(MessageOrigin::ToolCall(_), _) | ModelInput::Compaction(..) => {}
+            }
+            groups.push(Some(index));
+            messages = messages.saturating_add(1);
+        }
+        if messages == 0 || (messages == 1 && self.compacted_len == 0) {
+            return false;
+        }
+
+        let to_remove = messages.saturating_sub(1).div_ceil(4);
+        let target = messages.saturating_sub(to_remove);
+        let mut keep = BTreeSet::from_iter(latest_client);
+        for group in groups.iter().rev().flatten() {
+            if keep.len() == target {
+                break;
+            }
+            keep.insert(*group);
+        }
+        if messages == 1 {
+            self.compacted_len = 0;
+        }
+        let mut groups = groups.into_iter();
+        self.input.retain(|_| match groups.next().flatten() {
+            Some(group) => keep.contains(&group),
+            None => self.compacted_len != 0,
+        });
+        true
+    }
+
+    /// Budgets roughly half the window for tool text at four bytes per token, newest first.
+    fn trim_tool_output(&mut self) -> bool {
+        const OMITTED: &str = "[Earlier tool output omitted]\n";
+        let mut budget = usize::try_from(self.context_window)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        let mut trimmed = false;
+        for item in self.input.iter_mut().rev() {
+            let (ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result)) = item
+            else {
+                continue;
+            };
+            for block in result.output.content.iter_mut().rev() {
+                let ContentBlock::Text(text) = block else {
+                    continue;
+                };
+                if text.len() > budget.max(OMITTED.len()) {
+                    let tail = budget.saturating_sub(OMITTED.len());
+                    let start = text.ceil_char_boundary(text.len().saturating_sub(tail));
+                    text.replace_range(..start, OMITTED);
+                    trimmed = true;
+                }
+                budget = budget.saturating_sub(text.len());
+            }
+        }
+        trimmed
     }
 }
 
@@ -82,6 +162,7 @@ where
             context_window,
             continuation: None,
             input: Vec::new(),
+            compacted_len: 0,
             should_compact,
             include_continuation: true,
             include_compaction: true,
@@ -200,6 +281,7 @@ where
             }
         }
 
+        self.compacted_len = input.len();
         input_buffer.reverse();
         input.extend(input_buffer);
 
@@ -272,9 +354,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Compaction, Configured, ContentBlock, JsonObject, MessageOrigin, ModelCompaction,
-        ModelProvenance, ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolKey,
-        ToolOutput, TurnEnd,
+        Compaction, Configured, JsonObject, ModelCompaction, ModelProvenance,
+        ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolKey, ToolOutput, TurnEnd,
     };
     use alloc::vec;
     use core::fmt;
@@ -331,16 +412,20 @@ mod tests {
         }
     }
 
+    fn build(is_async: bool) -> ModelOutput {
+        ModelOutput::ToolCall(ToolCall {
+            id: "call".into(),
+            tool: ToolKey::Tool("build".into()),
+            is_async,
+            input: JsonObject::new(),
+        })
+    }
+
     fn tool_call(cursor: u128, is_async: bool, continuation_token: &str) -> Event {
         Event {
             cursor: cursor.into(),
             payload: EventPayload::ModelResponse(ModelResponse {
-                output: vec![ModelOutput::ToolCall(ToolCall {
-                    id: "call".into(),
-                    tool: ToolKey::Tool("build".into()),
-                    is_async,
-                    input: JsonObject::new(),
-                })],
+                output: vec![build(is_async)],
                 usage: USAGE,
                 provenance: provenance(),
                 continuation_token: Some(continuation_token.into()),
@@ -746,6 +831,182 @@ mod tests {
                 .unwrap();
             assert!(recovered);
             assert!(request.should_compact());
+        });
+    }
+
+    #[test]
+    fn recover_reduces_old_history_before_the_checkpoint() {
+        let events = [
+            input(7, "latest"),
+            input(6, "fifth"),
+            input(5, "fourth"),
+            input(4, "third"),
+            input(3, "second"),
+            input(2, "first"),
+            compaction(1, 0, "summary"),
+        ];
+        let mut log = EventLog::new(stream::iter(events.map(Ok::<_, fmt::Error>)));
+
+        futures_executor::block_on(async {
+            let mut request = ModelRequest::prepare(&mut log, context(), 4096, true)
+                .await
+                .unwrap();
+            let original = request.input().to_vec();
+            let too_long = ModelsErrorKind::ContextTooLong;
+
+            for first in [3, 4, 5, 6] {
+                let recovered = request.recover(too_long).await.unwrap();
+                assert!(recovered);
+                assert!(request.should_compact());
+                assert_eq!(request.input()[0], compacted_input("summary"));
+                assert_eq!(request.input()[1..], original[first..]);
+            }
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.input(), &original[6..]);
+            let exhausted = request.recover(too_long).await.unwrap();
+            assert!(!exhausted);
+            assert_eq!(request.input(), &original[6..]);
+
+            let rebuilt = ModelRequest::prepare(&mut log, context(), 4096, true)
+                .await
+                .unwrap();
+            assert_eq!(rebuilt.input(), original);
+        });
+    }
+
+    #[test]
+    fn recover_removes_a_call_with_its_detach_and_late_result() {
+        let events = [
+            Event {
+                cursor: 6.into(),
+                payload: EventPayload::ToolResult(tool_result("Built")),
+            },
+            input(5, "latest"),
+            input(4, "middle"),
+            Event {
+                cursor: 3.into(),
+                payload: EventPayload::ToolCallDetached(
+                    "call".into(),
+                    tool_result("Building").output,
+                ),
+            },
+            tool_call(2, false, "continuation"),
+            input(1, "original"),
+        ];
+        let mut log = EventLog::new(stream::iter(events.map(Ok::<_, fmt::Error>)));
+
+        futures_executor::block_on(async {
+            let mut request = ModelRequest::prepare(&mut log, context(), 4096, true)
+                .await
+                .unwrap();
+            let too_long = ModelsErrorKind::ContextTooLong;
+            assert!(request.continuation().is_some());
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.continuation(), None);
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            let latest = ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("latest".into())],
+            );
+            assert_eq!(
+                request.input(),
+                [
+                    ModelInput::Assistant(provenance(), vec![build(false)]),
+                    ModelInput::ToolCallDetached(tool_result("Building")),
+                    latest.clone(),
+                    ModelInput::ToolResult(tool_result("Built")),
+                ]
+            );
+
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.input(), [latest]);
+        });
+    }
+
+    #[test]
+    fn recover_keeps_compacted_calls_with_their_results() {
+        let result = Event {
+            cursor: 5.into(),
+            payload: EventPayload::ToolResult(tool_result("Built")),
+        };
+        let checkpoint = Event {
+            cursor: 2.into(),
+            payload: EventPayload::Compaction(Compaction {
+                last_event: 1.into(),
+                input: vec![
+                    compacted_input("summary"),
+                    ModelInput::Assistant(provenance(), vec![build(true)]),
+                ],
+                pending_tool_calls: Vec::new(),
+                usage: USAGE,
+            }),
+        };
+        let events = [result, input(4, "latest"), input(3, "older"), checkpoint];
+        let mut log = EventLog::new(stream::iter(events.map(Ok::<_, fmt::Error>)));
+
+        futures_executor::block_on(async {
+            let mut request = ModelRequest::prepare(&mut log, context(), 4096, true)
+                .await
+                .unwrap();
+            let mut expected = request.input().to_vec();
+            expected.remove(2);
+            let too_long = ModelsErrorKind::ContextTooLong;
+
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.input(), expected);
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.input(), &expected[2..3]);
+        });
+    }
+
+    #[test]
+    fn recover_keeps_the_end_of_large_tool_output_and_the_client_request() {
+        let events = [
+            Event {
+                cursor: 4.into(),
+                payload: EventPayload::ToolResult(tool_result("done")),
+            },
+            Event {
+                cursor: 3.into(),
+                payload: EventPayload::ToolCallDetached(
+                    "call".into(),
+                    tool_result(&"🦀".repeat(40)).output,
+                ),
+            },
+            tool_call(2, false, "continuation"),
+            input(1, "build"),
+        ];
+        let mut log = EventLog::new(stream::iter(events.map(Ok::<_, fmt::Error>)));
+
+        futures_executor::block_on(async {
+            let mut request = ModelRequest::prepare(&mut log, context(), 21, true)
+                .await
+                .unwrap();
+            request
+                .recover(ModelsErrorKind::InvalidContinuation)
+                .await
+                .unwrap();
+            let history = request.input().to_vec();
+            let too_long = ModelsErrorKind::ContextTooLong;
+
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.input()[..2], history[..2]);
+            assert_eq!(
+                request.input()[2],
+                ModelInput::ToolCallDetached(tool_result("[Earlier tool output omitted]\n🦀🦀"))
+            );
+            assert_eq!(request.input()[3], history[3]);
+
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(recovered);
+            assert_eq!(request.input(), &history[..1]);
         });
     }
 
