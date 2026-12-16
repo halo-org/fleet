@@ -1,6 +1,6 @@
 package fleet:plugin-openai@0.0.0;
 
-/// OpenAI models with ChatGPT sign-in.
+/// Models from Codex subscriptions and the OpenAI API.
 world plugin {
     import fleet:providers/configuration@0.0.0;
     import fleet:providers/credentials@0.0.0;

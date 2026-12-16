@@ -1,4 +1,4 @@
-//! A WebAssembly plugin providing [OpenAI](https://openai.com) models and [ChatGPT](https://chatgpt.com) sign-in.
+//! A WebAssembly plugin for Codex subscriptions and the [OpenAI API](https://platform.openai.com).
 
 mod authentication;
 mod bindings;

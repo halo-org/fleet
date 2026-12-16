@@ -1,9 +1,6 @@
 use crate::{
     Config, HostBlobs, HostCredentials, ModelsError, OpenAi, WasiHttp, bindings,
-    bindings::{
-        exports::fleet::providers::models::Guest,
-        fleet::providers::{configuration, types},
-    },
+    bindings::{exports::fleet::providers::models::Guest, fleet::providers::types},
 };
 use core::pin::pin;
 use fleet_core::Models as _;
@@ -63,15 +60,11 @@ impl Guest for OpenAi {
 }
 
 fn provider() -> Result<OpenAiModels<WasiHttp, HostCredentials, HostBlobs>, ModelsError> {
-    let config: Config = serde_json::from_str(&configuration::get()).map_err(crate::error)?;
-    OpenAiModels::new(WasiHttp, HostCredentials, config.into())
-        .map(|models| {
-            models
-                .with_chatgpt()
-                .with_clock(crate::now)
-                .with_blobs(HostBlobs)
-        })
-        .map_err(ModelsError::from)
+    let config = Config::load().map_err(crate::error)?;
+    Ok(config
+        .provider()?
+        .with_clock(crate::now)
+        .with_blobs(HostBlobs))
 }
 
 async fn generate(

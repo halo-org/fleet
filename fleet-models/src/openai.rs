@@ -67,13 +67,18 @@ impl Default for OpenAiConfig {
 ///
 /// Commentary and token limit continuations are handled within each response.
 /// Compaction retains provider state for later requests. It uses the standalone
-/// compaction endpoint unless configured for [ChatGPT](https://chatgpt.com)
-/// with [`Self::with_chatgpt`].
+/// compaction endpoint for the API and a streamed checkpoint for [`Self::codex`].
 pub struct OpenAiModels<H, C, B = NoBlobs> {
     blobs: B,
     client: Client<H, C>,
     config: OpenAiConfig,
-    chatgpt: bool,
+    service: Service,
+}
+
+#[derive(Clone, Copy)]
+enum Service {
+    Api,
+    Codex,
 }
 
 struct ResponseStream<'a> {
@@ -98,21 +103,43 @@ impl<H, C> OpenAiModels<H, C> {
         Ok(Self {
             client,
             config,
-            chatgpt: false,
+            service: Service::Api,
             blobs: NoBlobs,
+        })
+    }
+
+    /// Creates a stateless Codex provider with a stable session per agent.
+    ///
+    /// Credentials supply the bearer token and `ChatGPT-Account-Id` header.
+    /// Saved state uses `codex:` followed by the provider ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Codex endpoint cannot be constructed.
+    pub fn codex(
+        http: H,
+        credentials: C,
+        provider_id: &str,
+        models: Vec<Model>,
+    ) -> Result<Self, OpenAiError> {
+        let config = OpenAiConfig {
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            provider_id: format!("codex:{provider_id}"),
+            models,
+            store: false,
+        };
+        Ok(Self {
+            service: Service::Codex,
+            ..Self::new(http, credentials, config)?
         })
     }
 }
 
 impl<H, C, B> OpenAiModels<H, C, B> {
-    /// Uses Sign in with [ChatGPT](https://chatgpt.com). Requests are stateless, use a stable session per
-    /// agent and request compaction on the same Responses endpoint as generation.
-    /// This disables [`OpenAiConfig::store`].
+    /// The HTTP endpoint prefix that receives the provider's credentials.
     #[must_use]
-    pub const fn with_chatgpt(mut self) -> Self {
-        self.chatgpt = true;
-        self.config.store = false;
-        self
+    pub fn base_url(&self) -> &str {
+        &self.config.base_url
     }
 
     /// Supplies the current time, so that rate limited requests can report when to retry.
@@ -132,7 +159,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         OpenAiModels {
             client: self.client,
             config: self.config,
-            chatgpt: self.chatgpt,
+            service: self.service,
             blobs,
         }
     }
@@ -151,7 +178,10 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         input: &[ModelInput],
     ) -> RequestScope {
         RequestScope {
-            chatgpt_session: self.chatgpt.then_some(context.agent_id),
+            codex_session: match self.service {
+                Service::Api => None,
+                Service::Codex => Some(context.agent_id),
+            },
             continuation: continuation.is_some(),
             compaction: input
                 .iter()
@@ -192,10 +222,9 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         let names = ToolNames::new(FUNCTION_NAMES, context.tools.iter().map(|tool| &tool.key))
             .map_err(|error| OpenAiError::rejected("conflicting tool names", error))?;
         let prompt = (!context.system_prompt.is_empty()).then_some(context.system_prompt.as_str());
-        let (developer, instructions) = if self.chatgpt {
-            (prompt, None)
-        } else {
-            (None, prompt.map(str::to_owned))
+        let (developer, instructions, prompt_cache_key) = match self.service {
+            Service::Api => (None, prompt.map(str::to_owned), None),
+            Service::Codex => (prompt, None, Some(context.agent_id.to_string())),
         };
         let input = input::encode(
             developer,
@@ -222,6 +251,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         let request = api::Request {
             model: context.model.name.to_string(),
             instructions,
+            prompt_cache_key,
             input,
             tools,
             reasoning: api::Reasoning {
@@ -436,6 +466,16 @@ mod tests {
             http,
             ApiKey::new("test-key").unwrap(),
             OpenAiConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn codex(http: TestHttp) -> OpenAiModels<TestHttp, ApiKey> {
+        OpenAiModels::codex(
+            http,
+            ApiKey::new("test-token").unwrap(),
+            "openai",
+            Vec::new(),
         )
         .unwrap()
     }
@@ -1780,6 +1820,63 @@ mod tests {
     }
 
     #[test]
+    fn switching_services_replays_tools_but_not_opaque_state() {
+        let api = models(TestHttp::default());
+        let codex = codex(TestHttp::default());
+        let mut context = context();
+        context.system_prompt.clear();
+        for (source, target) in [(&api, &codex), (&codex, &api)] {
+            let provenance = source.provenance(&context);
+            let history = [
+                ModelInput::Assistant(
+                    provenance.clone(),
+                    vec![
+                        ModelOutput::Reasoning(ModelReasoning {
+                            content: None,
+                            redacted_content: Some("opaque".into()),
+                            attestation: Some("rs_1".into()),
+                        }),
+                        ModelOutput::ToolCall(ToolCall {
+                            id: "call_1".into(),
+                            tool: ToolKey::Tool("read".into()),
+                            is_async: false,
+                            input: JsonObject::new(),
+                        }),
+                    ],
+                ),
+                ModelInput::ToolResult(result("call_1", "Read it.")),
+            ];
+            let checkpoint = ModelInput::Compaction(
+                provenance,
+                ModelCompaction {
+                    content: None,
+                    redacted_content: Some(
+                        json!({
+                            "version": 1,
+                            "output": [{ "type": "compaction", "encrypted_content": "saved" }],
+                        })
+                        .to_string(),
+                    ),
+                    attestation: None,
+                },
+            );
+
+            let error =
+                futures_executor::block_on(target.compact(&context, None, &[checkpoint], None))
+                    .unwrap_err();
+            let (request, _) = target.request(&context, None, &history).unwrap();
+
+            assert_eq!(error.kind(), ModelsErrorKind::InvalidCompaction);
+            let [call, output] = request.input.as_slice() else {
+                panic!()
+            };
+            assert_eq!(call["type"], "function_call");
+            assert_eq!(output["type"], "function_call_output");
+            assert_eq!(output["call_id"], call["call_id"]);
+        }
+    }
+
+    #[test]
     fn compact_preserves_the_complete_returned_window() {
         let output = json!([
             {
@@ -1857,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_replays_results_of_calls_replaced_by_a_checkpoint() {
+    fn codex_replays_results_of_calls_replaced_by_a_checkpoint() {
         let checkpoint = json!({
             "type": "compaction",
             "encrypted_content": "saved context",
@@ -1867,7 +1964,7 @@ mod tests {
             response(&[message("Done.", None)], false),
             response(core::slice::from_ref(&checkpoint), false),
         ]);
-        let models = models(http.clone()).with_chatgpt();
+        let models = codex(http.clone());
         let context = context();
         let call = |id: &str, is_async| {
             ModelOutput::ToolCall(ToolCall {
@@ -2029,27 +2126,24 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_compacts_on_the_generation_route_and_replays_the_checkpoint() {
+    fn codex_compacts_on_the_generation_route_and_replays_the_checkpoint() {
         let checkpoint = json!({
             "type": "compaction",
             "id": "cmp_first",
             "encrypted_content": "original-context",
         });
+        let reasoning = json!({ "type": "reasoning", "id": "rs_1" });
         let http = TestHttp::new([
-            response(core::slice::from_ref(&checkpoint), false),
+            response(&[reasoning, checkpoint.clone()], false),
             response(&[message("Running the tests.", None)], false),
         ]);
-        let models = models(http.clone()).with_chatgpt();
+        let models = codex(http.clone());
         let mut context = context();
-        context.model.config = json!({
+        context.model.config = serde_json::from_value(json!({
             "effort": "high",
-            "tools": [{
-                "type": "web_search",
-            }],
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+            "tools": [{ "type": "web_search" }],
+        }))
+        .unwrap();
         context.tools.push(ModelTool {
             key: ToolKey::Tool("test-tool".into()),
             description: Some("A test tool.".into()),
@@ -2088,10 +2182,16 @@ mod tests {
         let requests = http.requests();
         assert_eq!(requests.len(), 2);
         for request in &requests {
-            assert_eq!(request.uri().path(), "/v1/responses");
+            assert_eq!(
+                request.uri(),
+                "https://chatgpt.com/backend-api/codex/responses"
+            );
             assert_eq!(request.headers()["session-id"], "1");
-            assert!(!request.headers().contains_key("thread-id"));
-            assert!(!request.headers().contains_key("x-client-request-id"));
+            assert_eq!(
+                request.headers()["x-codex-beta-features"],
+                "remote_compaction_v2"
+            );
+            assert_eq!(request.headers()["originator"], "fleet");
         }
         let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
         let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
@@ -2127,99 +2227,6 @@ mod tests {
         assert_eq!(generate["input"], json!([checkpoint, developer]));
     }
 
-    fn unsupported_capability() -> Response<Body> {
-        json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({
-                "error": {
-                    "code": "subscription_sharing_unsupported_capability",
-                },
-            }),
-        )
-    }
-
-    #[test]
-    fn chatgpt_uses_an_automatic_checkpoint_when_the_trigger_is_rejected() {
-        let checkpoint = json!({
-            "type": "compaction",
-            "encrypted_content": "saved context",
-        });
-        let http = TestHttp::new([
-            unsupported_capability(),
-            response(
-                &[
-                    checkpoint.clone(),
-                    message("Not part of the checkpoint", None),
-                ],
-                false,
-            ),
-            response(&[message("Resumed", None)], false),
-        ]);
-        let models = models(http.clone()).with_chatgpt();
-        let context = context();
-        let input = [ModelInput::User(
-            MessageOrigin::Client,
-            vec![ContentBlock::Text("Run the tests.".into())],
-        )];
-
-        let compacted = futures_executor::block_on(models.compact(
-            &context,
-            None,
-            &input,
-            Some("Keep the test commands."),
-        ))
-        .unwrap();
-        futures_executor::block_on(
-            models
-                .generate(&context, None, &compacted.input)
-                .try_collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        let requests = http.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[1].headers()["session-id"], "1");
-        let mut expected: Value = serde_json::from_slice(requests[0].body()).unwrap();
-        let trigger = expected["input"].as_array_mut().unwrap().pop().unwrap();
-        assert_eq!(trigger, json!({ "type": "compaction_trigger" }));
-        expected["context_management"] = json!([{
-            "type": "compaction",
-            "compact_threshold": 1024,
-        }]);
-        let automatic: Value = serde_json::from_slice(requests[1].body()).unwrap();
-        assert_eq!(automatic, expected);
-        assert_eq!(
-            compacted.usage,
-            ModelUsage {
-                input: 0,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                context: 0,
-            }
-        );
-        let resumed: Value = serde_json::from_slice(requests[2].body()).unwrap();
-        assert_eq!(resumed["input"], json!([checkpoint, expected["input"][0]]));
-        assert!(resumed.get("context_management").is_none());
-    }
-
-    #[test]
-    fn chatgpt_requires_a_checkpoint_before_generation_and_only_falls_back_once() {
-        for fallback in [
-            unsupported_capability(),
-            response(&[message("Not a checkpoint", None)], false),
-        ] {
-            let http = TestHttp::new([unsupported_capability(), fallback]);
-            let models = models(http.clone()).with_chatgpt();
-
-            let error = futures_executor::block_on(models.compact(&context(), None, &[], None))
-                .unwrap_err();
-
-            assert_eq!(error.kind(), ModelsErrorKind::Other);
-            assert_eq!(http.requests().len(), 2);
-        }
-    }
-
     #[test]
     fn compact_preserves_http_error_kinds() {
         for (status, code, kind) in [
@@ -2246,7 +2253,7 @@ mod tests {
             });
             let http = TestHttp::new([json_response(status, &body), json_response(status, &body)]);
             let context = context();
-            for models in [models(http.clone()), models(http.clone()).with_chatgpt()] {
+            for models in [models(http.clone()), codex(http.clone())] {
                 let error = futures_executor::block_on(models.compact(&context, None, &[], None))
                     .unwrap_err();
                 assert_eq!(error.kind(), kind);
@@ -2276,6 +2283,7 @@ mod tests {
                 }),
             ]),
             response(core::slice::from_ref(&checkpoint), true),
+            response(&[checkpoint.clone(), checkpoint.clone()], false),
             response(&[checkpoint, message("Unexpected", None)], false),
             sse(&[]),
             sse(&[json!({
@@ -2336,7 +2344,7 @@ mod tests {
                 },
             })]),
         ] {
-            let models = models(TestHttp::new([response])).with_chatgpt();
+            let models = codex(TestHttp::new([response]));
             let context = context();
 
             let error =
@@ -2348,7 +2356,7 @@ mod tests {
 
     #[test]
     fn compact_preserves_stream_error_kinds() {
-        let models = models(TestHttp::new([sse(&[
+        let models = codex(TestHttp::new([sse(&[
             json!({
                 "type": "response.output_item.done",
                 "output_index": 0,
@@ -2365,8 +2373,7 @@ mod tests {
                     },
                 },
             }),
-        ])]))
-        .with_chatgpt();
+        ])]));
         let context = context();
 
         let error =
@@ -2376,7 +2383,7 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_keeps_session_affinity_across_retries_and_continuations() {
+    fn codex_keeps_session_affinity_across_retries_and_continuations() {
         let http = TestHttp::new([
             rejection(StatusCode::UNAUTHORIZED, &[]),
             response(&[message("Looking…", Some("commentary"))], false),
@@ -2384,9 +2391,7 @@ mod tests {
             response(&[message("Hi.", None)], false),
         ]);
         let credentials = RefreshingCredentials::new(true);
-        let models = OpenAiModels::new(http.clone(), &credentials, OpenAiConfig::default())
-            .unwrap()
-            .with_chatgpt();
+        let models = OpenAiModels::codex(http.clone(), &credentials, "openai", Vec::new()).unwrap();
         let mut context = context();
         context.system_prompt.clear();
         for id in [1, 2] {
@@ -2401,8 +2406,10 @@ mod tests {
         assert_eq!(requests.len(), 4);
         for (request, session) in requests.iter().zip(["1", "1", "1", "2"]) {
             assert_eq!(request.headers()["session-id"], session);
-            assert!(!request.headers().contains_key("thread-id"));
-            assert!(!request.headers().contains_key("x-client-request-id"));
+            assert_eq!(request.headers()["thread-id"], session);
+            assert_eq!(request.headers()["x-client-request-id"], session);
+            let body: Value = serde_json::from_slice(request.body()).unwrap();
+            assert_eq!(body["prompt_cache_key"], session);
         }
         let first: Value = serde_json::from_slice(requests[0].body()).unwrap();
         assert_eq!(first["input"], json!([]));
@@ -2410,18 +2417,9 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_rejects_stored_continuations_before_sending() {
+    fn codex_rejects_stored_continuations_before_sending() {
         let http = TestHttp::default();
-        let models = OpenAiModels::new(
-            http.clone(),
-            HeaderMap::new(),
-            OpenAiConfig {
-                store: true,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .with_chatgpt();
+        let models = codex(http.clone());
         let context = context();
         let continuation = ModelContinuation {
             provenance: models.provenance(&context),
@@ -2650,29 +2648,6 @@ mod tests {
             );
         }
         response
-    }
-
-    #[test]
-    fn unsupported_routes_do_not_reject_valid_credentials() {
-        for code in [
-            "hardened_oauth_rule_missing",
-            "subscription_sharing_route_not_supported",
-        ] {
-            let http = TestHttp::new([json_response(
-                StatusCode::UNAUTHORIZED,
-                &json!({ "error": { "code": code } }),
-            )]);
-            let credentials = RefreshingCredentials::new(true);
-            let models = OpenAiModels::new(http, &credentials, OpenAiConfig::default())
-                .unwrap()
-                .with_chatgpt();
-
-            let error = futures_executor::block_on(models.compact(&context(), None, &[], None))
-                .unwrap_err();
-
-            assert!(error.to_string().contains(code));
-            assert_eq!(credentials.challenges(), []);
-        }
     }
 
     #[test]
