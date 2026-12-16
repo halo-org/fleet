@@ -95,30 +95,6 @@ impl OpenAiError {
     pub(crate) fn with_recovery(self, recovery: Recovery) -> Self {
         Self { recovery, ..self }
     }
-
-    pub(crate) fn is_unsupported_subscription_capability(&self) -> bool {
-        matches!(
-            &self.detail,
-            Detail::Api {
-                status: Some(StatusCode::BAD_REQUEST),
-                code: Some(code),
-                ..
-            } if code == "subscription_sharing_unsupported_capability"
-        )
-    }
-
-    pub(crate) fn is_unsupported_route(&self) -> bool {
-        matches!(
-            &self.detail,
-            Detail::Api {
-                status: Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-                code: Some(code),
-                ..
-            } if matches!(code.as_str(),
-                "hardened_oauth_rule_missing" | "subscription_sharing_route_not_supported"
-            )
-        )
-    }
 }
 
 impl fmt::Display for OpenAiError {

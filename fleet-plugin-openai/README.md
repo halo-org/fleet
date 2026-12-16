@@ -1,8 +1,8 @@
 # OpenAI plugin
 
-Provides models through the OpenAI Responses API, using `fleet-models`. The plugin
-supplies WASI HTTP, host credentials and blob access. It declares a `chatgpt`
-connection for signing in with ChatGPT.
+Provides Codex models with a ChatGPT subscription and OpenAI models with an API
+key. Install the plugin once and create a separate provider for each service or
+account. They share the Responses implementation in `fleet-models`, not credentials.
 
 Build from the repository root with the `wasm32-unknown-unknown` target installed:
 
@@ -23,13 +23,57 @@ config directory as `plugins/openai.wasm`, then add it to `config.json`:
 }
 ```
 
-Then create the provider with `PUT /providers/openai`:
+## Codex
+
+Create a provider with `PUT /providers/codex`:
 
 ```json
 {
   "plugin": "openai",
   "config": {
-    "base_url": "https://api.openai.com/v1",
+    "service": "codex",
+    "provider_id": "work",
+    "models": [
+      {
+        "name": "gpt-6.1-sol",
+        "context_window": 1050000,
+        "compaction_threshold": 400000
+      }
+    ]
+  },
+  "capabilities": {
+    "http": ["https://chatgpt.com"],
+    "credentials": true,
+    "blobs": true
+  }
+}
+```
+
+Use **Sign in with ChatGPT** on `codex:codex` in Fleet connections. This uses
+Codex OAuth and the fixed Codex backend on `chatgpt.com`. Fleet handles PKCE,
+token exchange and renewal. No Codex CLI or server-side login is needed.
+
+A Fleet app should pass the registered `redirect_uri` from `GET /connections` when
+starting authorization. It can listen at `http://127.0.0.1:1455/auth/callback`
+on the browser's machine or ask for the final URL from the address bar if the
+browser cannot connect. Submit the full URL to Fleet's
+[callback endpoint](../fleet/README.md#clients). With an explicit redirect URI,
+Fleet does not bind a port on the server. Otherwise Fleet listens on port 1455,
+so only one server-side Codex sign-in can be pending on the same host.
+
+A Codex connection stays bound to the first user who signed in, even after
+sign-out. To switch users, create a separate provider or delete and recreate
+the provider. Choose a different `provider_id` for the new account.
+
+## OpenAI API
+
+Create a provider with `PUT /providers/openai`:
+
+```json
+{
+  "plugin": "openai",
+  "config": {
+    "service": "api",
     "provider_id": "openai",
     "models": [
       {
@@ -47,25 +91,40 @@ Then create the provider with `PUT /providers/openai`:
 }
 ```
 
-Sign in through Fleet's `openai:chatgpt` connection. The host handles OAuth and
-token renewal. Keep the provider name unchanged when replacing an existing
-plugin so it retains access to its saved credentials.
+Set an API key on `openai:api` in Fleet connections. The API service defaults
+to `https://api.openai.com/v1`. Only this service accepts a `base_url` override.
+The URL must match an approved HTTP origin and receives the API key.
 
-The model list, context windows and compaction thresholds come from configuration.
-Add models to this list as needed. Each model also accepts an `extensions` object.
-Keep `provider_id` stable for compatible saved state, and use a distinct value for
-endpoints or accounts whose state cannot be shared. The base URL must match an
-approved HTTP origin. It receives the connection's bearer credentials.
-The plugin's [setup](../fleet/README.md#setup) schema describes this config. Its requirements
-are the origin of `base_url`, credentials and blobs, and an invalid config is
-rejected with the error a model call would report.
+## Configuration and upgrades
+
+The plugin's [setup](../fleet/README.md#setup) schema describes the provider
+config and previews the required HTTP origin, credentials and blob access. Set
+the model names and limits for the account. Each model also accepts an
+`extensions` object. Keep `provider_id` stable for compatible saved state and
+change it for endpoints or accounts whose state cannot be shared. Fleet prefixes
+it with `codex:` or `api:` in model provenance so switching services won't replay
+incompatible encrypted reasoning or checkpoints. Fleet can rebuild context from
+available history and compact it again if it fits the new model.
+
+**Upgrading from token sharing:** existing configs without `service` must be
+updated. Keep the provider name to preserve role references. For Codex, set
+`service` to `codex`, remove `base_url` and change the HTTP grant to
+`https://chatgpt.com`. For an API key, set `service` to `api`. Include each
+changed config and grant in an [installed plugin upgrade](../fleet/README.md#upgrading-plugins)
+or replace the provider after updating a bundled plugin. The old `chatgpt`
+connection is removed with its saved credentials. Sign in again or supply a key.
+Old events are unchanged. The new provenance means Fleet omits old encrypted
+reasoning, rebuilds incompatible checkpoints from history and groups new usage
+separately in `GET /usage`.
+
+## Roles
 
 A role selects a model and its runtime options:
 
 ```json
 {
   "model": {
-    "name": "openai:gpt-6.1-sol",
+    "name": "codex:gpt-6.1-sol",
     "config": {
       "effort": "xhigh",
       "tools": [{ "type": "web_search" }]
@@ -102,21 +161,17 @@ workspace without credits and a plan that does not include the model stall the a
 until it is resumed. Fix the account first. Other failures, including limits without
 a time, are retried with backoff.
 
-The plugin uses the public Responses API with `store: false`. It sends the same
-`session-id` for each request from an agent, using the agent's ID. The role's
-system prompt comes first, or just after the last checkpoint, so it can be
-cached with the history. Cache reuse depends on the model and how much of the
-prompt is unchanged.
+## History and compaction
 
-When Fleet requests compaction, the plugin appends any compaction instructions
-and a `compaction_trigger` to the same input. It waits for the completed
-response and its token usage. If the subscription rejects the trigger as an
-unsupported capability, the plugin requests automatic compaction instead. It
-stops at the first complete encrypted checkpoint, before generation continues.
-Automatic compaction requires at least 1,024 input tokens. Usage is unavailable
-on this path and recorded as zero. Fleet retains the checkpoint in its history
-and sends it in place of the compacted input. A background call can finish after
-its call or detach was replaced by a checkpoint. If the request no longer has
+Both services stream over HTTP with `store: false`. The API service uses
+`/responses/compact` and replays the returned window. Codex uses the agent ID
+for session affinity and prompt caching. Its system prompt comes first or just
+after the last checkpoint. For remote compaction V2, Fleet appends any compaction
+instructions and a `compaction_trigger` to the same input and waits for the
+completed response, encrypted checkpoint and token usage.
+
+A background call can finish after a checkpoint replaced its call or detach.
+If the request no longer has
 an unanswered function call for that result, the plugin sends its content in
 place as a user message labeled as a tool result. The checkpoint does not give
 the plugin the task handles to name it.

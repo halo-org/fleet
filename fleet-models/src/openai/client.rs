@@ -19,7 +19,7 @@ pub struct Client<H, C> {
 
 #[derive(Clone, Copy)]
 pub struct RequestScope {
-    pub chatgpt_session: Option<AgentId>,
+    pub codex_session: Option<AgentId>,
     pub continuation: bool,
     pub compaction: bool,
 }
@@ -146,10 +146,18 @@ where
             *request.method_mut() = http::Method::POST;
             *request.uri_mut() = url.clone();
             *request.headers_mut() = credentials.clone();
-            if let Some(agent) = scope.chatgpt_session {
+            if let Some(agent) = scope.codex_session {
                 let session = header::HeaderValue::from_str(&agent.to_string())
-                    .map_err(|error| OpenAiError::source("invalid ChatGPT session ID", error))?;
-                request.headers_mut().insert("session-id", session);
+                    .map_err(|error| OpenAiError::source("invalid Codex session ID", error))?;
+                let headers = request.headers_mut();
+                headers.insert("session-id", session.clone());
+                headers.insert("thread-id", session.clone());
+                headers.insert("x-client-request-id", session);
+                headers.insert("originator", header::HeaderValue::from_static("fleet"));
+                headers.insert(
+                    "x-codex-beta-features",
+                    header::HeaderValue::from_static("remote_compaction_v2"),
+                );
             }
             request.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -206,7 +214,6 @@ where
             };
             if rejected(status, challenge.as_deref())
                 && !refreshed
-                && !error.is_unsupported_route()
                 && self
                     .credentials
                     .refresh(&credentials, challenge.as_deref())

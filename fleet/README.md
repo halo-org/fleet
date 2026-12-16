@@ -156,7 +156,7 @@ optional `name`:
 {
   "plugin": "openai",
   "config": {
-    "base_url": "https://api.openai.com/v1",
+    "service": "api",
     "provider_id": "openai",
     "models": []
   }
@@ -1704,7 +1704,7 @@ aren't stalled are not woken, though their `stalled_descendants` counts update.
 
 Model and tool providers report these errors with the `recovery` of their errors: `never` for
 errors that need a change, and `at` with a time the service gave for errors that clear by
-then. The OpenAI plugin reports `never` while no one has signed in with ChatGPT and for
+then. The [OpenAI plugin](../fleet-plugin-openai) reports `never` for missing credentials,
 billing errors and spend limits, and `at` for a usage limit with a reset time or a rate limit
 with `Retry-After`. Other errors are `unknown` and retried with backoff. Rebuild provider
 components against the updated WIT files before using this version.

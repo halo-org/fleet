@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use fleet_core::{JsonObject, Model};
-use fleet_models::{OpenAiConfig, OpenAiModels};
+use fleet_models::{OpenAiConfig, OpenAiError, OpenAiModels};
 use http::Uri;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,9 +16,17 @@ use serde_json::{Value, json};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    base_url: String,
+    service: Service,
+    base_url: Option<String>,
     provider_id: String,
     models: Vec<ModelConfig>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Service {
+    Codex,
+    Api,
 }
 
 #[derive(Deserialize)]
@@ -31,13 +39,42 @@ struct ModelConfig {
     extensions: JsonObject,
 }
 
-impl From<Config> for OpenAiConfig {
-    fn from(config: Config) -> Self {
-        Self {
-            base_url: config.base_url,
-            provider_id: config.provider_id,
-            models: config.models.into_iter().map(Into::into).collect(),
-            store: false,
+impl Config {
+    pub fn load() -> Result<Self, serde_json::Error> {
+        Self::parse(&configuration::get())
+    }
+
+    fn parse(config: &str) -> Result<Self, serde_json::Error> {
+        let config: Self = serde_json::from_str(config)?;
+        if matches!(config.service, Service::Codex) && config.base_url.is_some() {
+            return Err(serde::de::Error::custom(
+                "Codex uses a fixed endpoint. Omit base_url",
+            ));
+        }
+        Ok(config)
+    }
+
+    pub const fn service(&self) -> Service {
+        self.service
+    }
+
+    pub fn provider(self) -> Result<OpenAiModels<WasiHttp, HostCredentials>, OpenAiError> {
+        let credentials = HostCredentials(self.service);
+        let models = self.models.into_iter().map(Into::into).collect();
+        match self.service {
+            Service::Codex => OpenAiModels::codex(WasiHttp, credentials, &self.provider_id, models),
+            Service::Api => OpenAiModels::new(
+                WasiHttp,
+                credentials,
+                OpenAiConfig {
+                    base_url: self
+                        .base_url
+                        .unwrap_or_else(|| OpenAiConfig::default().base_url),
+                    provider_id: format!("api:{}", self.provider_id),
+                    models,
+                    store: false,
+                },
+            ),
         }
     }
 }
@@ -70,10 +107,16 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "service": {
+                "type": "string",
+                "title": "Service",
+                "enum": ["codex", "api"],
+                "description": "Use Codex with a ChatGPT subscription or the OpenAI API with an API key.",
+            },
             "base_url": {
                 "type": "string",
                 "title": "Base URL",
-                "description": "The Responses API base URL, such as https://api.openai.com/v1. It must match an approved HTTP origin and receives the connection's bearer credentials.",
+                "description": "API only. Defaults to https://api.openai.com/v1. This endpoint receives the API key.",
             },
             "provider_id": {
                 "type": "string",
@@ -96,18 +139,20 @@ fn schema() -> Value {
                 },
             },
         },
-        "required": ["base_url", "provider_id", "models"],
+        "required": ["service", "provider_id", "models"],
+        "if": { "properties": { "service": { "const": "codex" } } },
+        "then": { "not": { "required": ["base_url"] } },
         "additionalProperties": false,
     })
 }
 
 fn requirements(config: &str) -> Result<RequiredAccess, String> {
-    let config: Config =
-        serde_json::from_str(config).map_err(|error| crate::error_chain(&error))?;
-    let base_url = config.base_url.clone();
-    OpenAiModels::new(WasiHttp, HostCredentials, config.into())
+    let provider = Config::parse(config)
+        .map_err(|error| crate::error_chain(&error))?
+        .provider()
         .map_err(|error| crate::error_chain(&error))?;
-    let base = base_url
+    let base = provider
+        .base_url()
         .parse::<Uri>()
         .map_err(|error| crate::error_chain(&error))?;
     if base.host().is_some_and(|host| host.contains('*')) {
@@ -141,6 +186,7 @@ mod tests {
 
     fn config(base_url: &str) -> String {
         json!({
+            "service": "api",
             "base_url": base_url,
             "provider_id": "openai",
             "models": [
@@ -161,10 +207,31 @@ mod tests {
         assert_eq!(schema["type"], "object");
         assert_eq!(
             schema["required"],
-            json!(["base_url", "provider_id", "models"])
+            json!(["service", "provider_id", "models"])
         );
         let model = &schema["properties"]["models"]["items"];
         assert_eq!(model["properties"].as_object().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn services_choose_their_own_origins() {
+        let mut config = json!({
+            "service": "codex",
+            "provider_id": "work",
+            "models": [],
+        });
+        let access = requirements(&config.to_string()).unwrap();
+        assert_eq!(access.http, ["https://chatgpt.com"]);
+        assert!(access.credentials && access.blobs);
+
+        config["service"] = json!("api");
+        let access = requirements(&config.to_string()).unwrap();
+        assert_eq!(access.http, ["https://api.openai.com"]);
+
+        config["service"] = json!("codex");
+        config["base_url"] = json!("https://example.com");
+        let error = requirements(&config.to_string()).unwrap_err();
+        assert_eq!(error, "Codex uses a fixed endpoint. Omit base_url");
     }
 
     #[test]
@@ -185,7 +252,12 @@ mod tests {
         );
         let error = requirements(&config("https://*.openai.com/v1")).unwrap_err();
         assert_eq!(error, "OpenAI base URL must not use a wildcard host");
-        let error = requirements(r#"{ "base_url": "https://api.openai.com/v1" }"#).unwrap_err();
-        assert!(error.starts_with("missing field `provider_id`"), "{error}");
+        let legacy = json!({
+            "base_url": "https://api.openai.com/v1",
+            "provider_id": "openai",
+            "models": [],
+        });
+        let error = requirements(&legacy.to_string()).unwrap_err();
+        assert!(error.starts_with("missing field `service`"), "{error}");
     }
 }
