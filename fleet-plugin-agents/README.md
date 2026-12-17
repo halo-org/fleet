@@ -9,8 +9,9 @@ name.
 
 ## Calls and responses
 
-Supply `role`, `prompt` and optional `parameters`, `images` and `title`. `images`
+Supply `role`, `prompt` and optional `parameters`, `attachments` and `title`. `attachments`
 lists up to 20 `fleet://blob/<decimal>` URIs (40 MiB total) to attach after the prompt.
+Each gets its media type from the blob. The old `images` name is accepted on replay.
 The result is the agent's response text. References in it are just text.
 The agent finishes when the call ends, and only that call can message it.
 

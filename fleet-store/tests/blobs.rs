@@ -31,7 +31,11 @@ fn message(blob: u128) -> Message {
         mode: MessageMode::Queue,
         content: vec![
             ContentBlock::Text("Describe this".into()),
-            ContentBlock::Image(blob.into()),
+            ContentBlock::Attachment(fleet_core::Attachment {
+                blob_id: blob.into(),
+                media_type: "image/png".into(),
+                name: None,
+            }),
         ],
     }
 }
@@ -144,6 +148,70 @@ fn upload_offsets_and_publication_are_atomic() {
 }
 
 #[test]
+fn messages_keep_the_filename_and_check_the_stored_media_type() {
+    let store = Store::memory().unwrap();
+    let bytes = include_bytes!("fixtures/audio.wav");
+    futures_executor::block_on(async {
+        store
+            .create_upload(1, "audio/wav", bytes.len() as u64)
+            .await
+            .unwrap();
+        store.append_upload(1, 0, bytes).await.unwrap();
+        let blob_id = store.complete_upload(1).await.unwrap();
+        let mut message = message(blob_id.into());
+        let wrong = store
+            .create_agent("create", &agent(1), Some(&message))
+            .await
+            .unwrap_err();
+        assert_matches!(wrong, StoreError::InvalidBlob);
+
+        message.content = vec![ContentBlock::Attachment(fleet_core::Attachment {
+            blob_id,
+            media_type: "audio/wav".into(),
+            name: Some("voice.wav".into()),
+        })];
+        for _ in 0..2 {
+            store
+                .create_agent("create", &agent(1), Some(&message))
+                .await
+                .unwrap();
+        }
+        store.delete_upload(1).await.unwrap();
+        store.consume_messages(1.into(), None, true).await.unwrap();
+        let event = core::pin::pin!(store.events(1.into(), 0.into(), None))
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_matches!(event.payload, EventPayload::Input(_, _, content) if content == message.content);
+        assert_eq!(store.read(blob_id, u64::MAX).await.unwrap(), bytes);
+    });
+}
+
+#[test]
+fn mismatched_media_never_becomes_available() {
+    let store = Store::memory().unwrap();
+    let video = include_bytes!("fixtures/video.mp4");
+    futures_executor::block_on(async {
+        for (media_type, bytes) in [
+            ("audio/mp4", video.as_slice()),
+            ("video/mp4", &video[..32]),
+            ("audio/wav", IMAGE),
+            ("audio/mpeg", IMAGE),
+        ] {
+            store
+                .create_upload(1, media_type, bytes.len() as u64)
+                .await
+                .unwrap();
+            store.append_upload(1, 0, bytes).await.unwrap();
+            let error = store.complete_upload(1).await.unwrap_err();
+            assert_matches!(error, StoreError::InvalidBlob);
+            store.delete_upload(1).await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn invalid_images_never_become_readable_blobs() {
     let store = Store::memory().unwrap();
 
@@ -177,7 +245,13 @@ fn first_successful_attachment_owns_the_blob_even_when_shared() {
         let id = store.complete_upload(1).await.unwrap();
         let message = message(id.into());
         let mut invalid = message.clone();
-        invalid.content.push(ContentBlock::Image(10.into()));
+        invalid
+            .content
+            .push(ContentBlock::Attachment(fleet_core::Attachment {
+                blob_id: 10.into(),
+                media_type: "image/png".into(),
+                name: None,
+            }));
         let error = store
             .create_agent("bad", &agent(1), Some(&invalid))
             .await

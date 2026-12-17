@@ -3,7 +3,7 @@ use crate::{
         exports::fleet::providers::tools::ToolsError,
         fleet::providers::{
             tool_access,
-            types::{AgentId, BlobId, ContentBlock, Recovery, ToolKey, ToolOutput},
+            types::{AgentId, Attachment, ContentBlock, Recovery, ToolKey, ToolOutput},
         },
     },
     catalog::{self, Entry},
@@ -97,7 +97,7 @@ enum End {
     Stopped(String),
 }
 
-/// Runs code as the body of an async function and returns its log, result and images.
+/// Runs code as the body of an async function and returns its log, result and attachments.
 ///
 /// Tool calls, sleeps and messages share a delivery queue. After each result, the script runs
 /// until it waits again. Delivering in call order lets a retry reproduce the same operations
@@ -134,7 +134,7 @@ pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolO
         message: format!("could not define the tools of the role in the script: {message}"),
     })?;
     let mut running = FuturesOrdered::new();
-    let mut images = Vec::new();
+    let mut attachments = Vec::new();
     let mut refreshed = 0_u64;
     let end = match with(&context, |ctx| evaluate(&ctx, code)) {
         Err(end) => end,
@@ -164,8 +164,8 @@ pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolO
             };
             match &result {
                 Response::Tool(output) => {
-                    images.extend(output.content.iter().filter_map(|block| match block {
-                        ContentBlock::Image(id) => Some(*id),
+                    attachments.extend(output.content.iter().filter_map(|block| match block {
+                        ContentBlock::Attachment(a) => Some(a.clone()),
                         ContentBlock::Text(_) => None,
                     }));
                 }
@@ -204,7 +204,7 @@ pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolO
     };
     runtime.set_memory_limit(0);
     let log = with(&context, |ctx| lines(&ctx, &console));
-    Ok(output(log, text, images, is_error))
+    Ok(output(log, text, attachments, is_error))
 }
 
 /// Creates the engine with the run's memory, stack and computation limits.
@@ -444,7 +444,7 @@ fn deliver(ctx: &Ctx<'_>, pending: Pending, result: Response) -> rquickjs::Resul
                 .iter()
                 .filter_map(|block| match block {
                     ContentBlock::Text(text) => Some(text.as_str()),
-                    ContentBlock::Image(_) => None,
+                    ContentBlock::Attachment(_) => None,
                 })
                 .collect::<Vec<_>>();
             match (output.is_error, output.structured_content) {
@@ -557,17 +557,17 @@ fn lines(ctx: &Ctx<'_>, console: &Console) -> Vec<String> {
         .unwrap_or_else(|error| vec![error.to_string()])
 }
 
-/// Returns an output with the log and text as one text block, followed by the images.
+/// Returns an output with the log and text as one text block, followed by the attachments.
 fn output(
     log: Vec<String>,
     text: Option<String>,
-    images: Vec<BlobId>,
+    attachments: Vec<Attachment>,
     is_error: bool,
 ) -> ToolOutput {
     let text = log.into_iter().chain(text).collect::<Vec<_>>().join("\n");
     ToolOutput {
         content: iter::once(ContentBlock::Text(text))
-            .chain(images.into_iter().map(ContentBlock::Image))
+            .chain(attachments.into_iter().map(ContentBlock::Attachment))
             .collect(),
         structured_content: None,
         is_error,

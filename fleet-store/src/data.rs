@@ -23,6 +23,11 @@ pub struct Message {
 pub enum ContentBlock {
     Text(String),
     Image(u128),
+    Attachment {
+        blob_id: u128,
+        media_type: String,
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,7 +331,16 @@ impl From<fleet_core::ContentBlock> for ContentBlock {
     fn from(value: fleet_core::ContentBlock) -> Self {
         match value {
             fleet_core::ContentBlock::Text(value_0) => Self::Text(value_0),
-            fleet_core::ContentBlock::Image(id) => Self::Image(id.into()),
+            fleet_core::ContentBlock::Attachment(a)
+                if a.media_type == "image/*" && a.name.is_none() =>
+            {
+                Self::Image(a.blob_id.into())
+            }
+            fleet_core::ContentBlock::Attachment(a) => Self::Attachment {
+                blob_id: a.blob_id.into(),
+                media_type: a.media_type,
+                name: a.name,
+            },
         }
     }
 }
@@ -335,7 +349,20 @@ impl From<ContentBlock> for fleet_core::ContentBlock {
     fn from(value: ContentBlock) -> Self {
         match value {
             ContentBlock::Text(value_0) => Self::Text(value_0),
-            ContentBlock::Image(id) => Self::Image(id.into()),
+            ContentBlock::Image(id) => Self::Attachment(fleet_core::Attachment {
+                blob_id: id.into(),
+                media_type: "image/*".into(),
+                name: None,
+            }),
+            ContentBlock::Attachment {
+                blob_id,
+                media_type,
+                name,
+            } => Self::Attachment(fleet_core::Attachment {
+                blob_id: blob_id.into(),
+                media_type,
+                name,
+            }),
         }
     }
 }

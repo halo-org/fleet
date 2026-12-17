@@ -25,6 +25,22 @@ fn state(blobs: Option<WasmBlobs>) -> Store<WasmState> {
 }
 
 #[test]
+fn remote_references_are_shared_only_within_one_model_provider() {
+    use blobs::Host as _;
+
+    let host = WasmBlobs::new(fleet_kit::NoBlobs);
+    let model = host.clone().for_model();
+    let id = fleet_core::BlobId::from(1);
+    state(Some(model.clone()))
+        .data_mut()
+        .cache_reference(id.into(), "file-one".into());
+    let cached = |host| state(Some(host)).data_mut().cached_reference(id.into());
+    assert_eq!(cached(model).as_deref(), Some("file-one"));
+    assert_eq!(cached(host.clone().for_model()), None);
+    assert_eq!(cached(host), None);
+}
+
+#[test]
 fn model_host_reads_existing_blobs_but_cannot_write() {
     runtime().block_on(async {
         let blobs = BlobStore::memory().unwrap();
@@ -90,7 +106,11 @@ fn tool_host_uses_agent_authority_and_validates_output_references() {
             .put("image/png".into(), IMAGE.to_vec())
             .await
             .unwrap();
-        let content = [ContentBlock::Image(id.into())];
+        let content = [ContentBlock::Attachment(fleet_core::Attachment {
+            blob_id: id.into(),
+            media_type: "image/png".into(),
+            name: None,
+        })];
 
         first.validate_content(&content).await.unwrap();
 

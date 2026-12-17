@@ -622,7 +622,7 @@ fn text(output: &ToolOutput) -> Value {
             .iter()
             .map(|block| match block {
                 ContentBlock::Text(text) => text.clone(),
-                ContentBlock::Image(id) => format!("image {id}"),
+                ContentBlock::Attachment(a) => format!("image {}", a.blob_id),
             })
             .collect::<Vec<_>>(),
         "is_error": output.is_error,
@@ -763,14 +763,15 @@ fn recognized_images_are_stored_as_blobs() {
             .unwrap();
         let output = call(registry, "image", json!({})).await.unwrap();
 
-        let [ContentBlock::Image(id), ContentBlock::Text(note)] = output.content.as_slice() else {
+        let [ContentBlock::Attachment(a), ContentBlock::Text(note)] = output.content.as_slice()
+        else {
             panic!("expected an image and a note: {output:?}")
         };
         assert_eq!(
             note,
-            "An image of type application/octet-stream was omitted because Fleet does not support its format.",
+            "An attachment of type application/octet-stream was omitted because Fleet does not support its format.",
         );
-        let metadata = store.get(*id).await.unwrap().unwrap();
+        let metadata = store.get(a.blob_id).await.unwrap().unwrap();
         assert_eq!(metadata.media_type, "image/png");
         assert_eq!(
             metadata.image.map(|image| (image.width, image.height)),

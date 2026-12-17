@@ -33,6 +33,7 @@ use std::{
 };
 
 const IMAGE: &[u8] = include_bytes!("../../fleet-store/tests/fixtures/image.png");
+const AUDIO: &[u8] = include_bytes!("../../fleet-store/tests/fixtures/audio.wav");
 
 /// Loads the plugins from `FLEET_TEST_WASM`, or builds them if that is unset.
 fn components(wasm: &Wasm) -> (WasmComponent, WasmComponent) {
@@ -136,7 +137,8 @@ impl Workspaces for Providers {
             .lock()
             .unwrap()
             .push((context.clone(), path.into()));
-        ready(Ok(b"hello".to_vec()))
+        let bytes = if path == "clip.wav" { AUDIO } else { b"hello" };
+        ready(Ok(bytes.to_vec()))
     }
     fn write(
         &self,
@@ -622,8 +624,22 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
         });
 }
 
+async fn read_audio(registry: &WasmRegistry) -> fleet_core::BlobId {
+    let context = context(1.into(), "tools:read", "read");
+    let input = object(json!({ "path": "clip.wav" }));
+    let output = tool_output(registry.execute(&context, false, &input))
+        .await
+        .unwrap();
+    let [ContentBlock::Text(_), ContentBlock::Attachment(clip)] = output.content.as_slice() else {
+        panic!("expected a recording: {output:?}");
+    };
+    assert_eq!(clip.media_type, "audio/wav");
+    assert_eq!(clip.name.as_deref(), Some("clip.wav"));
+    clip.blob_id
+}
+
 #[test]
-fn delegation_attaches_only_explicit_images_and_returns_text() {
+fn delegation_attaches_explicit_media_and_returns_text() {
     let wasm = Wasm::new().unwrap();
     let (agents_component, tools_component) = components(&wasm);
     tokio::runtime::Builder::new_current_thread()
@@ -650,11 +666,12 @@ fn delegation_attaches_only_explicit_images_and_returns_text() {
                     &reads,
                     &writes,
                 );
+                let clip = read_audio(&tools_registry).await;
                 let context = self::context(1.into(), "renamed:oneshot_agent", "drive");
                 let input = object(json!({
                     "role": "child",
                     "prompt": "Crop the image",
-                    "images": [uri],
+                    "attachments": [uri, fleet_kit::blob_uri(clip)],
                 }));
                 let text = format!("Cropped: ![result]({uri}). Also {id}.");
 
@@ -663,8 +680,21 @@ fn delegation_attaches_only_explicit_images_and_returns_text() {
                     async {
                         let child = queued_child(&store).await;
                         let messages = store.messages(child, None).await.unwrap().value;
+                        let expected = [
+                            ContentBlock::Text("Crop the image".into()),
+                            ContentBlock::Attachment(fleet_core::Attachment {
+                                blob_id: id,
+                                media_type: "image/png".into(),
+                                name: None,
+                            }),
+                            ContentBlock::Attachment(fleet_core::Attachment {
+                                blob_id: clip,
+                                media_type: "audio/wav".into(),
+                                name: None,
+                            }),
+                        ];
                         assert_matches!(messages.as_slice(), [fleet_kit::MessageRecord::Pending { message, .. }]
-                            if message.content == [ContentBlock::Text("Crop the image".into()), ContentBlock::Image(id)]);
+                            if message.content == expected);
                         let context = self::context(child, "tools:write", "write");
                         let bare = object(json!({ "path": "image.png", "blob": id.to_string() }));
                         assert!(
@@ -761,7 +791,7 @@ fn delegation_rejects_unavailable_images() {
                 assert_eq!(
                     output.content,
                     [ContentBlock::Text(format!(
-                        "Image reference {reference} is not an available image."
+                        "Attachment {reference} is unavailable."
                     ))]
                 );
             }

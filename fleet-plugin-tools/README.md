@@ -1,15 +1,16 @@
 # Basic tools plugin
 
 Provides `bash`, `read`, `write` and `edit` through Fleet's workspace interface.
-The plugin needs blob access to return and write images. It does not need process, filesystem
+The plugin needs blob access to return and write attachments. It does not need process, filesystem
 or HTTP access. Its [toolkit](../fleet/README.md#toolkits) `default` has every tool,
 each aliased by its name.
 
 - `bash` runs a command in a new Bash process and returns its combined stdout and
   stderr. Long output keeps its start and end around a note of the omitted bytes.
 - `read` reads a UTF-8 file within the configured size limit. PNG, JPEG, GIF and
-  WebP files up to 10 MiB are detected by their contents and returned as images.
-  Each image is stored as a blob for the agent. Rereading the same file reuses it.
+  WebP images up to 10 MiB and MP3, WAV, M4A and MP4 files up to 40 MiB are detected
+  by their contents and returned as attachments, subject to workspace limits.
+  Each is stored as a blob for the agent. Rereading the same file reuses it.
 - `write` creates or replaces a file with UTF-8 `content` or the bytes of a readable
   `blob` URI such as `fleet://blob/123`, creating parent directories as needed.
   Bare IDs are not accepted.
@@ -133,7 +134,7 @@ null role workspace leaves the tools without a workspace.
 Defaults are `bash`, 3600000 milliseconds, 65536 bytes of output and a
 65536-byte read limit. Bash input may select a shorter timeout and a
 working directory. `read_limit` also limits the file size for editing. It does not
-apply to images.
+apply to media.
 
 The plugin's [setup](../fleet/README.md#setup) schema describes the provider settings and their
 defaults. Its requirements are blobs and workspace access, leaving the choice of

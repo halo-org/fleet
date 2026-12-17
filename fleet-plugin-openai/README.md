@@ -176,14 +176,33 @@ an unanswered function call for that result, the plugin sends its content in
 place as a user message labeled as a tool result. The checkpoint does not give
 the plugin the task handles to name it.
 
-Explicit images carry `fleet://blob/<decimal>` references and a Markdown hint.
-A reference in text alone never loads pixels. A deleted image becomes a note
-in the request. Other blob failures still propagate.
+## Attachments
 
-Images are read through the host's blob capability. Filesystem and process
-access are not required. Generation and compaction include the newest images
-that fit within 1,500 images and 40 MiB of image data before base64 encoding.
-Each occurrence counts. The plugin replaces older images with a note in the
-request, keeping their text references. The original messages and blobs are
-unchanged. Replacing an older image can limit prompt cache reuse from that
-point in the conversation.
+Explicit attachments carry `fleet://blob/<decimal>` references. Bare references do not load
+bytes. A deleted attachment becomes a note. Other blob failures propagate. The plugin uses
+blob access and the configured HTTP origin, not process or filesystem access.
+
+For `gpt-6.3-astra` and its suffixed variants, audio is inline and video uses hosted
+`video_read`. Other models receive audio and video by reference, without uploading them.
+Audio and video in a tool result follow its function output in a user message.
+
+Video sends the entire MP4 to the service's `/files` endpoint with purpose `user_data` and
+one-hour expiry. Fleet caches up to 128 file IDs per provider, even when the model does not
+read the video. It checks the source blob and remote copy before reuse. Expired copies are
+uploaded again. After cache eviction or restart, Fleet can still reuse a retained read's ID.
+Deleting a Fleet blob does not revoke a copy already sent. Hosted calls and metadata replay
+only with the same model and provider. Fleet does not store returned frame or audio samples
+in history. A later request can ask for the video again.
+
+The service must accept hosted reads alongside any other tools offered by the role. This
+combination is unverified. Fleet does not disable function tools or change parallel calling.
+Codex tries multipart uploads at `/backend-api/codex/files` on its own origin. This endpoint
+is unconfirmed. If it returns 404, 405, 415 or 501, the model gets a reference and a note
+instead. Other upload failures and rejected Responses requests remain provider errors.
+
+Generation and compaction include the newest images and audio that fit within 1,500 parts and
+40 MiB before base64 encoding. Each occurrence counts. Individual audio data URLs must also
+fit in 50 MiB after encoding. Fleet does not decode tracks to check provider duration or
+codec limits. A separate 40 MiB budget applies to distinct videos. Omitted attachments retain
+their references. Original messages and blobs are unchanged. Omitting older media can reduce
+prompt cache reuse from that point in the conversation.

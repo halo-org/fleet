@@ -344,12 +344,19 @@ interface types {
         low: u64,
     }
 
+    /// A blob supplied as message or tool content.
+    record attachment {
+        blob-id: blob-id,
+        media-type: string,
+        name: option<string>,
+    }
+
     /// A content block.
     variant content-block {
         /// Text content.
         text(string),
-        /// Image content stored as an immutable blob.
-        image(blob-id),
+        /// Content supplied as an immutable blob.
+        attachment(attachment),
     }
 
     // === Messages ===

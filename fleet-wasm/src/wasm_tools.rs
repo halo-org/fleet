@@ -309,7 +309,7 @@ impl WasmTools {
         if !output
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlock::Image(_)))
+            .any(|block| matches!(block, ContentBlock::Attachment(_)))
         {
             return Ok(output);
         }
@@ -331,7 +331,7 @@ impl WasmTools {
             }
             Err(error) => Ok(ToolOutput {
                 content: vec![ContentBlock::Text(format!(
-                    "Tool returned an unavailable image: {}",
+                    "Tool returned an unavailable attachment: {}",
                     error.message
                 ))],
                 structured_content: None,
@@ -401,7 +401,7 @@ fn limit_output(output: ToolOutput) -> ToolOutput {
         .iter()
         .map(|block| match block {
             ContentBlock::Text(text) => text.len(),
-            ContentBlock::Image(_) => 0,
+            ContentBlock::Attachment(_) => 0,
         })
         .fold(0, usize::saturating_add);
     if size <= OUTPUT_LIMIT {
@@ -466,7 +466,7 @@ mod tests {
             .iter()
             .map(|block| match block {
                 ContentBlock::Text(text) => text.as_str(),
-                ContentBlock::Image(_) => "image",
+                ContentBlock::Attachment(_) => "image",
             })
             .collect()
     }
@@ -477,7 +477,11 @@ mod tests {
             content: vec![
                 ContentBlock::Text("a".repeat(HEAD_LIMIT - 1)),
                 ContentBlock::Text("bc".into()),
-                ContentBlock::Image(1.into()),
+                ContentBlock::Attachment(fleet_core::Attachment {
+                    blob_id: 1.into(),
+                    media_type: "image/png".into(),
+                    name: None,
+                }),
                 ContentBlock::Text(format!("{}d", "é".repeat(OUTPUT_LIMIT))),
             ],
             structured_content: Some(

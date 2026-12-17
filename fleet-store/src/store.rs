@@ -35,8 +35,8 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Formats 5 through 14 are upgraded transactionally to format 15, which assigns new
-    /// random blob IDs and a single owner to each held blob. Format 14 stored private
+    /// Formats 5 through 15 are upgraded transactionally to format 16, which adds typed
+    /// attachments. Format 15 assigned random blob IDs and one owner per blob. Format 14 stored private
     /// checkpoints separately from tool call records. Earlier upgrades recorded detached
     /// and suspended tool calls, gave child agents a state instead of an inbox section, indexed
     /// and counted them by the call that created them, indexed those that are stalled or have
@@ -69,8 +69,8 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(15) => {}
-                None => records.put(&[], &15_u32)?,
+                Some(16) => {}
+                None | Some(15) => records.put(&[], &16_u32)?,
                 Some(format @ 5..=14) => {
                     if format == 5 {
                         records.index_requests()?;
@@ -88,7 +88,7 @@ impl Store {
                         crate::tool_access_records::migrate_checkpoints(&mut records)?;
                     }
                     crate::blob_records::migrate(&transaction, &mut records)?;
-                    records.put(&[], &15_u32)?;
+                    records.put(&[], &16_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }

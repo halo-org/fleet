@@ -119,7 +119,14 @@ pub async fn skill(config: &Config, input: &str) -> Result<ToolOutput, Error> {
             },
         );
         return Ok(ToolOutput {
-            content: vec![ContentBlock::Text(description), ContentBlock::Image(id)],
+            content: vec![
+                ContentBlock::Text(description),
+                ContentBlock::Attachment(types::Attachment {
+                    blob_id: id,
+                    media_type: info.media_type,
+                    name: None,
+                }),
+            ],
             structured_content: None,
             is_error: false,
         });

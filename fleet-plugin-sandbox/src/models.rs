@@ -330,7 +330,7 @@ fn blocks(content: &[ContentBlock]) -> usize {
         .iter()
         .map(|block| match block {
             ContentBlock::Text(text) => text.len(),
-            ContentBlock::Image(_) => 0,
+            ContentBlock::Attachment(_) => 0,
         })
         .fold(0, usize::saturating_add)
 }

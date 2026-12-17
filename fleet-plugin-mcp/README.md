@@ -136,11 +136,11 @@ the stream means it does not support this revision. Responses may have at most 3
 Results keep the order of their content:
 
 - Text is returned as text.
-- Images are stored as blobs for the agent. An image Fleet cannot store or does not
+- Images and WAV, MP3 and M4A audio are stored as blobs for the agent. Media Fleet cannot store or does not
   recognize, such as one in an unsupported format, is replaced by a note.
 - Embedded text resources are returned as their text, and resource links as their name
   and URI.
-- Audio and embedded binary resources are replaced by a note naming their type.
+- Unsupported audio and embedded binary resources are replaced by a note naming their type.
 - Other content types are not part of this revision and make the result invalid.
 
 `structuredContent` is returned as structured content, including `null`. Models see only

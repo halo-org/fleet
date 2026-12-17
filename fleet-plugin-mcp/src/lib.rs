@@ -22,7 +22,7 @@ pub(crate) use self::{
             blobs::{self, BlobsErrorKind},
             call_state,
             tool_calls::{self, ToolCallsErrorKind},
-            types::{ContentBlock, Tool, ToolContext, ToolOutput},
+            types::{Attachment, ContentBlock, Tool, ToolContext, ToolOutput},
         },
     },
     config::Config,
@@ -265,19 +265,27 @@ fn toolkit<'a>(name: &str, tools: impl IntoIterator<Item = &'a Tool>) -> Toolkit
     }
 }
 
-/// Stores the output's images as blobs.
+/// Stores the output's attachments as blobs.
 ///
-/// Images Fleet cannot store or does not recognize as images become a note in their place.
+/// Attachments Fleet cannot store or does not recognize become a note in their place.
 async fn store(output: Output) -> Result<ToolOutput, ToolsError> {
     let mut content = Vec::with_capacity(output.content.len());
     for block in output.content {
         content.push(match block {
             Block::Text(text) => ContentBlock::Text(text),
-            Block::Image { media_type, data } => {
+            Block::Attachment { media_type, data } => {
                 match blobs::put(media_type.clone(), data).await {
-                    Ok((id, metadata)) if metadata.image.is_some() => ContentBlock::Image(id),
+                    Ok((id, metadata))
+                        if metadata.image.is_some() || calling::supports_audio(&metadata.media_type) =>
+                    {
+                        ContentBlock::Attachment(Attachment {
+                            blob_id: id,
+                            media_type: metadata.media_type,
+                            name: None,
+                        })
+                    }
                     Ok(_) => ContentBlock::Text(format!(
-                        "An image of type {media_type} was omitted because Fleet does not support its format."
+                        "An attachment of type {media_type} was omitted because Fleet does not support its format."
                     )),
                     Err(error)
                         if matches!(
@@ -286,7 +294,7 @@ async fn store(output: Output) -> Result<ToolOutput, ToolsError> {
                         ) =>
                     {
                         ContentBlock::Text(format!(
-                            "An image of type {media_type} was omitted because Fleet could not store it: {}",
+                            "An attachment of type {media_type} was omitted because Fleet could not store it: {}",
                             error.message
                         ))
                     }
@@ -297,7 +305,7 @@ async fn store(output: Output) -> Result<ToolOutput, ToolsError> {
                                 _ => Recovery::Unknown,
                             },
                             message: format!(
-                                "could not store an image of the tool result: {}",
+                                "could not store an attachment of the tool result: {}",
                                 error.message
                             ),
                         });

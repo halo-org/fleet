@@ -50,7 +50,7 @@ impl WasmModels {
     }
 
     pub(crate) fn set_blobs(&mut self, blobs: Option<crate::WasmBlobs>) {
-        self.blobs = blobs;
+        self.blobs = blobs.map(crate::WasmBlobs::for_model);
     }
 
     pub(crate) async fn get(&self, name: &str) -> Result<Option<Model>, WasmError> {
@@ -87,7 +87,7 @@ impl WasmModels {
         let environment = self.environment.clone();
         let workers = self.workers.clone();
         let context = types::ModelContext::new(name, context);
-        let blobs = self.blobs.as_ref().map(crate::WasmBlobs::for_model);
+        let blobs = self.blobs.clone();
         let continuation = continuation.map(types::ModelContinuation::from);
         let input = input.iter().map(types::ModelInput::from).collect();
         let (sender, receiver) = mpsc::channel(0);
@@ -153,7 +153,7 @@ impl WasmModels {
         input: &[ModelInput],
         instructions: Option<&str>,
     ) -> Result<ModelCompactionResponse, WasmError> {
-        let blobs = self.blobs.as_ref().map(crate::WasmBlobs::for_model);
+        let blobs = self.blobs.clone();
         let mut store = WasmState::new(self.environment.clone(), self.workers.clone())
             .with_blobs(blobs)
             .into_store(self.instance.engine());

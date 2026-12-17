@@ -5,21 +5,22 @@ use fleet_kit::{Blobs, BlobsErrorKind};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, btree_map::Entry};
 
-const MAX_IMAGES: usize = 1_500;
+const MAX_PARTS: usize = 1_500;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_AUDIO_URL_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_REQUEST_BYTES: u64 = 40 * 1024 * 1024;
 
 pub fn label(uri: &str) -> String {
     format!("Image reference: {uri} (Markdown: ![alt](URI) or [link](URI))")
 }
 
-/// Only image parts carry pixels. Provider tool payloads and text are not attachments.
-fn images(values: &mut [Value]) -> Vec<(Option<&str>, &mut Value)> {
-    let mut images = Vec::new();
+/// Only explicit input parts carry media. Provider tool payloads and text are not attachments.
+fn parts(values: &mut [Value]) -> Vec<(Option<&str>, &mut Value)> {
+    let mut attachments = Vec::new();
     for item in values {
         let field = match item.get("type").and_then(Value::as_str) {
-            Some("input_image") => {
-                images.push((None, item));
+            Some("input_image" | "input_audio") => {
+                attachments.push((None, item));
                 continue;
             }
             Some("message") => "content",
@@ -31,20 +32,28 @@ fn images(values: &mut [Value]) -> Vec<(Option<&str>, &mut Value)> {
         };
         let mut previous = None;
         for part in parts {
-            if part.get("type").and_then(Value::as_str) == Some("input_image") {
-                images.push((previous.take(), part));
+            if matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("input_image" | "input_audio")
+            ) {
+                attachments.push((previous.take(), part));
             } else {
                 previous = part.get("text").and_then(Value::as_str);
             }
         }
     }
-    images
+    attachments
 }
 
-fn image_url(image: &mut Value) -> Result<&mut String, OpenAiError> {
-    match image.get_mut("image_url") {
+fn url(part: &mut Value) -> Result<&mut String, OpenAiError> {
+    let field = if part["type"] == "input_audio" {
+        "audio_url"
+    } else {
+        "image_url"
+    };
+    match part.get_mut(field) {
         Some(Value::String(url)) => Ok(url),
-        _ => Err(invalid("image has no usable URL")),
+        _ => Err(invalid("attachment has no usable URL")),
     }
 }
 
@@ -55,22 +64,27 @@ pub async fn resolve<B: Blobs + Sync>(
 where
     B::Error: Send + Sync,
 {
-    let mut images = images(values);
-    let mut omitted = images.len();
+    let mut attachments = parts(values);
+    let mut omitted = attachments.len();
     let mut remaining = MAX_REQUEST_BYTES;
     let mut loaded = BTreeMap::new();
-    for (index, (_, image)) in images.iter_mut().enumerate().rev().take(MAX_IMAGES) {
+    for (index, (_, part)) in attachments.iter_mut().enumerate().rev().take(MAX_PARTS) {
         if remaining == 0 {
             break;
         }
-        let url = image_url(image)?;
-        let (size, data) = match loaded.entry(url.clone()) {
+        let audio = part["type"] == "input_audio";
+        let url = url(part)?;
+        let (size, data) = match loaded.entry((url.clone(), audio)) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => match load(blobs, url, remaining).await? {
-                Image::Loaded(size, data) => entry.insert((size, data)),
-                Image::OverBudget => break,
-                Image::Missing => {
-                    **image = json!({"type": "input_text", "text": "[Image no longer available.]"});
+            Entry::Vacant(entry) => match load(blobs, url, remaining, audio).await? {
+                Inline::Loaded(size, data) => entry.insert((size, data)),
+                Inline::OverBudget => break,
+                Inline::Missing => {
+                    let kind = if audio { "Audio" } else { "Image" };
+                    **part = json!({
+                        "type": "input_text",
+                        "text": format!("[{kind} no longer available.]"),
+                    });
                     omitted = index;
                     continue;
                 }
@@ -83,14 +97,19 @@ where
         url.clone_from(data);
         omitted = index;
     }
-    for (_, image) in images.into_iter().take(omitted) {
-        *image = json!({
+    for (_, part) in attachments.into_iter().take(omitted) {
+        let kind = if part["type"] == "input_audio" {
+            "Audio"
+        } else {
+            "Image"
+        };
+        *part = json!({
             "type": "input_text",
-            "text": "[Image omitted to fit the request.]",
+            "text": format!("[{kind} omitted to fit the request.]"),
         });
     }
     let mut references = BTreeMap::new();
-    for (reference, (_, data)) in loaded {
+    for ((reference, _), (_, data)) in loaded {
         references
             .entry(data)
             .or_insert_with(Vec::new)
@@ -99,52 +118,65 @@ where
     Ok(references)
 }
 
-enum Image {
+enum Inline {
     Loaded(u64, String),
     Missing,
     OverBudget,
 }
 
-async fn load<B: Blobs + Sync>(blobs: &B, url: &str, remaining: u64) -> Result<Image, OpenAiError>
+async fn load<B: Blobs + Sync>(
+    blobs: &B,
+    url: &str,
+    remaining: u64,
+    audio: bool,
+) -> Result<Inline, OpenAiError>
 where
     B::Error: Send + Sync,
 {
     let id = fleet_kit::parse_blob_uri(url).ok_or_else(|| {
         OpenAiError::new(
             ModelsErrorKind::InvalidCompaction,
-            "image has no durable blob reference",
+            "attachment has no durable blob reference",
         )
     })?;
     let info = match blobs.get(id).await {
         Ok(Some(info)) => info,
-        Ok(None) => return Ok(Image::Missing),
-        Err(error) if error.kind() == BlobsErrorKind::NotFound => return Ok(Image::Missing),
+        Ok(None) => return Ok(Inline::Missing),
+        Err(error) if error.kind() == BlobsErrorKind::NotFound => return Ok(Inline::Missing),
         Err(error) => return Err(blob_error(id, error)),
     };
-    if info.image.is_none()
-        || !matches!(
+    let valid = if audio {
+        matches!(
             info.media_type.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            "audio/mp4" | "audio/mpeg" | "audio/wav"
         )
+    } else {
+        info.image.is_some()
+            && info.size <= MAX_IMAGE_BYTES
+            && matches!(
+                info.media_type.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            )
+    };
+    if !valid {
+        return Err(invalid("unsupported attachment type or size"));
+    }
+    if info.size > remaining
+        || (audio
+            && info.size.div_ceil(3).saturating_mul(4).saturating_add(32) > MAX_AUDIO_URL_BYTES)
     {
-        return Err(invalid("blob is not a supported image"));
+        return Ok(Inline::OverBudget);
     }
-    if info.size > MAX_IMAGE_BYTES {
-        return Err(invalid("image input exceeds request limits"));
-    }
-    if info.size > remaining {
-        return Ok(Image::OverBudget);
-    }
-    let bytes = match blobs.read(id, MAX_IMAGE_BYTES).await {
+    let bytes = match blobs.read(id, remaining).await {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == BlobsErrorKind::NotFound => return Ok(Image::Missing),
+        Err(error) if error.kind() == BlobsErrorKind::NotFound => return Ok(Inline::Missing),
         Err(error) => return Err(blob_error(id, error)),
     };
     if u64::try_from(bytes.len()).ok() != Some(info.size) {
-        return Err(invalid("image blob size changed"));
+        return Err(invalid("attachment size changed"));
     }
     let data = format!("data:{};base64,{}", info.media_type, STANDARD.encode(bytes));
-    Ok(Image::Loaded(info.size, data))
+    Ok(Inline::Loaded(info.size, data))
 }
 
 pub fn retain(
@@ -152,8 +184,8 @@ pub fn retain(
     references: &BTreeMap<String, Vec<String>>,
     continuation: bool,
 ) -> Result<(), OpenAiError> {
-    for (previous, image) in images(values) {
-        let url = image_url(image)?;
+    for (previous, part) in parts(values) {
+        let url = url(part)?;
         let candidates = references.get(url).ok_or_else(|| {
             OpenAiError::new(
                 if continuation {
@@ -161,7 +193,7 @@ pub fn retain(
                 } else {
                     ModelsErrorKind::Other
                 },
-                "compaction retained an image without a durable blob reference",
+                "compaction retained an attachment without a durable blob reference",
             )
         })?;
         // Different owners can send identical bytes. Never substitute another owner's ID.
@@ -173,7 +205,8 @@ pub fn retain(
         {
             url.clone_from(reference);
         } else {
-            *image = json!({"type": "input_text", "text": "[Image omitted: ambiguous reference.]"});
+            *part =
+                json!({"type": "input_text", "text": "[Attachment omitted: ambiguous reference.]"});
         }
     }
     Ok(())
@@ -277,7 +310,7 @@ pub(super) mod tests {
         let source = error.source().unwrap();
 
         assert_eq!(error.kind(), ModelsErrorKind::Other);
-        assert_eq!(error.to_string(), "could not load image 1");
+        assert_eq!(error.to_string(), "could not load attachment 1");
         assert_eq!(source.to_string(), "blob not found");
     }
 

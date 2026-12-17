@@ -201,7 +201,13 @@ mod tests {
             mode: MessageMode::Queue,
             content: images
                 .iter()
-                .map(|&id| ContentBlock::Image(id.into()))
+                .map(|&id| {
+                    ContentBlock::Attachment(fleet_core::Attachment {
+                        blob_id: id.into(),
+                        media_type: "image/*".into(),
+                        name: None,
+                    })
+                })
                 .collect(),
         }
     }
@@ -503,7 +509,9 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_matches!(event.payload, fleet_core::EventPayload::Input(_, _, content) if content == [ContentBlock::Image(id)]);
+                let expected = message(&[id.into()]).content;
+                assert_matches!(event.payload, fleet_core::EventPayload::Input(_, _, content)
+                    if content == expected);
             }
             store.delete_agent(1.into()).await.unwrap();
             assert_eq!(store.get(id).await.unwrap(), None);

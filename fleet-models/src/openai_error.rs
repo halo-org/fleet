@@ -14,7 +14,7 @@ pub struct OpenAiError {
 enum Detail {
     Message(&'static str),
     Source(&'static str, Box<dyn core::error::Error + Send + Sync>),
-    Image {
+    Attachment {
         id: BlobId,
         source: Box<dyn core::error::Error + Send + Sync>,
     },
@@ -65,7 +65,7 @@ impl OpenAiError {
         Self {
             kind,
             recovery: Recovery::Unknown,
-            detail: Detail::Image {
+            detail: Detail::Attachment {
                 id,
                 source: Box::new(source),
             },
@@ -92,6 +92,21 @@ impl OpenAiError {
         }
     }
 
+    pub(crate) fn unsupported_upload(&self) -> bool {
+        matches!(
+            self.detail,
+            Detail::Api {
+                status: Some(
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                        | StatusCode::NOT_IMPLEMENTED
+                ),
+                ..
+            }
+        )
+    }
+
     pub(crate) fn with_recovery(self, recovery: Recovery) -> Self {
         Self { recovery, ..self }
     }
@@ -100,7 +115,7 @@ impl OpenAiError {
 impl fmt::Display for OpenAiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.detail {
-            Detail::Image { id, source: _ } => write!(f, "could not load image {id}"),
+            Detail::Attachment { id, source: _ } => write!(f, "could not load attachment {id}"),
             Detail::Message(message) | Detail::Source(message, _) => f.write_str(message),
             Detail::Api {
                 status,
@@ -130,7 +145,7 @@ impl fmt::Display for OpenAiError {
 impl core::error::Error for OpenAiError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.detail {
-            Detail::Source(_, source) | Detail::Image { source, .. } => Some(source.as_ref()),
+            Detail::Source(_, source) | Detail::Attachment { source, .. } => Some(source.as_ref()),
             Detail::Message(_) | Detail::Api { .. } => None,
         }
     }

@@ -3,9 +3,9 @@
 //! Without optional features, the store exposes [`fleet_core::ClientStore`] and
 //! [`fleet_core::RuntimeStore`] and does not depend on `fleet-kit`.
 //!
-//! The `blobs` feature implements `fleet_kit::Blobs` and resumable image uploads. Payloads
+//! The `blobs` feature implements `fleet_kit::Blobs` and resumable attachment uploads. Payloads
 //! are raw values in separate tables, not embedded in event JSON. Published blobs are immutable
-//! and retained until their owner is deleted. Image validation and ownership are maintained
+//! and retained until their owner is deleted. Attachment validation and ownership are maintained
 //! with all feature sets.
 //!
 //! Stall deadlines are maintained with all feature sets. Hosts must run `Store::expire_stalls`

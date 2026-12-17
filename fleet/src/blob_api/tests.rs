@@ -116,13 +116,102 @@ fn uploads_publish_only_after_completion_and_return_safe_image_responses() {
 }
 
 #[test]
+fn named_attachments_and_legacy_images_round_trip() {
+    use crate::api_types::ApiContentBlock;
+
+    for block in [
+        json!({
+            "type": "attachment",
+            "blob_id": "42",
+            "media_type": "audio/mp4",
+            "name": "demo.m4a",
+        }),
+        json!({"type": "attachment", "blob_id": "43", "media_type": "video/mp4"}),
+        json!({"type": "image", "blob_id": "44"}),
+    ] {
+        let input: ApiContentBlock = serde_json::from_value(block.clone()).unwrap();
+        let content = fleet_core::ContentBlock::from(input);
+        let output = serde_json::to_value(ApiContentBlock::from(content)).unwrap();
+        assert_eq!(output, block);
+    }
+}
+
+#[test]
+fn video_playback_reads_single_byte_ranges() {
+    let fleet = Fleet::new(Store::memory().unwrap(), None);
+    let video = include_bytes!("../../../fleet-store/tests/fixtures/video.mp4");
+    runtime().block_on(async {
+        let response = call(
+            &fleet,
+            "POST",
+            "/uploads",
+            json!({
+                "id":"1", "media_type":"video/mp4", "size":video.len(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            patch(&fleet, 0, video).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let id = fleet.blob_store().complete_upload(1).await.unwrap();
+        let url = format!("/blobs/{id}");
+        let head = call(&fleet, "HEAD", &url, json!({})).await;
+        assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            video.len().to_string()
+        );
+        for (range, start, end) in [
+            ("4-7", 4, 8),
+            ("3-9999999999999999999999999", 3, video.len()),
+            ("abc-", 0, video.len()),
+            ("5-2", 0, video.len()),
+            ("0-1,3-4", 0, video.len()),
+            ("8-", 8, video.len()),
+            ("-4", video.len() - 4, video.len()),
+            ("9999-", 0, 0),
+        ] {
+            let request = Request::get(&url)
+                .header(header::RANGE, format!("bytes={range}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let response = crate::api::handle(fleet.clone(), request).await.unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            if end == 0 {
+                assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+                assert_eq!(
+                    response.headers()[header::CONTENT_RANGE],
+                    format!("bytes */{}", video.len())
+                );
+                continue;
+            }
+            if start == 0 {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::CONTENT_RANGE));
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+            assert_eq!(
+                response.headers()[header::CONTENT_RANGE],
+                format!("bytes {start}-{}/{}", end - 1, video.len())
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes, &video[start..end]);
+        }
+    });
+}
+
+#[test]
 fn uploads_reject_invalid_content_and_oversized_chunks_without_advancing() {
     let fleet = Fleet::new(Store::memory().unwrap(), None);
 
     runtime().block_on(async {
         for input in [
             json!({"id": "1", "media_type": "image/svg+xml", "size": 3}),
-            json!({"id": "1", "media_type": "image/png", "size": MAX_BLOB_BYTES + 1}),
+            json!({"id": "1", "media_type": "image/png", "size": 10 * 1024 * 1024 + 1}),
             json!({"id": "1", "media_type": "image/png", "size": 0}),
         ] {
             assert!(

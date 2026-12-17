@@ -9,6 +9,7 @@ mod agents;
 mod authentication;
 mod blobs;
 mod extensions;
+mod media;
 mod ports;
 mod registry;
 mod roles;
@@ -31,9 +32,11 @@ pub use self::{
         OAuthConfig, OAuthEndpoints, OAuthRegisteredClient, OAuthRegistration, OAuthServer,
     },
     blobs::{
-        BlobMetadata, Blobs, BlobsErrorKind, ImageDimensions, NoBlobs, blob_uri, parse_blob_uri,
+        BlobMetadata, BlobReferences, Blobs, BlobsErrorKind, ImageDimensions, NoBlobs, blob_uri,
+        parse_blob_uri,
     },
     extensions::Extension,
+    media::{audio_video_type, is_audio_video},
     ports::{Queries, QueriesErrorKind},
     registry::{Registry, RegistryErrorKind},
     roles::{RoleStore, RoleStoreErrorKind, RoleVersion, StoredRole},
