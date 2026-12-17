@@ -22,6 +22,7 @@ enum Start {
     Reasoning,
     ToolCall(String, String),
     ProviderToolCall(String),
+    Video(String),
 }
 
 pub struct Decoder<'a> {
@@ -36,6 +37,7 @@ pub struct Decoder<'a> {
     last_phase: Option<api::Phase>,
     has_tool_call: bool,
     usage: ModelUsage,
+    videos: super::video::Files,
 }
 
 impl<'a> Decoder<'a> {
@@ -56,6 +58,7 @@ impl<'a> Decoder<'a> {
             offset: 0,
             last_phase: None,
             has_tool_call: false,
+            videos: BTreeMap::new(),
             usage: ModelUsage {
                 input: 0,
                 output: 0,
@@ -64,6 +67,10 @@ impl<'a> Decoder<'a> {
                 context: 0,
             },
         }
+    }
+
+    pub fn set_videos(&mut self, files: super::video::Files) {
+        self.videos = files;
     }
 
     pub fn decode(&mut self, event: api::Event) -> Result<Step, OpenAiError> {
@@ -186,6 +193,14 @@ impl<'a> Decoder<'a> {
                 );
                 (Start::ToolCall(call_id, name), chunk)
             }
+            api::Output::Video { id } => {
+                let chunk = ModelResponseChunk::ProviderToolCallStart(
+                    index,
+                    id.clone().into(),
+                    "video_read".into(),
+                );
+                (Start::Video(id), chunk)
+            }
             api::Output::WebSearchCall { id, .. } => {
                 let chunk = ModelResponseChunk::ProviderToolCallStart(
                     index,
@@ -286,6 +301,9 @@ impl<'a> Decoder<'a> {
                     content,
                     payload: item.to_string(),
                 })
+            }
+            (Start::Video(start), api::Output::Video { id }) if *start == id => {
+                ModelOutput::ProviderToolCall(super::video::record(id, item.clone(), &self.videos)?)
             }
             _ => return Err(protocol("model output does not match its start")),
         };

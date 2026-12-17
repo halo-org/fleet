@@ -41,6 +41,8 @@ pub struct Metadata {
     pub size: u64,
     pub image: Option<(u32, u32)>,
     pub digest: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_digests: Vec<[u8; 32]>,
 }
 
 pub fn new_id(
@@ -157,6 +159,13 @@ enum Source {
     Compaction,
 }
 
+pub fn is_media(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "audio/wav" | "audio/mpeg" | "audio/mp4" | "video/mp4"
+    )
+}
+
 pub fn attach(
     records: &mut Index<'_>,
     agent: u128,
@@ -174,8 +183,22 @@ fn validate(
     let mut size = 0_u64;
     let mut count = 0_u32;
     for block in content {
-        let data::ContentBlock::Image(id) = *block else {
-            continue;
+        let (id, media_type) = match block {
+            data::ContentBlock::Text(_) => continue,
+            data::ContentBlock::Image(id) => (*id, None),
+            data::ContentBlock::Attachment {
+                blob_id,
+                media_type,
+                name,
+            } => {
+                if name
+                    .as_ref()
+                    .is_some_and(|name| name.len() > 1024 || name.contains(char::is_control))
+                {
+                    return Err(StoreError::InvalidBlob);
+                }
+                (*blob_id, Some(media_type))
+            }
         };
         let Some(metadata) = records.get::<Metadata>(&records::key(METADATA, id, &[]))? else {
             if !matches!(source, Source::Message)
@@ -187,7 +210,13 @@ fn validate(
             }
             return Err(StoreError::BlobNotFound);
         };
-        if metadata.image.is_none() {
+        if media_type.map_or_else(
+            || metadata.image.is_none(),
+            |media_type| {
+                *media_type != metadata.media_type
+                    || (metadata.image.is_none() && !is_media(media_type))
+            },
+        ) {
             return Err(StoreError::InvalidBlob);
         }
         count = count.saturating_add(1);

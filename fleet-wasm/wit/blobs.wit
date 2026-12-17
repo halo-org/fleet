@@ -30,6 +30,14 @@ interface blobs {
     /// Returns metadata without loading the payload.
     get: async func(id: blob-id) -> result<option<blob-metadata>, blobs-error>;
 
+    /// A hint scoped to one model provider. May be evicted at any time.
+    /// Check access to the blob and validity of the remote copy before reuse.
+    cached-reference: func(id: blob-id) -> option<string>;
+
+    /// Remembers an opaque remote file reference for subsequent model calls.
+    /// Ignored outside model calls and for references over 256 bytes.
+    cache-reference: func(id: blob-id, reference: string);
+
     /// Reads the complete blob. The host may enforce a smaller limit.
     read: async func(id: blob-id, limit: u64) -> result<list<u8>, blobs-error>;
 

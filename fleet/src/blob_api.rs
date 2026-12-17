@@ -4,7 +4,7 @@ use crate::{
 };
 use core::{convert::Infallible, error::Error};
 use fleet_kit::Blobs as _;
-use fleet_store::{MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, StoreError, Upload};
+use fleet_store::{MAX_UPLOAD_CHUNK_BYTES, StoreError, Upload};
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
     Method, Response, StatusCode,
@@ -109,7 +109,7 @@ where
             api::empty_response(StatusCode::NO_CONTENT)
         }
         (&Method::GET | &Method::HEAD, ["", "blobs", id]) => {
-            read_blob(fleet, api::parse_id(id)?, parts.method == Method::HEAD).await?
+            read_blob(fleet, api::parse_id(id)?, parts).await?
         }
         (_, ["", "uploads"] | ["", "uploads", _, "complete"]) => {
             return Err(ApiError::MethodNotAllowed("POST"));
@@ -169,7 +169,7 @@ pub fn secure_response(mut response: Response<ResponseBody>) -> Response<Respons
 async fn read_blob(
     fleet: &Fleet,
     id: fleet_core::BlobId,
-    head: bool,
+    parts: &Parts,
 ) -> Result<Response<ResponseBody>, ApiError> {
     let info = fleet
         .blob_store()
@@ -177,42 +177,96 @@ async fn read_blob(
         .await
         .map_err(ApiError::Blob)?
         .ok_or(ApiError::Blob(StoreError::BlobNotFound))?;
-    let mut response = if head {
-        api::empty_response(StatusCode::OK)
-    } else {
+    let mut range = 0..info.size;
+    let mut response = api::empty_response(StatusCode::OK);
+    let headers = &parts.headers;
+    response.headers_mut().insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    if parts.method == Method::GET {
+        if !headers.contains_key(header::IF_RANGE)
+            && headers.get_all(header::RANGE).iter().count() == 1
+            && let Some(value) = headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok())
+            && let Some((unit, spec)) = value.split_once('=')
+            && unit.eq_ignore_ascii_case("bytes")
+            && let Some(selected) = byte_range(spec, info.size)
+        {
+            if selected.is_empty() {
+                *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                response.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    content_range(&format!("*/{}", info.size))?,
+                );
+                return Ok(response);
+            }
+            range = selected;
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let last = range.end.saturating_sub(1);
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                content_range(&format!("{}-{last}/{}", range.start, info.size))?,
+            );
+        }
         let content = fleet
             .blob_store()
-            .read(id, MAX_BLOB_BYTES)
+            .read_blob_range(id, range.clone())
             .await
             .map_err(ApiError::Blob)?;
-        Response::new(
-            Full::new(Bytes::from(content))
-                .map_err(|never: Infallible| match never {})
-                .boxed_unsync(),
-        )
-    };
+        *response.body_mut() = Full::new(Bytes::from(content))
+            .map_err(|never: Infallible| match never {})
+            .boxed_unsync();
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         info.media_type
             .parse()
             .map_err(|_| ApiError::Blob(StoreError::InvalidBlob))?,
     );
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, info.size.into());
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        range.end.saturating_sub(range.start).into(),
+    );
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        header::HeaderValue::from_static(if info.image.is_some() {
-            "inline"
-        } else {
-            "attachment"
-        }),
+        header::HeaderValue::from_static(
+            if info.image.is_some() || fleet_kit::is_audio_video(&info.media_type) {
+                "inline"
+            } else {
+                "attachment"
+            },
+        ),
     );
     response.headers_mut().insert(
         "content-security-policy",
         header::HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     Ok(response)
+}
+
+fn content_range(range: &str) -> Result<header::HeaderValue, ApiError> {
+    format!("bytes {range}")
+        .parse()
+        .map_err(|_| ApiError::Blob(StoreError::InvalidBlob))
+}
+
+fn byte_range(spec: &str, size: u64) -> Option<core::ops::Range<u64>> {
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().unwrap_or(u64::MAX))
+    };
+    let (first, last) = spec.split_once('-')?;
+    if first.is_empty() {
+        return Some(size.saturating_sub(number(last)?)..size);
+    }
+    let start = number(first)?;
+    if last.is_empty() {
+        return Some(start..size);
+    }
+    let last = number(last)?;
+    (start <= last).then(|| start..last.saturating_add(1).min(size))
 }
 
 fn upload_response(
@@ -258,12 +312,12 @@ pub const fn error_details(error: &StoreError) -> (StatusCode, &'static str, &'s
         StoreError::BlobTooLarge => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "limit_exceeded",
-            "Image or upload capacity limit exceeded",
+            "Attachment or upload capacity limit exceeded",
         ),
         StoreError::InvalidBlob => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_image",
-            "Invalid, unsupported, or oversized image",
+            "invalid_attachment",
+            "Invalid, unsupported, or oversized attachment",
         ),
         StoreError::UploadConflict => (
             StatusCode::CONFLICT,

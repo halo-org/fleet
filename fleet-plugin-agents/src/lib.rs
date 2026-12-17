@@ -15,8 +15,8 @@ pub(crate) use self::{
             roles,
             tool_calls::{self, ToolCallsErrorKind},
             types::{
-                AgentId, BlobId, Configured, ContentBlock, ModelOutput, Tool, ToolContext,
-                ToolOutput,
+                AgentId, Attachment, BlobId, Configured, ContentBlock, ModelOutput, Tool,
+                ToolContext, ToolOutput,
             },
         },
     },
@@ -26,8 +26,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use wit_bindgen::StreamReader;
 
-const IMAGE_COUNT_LIMIT: usize = 20;
-const IMAGE_SIZE_LIMIT: u64 = 40 * 1024 * 1024;
+const ATTACHMENT_COUNT_LIMIT: usize = 20;
+const ATTACHMENT_SIZE_LIMIT: u64 = 40 * 1024 * 1024;
 
 struct Agents;
 
@@ -44,8 +44,8 @@ struct Input {
     #[serde(default)]
     parameters: Map<String, Value>,
     prompt: String,
-    #[serde(default)]
-    images: Vec<String>,
+    #[serde(default, alias = "images")]
+    attachments: Vec<String>,
     title: Option<String>,
     task: Option<String>,
 }
@@ -159,28 +159,32 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
     if let Some(title) = input.title {
         extensions.insert("fleet.title".into(), title.into());
     }
-    if input.images.len() > IMAGE_COUNT_LIMIT {
+    if input.attachments.len() > ATTACHMENT_COUNT_LIMIT {
         return Err(Error::Input(format!(
-            "Attach at most {IMAGE_COUNT_LIMIT} images."
+            "Attach at most {ATTACHMENT_COUNT_LIMIT} attachments."
         )));
     }
     let mut prompt = vec![ContentBlock::Text(input.prompt)];
     let mut size = 0_u64;
-    for reference in &input.images {
-        let image = match fleet_kit::parse_blob_uri(reference) {
-            Some(id) => image_size(id.into()).await?.map(|size| (id, size)),
+    for reference in &input.attachments {
+        let attachment = match fleet_kit::parse_blob_uri(reference) {
+            Some(id) => attachment_metadata(id.into()).await?.map(|info| (id, info)),
             None => None,
         };
-        let Some((id, image_size)) = image else {
+        let Some((id, info)) = attachment else {
             return Err(Error::Input(format!(
-                "Image reference {reference} is not an available image."
+                "Attachment {reference} is unavailable."
             )));
         };
-        size = size.saturating_add(image_size);
-        prompt.push(ContentBlock::Image(blob_id(id.into())));
+        size = size.saturating_add(info.size);
+        prompt.push(ContentBlock::Attachment(Attachment {
+            blob_id: blob_id(id.into()),
+            media_type: info.media_type,
+            name: None,
+        }));
     }
-    if size > IMAGE_SIZE_LIMIT {
-        return Err(Error::Input("Attach at most 40 MiB of images.".into()));
+    if size > ATTACHMENT_SIZE_LIMIT {
+        return Err(Error::Input("Attach at most 40 MiB of attachments.".into()));
     }
     let agent = agents::create(
         "agent".into(),
@@ -256,11 +260,11 @@ async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutp
     })
 }
 
-async fn image_size(id: u128) -> Result<Option<u64>, Error> {
+async fn attachment_metadata(id: u128) -> Result<Option<blobs::BlobMetadata>, Error> {
     match blobs::get(blob_id(id)).await {
-        Ok(metadata) => Ok(metadata
-            .filter(|metadata| metadata.image.is_some())
-            .map(|metadata| metadata.size)),
+        Ok(metadata) => Ok(metadata.filter(|metadata| {
+            metadata.image.is_some() || fleet_kit::is_audio_video(&metadata.media_type)
+        })),
         Err(error)
             if matches!(
                 error.kind,
@@ -269,7 +273,7 @@ async fn image_size(id: u128) -> Result<Option<u64>, Error> {
         {
             Ok(None)
         }
-        Err(error) => Err(service_error("failed to read image", &error.message)),
+        Err(error) => Err(service_error("failed to read attachment", &error.message)),
     }
 }
 
@@ -352,13 +356,13 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
             "type": "string",
             "description": "The complete task. The agent cannot see this conversation.",
         },
-        "images": {
+        "attachments": {
             "type": "array",
             "items": {
                 "type": "string",
             },
-            "maxItems": IMAGE_COUNT_LIMIT,
-            "description": "Image URIs (fleet://blob/<decimal>) to attach after the prompt.",
+            "maxItems": ATTACHMENT_COUNT_LIMIT,
+            "description": "Attachment URIs (fleet://blob/<decimal>) to attach after the prompt.",
         },
         "title": {
             "type": "string",

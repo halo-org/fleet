@@ -153,7 +153,7 @@ fn text(content: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text(text) => Some(text.as_str()),
-            ContentBlock::Image(_) => None,
+            ContentBlock::Attachment(_) => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

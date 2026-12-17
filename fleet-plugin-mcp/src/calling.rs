@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 /// The most bytes a tool result may have.
 pub const MAX_SIZE: usize = 32 * 1024 * 1024;
 
-/// The output of a tool call, with images still to be stored.
+/// The output of a tool call, with attachments still to be stored.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Output {
     pub content: Vec<Block>,
@@ -49,7 +49,7 @@ pub enum Attempt {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Block {
     Text(String),
-    Image { media_type: String, data: Vec<u8> },
+    Attachment { media_type: String, data: Vec<u8> },
 }
 
 #[derive(Deserialize)]
@@ -72,8 +72,7 @@ enum Content {
         mime_type: String,
     },
     Audio {
-        #[serde(rename = "data")]
-        _data: String,
+        data: String,
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
@@ -250,6 +249,10 @@ fn output(reply: Reply) -> Result<Called, Error> {
     }
 }
 
+pub fn supports_audio(media_type: &str) -> bool {
+    matches!(media_type, "audio/wav" | "audio/mp4" | "audio/mpeg")
+}
+
 fn unsupported_capabilities(capabilities: &[String]) -> Output {
     Output::error(if capabilities.is_empty() {
         "This tool needs a client capability that Fleet does not support yet. Try another approach."
@@ -287,14 +290,22 @@ pub fn complete(mut result: Map<String, Value>) -> Result<Output, Error> {
                 has_text = true;
                 Block::Text(text)
             }
-            Content::Image { data, mime_type } => Block::Image {
+            Content::Image { data, mime_type } => Block::Attachment {
                 data: STANDARD.decode(data).map_err(|error| {
                     Error::Malformed(format!("an image is not valid base64: {error}"))
                 })?,
                 media_type: mime_type,
             },
+            Content::Audio { data, mime_type } if supports_audio(&mime_type) => {
+                Block::Attachment {
+                    data: STANDARD.decode(data).map_err(|error| {
+                        Error::Malformed(format!("audio is not valid base64: {error}"))
+                    })?,
+                    media_type: mime_type,
+                }
+            }
             Content::Audio { mime_type, .. } => Block::Text(format!(
-                "Audio of type {mime_type} was omitted because Fleet does not support audio yet."
+                "Audio of type {mime_type} was omitted because Fleet does not support its format."
             )),
             Content::ResourceLink { uri, name } => {
                 Block::Text(format!("Resource link {name}: {uri}"))
@@ -543,13 +554,14 @@ mod tests {
             Output {
                 content: vec![
                     text("Before"),
-                    Block::Image {
+                    Block::Attachment {
                         media_type: "image/png".into(),
                         data: b"\x89PNG".to_vec(),
                     },
-                    text(
-                        "Audio of type audio/wav was omitted because Fleet does not support audio yet."
-                    ),
+                    Block::Attachment {
+                        media_type: "audio/wav".into(),
+                        data: vec![0, 0, 0]
+                    },
                     text("Resource link a.txt: file:///a.txt"),
                     text("Embedded"),
                     text(

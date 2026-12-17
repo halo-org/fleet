@@ -29,8 +29,8 @@ mod component {
             agents::{self, AgentsErrorKind, MessageId},
             blobs, call_state, configuration, tool_access,
             types::{
-                ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse, Tool,
-                ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
+                Attachment, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse,
+                Tool, ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
             },
             workers::{self, Connection, Listener},
         },
@@ -219,7 +219,9 @@ mod component {
                         for block in output.content {
                             match block {
                                 ContentBlock::Text(value) => texts.push(value),
-                                ContentBlock::Image(id) => images.push(ContentBlock::Image(id)),
+                                ContentBlock::Attachment(a) => {
+                                    images.push(ContentBlock::Attachment(a));
+                                }
                             }
                         }
                         json!({ "text": texts, "is_error": output.is_error })
@@ -364,7 +366,11 @@ mod component {
                 message: error.message,
             })?;
         Ok(ToolOutput {
-            content: vec![ContentBlock::Image(id)],
+            content: vec![ContentBlock::Attachment(Attachment {
+                blob_id: id,
+                media_type: "image/png".into(),
+                name: None,
+            })],
             structured_content: None,
             is_error: false,
         })

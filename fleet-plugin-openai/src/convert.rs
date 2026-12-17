@@ -112,7 +112,11 @@ impl From<types::ContentBlock> for ContentBlock {
     fn from(value: types::ContentBlock) -> Self {
         match value {
             types::ContentBlock::Text(text) => Self::Text(text),
-            types::ContentBlock::Image(id) => Self::Image(id.into()),
+            types::ContentBlock::Attachment(a) => Self::Attachment(fleet_core::Attachment {
+                blob_id: a.blob_id.into(),
+                media_type: a.media_type,
+                name: a.name,
+            }),
         }
     }
 }
@@ -121,7 +125,11 @@ impl From<ContentBlock> for types::ContentBlock {
     fn from(value: ContentBlock) -> Self {
         match value {
             ContentBlock::Text(text) => Self::Text(text),
-            ContentBlock::Image(id) => Self::Image(id.into()),
+            ContentBlock::Attachment(a) => Self::Attachment(types::Attachment {
+                blob_id: a.blob_id.into(),
+                media_type: a.media_type,
+                name: a.name,
+            }),
         }
     }
 }

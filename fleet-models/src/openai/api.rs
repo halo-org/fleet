@@ -43,6 +43,10 @@ pub struct Reasoning {
 pub enum Tool {
     Function(FunctionTool),
     Provider(ProviderTool),
+    VideoRead {
+        r#type: &'static str,
+        execution: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -109,6 +113,13 @@ pub enum Output {
         arguments: String,
         status: Option<String>,
     },
+    #[serde(
+        rename = "video_read_call",
+        alias = "video_read_call_output",
+        alias = "video_metadata_call",
+        alias = "video_metadata_call_output"
+    )]
+    Video { id: String },
     WebSearchCall {
         id: String,
         status: String,

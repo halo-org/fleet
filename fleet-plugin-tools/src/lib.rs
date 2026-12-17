@@ -145,10 +145,11 @@ impl From<WorkspacesError> for Error {
 impl From<BlobsError> for Error {
     fn from(error: BlobsError) -> Self {
         match error.kind {
-            BlobsErrorKind::TooLarge => {
-                Self::Input("The image is too large. Resize it with Bash before reading it.".into())
-            }
-            BlobsErrorKind::InvalidData => Self::Input("The image is invalid.".into()),
+            BlobsErrorKind::TooLarge => Self::Input(
+                "The attachment is too large. Resize or trim it with Bash before reading it."
+                    .into(),
+            ),
+            BlobsErrorKind::InvalidData => Self::Input("The attachment is invalid.".into()),
             _ => Self::Blobs(error),
         }
     }

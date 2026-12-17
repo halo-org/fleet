@@ -568,8 +568,19 @@ pub enum ConfiguredTool {
 pub enum ContentBlock {
     /// Text content.
     Text(String),
-    /// Image content stored as an immutable blob.
-    Image(BlobId),
+    /// Content supplied as an immutable blob.
+    Attachment(Attachment),
+}
+
+/// A blob supplied as message or tool content.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Attachment {
+    /// The original bytes.
+    pub blob_id: BlobId,
+    /// The media type of the blob.
+    pub media_type: String,
+    /// The filename supplied with this attachment.
+    pub name: Option<String>,
 }
 
 /// The ID of an immutable blob.

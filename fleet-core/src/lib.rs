@@ -39,9 +39,9 @@ pub use self::{
     role_instance::RoleInstance,
     runtime::run,
     types::{
-        Agent, AgentId, AgentState, BlobId, Compaction, Configured, ConfiguredTool, ContentBlock,
-        Event, EventCursor, EventPayload, JsonObject, JsonValue, Message, MessageId, MessageMode,
-        MessageOrigin, Model, ModelCompaction, ModelCompactionResponse, ModelContext,
+        Agent, AgentId, AgentState, Attachment, BlobId, Compaction, Configured, ConfiguredTool,
+        ContentBlock, Event, EventCursor, EventPayload, JsonObject, JsonValue, Message, MessageId,
+        MessageMode, MessageOrigin, Model, ModelCompaction, ModelCompactionResponse, ModelContext,
         ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance,
         ModelProviderToolCall, ModelProviderToolName, ModelReasoning, ModelResponse,
         ModelResponseChunk, ModelTool, ModelUsage, Prompt, PromptContext, PromptName, PromptOutput,

@@ -39,7 +39,7 @@ pub fn encode(
                 if compacted && continuation.is_none() && !matched {
                     items.push(encode_compacted_result(result));
                 } else {
-                    items.push(encode_result(result));
+                    encode_result(&mut items, result);
                 }
             }
             ModelInput::Compaction(source, compaction) => {
@@ -115,12 +115,23 @@ fn encode_compacted_result(result: &ToolResult) -> Value {
     encode_user(&content)
 }
 
-fn encode_result(result: &ToolResult) -> Value {
-    json!({
+fn encode_result(items: &mut Vec<Value>, result: &ToolResult) {
+    let (media, output): (Vec<_>, Vec<_>) = encode_content(&result.output.content)
+        .into_iter()
+        .partition(|part| {
+            matches!(
+                part["type"].as_str(),
+                Some("input_audio" | "input_video_reference")
+            )
+        });
+    items.push(json!({
         "type": "function_call_output",
         "call_id": result.call_id.as_ref(),
-        "output": encode_content(&result.output.content),
-    })
+        "output": output,
+    }));
+    if !media.is_empty() {
+        items.push(json!({"type":"message", "role":"user", "content":media}));
+    }
 }
 
 /// Encodes the result of a call whose output was already given when it detached.
@@ -146,16 +157,34 @@ fn encode_content(content: &[ContentBlock]) -> Vec<Value> {
                 "type": "input_text",
                 "text": text,
             })),
-            ContentBlock::Image(id) => {
-                let uri = fleet_kit::blob_uri(*id);
-                encoded.push(json!({
-                    "type": "input_text",
-                    "text": super::images::label(&uri),
-                }));
-                encoded.push(json!({
-                    "type": "input_image",
-                    "image_url": uri,
-                }));
+            ContentBlock::Attachment(a) => {
+                let uri = fleet_kit::blob_uri(a.blob_id);
+                let image = a.media_type.starts_with("image/");
+                let mut label = if image {
+                    super::inline::label(&uri)
+                } else {
+                    format!("Attachment ({}): {uri}", a.media_type)
+                };
+                if let Some(name) = &a.name {
+                    label = format!("{label} ({name})");
+                }
+                encoded.push(json!({"type": "input_text", "text": label}));
+                match a.media_type.as_str() {
+                    "audio/mpeg" | "audio/mp4" | "audio/wav" => encoded.push(json!({
+                        "type": "input_audio",
+                        "audio_url": uri,
+                    })),
+                    "video/mp4" => encoded.push(json!({
+                        "type": "input_video_reference",
+                        "execution": "server",
+                        "file_id": uri,
+                    })),
+                    _ if image => encoded.push(json!({
+                        "type": "input_image",
+                        "image_url": uri,
+                    })),
+                    _ => {}
+                }
             }
         }
     }
@@ -234,6 +263,12 @@ fn encode_output(
                 let item: Value = serde_json::from_str(&call.payload).map_err(|error| {
                     OpenAiError::source("failed to decode provider tool call", error)
                 })?;
+                if super::video::name(&item) == Some(call.name.as_ref())
+                    && item.get("id").and_then(Value::as_str) == Some(call.call_id.as_ref())
+                {
+                    items.push(item);
+                    continue;
+                }
                 if call.name.as_ref() != "web_search"
                     || item.get("type").and_then(Value::as_str) != Some("web_search_call")
                     || item.get("id").and_then(Value::as_str) != Some(call.call_id.as_ref())

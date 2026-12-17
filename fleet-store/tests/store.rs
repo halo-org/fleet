@@ -1339,7 +1339,11 @@ fn pending_messages_can_be_edited_and_withdrawn() {
                 "image",
                 agent.id,
                 1.into(),
-                &[ContentBlock::Image(1.into())],
+                &[ContentBlock::Attachment(fleet_core::Attachment {
+                    blob_id: 1.into(),
+                    media_type: "image/png".into(),
+                    name: None,
+                })],
             )
             .await
             .unwrap_err();

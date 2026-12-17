@@ -1243,7 +1243,18 @@ pub enum ApiContentBlock {
         /// The text.
         text: String,
     },
-    /// An image stored as an immutable blob.
+    /// A file supplied as message or tool content.
+    Attachment {
+        /// The blob identity.
+        #[serde(serialize_with = "serialize_id", deserialize_with = "deserialize_id")]
+        blob_id: u128,
+        /// The media type of the blob.
+        media_type: String,
+        /// The filename supplied with this attachment.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// An image from clients that send only the blob identity.
     Image {
         /// The blob identity.
         #[serde(serialize_with = "serialize_id", deserialize_with = "deserialize_id")]
@@ -2044,7 +2055,18 @@ impl From<ContentBlock> for ApiContentBlock {
     fn from(content: ContentBlock) -> Self {
         match content {
             ContentBlock::Text(text) => Self::Text { text },
-            ContentBlock::Image(id) => Self::Image { blob_id: id.into() },
+            ContentBlock::Attachment(a)
+                if a.media_type.starts_with("image/") && a.name.is_none() =>
+            {
+                Self::Image {
+                    blob_id: a.blob_id.into(),
+                }
+            }
+            ContentBlock::Attachment(a) => Self::Attachment {
+                blob_id: a.blob_id.into(),
+                media_type: a.media_type,
+                name: a.name,
+            },
         }
     }
 }
@@ -2053,7 +2075,20 @@ impl From<ApiContentBlock> for ContentBlock {
     fn from(content: ApiContentBlock) -> Self {
         match content {
             ApiContentBlock::Text { text } => Self::Text(text),
-            ApiContentBlock::Image { blob_id } => Self::Image(blob_id.into()),
+            ApiContentBlock::Image { blob_id } => Self::Attachment(fleet_core::Attachment {
+                blob_id: blob_id.into(),
+                media_type: "image/*".into(),
+                name: None,
+            }),
+            ApiContentBlock::Attachment {
+                blob_id,
+                media_type,
+                name,
+            } => Self::Attachment(fleet_core::Attachment {
+                blob_id: blob_id.into(),
+                media_type,
+                name,
+            }),
         }
     }
 }

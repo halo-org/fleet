@@ -6,7 +6,7 @@ use core::fmt;
 use fleet_core::{AgentId, BlobId, ContentBlock, ToolCallId};
 use fleet_kit::{Blobs, BlobsErrorKind};
 use futures_util::future::BoxFuture;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasmtime::component::{Accessor, HasSelf};
 
 #[cfg(test)]
@@ -21,6 +21,7 @@ pub struct WasmBlobs {
     provider: Arc<dyn BlobsObject>,
     agents: Option<Arc<dyn Fn(AgentId, ToolCallId) -> Self + Send + Sync>>,
     writable: bool,
+    references: Option<Arc<Mutex<fleet_kit::BlobReferences>>>,
 }
 
 trait BlobsObject: Send + Sync {
@@ -43,6 +44,7 @@ impl WasmBlobs {
             provider: Arc::new(provider),
             agents: None,
             writable: true,
+            references: None,
         }
     }
 
@@ -56,11 +58,12 @@ impl WasmBlobs {
         self
     }
 
-    pub(crate) fn for_model(&self) -> Self {
+    pub(crate) fn for_model(self) -> Self {
         Self {
-            provider: self.provider.clone(),
+            provider: self.provider,
             agents: None,
             writable: false,
+            references: Some(Arc::default()),
         }
     }
 
@@ -75,13 +78,22 @@ impl WasmBlobs {
         let mut count = 0_u32;
         let mut size = 0_u64;
         for block in content {
-            if let ContentBlock::Image(id) = block {
+            if let ContentBlock::Attachment(attachment) = block {
                 let info = self
                     .provider
-                    .get(*id)
+                    .get(attachment.blob_id)
                     .await?
                     .ok_or_else(|| error(&BlobsErrorKind::NotFound))?;
-                if info.image.is_none() {
+                if attachment
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.len() > 1024 || name.contains(char::is_control))
+                    || (info.media_type != attachment.media_type
+                        && !(info.image.is_some()
+                            && attachment.media_type == "image/*"
+                            && attachment.name.is_none()))
+                    || (info.image.is_none() && !fleet_kit::is_audio_video(&info.media_type))
+                {
                     return Err(error(&BlobsErrorKind::InvalidData));
                 }
                 count = count.saturating_add(1);
@@ -161,7 +173,20 @@ impl<B: Blobs + Send + Sync> BlobsObject for B {
     }
 }
 
-impl blobs::Host for WasmState {}
+impl blobs::Host for WasmState {
+    fn cached_reference(&mut self, id: types::BlobId) -> Option<String> {
+        let references = self.blobs()?.references?;
+        references.lock().ok()?.get(id.into()).map(str::to_owned)
+    }
+
+    fn cache_reference(&mut self, id: types::BlobId, reference: String) {
+        if let Some(references) = self.blobs().and_then(|host| host.references)
+            && let Ok(mut cache) = references.lock()
+        {
+            cache.insert(id.into(), reference);
+        }
+    }
+}
 
 impl blobs::HostWithStore<WasmState> for HasSelf<WasmState> {
     async fn get(
@@ -179,7 +204,7 @@ impl blobs::HostWithStore<WasmState> for HasSelf<WasmState> {
     ) -> Result<Vec<u8>, blobs::BlobsError> {
         let host = host(store)?;
         host.provider
-            .read(id.into(), limit.min(10 * 1024 * 1024))
+            .read(id.into(), limit.min(40 * 1024 * 1024))
             .await
     }
 
@@ -192,7 +217,7 @@ impl blobs::HostWithStore<WasmState> for HasSelf<WasmState> {
         if !host.writable {
             return Err(error(&BlobsErrorKind::Denied));
         }
-        if content.len() > 10 * 1024 * 1024 {
+        if content.len() > 40 * 1024 * 1024 {
             return Err(error(&BlobsErrorKind::TooLarge));
         }
         host.provider.put(media_type, content).await

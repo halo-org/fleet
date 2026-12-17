@@ -293,16 +293,14 @@ fn message_host(
     let host = host(store)?;
     if content
         .iter()
-        .any(|item| matches!(item, types::ContentBlock::Image(_)))
+        .any(|item| matches!(item, types::ContentBlock::Attachment(_)))
     {
         store.with(|mut access| {
             let state = access.get();
             state.blobs().ok_or_else(|| agents::AgentsError {
                 kind: agents::AgentsErrorKind::AccessDenied,
-                message: state.unavailable(
-                    WasmCapability::Blobs,
-                    "image attachments require blob access",
-                ),
+                message: state
+                    .unavailable(WasmCapability::Blobs, "attachments require blob access"),
             })
         })?;
     }

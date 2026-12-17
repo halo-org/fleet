@@ -70,6 +70,20 @@ fn expired_uploads_and_unclaimed_blobs_are_reclaimed() {
 }
 
 #[test]
+fn playback_verifies_only_the_chunks_intersecting_the_range() {
+    let mut video = include_bytes!("../../tests/fixtures/video.mp4").to_vec();
+    video.resize(DIGEST_CHUNK_BYTES + 1, 0);
+    let info = inspect("video/mp4", &video).unwrap();
+    let end = video.len();
+    video[DIGEST_CHUNK_BYTES] = 1;
+
+    let start = verified_range(&video, &info, 0..2).unwrap();
+    assert_eq!(start, &video[..2]);
+    let error = verified_range(&video, &info, DIGEST_CHUNK_BYTES - 1..end).unwrap_err();
+    assert_matches!(error, StoreError::InvalidBlob);
+}
+
+#[test]
 fn reads_detect_corruption_without_returning_partial_content() {
     let store = Store::memory().unwrap();
 

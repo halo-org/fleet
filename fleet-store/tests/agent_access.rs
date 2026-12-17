@@ -1249,7 +1249,11 @@ fn calls_can_attach_images_from_another_agent_by_id() {
             .put("image/png", image)
             .await
             .unwrap();
-        let content = [ContentBlock::Image(id)];
+        let content = [ContentBlock::Attachment(fleet_core::Attachment {
+            blob_id: id,
+            media_type: "image/png".into(),
+            name: None,
+        })];
         access.send("image", second, &content).await.unwrap();
         let tick = access.send("tick", 1.into(), &[]).await.unwrap();
         access.edit("edit", tick, &content).await.unwrap();

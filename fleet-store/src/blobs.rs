@@ -15,11 +15,20 @@ use std::io::Cursor;
 mod tests;
 
 /// The maximum size of a blob accepted by this store.
-pub const MAX_BLOB_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_BLOB_BYTES: u64 = 40 * 1024 * 1024;
 /// The maximum size of an individual resumable upload chunk.
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_UPLOADS: usize = 64;
 const MAX_STAGING_BYTES: u64 = 256 * 1024 * 1024;
+const DIGEST_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn limit(media_type: &str) -> u64 {
+    if blob_records::is_media(media_type) {
+        MAX_BLOB_BYTES
+    } else {
+        10 * 1024 * 1024
+    }
+}
 
 /// A resumable upload. Its ID is separate from the resulting blob ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,13 +71,18 @@ impl UploadRecord {
 
 fn inspect(media_type: &str, content: &[u8]) -> Result<Metadata, StoreError> {
     let size = u64::try_from(content.len()).map_err(|_| StoreError::BlobTooLarge)?;
-    if size == 0 || size > MAX_BLOB_BYTES {
+    if size == 0 || size > limit(media_type) {
         return Err(StoreError::BlobTooLarge);
     }
     if media_type.is_empty()
         || media_type.len() > 100
         || !media_type.is_ascii()
         || media_type.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(StoreError::InvalidBlob);
+    }
+    if blob_records::is_media(media_type)
+        && fleet_kit::audio_video_type(content) != Some(media_type)
     {
         return Err(StoreError::InvalidBlob);
     }
@@ -113,7 +127,46 @@ fn inspect(media_type: &str, content: &[u8]) -> Result<Metadata, StoreError> {
         size,
         image: dimensions,
         digest: Sha256::digest(content).into(),
+        chunk_digests: if blob_records::is_media(media_type) && content.len() > DIGEST_CHUNK_BYTES {
+            content
+                .chunks(DIGEST_CHUNK_BYTES)
+                .map(|chunk| Sha256::digest(chunk).into())
+                .collect()
+        } else {
+            Vec::new()
+        },
     })
+}
+
+fn verified_range<'a>(
+    content: &'a [u8],
+    info: &Metadata,
+    range: core::ops::Range<usize>,
+) -> Result<&'a [u8], StoreError> {
+    if u64::try_from(content.len()).ok() != Some(info.size) {
+        return Err(StoreError::InvalidBlob);
+    }
+    let bytes = content.get(range.clone()).ok_or(StoreError::InvalidBlob)?;
+    if info.chunk_digests.is_empty() || bytes.len() == content.len() {
+        if <[u8; 32]>::from(Sha256::digest(content)) != info.digest {
+            return Err(StoreError::InvalidBlob);
+        }
+    } else {
+        let first = range.start.div_euclid(DIGEST_CHUNK_BYTES);
+        let end = range.end.div_ceil(DIGEST_CHUNK_BYTES);
+        for (index, chunk) in content
+            .chunks(DIGEST_CHUNK_BYTES)
+            .enumerate()
+            .take(end)
+            .skip(first)
+        {
+            let digest: [u8; 32] = Sha256::digest(chunk).into();
+            if info.chunk_digests.get(index) != Some(&digest) {
+                return Err(StoreError::InvalidBlob);
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 fn metadata(value: &Metadata) -> BlobMetadata {
@@ -155,25 +208,7 @@ impl Blobs for Store {
     }
 
     async fn read(&self, id: BlobId, limit: u64) -> Result<Vec<u8>, StoreError> {
-        self.worker()
-            .call(move |worker| {
-                let transaction = worker.database.begin_read()?;
-                let records = Records(transaction.open_table(records::RECORDS)?);
-                let info =
-                    blob_records::lookup(&records, id.into())?.ok_or(StoreError::BlobNotFound)?;
-                if info.size > limit.min(MAX_BLOB_BYTES) {
-                    return Err(StoreError::BlobTooLarge);
-                }
-                let table = transaction.open_table(blob_records::BYTES)?;
-                let content = table.get(u128::from(id))?.ok_or(StoreError::InvalidBlob)?;
-                if u64::try_from(content.value().len()).ok() != Some(info.size)
-                    || <[u8; 32]>::from(Sha256::digest(content.value())) != info.digest
-                {
-                    return Err(StoreError::InvalidBlob);
-                }
-                Ok(content.value().to_vec())
-            })
-            .await
+        self.blob_bytes(id, limit, None).await
     }
 
     fn put(
@@ -209,7 +244,8 @@ impl Blobs for AgentBlobs {
         content: &[u8],
     ) -> Result<(BlobId, BlobMetadata), StoreError> {
         if content.is_empty()
-            || u64::try_from(content.len()).map_err(|_| StoreError::BlobTooLarge)? > MAX_BLOB_BYTES
+            || u64::try_from(content.len()).map_err(|_| StoreError::BlobTooLarge)?
+                > limit(media_type)
         {
             return Err(StoreError::BlobTooLarge);
         }
@@ -272,6 +308,44 @@ fn remove_chunks(table: &mut redb::Table<'_, &[u8], &[u8]>, id: u128) -> Result<
 }
 
 impl Store {
+    /// Reads a byte range of an immutable blob. The end is exclusive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable blob, invalid range or corrupt contents.
+    pub async fn read_blob_range(
+        &self,
+        id: BlobId,
+        range: core::ops::Range<u64>,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.blob_bytes(id, MAX_BLOB_BYTES, Some(range)).await
+    }
+
+    async fn blob_bytes(
+        &self,
+        id: BlobId,
+        limit: u64,
+        range: Option<core::ops::Range<u64>>,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                let info =
+                    blob_records::lookup(&records, id.into())?.ok_or(StoreError::BlobNotFound)?;
+                if info.size > limit.min(MAX_BLOB_BYTES) {
+                    return Err(StoreError::BlobTooLarge);
+                }
+                let table = transaction.open_table(blob_records::BYTES)?;
+                let content = table.get(u128::from(id))?.ok_or(StoreError::InvalidBlob)?;
+                let range = range.unwrap_or(0..info.size);
+                let start = usize::try_from(range.start).map_err(|_| StoreError::InvalidBlob)?;
+                let end = usize::try_from(range.end).map_err(|_| StoreError::InvalidBlob)?;
+                Ok(verified_range(content.value(), &info, start..end)?.to_vec())
+            })
+            .await
+    }
+
     /// Assigns ownership of new blobs to the given agent.
     #[must_use]
     pub fn agent_blobs(&self, agent_id: AgentId) -> AgentBlobs {
@@ -285,7 +359,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported images, exhausted staging capacity, or a reused ID with
+    /// Returns an error for unsupported attachments, exhausted staging capacity, or a reused ID with
     /// different arguments. Expired sessions are reclaimed before capacity is checked.
     pub async fn create_upload(
         &self,
@@ -296,10 +370,11 @@ impl Store {
         if !matches!(
             media_type,
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) {
+        ) && !blob_records::is_media(media_type)
+        {
             return Err(StoreError::InvalidBlob);
         }
-        if size == 0 || size > MAX_BLOB_BYTES {
+        if size == 0 || size > limit(media_type) {
             return Err(StoreError::BlobTooLarge);
         }
         let media_type = media_type.to_owned();
@@ -418,7 +493,7 @@ impl Store {
             .await
     }
 
-    /// Validates and publishes a complete image. Repeated completion returns the same blob ID.
+    /// Validates and publishes a complete attachment. Repeated completion returns the same blob ID.
     ///
     /// # Errors
     ///
@@ -437,7 +512,9 @@ impl Store {
                 let table = transaction.open_table(blob_records::CHUNKS)?;
                 let start = chunk_key(id, 0);
                 let end = chunk_key(id, u64::MAX);
-                let mut bytes = Vec::new();
+                let mut bytes = Vec::with_capacity(
+                    usize::try_from(record.size).map_err(|_| StoreError::BlobTooLarge)?,
+                );
                 for entry in table.range(start.as_slice()..=end.as_slice())? {
                     let (_, value) = entry?;
                     bytes.extend_from_slice(value.value());

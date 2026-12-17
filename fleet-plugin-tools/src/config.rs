@@ -75,7 +75,7 @@ fn schema() -> Value {
                 "default": 3_600_000,
             },
             "output_limit": limit("Output limit", "The bytes of bash output kept, around a note of the omitted bytes."),
-            "read_limit": limit("Read limit", "The largest UTF-8 file read or edited, in bytes. It does not apply to images."),
+            "read_limit": limit("Read limit", "The largest UTF-8 file read or edited, in bytes. It does not apply to media."),
         },
         "additionalProperties": false,
     })

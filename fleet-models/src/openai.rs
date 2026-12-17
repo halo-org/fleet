@@ -3,8 +3,9 @@ mod citations;
 mod client;
 mod compaction;
 mod decoder;
-mod images;
+mod inline;
 mod input;
+mod video;
 
 use self::{
     client::{Client, Events, RequestScope},
@@ -153,7 +154,18 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         }
     }
 
-    /// Supplies access to immutable image blobs.
+    /// Shares remote file references across short-lived instances of one provider.
+    #[must_use]
+    pub fn with_file_cache(
+        mut self,
+        get: fn(fleet_core::BlobId) -> Option<String>,
+        insert: fn(fleet_core::BlobId, &str),
+    ) -> Self {
+        self.client.set_file_cache(get, insert);
+        self
+    }
+
+    /// Supplies access to immutable attachments.
     #[must_use]
     pub fn with_blobs<N>(self, blobs: N) -> OpenAiModels<H, C, N> {
         OpenAiModels {
@@ -320,10 +332,20 @@ where
                 return None;
             }
             if !state.prepared {
-                if let Err(error) = images::resolve(&mut state.request.input, &self.blobs).await {
+                match video::resolve(&mut state.request, &self.client, &self.blobs, state.scope)
+                    .await
+                {
+                    Ok(files) => state.decoder.set_videos(files),
+                    Err(error) => {
+                        state.done = true;
+                        return Some((Err(error), state));
+                    }
+                }
+                if let Err(error) = inline::resolve(&mut state.request.input, &self.blobs).await {
                     state.done = true;
                     return Some((Err(error), state));
                 }
+                state.input_len = state.request.input.len();
                 state.prepared = true;
             }
             let result = state.next(&self.client).await;
@@ -390,6 +412,7 @@ impl ResponseStream<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod media;
     use super::{OpenAiConfig, OpenAiModels};
     use crate::{ApiKey, Credentials, Http};
     use bytes::Bytes;
@@ -2047,7 +2070,14 @@ mod tests {
             { "type": "compaction", "encrypted_content": "saved context" },
         ]);
         let mut first = result("first", "Done.");
-        first.output.content.push(ContentBlock::Image(1.into()));
+        first
+            .output
+            .content
+            .push(ContentBlock::Attachment(fleet_core::Attachment {
+                blob_id: 1.into(),
+                media_type: "image/png".into(),
+                name: None,
+            }));
         let input = [
             ModelInput::Compaction(
                 models.provenance(&context),
@@ -2444,7 +2474,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(image)
         );
         let blobs = fleet_store::Store::memory().unwrap();
-        let id = super::images::tests::upload(&blobs, image);
+        let id = super::inline::tests::upload(&blobs, image);
         let uri = fleet_kit::blob_uri(id);
         let retained = Value::Array(vec![
             json!({
@@ -2475,7 +2505,14 @@ mod tests {
         ]);
         let models = models(http.clone()).with_blobs(blobs);
         let context = context();
-        let message = ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Image(id)]);
+        let message = ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Attachment(fleet_core::Attachment {
+                blob_id: id,
+                media_type: "image/png".into(),
+                name: None,
+            })],
+        );
         let input = vec![message; 21];
 
         futures_executor::block_on(async {
@@ -2505,7 +2542,11 @@ mod tests {
         let context = context();
         let input = [ModelInput::User(
             MessageOrigin::Client,
-            vec![ContentBlock::Image(1.into())],
+            vec![ContentBlock::Attachment(fleet_core::Attachment {
+                blob_id: 1.into(),
+                media_type: "image/png".into(),
+                name: None,
+            })],
         )];
 
         futures_executor::block_on(
@@ -2530,7 +2571,11 @@ mod tests {
             output: ToolOutput {
                 content: vec![
                     ContentBlock::Text("Screenshot".into()),
-                    ContentBlock::Image(1.into()),
+                    ContentBlock::Attachment(fleet_core::Attachment {
+                        blob_id: 1.into(),
+                        media_type: "image/png".into(),
+                        name: None,
+                    }),
                 ],
                 structured_content: Some(json!({
                     "ok": false,

@@ -5,7 +5,7 @@ tools of the agent's role as async functions through [tool access](../fleet/READ
 so a model can chain calls and process their results without returning each result to its
 context. The plugin embeds [QuickJS](https://github.com/quickjs-ng/quickjs) through
 [rquickjs](https://github.com/DelSkayn/rquickjs). It needs tool access, and blob access to return
-the images of the tools it calls. Messaging also needs agents access. It does not need process,
+the attachments of the tools it calls. Messaging also needs agents access. It does not need process,
 filesystem or HTTP access.
 
 ## Background tasks

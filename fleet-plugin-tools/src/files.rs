@@ -5,7 +5,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::json;
 
-const BLOB_LIMIT: u64 = 10 * 1024 * 1024;
+const BLOB_LIMIT: u64 = 40 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +40,7 @@ pub fn metadata() -> [Tool; 3] {
         crate::metadata(
             "read",
             "Read",
-            "Reads a UTF-8 file or a PNG, JPEG, GIF or WebP image in the workspace. Text files exceeding the configured read limit are rejected. Use Bash to read sections of larger files.",
+            "Reads text, images, WAV, MP3, M4A and MP4 files in the workspace. Text files exceeding the configured read limit are rejected. Use Bash to read sections of larger files.",
             &json!({
                 "type": "object",
                 "properties": {
@@ -127,17 +127,27 @@ pub async fn read(
     let limit = config.read_limit.unwrap_or(65_536);
     let bytes =
         crate::workspace_access::read(workspace, input.path.clone(), limit.max(BLOB_LIMIT)).await?;
-    if let Some(media_type) = image_type(&bytes) {
+    if let Some(media_type) = image_type(&bytes).or_else(|| fleet_kit::audio_video_type(&bytes)) {
         let (id, info) = blobs::put(media_type.into(), bytes).await?;
         let description = match info.image {
             Some(image) => format!(
                 "{}: {media_type} image, {}x{} pixels.",
                 input.path, image.width, image.height
             ),
-            None => format!("{}: {media_type} image.", input.path),
+            None => format!("{}: {media_type}.", input.path),
         };
         return Ok(ToolOutput {
-            content: vec![ContentBlock::Text(description), ContentBlock::Image(id)],
+            content: vec![
+                ContentBlock::Text(description),
+                ContentBlock::Attachment(types::Attachment {
+                    blob_id: id,
+                    media_type: info.media_type,
+                    name: info
+                        .image
+                        .is_none()
+                        .then(|| input.path.rsplit('/').next().unwrap_or_default().to_owned()),
+                }),
+            ],
             structured_content: None,
             is_error: false,
         });

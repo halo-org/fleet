@@ -1,7 +1,7 @@
 use super::{
     api,
     client::{Client, RequestScope},
-    images, input,
+    inline, input,
 };
 use crate::{Credentials, Http, OpenAiError};
 use fleet_core::{
@@ -25,7 +25,8 @@ where
     B: Blobs + Sync,
     B::Error: Send + Sync,
 {
-    let references = images::resolve(&mut request.input, blobs).await?;
+    let videos = super::video::resolve(&mut request, client, blobs, scope).await?;
+    let references = inline::resolve(&mut request.input, blobs).await?;
     let mut response = if scope.codex_session.is_some() {
         if let Some(instructions) = instructions {
             request.input.push(input::developer(instructions));
@@ -47,7 +48,8 @@ where
     if response.output.is_empty() {
         return Err(invalid("compaction returned no context"));
     }
-    images::retain(&mut response.output, &references, scope.continuation)?;
+    super::video::retain(&mut response.output, &videos, scope.continuation)?;
+    inline::retain(&mut response.output, &references, scope.continuation)?;
     let state = api::Compaction {
         version: 1,
         output: response.output,

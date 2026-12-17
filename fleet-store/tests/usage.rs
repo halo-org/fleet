@@ -265,7 +265,14 @@ fn rejected_appends_record_no_usage() {
             .append_model_response(agent, 0.into(), false, &response("large", 10))
             .await
             .unwrap_err();
-        let image = ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Image(1.into())]);
+        let image = ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Attachment(fleet_core::Attachment {
+                blob_id: 1.into(),
+                media_type: "image/png".into(),
+                name: None,
+            })],
+        );
         let missing = store
             .append_compaction(
                 agent,
