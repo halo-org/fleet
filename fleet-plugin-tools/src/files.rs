@@ -40,14 +40,14 @@ pub fn metadata() -> [Tool; 3] {
         crate::metadata(
             "read",
             "Read",
-            "Reads text, images, WAV, MP3, M4A and MP4 files in the workspace. Text files exceeding the configured read limit are rejected. Use Bash to read sections of larger files.",
+            "Reads text, images, WAV, MP3, M4A and MP4 from a workspace path or Fleet blob URI. Media is returned as an attachment. If only a reference is available, use the blob argument of Write to copy it into the workspace for processing. Use Bash to read sections of larger text files.",
             &json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "File path. Relative paths start in the workspace directory.",
+                        "description": "File path or fleet://blob/<decimal> URI. Relative paths start in the workspace directory.",
                     },
                 },
                 "required": ["path"],
@@ -117,41 +117,40 @@ pub fn metadata() -> [Tool; 3] {
     ]
 }
 
-pub async fn read(
-    config: &Config,
-    workspace: WorkspaceBinding,
-    input: &str,
-) -> Result<ToolOutput, Error> {
-    let input: Read = serde_json::from_str(input)?;
-    validate_path(&input.path)?;
+pub async fn read(config: &Config, input: &str) -> Result<ToolOutput, Error> {
+    let Read { path } = serde_json::from_str(input)?;
+    validate_path(&path)?;
     let limit = config.read_limit.unwrap_or(65_536);
-    let bytes =
-        crate::workspace_access::read(workspace, input.path.clone(), limit.max(BLOB_LIMIT)).await?;
-    if let Some(media_type) = image_type(&bytes).or_else(|| fleet_kit::audio_video_type(&bytes)) {
-        let (id, info) = blobs::put(media_type.into(), bytes).await?;
-        let description = match info.image {
-            Some(image) => format!(
-                "{}: {media_type} image, {}x{} pixels.",
-                input.path, image.width, image.height
-            ),
-            None => format!("{}: {media_type}.", input.path),
-        };
-        return Ok(ToolOutput {
-            content: vec![
-                ContentBlock::Text(description),
-                ContentBlock::Attachment(types::Attachment {
-                    blob_id: id,
-                    media_type: info.media_type,
-                    name: info
-                        .image
-                        .is_none()
-                        .then(|| input.path.rsplit('/').next().unwrap_or_default().to_owned()),
-                }),
-            ],
-            structured_content: None,
-            is_error: false,
-        });
-    }
+    let bytes = if path.starts_with("fleet://") {
+        let id = blob_id(&path)?;
+        let info = blobs::get(id)
+            .await
+            .map_err(|error| blob_error(&path, error))?
+            .ok_or_else(|| unavailable(&path))?;
+        if info.image.is_some() || fleet_kit::is_audio_video(&info.media_type) {
+            return Ok(attachment(&path, id, info, None));
+        }
+        if info.size > limit {
+            return Err(Error::Input("The blob exceeds the text read limit.".into()));
+        }
+        blobs::read(id, limit)
+            .await
+            .map_err(|error| blob_error(&path, error))?
+    } else {
+        let workspace = crate::open_workspace().await?;
+        let bytes =
+            crate::workspace_access::read(workspace, path.clone(), limit.max(BLOB_LIMIT)).await?;
+        if let Some(media_type) = image_type(&bytes).or_else(|| fleet_kit::audio_video_type(&bytes))
+        {
+            let (id, info) = blobs::put(media_type.into(), bytes).await?;
+            let name = info
+                .image
+                .is_none()
+                .then(|| path.rsplit('/').next().unwrap_or_default().to_owned());
+            return Ok(attachment(&path, id, info, name));
+        }
+        bytes
+    };
     if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
         return Err(Error::Input(
             "The file exceeds the read limit. Use Bash to read sections of larger files.".into(),
@@ -160,6 +159,36 @@ pub async fn read(
     let text = String::from_utf8(bytes)
         .map_err(|_| Error::Input("The file is not valid UTF-8.".into()))?;
     Ok(crate::success_output(text))
+}
+
+fn attachment(
+    path: &str,
+    id: BlobId,
+    info: blobs::BlobMetadata,
+    name: Option<String>,
+) -> ToolOutput {
+    let media_type = info.media_type;
+    let description = info.image.map_or_else(
+        || format!("{path}: {media_type}."),
+        |image| {
+            format!(
+                "{path}: {media_type} image, {}x{} pixels.",
+                image.width, image.height
+            )
+        },
+    );
+    ToolOutput {
+        content: vec![
+            ContentBlock::Text(description),
+            ContentBlock::Attachment(types::Attachment {
+                blob_id: id,
+                media_type,
+                name,
+            }),
+        ],
+        structured_content: None,
+        is_error: false,
+    }
 }
 
 pub async fn write(
@@ -174,7 +203,9 @@ pub async fn write(
     }
     let content = match (input.content, input.blob) {
         (Some(content), None) => content.into_bytes(),
-        (None, Some(reference)) => read_blob(&reference).await?,
+        (None, Some(reference)) => blobs::read(blob_id(&reference)?, BLOB_LIMIT)
+            .await
+            .map_err(|error| blob_error(&reference, error))?,
         _ => return Err(Error::Input("Supply either content or blob.".into())),
     };
     let length = content.len();
@@ -241,30 +272,31 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-async fn read_blob(reference: &str) -> Result<Vec<u8>, Error> {
+fn unavailable(reference: &str) -> Error {
+    Error::Input(format!("Blob {reference} is not available to this agent."))
+}
+
+fn blob_error(reference: &str, error: crate::BlobsError) -> Error {
+    match error.kind {
+        BlobsErrorKind::NotFound | BlobsErrorKind::Denied => unavailable(reference),
+        BlobsErrorKind::TooLarge => Error::Input(format!(
+            "Blob {reference} exceeds the {BLOB_LIMIT}-byte limit."
+        )),
+        _ => Error::Blobs(error),
+    }
+}
+
+fn blob_id(reference: &str) -> Result<BlobId, Error> {
     let id = fleet_kit::parse_blob_uri(reference).ok_or_else(|| {
         Error::Input(format!(
             "Blob reference {reference} must be a fleet://blob/<decimal> URI."
         ))
     })?;
-    blobs::read(to_blob_id(id.into()), BLOB_LIMIT)
-        .await
-        .map_err(|error| match error.kind {
-            BlobsErrorKind::NotFound | BlobsErrorKind::Denied => {
-                Error::Input(format!("Blob {reference} is not available to this agent."))
-            }
-            BlobsErrorKind::TooLarge => Error::Input(format!(
-                "Blob {reference} exceeds the {BLOB_LIMIT}-byte limit."
-            )),
-            _ => Error::Blobs(error),
-        })
-}
-
-fn to_blob_id(id: u128) -> BlobId {
-    BlobId {
+    let id = u128::from(id);
+    Ok(BlobId {
         high: u64::try_from(id >> 64).expect("high bits fit in u64"),
         low: u64::try_from(id & u128::from(u64::MAX)).expect("low bits fit in u64"),
-    }
+    })
 }
 
 fn apply_edits(original: &str, edits: &[Edit]) -> Result<String, Error> {

@@ -91,33 +91,7 @@ async fn execute(
     input: &str,
     writer: &mut Events,
 ) -> Result<ToolOutput, ToolsError> {
-    if !matches!(
-        context.tool.name.as_str(),
-        "bash" | "read" | "write" | "edit"
-    ) {
-        return Ok(error_output("The tool is not available."));
-    }
-    let config = Config::load(context)?;
-    let workspace = match workspace_access::open().await {
-        Ok(workspace) => workspace,
-        Err(error) => match error.kind {
-            WorkspacesErrorKind::NotFound | WorkspacesErrorKind::InvalidConfiguration => {
-                return Ok(error_output(format!(
-                    "No workspace is available for this agent, so tools that require a workspace cannot run.\n\nDetails: {}",
-                    error.message
-                )));
-            }
-            _ => return Err(service_error(error)),
-        },
-    };
-    let result = match context.tool.name.as_str() {
-        "bash" => bash::execute(context, is_retry, &config, workspace, input, writer).await,
-        "read" => files::read(&config, workspace, input).await,
-        "write" => files::write(workspace, is_retry, input).await,
-        "edit" => files::edit(&config, workspace, is_retry, input).await,
-        _ => return Ok(error_output("The tool is not available.")),
-    };
-    match result {
+    match run(context, is_retry, input, writer).await {
         Ok(output) => Ok(output),
         Err(Error::Input(message)) => Ok(error_output(message)),
         Err(Error::Workspace(error)) => Ok(error_output(error.message)),
@@ -128,6 +102,37 @@ async fn execute(
         Err(Error::Tools(error)) => Err(error),
         Err(Error::Interrupted) => Ok(error_output("The tool call was interrupted.")),
     }
+}
+
+async fn run(
+    context: &ToolContext,
+    is_retry: bool,
+    input: &str,
+    writer: &mut Events,
+) -> Result<ToolOutput, Error> {
+    let config = Config::load(context).map_err(Error::Tools)?;
+    match context.tool.name.as_str() {
+        "bash" => {
+            let workspace = open_workspace().await?;
+            bash::execute(context, is_retry, &config, workspace, input, writer).await
+        }
+        "read" => files::read(&config, input).await,
+        "write" => files::write(open_workspace().await?, is_retry, input).await,
+        "edit" => files::edit(&config, open_workspace().await?, is_retry, input).await,
+        _ => Err(Error::Input("The tool is not available.".into())),
+    }
+}
+
+async fn open_workspace() -> Result<WorkspaceBinding, Error> {
+    workspace_access::open().await.map_err(|error| match error.kind {
+        WorkspacesErrorKind::NotFound | WorkspacesErrorKind::InvalidConfiguration => {
+            Error::Input(format!(
+                "No workspace is available for this agent, so tools that require a workspace cannot run.\n\nDetails: {}",
+                error.message
+            ))
+        }
+        _ => Error::Tools(service_error(error)),
+    })
 }
 
 impl From<serde_json::Error> for Error {
