@@ -34,6 +34,7 @@ use std::{
 
 const IMAGE: &[u8] = include_bytes!("../../fleet-store/tests/fixtures/image.png");
 const AUDIO: &[u8] = include_bytes!("../../fleet-store/tests/fixtures/audio.wav");
+const VIDEO: &[u8] = include_bytes!("../../fleet-store/tests/fixtures/video.mp4");
 
 /// Loads the plugins from `FLEET_TEST_WASM`, or builds them if that is unset.
 fn components(wasm: &Wasm) -> (WasmComponent, WasmComponent) {
@@ -439,6 +440,54 @@ fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
 }
 
 #[test]
+fn read_resolves_blob_uris_without_workspace_io() {
+    let wasm = Wasm::new().unwrap();
+    let (agents, tools) = components(&wasm);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = Store::memory().unwrap();
+            start(&store).await;
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (_, tools) = providers(&wasm, &agents, &tools, &store, &reads, &writes);
+            let context = context(1.into(), "tools:read", "read");
+            let blobs = store.agent_blobs(1.into());
+            for (media_type, bytes) in [("video/mp4", VIDEO), ("audio/wav", AUDIO), ("image/png", IMAGE)] {
+                let (id, _) = blobs.put(media_type, bytes).await.unwrap();
+                let input = object(json!({ "path": fleet_kit::blob_uri(id) }));
+                let output = tool_output(tools.execute(&context, false, &input)).await.unwrap();
+
+                assert!(!output.is_error);
+                assert_matches!(output.content.as_slice(), [ContentBlock::Text(_), ContentBlock::Attachment(file)]
+                    if file.blob_id == id && file.media_type == media_type && file.name.is_none());
+            }
+
+            let (id, _) = blobs.put("text/plain", b"blob text").await.unwrap();
+            let input = object(json!({ "path": fleet_kit::blob_uri(id) }));
+            let output = tool_output(tools.execute(&context, false, &input)).await.unwrap();
+            assert_eq!(output.content, [ContentBlock::Text("blob text".into())]);
+
+            let (large, _) = blobs.put("text/plain", &vec![b'x'; 65_537]).await.unwrap();
+            for (path, reason) in [
+                ("fleet://blob/01", "must be a fleet://blob/<decimal> URI"),
+                ("fleet://blob/1?x", "must be a fleet://blob/<decimal> URI"),
+                ("fleet://blob/2", "not available to this agent"),
+                (&fleet_kit::blob_uri(large), "exceeds the text read limit"),
+            ] {
+                let input = object(json!({ "path": path }));
+                let output = tool_output(tools.execute(&context, false, &input)).await.unwrap();
+                assert!(output.is_error);
+                assert_matches!(output.content.as_slice(), [ContentBlock::Text(text)] if text.contains(reason));
+            }
+            assert!(reads.lock().unwrap().is_empty());
+            assert!(writes.lock().unwrap().is_empty());
+        });
+}
+
+#[test]
 fn parent_workspace_on_root_returns_tool_errors() {
     let wasm = Wasm::new().unwrap();
     let (agents_component, tools_component) = components(&wasm);
@@ -464,6 +513,12 @@ fn parent_workspace_on_root_returns_tool_errors() {
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
             let (_, tools) = providers(&wasm, &agents_component, &tools_component, &store, &reads, &writes);
+
+            let (id, _) = store.agent_blobs(1.into()).put("video/mp4", VIDEO).await.unwrap();
+            let context = context(2.into(), "tools:read", "video");
+            let input = object(json!({ "path": fleet_kit::blob_uri(id) }));
+            let output = tool_output(tools.execute(&context, false, &input)).await.unwrap();
+            assert_matches!(output.content.as_slice(), [_, ContentBlock::Attachment(file)] if file.blob_id == id);
 
             for (name, input) in [
                 ("tools:bash", json!({ "command": "pwd" })),

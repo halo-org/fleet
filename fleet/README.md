@@ -1768,8 +1768,11 @@ sensitive. There is no listing endpoint.
 
 Models see `fleet://blob/123`. Use `![chart](fleet://blob/123)` for an inline image or
 `[file](fleet://blob/123)` for a link. A bare URI stays text. Only explicit attachments supply
-media to a model. `write.blob` and the delegation tools' `attachments` accept only canonical
-`fleet://blob/<decimal>` URIs, not IDs, signs, padding, queries or fragments. Delegation
+media to a model. The basic tools plugin accepts a blob URI as `read.path` to return media
+as an attachment or read UTF-8 text within the configured limit. Use `write.blob` to copy
+the original bytes to a workspace file. These arguments and the
+delegation tools' `attachments` use canonical `fleet://blob/<decimal>` URIs, not IDs, signs,
+padding, queries or fragments. A bare decimal `read.path` is still a filename. Delegation
 returns text without interpreting it as a list of attachments.
 
 ### Upgrading to format 16

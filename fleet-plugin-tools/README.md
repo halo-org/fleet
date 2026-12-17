@@ -11,6 +11,11 @@ each aliased by its name.
   WebP images up to 10 MiB and MP3, WAV, M4A and MP4 files up to 40 MiB are detected
   by their contents and returned as attachments, subject to workspace limits.
   Each is stored as a blob for the agent. Rereading the same file reuses it.
+  A `path` starting with `fleet://` must be a blob URI such as `fleet://blob/123`.
+  This reads the blob without opening the workspace. Media returns the original
+  attachment, not a copy. Other blobs must be UTF-8 within the text read limit.
+  If a model only sees a reference, use `write` with `blob` to copy the file into
+  the workspace for processing.
 - `write` creates or replaces a file with UTF-8 `content` or the bytes of a readable
   `blob` URI such as `fleet://blob/123`, creating parent directories as needed.
   Bare IDs are not accepted.
