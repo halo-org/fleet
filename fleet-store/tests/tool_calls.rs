@@ -3,6 +3,10 @@
 #![cfg(test)]
 #![cfg(feature = "tool-calls")]
 
+#[cfg(feature = "subagents")]
+#[path = "tool_calls/simple_waits.rs"]
+mod simple_waits;
+
 use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
