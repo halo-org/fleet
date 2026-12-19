@@ -1,4 +1,4 @@
-use super::api;
+use super::{Service, api};
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
     ContentBlock, ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind,
@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn encode(
-    prompt: Option<&str>,
+    service: Service,
+    mut prompt: Option<&str>,
     continuation: Option<&ModelContinuation>,
     input: &[ModelInput],
     provenance: &ModelProvenance,
@@ -55,6 +56,15 @@ pub fn encode(
                                 "compaction is incompatible with this model",
                             )
                         })?;
+                    if let Some(retained) = state.retained_prompt {
+                        if prompt != Some(retained.as_str()) {
+                            return Err(OpenAiError::new(
+                                ModelsErrorKind::InvalidCompaction,
+                                "compaction retained a different developer prompt",
+                            ));
+                        }
+                        prompt = None;
+                    }
                     track_calls(&mut pending, &state.output);
                     items.extend(state.output);
                     prompt_index = items.len();
@@ -75,9 +85,42 @@ pub fn encode(
     }
 
     if let Some(prompt) = prompt {
-        items.insert(prompt_index, developer(prompt));
+        let message = match service {
+            Service::Api => api_prompt(prompt, &provenance.model_id),
+            Service::Codex => developer(prompt),
+        };
+        items.insert(prompt_index, message);
     }
     Ok(items)
+}
+
+fn supports_breakpoints(model: &str) -> bool {
+    let Some(version) = model
+        .strip_prefix("gpt-")
+        .and_then(|name| name.split('-').next())
+    else {
+        return false;
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    matches!(
+        (major.parse::<u32>(), minor.parse::<u32>()),
+        (Ok(5), Ok(6..)) | (Ok(6..), Ok(_))
+    )
+}
+
+fn api_prompt(prompt: &str, model: &str) -> Value {
+    if !supports_breakpoints(model) {
+        return developer(prompt);
+    }
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{
+            "type": "input_text",
+            "text": prompt,
+            "prompt_cache_breakpoint": { "mode": "explicit" },
+        }],
+    })
 }
 
 pub fn developer(content: &str) -> Value {

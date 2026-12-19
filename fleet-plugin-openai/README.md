@@ -163,12 +163,24 @@ a time, are retried with backoff.
 
 ## History and compaction
 
-Both services stream over HTTP with `store: false`. The API service uses
-`/responses/compact` and replays the returned window. Codex uses the agent ID
-for session affinity and prompt caching. Its system prompt comes first or just
-after the last checkpoint. For remote compaction V2, Fleet appends any compaction
-instructions and a `compaction_trigger` to the same input and waits for the
-completed response, encrypted checkpoint and token usage.
+Both services stream over HTTP with `store: false`. Fleet sends a nonempty role
+prompt as a developer message before the conversation.
+
+On the API service, Fleet marks the end of this message as a prompt cache
+breakpoint for GPT-5.6 and later. Agents with the same model, tools, role prompt,
+reasoning effort and service tier can share this prefix. Automatic caching stays
+enabled for the conversation. `/responses/compact` receives the same input,
+tools, reasoning settings and service tier as generation. Fleet replays the
+returned window intact and adds the developer message after it if missing.
+If the window still contains an old role prompt, Fleet rebuilds from available
+history instead of sending conflicting instructions. Early context may be lost
+if the full history no longer fits.
+
+Codex uses the agent ID for session affinity and prompt caching. After a
+checkpoint, the developer message goes immediately after it. For remote
+compaction V2, Fleet appends any compaction instructions and a `compaction_trigger`
+to the same input and waits for the completed response, encrypted checkpoint
+and token usage.
 
 A background call can finish after a checkpoint replaced its call or detach.
 If the request no longer has

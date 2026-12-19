@@ -41,6 +41,9 @@ pub struct OpenAiConfig {
     pub models: Vec<Model>,
     /// Whether to store responses and return continuation tokens.
     /// Requests with video use stateless replay to keep source attachments in scope.
+    ///
+    /// Stored responses retain input messages across turns. In this mode the role
+    /// prompt uses request-scoped instructions so edits replace the previous prompt.
     pub store: bool,
 }
 
@@ -234,11 +237,17 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         let names = ToolNames::new(FUNCTION_NAMES, context.tools.iter().map(|tool| &tool.key))
             .map_err(|error| OpenAiError::rejected("conflicting tool names", error))?;
         let prompt = (!context.system_prompt.is_empty()).then_some(context.system_prompt.as_str());
-        let (developer, instructions, prompt_cache_key) = match self.service {
-            Service::Api => (None, prompt.map(str::to_owned), None),
-            Service::Codex => (prompt, None, Some(context.agent_id.to_string())),
+        let (developer, instructions) = if self.config.store {
+            (None, prompt.map(str::to_owned))
+        } else {
+            (prompt, None)
+        };
+        let prompt_cache_key = match self.service {
+            Service::Api => None,
+            Service::Codex => Some(context.agent_id.to_string()),
         };
         let input = input::encode(
+            self.service,
             developer,
             continuation,
             input,
@@ -356,11 +365,9 @@ where
     ) -> Result<ModelCompactionResponse, Self::Error> {
         let (request, _) = self.request(context, continuation, input)?;
         compaction::compact(
-            &self.client,
-            &self.blobs,
-            self.media.as_deref(),
+            self,
+            context,
             request,
-            self.provenance(context),
             instructions,
             self.scope(context, continuation, input),
         )
@@ -477,9 +484,16 @@ mod tests {
                 config: JsonObject::new(),
             },
             agent_id: 1.into(),
-            system_prompt: "Be helpful.".into(),
+            system_prompt: String::new(),
             tools: Vec::new(),
             role_extensions: JsonObject::new(),
+        }
+    }
+
+    fn context_with_prompt() -> ModelContext {
+        ModelContext {
+            system_prompt: "Be helpful.".into(),
+            ..context()
         }
     }
 
@@ -649,6 +663,49 @@ mod tests {
             })
         );
         assert_eq!(request["service_tier"], "priority");
+    }
+
+    #[test]
+    fn request_marks_only_the_shared_api_prefix_on_supported_models() {
+        let api = models(TestHttp::default());
+        let codex = codex(TestHttp::default());
+        let mut context = context_with_prompt();
+        let input = [ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Text("Help.".into())],
+        )];
+        for model in ["gpt-5.6", "gpt-6.1-sol"] {
+            context.model.name = model.into();
+            let (request, _) = api.request(&context, None, &input).unwrap();
+            let request = serde_json::to_value(request).unwrap();
+            assert_eq!(
+                request["input"],
+                json!([
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "Be helpful.",
+                            "prompt_cache_breakpoint": { "mode": "explicit" },
+                        }],
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "Help." }],
+                    },
+                ])
+            );
+            assert!(request.get("instructions").is_none());
+            assert!(request.get("prompt_cache_key").is_none());
+        }
+
+        let (request, _) = codex.request(&context, None, &input).unwrap();
+        assert_eq!(request.input[0]["content"], "Be helpful.");
+        context.model.name = "gpt-5.5".into();
+        let (request, _) = api.request(&context, None, &input).unwrap();
+        assert_eq!(request.input[0]["content"], "Be helpful.");
     }
 
     #[test]
@@ -897,7 +954,7 @@ mod tests {
             response(&[answer], false),
         ]);
         let models = models(http.clone());
-        let context = context();
+        let context = context_with_prompt();
         let input = [ModelInput::User(
             MessageOrigin::Client,
             vec![ContentBlock::Text("Help.".into())],
@@ -945,9 +1002,22 @@ mod tests {
         );
         let first: Value = serde_json::from_slice(requests[0].body()).unwrap();
         let second: Value = serde_json::from_slice(requests[1].body()).unwrap();
-        assert_eq!(first["input"][0], second["input"][0]);
-        assert_eq!(second["input"][1], commentary);
-        assert_eq!(first["instructions"], second["instructions"]);
+        assert_eq!(
+            first["input"],
+            json!([
+                { "type": "message", "role": "developer", "content": "Be helpful." },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Help." }],
+                },
+            ])
+        );
+        assert!(first.get("instructions").is_none());
+        assert!(second.get("instructions").is_none());
+        let mut expected = first["input"].as_array().unwrap().clone();
+        expected.push(commentary);
+        assert_eq!(second["input"], Value::Array(expected));
         assert_eq!(first["store"], false);
     }
 
@@ -1709,7 +1779,7 @@ mod tests {
             ..Default::default()
         };
         let models = OpenAiModels::new(http.clone(), HeaderMap::new(), config).unwrap();
-        let context = context();
+        let context = context_with_prompt();
 
         let chunks = futures_executor::block_on(
             models.generate(&context, None, &[]).try_collect::<Vec<_>>(),
@@ -1845,8 +1915,7 @@ mod tests {
     fn switching_services_replays_tools_but_not_opaque_state() {
         let api = models(TestHttp::default());
         let codex = codex(TestHttp::default());
-        let mut context = context();
-        context.system_prompt.clear();
+        let context = context();
         for (source, target) in [(&api, &codex), (&codex, &api)] {
             let provenance = source.provenance(&context);
             let history = [
@@ -1930,7 +1999,13 @@ mod tests {
             response(&[message("Remembered.", None)], false),
         ]);
         let models = models(http.clone());
-        let context = context();
+        let mut context = context_with_prompt();
+        context.model.config = serde_json::from_value(json!({
+            "effort": "high",
+            "speed": "priority",
+            "tools": [{ "type": "web_search" }],
+        }))
+        .unwrap();
         let input = [ModelInput::User(
             MessageOrigin::Client,
             vec![ContentBlock::Text("Remember this.".into())],
@@ -1959,9 +2034,18 @@ mod tests {
         let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
         let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
         assert!(!requests[0].headers().contains_key("session-id"));
+        let developer = json!({
+            "type": "message",
+            "role": "developer",
+            "content": "Be helpful.",
+        });
+        assert_eq!(compact["input"][0], developer);
         assert_eq!(compact["instructions"], "Keep the important facts.");
-        assert_eq!(generate["input"], output);
-        assert_eq!(generate["instructions"], "Be helpful.");
+        assert_eq!(compact["tools"], generate["tools"]);
+        assert_eq!(compact["reasoning"], generate["reasoning"]);
+        assert_eq!(compact["service_tier"], "priority");
+        assert!(generate.get("instructions").is_none());
+        assert_eq!(generate["input"], json!([output[0], output[1], developer]));
     }
 
     fn result(id: &str, text: &str) -> ToolResult {
@@ -1987,7 +2071,7 @@ mod tests {
             response(core::slice::from_ref(&checkpoint), false),
         ]);
         let models = codex(http.clone());
-        let context = context();
+        let context = context_with_prompt();
         let call = |id: &str, is_async| {
             ModelOutput::ToolCall(ToolCall {
                 id: id.into(),
@@ -2056,6 +2140,40 @@ mod tests {
             assert_eq!(input[6]["type"], "function_call_output");
             assert_eq!(input[6]["call_id"], "new");
         }
+    }
+
+    #[test]
+    fn request_reuses_a_retained_developer_message_until_the_prompt_changes() {
+        let output = json!([
+            {
+                "type": "message",
+                "id": "msg_retained",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Be helpful." }],
+            },
+            { "type": "compaction", "encrypted_content": "saved context" },
+        ]);
+        let models = models(TestHttp::new([json_response(
+            StatusCode::OK,
+            &json!({
+                "output": output,
+                "usage": { "input_tokens": 100, "output_tokens": 20 },
+            }),
+        )]));
+        let mut context = context();
+        context.model.name = "gpt-6.1-sol".into();
+        context.system_prompt = "Be helpful.\n".into();
+
+        let compacted =
+            futures_executor::block_on(models.compact(&context, None, &[], None)).unwrap();
+        let (request, _) = models.request(&context, None, &compacted.input).unwrap();
+        assert_eq!(Value::Array(request.input), output);
+
+        context.system_prompt.clear();
+        let error =
+            futures_executor::block_on(models.compact(&context, None, &compacted.input, None))
+                .unwrap_err();
+        assert_eq!(error.kind(), ModelsErrorKind::InvalidCompaction);
     }
 
     #[test]
@@ -2167,7 +2285,7 @@ mod tests {
             response(&[message("Running the tests.", None)], false),
         ]);
         let models = codex(http.clone());
-        let mut context = context();
+        let mut context = context_with_prompt();
         context.model.config = serde_json::from_value(json!({
             "effort": "high",
             "tools": [{ "type": "web_search" }],
@@ -2422,7 +2540,6 @@ mod tests {
         let credentials = RefreshingCredentials::new(true);
         let models = OpenAiModels::codex(http.clone(), &credentials, "openai", Vec::new()).unwrap();
         let mut context = context();
-        context.system_prompt.clear();
         for id in [1, 2] {
             context.agent_id = id.into();
             futures_executor::block_on(

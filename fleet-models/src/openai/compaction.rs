@@ -1,22 +1,20 @@
 use super::{
-    api,
+    OpenAiModels, api,
     client::{Client, RequestScope},
     inline, input,
 };
 use crate::{Credentials, Http, OpenAiError};
 use fleet_core::{
-    ModelCompaction, ModelCompactionResponse, ModelInput, ModelProvenance, ModelsErrorKind,
+    ModelCompaction, ModelCompactionResponse, ModelContext, ModelInput, ModelsErrorKind,
 };
 use fleet_kit::Blobs;
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
 pub async fn compact<H, C, B>(
-    client: &Client<H, C>,
-    blobs: &B,
-    media: Option<&dyn super::video::Processor>,
+    models: &OpenAiModels<H, C, B>,
+    context: &ModelContext,
     mut request: api::Request,
-    provenance: ModelProvenance,
     instructions: Option<&str>,
     scope: RequestScope,
 ) -> Result<ModelCompactionResponse, OpenAiError>
@@ -26,24 +24,39 @@ where
     B: Blobs + Sync,
     B::Error: Send + Sync,
 {
-    let prepared = super::video::resolve(&mut request, blobs, media).await?;
+    let prepared =
+        super::video::resolve(&mut request, &models.blobs, models.media.as_deref()).await?;
+    let mut retained_prompt = None;
     let mut response = if scope.codex_session.is_some() {
         if let Some(instructions) = instructions {
             request.input.push(input::developer(instructions));
         }
-        codex(client, request, scope).await?
+        codex(&models.client, request, scope).await?
     } else {
-        client
+        let response = models
+            .client
             .compact(
                 &api::CompactRequest {
                     model: &request.model,
                     input: &request.input,
+                    tools: &request.tools,
+                    reasoning: &request.reasoning,
+                    service_tier: request.service_tier.as_deref(),
                     instructions: instructions.or(request.instructions.as_deref()),
                     previous_response_id: request.previous_response_id.as_deref(),
                 },
                 scope,
             )
-            .await?
+            .await?;
+        if !models.config.store
+            && !context.system_prompt.is_empty()
+            && response.output.iter().any(|item| {
+                item["role"] == "developer" && item.get("type").is_none_or(|kind| kind == "message")
+            })
+        {
+            retained_prompt = Some(context.system_prompt.clone());
+        }
+        response
     };
     if response.output.is_empty() {
         return Err(invalid("compaction returned no context"));
@@ -56,6 +69,7 @@ where
     )?;
     let state = api::Compaction {
         version: 1,
+        retained_prompt,
         output: response.output,
     };
     let redacted_content = serde_json::to_string(&state)
@@ -63,7 +77,7 @@ where
 
     Ok(ModelCompactionResponse {
         input: vec![ModelInput::Compaction(
-            provenance,
+            models.provenance(context),
             ModelCompaction {
                 content: None,
                 redacted_content: Some(redacted_content),

@@ -74,6 +74,11 @@ pub enum ProviderTool {
 pub struct CompactRequest<'a> {
     pub model: &'a str,
     pub input: &'a [Value],
+    #[serde(skip_serializing_if = "<[Tool]>::is_empty")]
+    pub tools: &'a [Tool],
+    pub reasoning: &'a Reasoning,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,6 +95,8 @@ pub struct CompactResponse {
 #[serde(deny_unknown_fields)]
 pub struct Compaction {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_prompt: Option<String>,
     pub output: Vec<Value>,
 }
 
