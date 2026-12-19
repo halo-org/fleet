@@ -1,0 +1,59 @@
+/// Bounded processing for recordings available through model blob access.
+/// Times are in microseconds relative to the beginning of the source.
+interface media {
+    use types.{blob-id};
+    use blobs.{image-dimensions};
+
+    record video-info {
+        size: image-dimensions,
+        fps: option<f64>,
+    }
+    record audio-info {
+        sample-rate: u32,
+        channels: u32,
+    }
+    record media-info {
+        duration: u64,
+        video: option<video-info>,
+        audio: option<audio-info>,
+    }
+    record crop {
+        x: u32,
+        y: u32,
+        size: image-dimensions,
+    }
+    record image-sampling {
+        fps: f64,
+        crop: option<crop>,
+        size: option<image-dimensions>,
+    }
+    variant media-output {
+        images(image-sampling),
+        audio,
+        images-and-audio(image-sampling),
+    }
+    record timed-image {
+        timestamp: u64,
+        /// JPEG data.
+        bytes: list<u8>,
+    }
+    record audio-clip {
+        start: u64,
+        /// WAV data.
+        bytes: list<u8>,
+    }
+    record extracted-media {
+        images: list<timed-image>,
+        audio: option<audio-clip>,
+    }
+    enum media-error-kind { not-found, invalid, too-large, unavailable, other }
+    record media-error {
+        kind: media-error-kind,
+        message: string,
+    }
+
+    inspect: async func(source: blob-id) -> result<media-info, media-error>;
+    /// Extract samples from [start, end) in presentation order.
+    extract: async func(source: blob-id, start: u64, end: u64, output: media-output)
+        -> result<extracted-media, media-error>;
+}

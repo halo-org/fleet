@@ -113,12 +113,7 @@ pub enum Output {
         arguments: String,
         status: Option<String>,
     },
-    #[serde(
-        rename = "video_read_call",
-        alias = "video_read_call_output",
-        alias = "video_metadata_call",
-        alias = "video_metadata_call_output"
-    )]
+    #[serde(rename = "video_read_call", alias = "video_metadata_call")]
     Video { id: String },
     WebSearchCall {
         id: String,

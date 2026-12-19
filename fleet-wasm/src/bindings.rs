@@ -15,7 +15,7 @@ pub mod blob_host {
     });
 }
 
-pub use blob_host::fleet::providers::blobs;
+pub use blob_host::fleet::providers::{blobs, media};
 
 pub mod role_host {
     wasmtime::component::bindgen!({

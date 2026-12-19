@@ -88,11 +88,28 @@
         }
       );
 
+      decoder = lib.getBin pkgs.ffmpeg-headless;
+      decoderClosure = pkgs.closureInfo { rootPaths = [ decoder ]; };
+      sandbox = pkgs.writeShellScript "media-sandbox" ''
+        mounts=()
+        while read -r path; do
+          mounts+=(--ro-bind "$path" "$path")
+        done < ${decoderClosure}/store-paths
+        exec ${lib.getExe pkgs.bubblewrap} "''${mounts[@]}" "$@"
+      '';
+      mediaBin = pkgs.linkFarm "fleet-media-bin" {
+        bwrap = sandbox;
+        ffmpeg = "${decoder}/bin/ffmpeg";
+        ffprobe = "${decoder}/bin/ffprobe";
+        prlimit = lib.getExe' pkgs.util-linux "prlimit";
+      };
+
       # The server alone, so it cannot rely on features unified from other crates.
       server = withDependencies (
         common
         // {
           cargoExtraArgs = "--locked --package fleet";
+          FLEET_MEDIA_BIN = mediaBin;
           doCheck = false;
         }
       );
@@ -170,6 +187,7 @@
 
       devShells.${system}.default = craneLib.devShell {
         inherit (common) CC_wasm32_unknown_unknown AR_wasm32_unknown_unknown;
+        FLEET_MEDIA_BIN = mediaBin;
         packages = common.nativeBuildInputs ++ [
           pkgs.nixfmt
           pkgs.rust-analyzer

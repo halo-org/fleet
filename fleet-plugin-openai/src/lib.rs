@@ -5,6 +5,7 @@ mod bindings;
 mod config;
 mod convert;
 mod host_blobs;
+mod host_media;
 mod models;
 mod wasi_http;
 

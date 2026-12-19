@@ -2,39 +2,12 @@ use super::api;
 use crate::{Credentials, Http, OpenAiError};
 use bytes::Bytes;
 use core::pin::Pin;
-use fleet_core::{AgentId, BlobId, ModelsErrorKind, Recovery, Timestamp};
+use fleet_core::{AgentId, ModelsErrorKind, Recovery, Timestamp};
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
 
 pub type Events = Pin<Box<dyn Stream<Item = Result<api::Event, OpenAiError>> + Send>>;
-
-enum FileCache {
-    Local(std::sync::Mutex<fleet_kit::BlobReferences>),
-    Host {
-        get: fn(BlobId) -> Option<String>,
-        insert: fn(BlobId, &str),
-    },
-}
-
-impl FileCache {
-    pub fn get(&self, id: BlobId) -> Option<String> {
-        match self {
-            Self::Local(cache) => cache.lock().ok()?.get(id).map(str::to_owned),
-            Self::Host { get, .. } => get(id),
-        }
-    }
-
-    pub fn insert(&self, id: BlobId, file: &str) {
-        match self {
-            Self::Local(cache) => cache
-                .lock()
-                .expect("file cache lock")
-                .insert(id, file.to_owned()),
-            Self::Host { insert, .. } => insert(id, file),
-        }
-    }
-}
 
 pub struct Client<H, C> {
     http: H,
@@ -42,8 +15,6 @@ pub struct Client<H, C> {
     clock: Option<fn() -> Timestamp>,
     responses: Uri,
     compactions: Uri,
-    files: Uri,
-    cache: FileCache,
 }
 
 #[derive(Clone, Copy)]
@@ -89,21 +60,9 @@ impl<H, C> Client<H, C> {
             http,
             credentials,
             clock: None,
-            cache: FileCache::Local(std::sync::Mutex::default()),
             responses,
             compactions,
-            files: format!("{base_url}/files")
-                .parse()
-                .map_err(|error| OpenAiError::source("invalid OpenAI files URL", error))?,
         })
-    }
-
-    pub fn set_file_cache(&mut self, get: fn(BlobId) -> Option<String>, insert: fn(BlobId, &str)) {
-        self.cache = FileCache::Host { get, insert };
-    }
-
-    pub fn cached_file(&self, id: BlobId) -> Option<String> {
-        self.cache.get(id)
     }
 
     pub const fn with_clock(mut self, clock: fn() -> Timestamp) -> Self {
@@ -177,93 +136,16 @@ where
             serde_json::to_vec(body)
                 .map_err(|error| OpenAiError::source("failed to encode model request", error))?,
         );
-        let request = Request::post(url)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(
-                header::ACCEPT,
-                if streaming {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
-            .body(body)
-            .map_err(|error| OpenAiError::source("invalid model request", error))?;
-        self.send(request, scope).await
-    }
-
-    pub async fn upload_video(
-        &self,
-        id: BlobId,
-        content: &[u8],
-        scope: RequestScope,
-    ) -> Result<Option<String>, OpenAiError> {
-        #[derive(Deserialize)]
-        struct File {
-            id: String,
-        }
-        let boundary = format!("fleet-{id}");
-        let mut body = Vec::with_capacity(content.len().saturating_add(512));
-        for (name, value) in [
-            ("purpose", "user_data"),
-            ("expires_after[anchor]", "created_at"),
-            ("expires_after[seconds]", "3600"),
-        ] {
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
-        }
-        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"video.mp4\"\r\nContent-Type: video/mp4\r\n\r\n").as_bytes());
-        body.extend_from_slice(content);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let request = Request::post(&self.files)
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(body.into())
-            .map_err(|error| OpenAiError::source("invalid video upload request", error))?;
-        let response = match self.send(request, scope).await {
-            Err(error) if scope.codex_session.is_some() && error.unsupported_upload() => {
-                return Ok(None);
-            }
-            response => response?,
-        };
-        let bytes = read_body(response.into_body(), 65_536).await?;
-        let file: File = serde_json::from_slice(&bytes)
-            .map_err(|error| OpenAiError::source("failed to decode uploaded video", error))?;
-        if !valid_file_id(&file.id) {
-            return Err(OpenAiError::new(
-                ModelsErrorKind::Other,
-                "invalid uploaded video ID",
-            ));
-        }
-        self.cache.insert(id, &file.id);
-        Ok(Some(file.id))
-    }
-
-    pub async fn available(&self, file: &str, scope: RequestScope) -> Result<bool, OpenAiError> {
-        if !valid_file_id(file) {
-            return Ok(false);
-        }
-        let request = Request::get(format!("{}/{file}", self.files))
-            .body(Bytes::new())
-            .map_err(|error| OpenAiError::source("invalid video URL", error))?;
-        let response = self.send(request, scope).await?;
-        Ok(response.status() != StatusCode::NOT_FOUND)
-    }
-
-    async fn send(
-        &self,
-        template: Request<Bytes>,
-        scope: RequestScope,
-    ) -> Result<Response<H::Body>, OpenAiError> {
         let mut refreshed = false;
 
         loop {
             let credentials = self.credentials.get().await.map_err(|error| {
                 OpenAiError::source("failed to obtain model credentials", error)
             })?;
-            let mut request = template.clone();
-            request.headers_mut().extend(credentials.clone());
+            let mut request = Request::new(body.clone());
+            *request.method_mut() = http::Method::POST;
+            *request.uri_mut() = url.clone();
+            *request.headers_mut() = credentials.clone();
             if let Some(agent) = scope.codex_session {
                 let session = header::HeaderValue::from_str(&agent.to_string())
                     .map_err(|error| OpenAiError::source("invalid Codex session ID", error))?;
@@ -277,16 +159,25 @@ where
                     header::HeaderValue::from_static("remote_compaction_v2"),
                 );
             }
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            request.headers_mut().insert(
+                header::ACCEPT,
+                header::HeaderValue::from_static(if streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }),
+            );
             let response = self
                 .http
                 .send(request)
                 .await
                 .map_err(|error| OpenAiError::source("failed to send model request", error))?;
 
-            if response.status().is_success()
-                || (template.method() == http::Method::GET
-                    && response.status() == StatusCode::NOT_FOUND)
-            {
+            if response.status().is_success() {
                 return Ok(response);
             }
 
@@ -352,13 +243,6 @@ where
             _ => Recovery::Unknown,
         }
     }
-}
-
-fn valid_file_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn api_error(

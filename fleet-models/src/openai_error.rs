@@ -92,21 +92,6 @@ impl OpenAiError {
         }
     }
 
-    pub(crate) fn unsupported_upload(&self) -> bool {
-        matches!(
-            self.detail,
-            Detail::Api {
-                status: Some(
-                    StatusCode::NOT_FOUND
-                        | StatusCode::METHOD_NOT_ALLOWED
-                        | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                        | StatusCode::NOT_IMPLEMENTED
-                ),
-                ..
-            }
-        )
-    }
-
     pub(crate) fn with_recovery(self, recovery: Recovery) -> Self {
         Self { recovery, ..self }
     }
