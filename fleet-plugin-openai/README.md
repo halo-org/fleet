@@ -191,22 +191,25 @@ the plugin the task handles to name it.
 ## Attachments
 
 Explicit attachments carry `fleet://blob/<decimal>` references. Bare references do not load
-bytes. A deleted attachment becomes a note. Other blob failures propagate. The plugin uses
-blob access and the configured HTTP origin, not process or filesystem access.
+bytes. When resolving media for direct input, a deleted attachment becomes a note and
+other blob failures propagate. The plugin uses blob access and the configured HTTP
+origin, not process or filesystem access.
 
-For `gpt-6.3-astra` and its suffixed variants, audio is inline. Video uses client-side
-`video_read` from the first request so attaching an MP4 does not change the tool list.
-Both services use the same protocol. Codex subscription support is unverified. A backend
-that rejects the protocol returns a provider error, even on requests without attachments.
-Audio and video in a tool result follow its function output in a user message.
+Standalone audio is inline for `gpt-6.3-astra` and its suffixed variants on both services.
+When a tool returns supported audio or video, the media follows the function output in a
+user message.
 
-The plugin sends a stable video reference and handles metadata and interval requests
-internally. Only explicitly attached recordings can be inspected. The original MP4 is not
-uploaded. The host supplies timestamped JPEGs and WAV clips through the
-[media capability](../fleet/README.md#plugin-access). Other models get a visual overview
-of up to 12 timestamped images, not audio or continuous playback. If the host cannot
-start the sandbox, these models get a note and the reference instead. Standalone audio on
-these models is available by reference only.
+On the API service, Astra uses client-side `video_read` from the first request so attaching
+an MP4 does not change the tool list. The plugin sends a stable video reference and handles
+metadata and interval requests internally. Only explicitly attached recordings can be
+inspected. The original MP4 is not uploaded. The host supplies timestamped JPEGs and WAV
+clips through the [media capability](../fleet/README.md#plugin-access).
+
+Codex does not accept `video_read`. All Codex models receive video by reference only.
+Non-Astra models on both services receive both audio and video by reference. The text
+block gives the file name, blob URI, media type and a note about unsupported direct
+input. Fleet does not load or sample these recordings. The original attachment remains
+in history for tools and model switches.
 
 Compatible history keeps the original calls, metadata and a digest of each successful
 read, not inline samples. Stateless requests resend the observations. Cached extractions

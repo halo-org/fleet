@@ -18,41 +18,15 @@ fn media(store: &Store, media_type: &str, bytes: &[u8]) -> ContentBlock {
     })
 }
 
-use Decoder::{Samples, Unavailable};
+struct Samples;
 
-#[derive(Debug)]
-enum Decoder {
-    Samples,
-    Unavailable,
-}
-
-#[derive(Debug)]
-struct NoDecoder;
-
-impl core::fmt::Display for NoDecoder {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("no decoder")
-    }
-}
-
-impl core::error::Error for NoDecoder {}
-
-impl fleet_core::Error<fleet_kit::MediaErrorKind> for NoDecoder {
-    fn kind(&self) -> fleet_kit::MediaErrorKind {
-        fleet_kit::MediaErrorKind::Unavailable
-    }
-}
-
-impl fleet_kit::Media for Decoder {
-    type Error = NoDecoder;
+impl fleet_kit::Media for Samples {
+    type Error = Infallible;
 
     fn inspect(
         &self,
         _: fleet_core::BlobId,
-    ) -> impl Future<Output = Result<fleet_kit::MediaInfo, NoDecoder>> + Send {
-        if matches!(self, Unavailable) {
-            return core::future::ready(Err(NoDecoder));
-        }
+    ) -> impl Future<Output = Result<fleet_kit::MediaInfo, Infallible>> + Send {
         core::future::ready(Ok(fleet_kit::MediaInfo {
             duration: core::time::Duration::from_secs(2),
             video: Some(fleet_kit::VideoInfo {
@@ -70,7 +44,7 @@ impl fleet_kit::Media for Decoder {
         &self,
         _: fleet_core::BlobId,
         request: fleet_kit::Extraction,
-    ) -> impl Future<Output = Result<fleet_kit::ExtractedMedia, NoDecoder>> + Send {
+    ) -> impl Future<Output = Result<fleet_kit::ExtractedMedia, Infallible>> + Send {
         assert_matches!(request.output, fleet_kit::MediaOutput::Images(_));
         core::future::ready(Ok(fleet_kit::ExtractedMedia {
             images: vec![fleet_kit::TimedImage {
@@ -119,7 +93,7 @@ fn read_preserves_the_tool_list_and_replays_native_observations() {
         response(&[message("Still blue", None)], false),
         response(&[message("Deleted", None)], false),
     ]);
-    let models = codex(http.clone())
+    let models = models(http.clone())
         .with_blobs(store.clone())
         .with_media(Samples);
     let mut context = context_with_prompt();
@@ -304,17 +278,17 @@ fn incompatible_video_references_request_recompaction() {
 }
 
 #[test]
-fn an_unavailable_decoder_leaves_the_video_reference_and_a_note() {
+fn native_video_disables_stored_continuations() {
     let store = Store::memory().unwrap();
     let input = [ModelInput::User(MessageOrigin::Client, vec![video(&store)])];
     let http = TestHttp::new([response(&[message("ok", None)], false)]);
-    let mut models = models(http.clone())
-        .with_blobs(store)
-        .with_media(Unavailable);
+    let mut models = models(http.clone()).with_blobs(store).with_media(Samples);
     models.config.store = true;
+    let mut context = context();
+    context.model.name = "gpt-6.3-astra".into();
     let chunks = futures_executor::block_on(
         models
-            .generate(&context(), None, &input)
+            .generate(&context, None, &input)
             .try_collect::<Vec<_>>(),
     )
     .unwrap();
@@ -324,14 +298,6 @@ fn an_unavailable_decoder_leaves_the_video_reference_and_a_note() {
     assert_eq!(response.continuation_token, None);
     let body: Value = serde_json::from_slice(http.requests()[0].body()).unwrap();
     assert_eq!(body["store"], false);
-    let content = &body["input"][0]["content"];
-    assert!(
-        content[0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("fleet://blob/")
-    );
-    assert_eq!(content[1]["text"], "[Video processing unavailable.]");
 }
 
 #[test]
@@ -368,38 +334,95 @@ fn compaction_reintroduces_the_attached_video_after_a_checkpoint() {
 }
 
 #[test]
-fn other_models_receive_timestamped_images() {
-    let store = Store::memory().unwrap();
-    let input = [ModelInput::User(MessageOrigin::Client, vec![video(&store)])];
-    let http = TestHttp::new([response(&[message("ok", None)], false)]);
-    let models = models(http.clone()).with_blobs(store).with_media(Samples);
-    futures_executor::block_on(
+fn codex_astra_omits_video_read_and_compacts_references_only() {
+    let http = TestHttp::new([
+        response(&[message("Hi", None)], false),
+        response(
+            &[json!({"type": "compaction", "encrypted_content": "checkpoint"})],
+            false,
+        ),
+    ]);
+    let models = codex(http.clone()).with_media(Samples);
+    let mut context = context();
+    context.model.name = "gpt-6.3-astra".into();
+    let mut input = vec![ModelInput::User(
+        MessageOrigin::Client,
+        vec![ContentBlock::Text("Hello".into())],
+    )];
+    futures_executor::block_on(async {
         models
-            .generate(&context(), None, &input)
-            .try_collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let body: Value = serde_json::from_slice(http.requests()[0].body()).unwrap();
-    assert!(body.get("tools").is_none());
-    let content = &body["input"][0]["content"];
-    assert_eq!(content[2]["text"], "0.000s");
-    assert_eq!(content[3]["image_url"], "data:image/jpeg;base64,AQID");
+            .generate(&context, None, &input)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        input.push(ModelInput::User(
+            MessageOrigin::Client,
+            vec![ContentBlock::Attachment(Attachment {
+                blob_id: 42.into(),
+                media_type: "video/mp4".into(),
+                name: Some("recording.mp4".into()),
+            })],
+        ));
+        models.compact(&context, None, &input, None).await.unwrap();
+    });
+    let requests = http.requests();
+    let text: Value = serde_json::from_slice(requests[0].body()).unwrap();
+    let compact: Value = serde_json::from_slice(requests[1].body()).unwrap();
+    assert!(text.get("tools").is_none());
+    assert!(compact.get("tools").is_none());
+    assert_eq!(
+        compact["input"][1]["content"],
+        json!([{
+            "type": "input_text",
+            "text": "Video attachment: recording.mp4\nReference: fleet://blob/42\nMedia type: video/mp4\nThis model does not support direct video input."
+        }])
+    );
+}
 
-    http.0.lock().unwrap().responses.push_back(json_response(
-        StatusCode::OK,
-        &json!({
-            "output": body["input"],
-            "usage": {"input_tokens": 10, "output_tokens": 5},
-        }),
-    ));
-    let compacted =
-        futures_executor::block_on(models.compact(&context(), None, &input, None)).unwrap();
-    let ModelInput::Compaction(_, state) = &compacted.input[0] else {
-        panic!("expected compaction")
-    };
-    let state = state.redacted_content.as_ref().unwrap();
-    assert!(state.contains("input_video_reference"));
-    assert!(!state.contains("base64"));
+#[test]
+fn unsupported_video_stays_in_the_tool_output() {
+    let mut tool = result("read", "Recording");
+    tool.output
+        .content
+        .push(ContentBlock::Attachment(Attachment {
+            blob_id: 42.into(),
+            media_type: "video/mp4".into(),
+            name: None,
+        }));
+    let input = [ModelInput::ToolResult(tool)];
+    let http = TestHttp::new((0..3).map(|_| response(&[message("ok", None)], false)));
+    for (models, name) in [
+        (
+            codex(http.clone()).with_media(Samples),
+            "gpt-6.3-astra-test",
+        ),
+        (models(http.clone()).with_media(Samples), "other"),
+        (models(http.clone()), "gpt-6.3-astra"),
+    ] {
+        let mut context = context();
+        context.model.name = name.into();
+        futures_executor::block_on(
+            models
+                .generate(&context, None, &input)
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+    }
+    for request in http.requests() {
+        let body: Value = serde_json::from_slice(request.body()).unwrap();
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        let output = &body["input"][0];
+        assert_eq!(output["type"], "function_call_output");
+        assert_eq!(output["output"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            output["output"][1],
+            json!({
+                "type": "input_text",
+                "text": "Video attachment: (unnamed)\nReference: fleet://blob/42\nMedia type: video/mp4\nThis model does not support direct video input."
+            })
+        );
+    }
 }
 
 #[test]
@@ -458,33 +481,38 @@ fn audio_is_inline_for_astra_but_a_reference_after_a_model_switch() {
         include_bytes!("../../../../fleet-store/tests/fixtures/audio.wav"),
     );
     let input = [ModelInput::User(MessageOrigin::Client, vec![audio])];
-    let http = TestHttp::new([
-        response(&[message("OK", None)], false),
-        response(&[message("OK", None)], false),
-    ]);
-    let models = models(http.clone()).with_blobs(store);
-    let mut context = context();
-    for model in ["gpt-6.3-astra", "other"] {
-        context.model.name = model.into();
-        futures_executor::block_on(
-            models
-                .generate(&context, None, &input)
-                .try_collect::<Vec<_>>(),
-        )
-        .unwrap();
+    for provider in [models, codex] {
+        let http = TestHttp::new([
+            response(&[message("OK", None)], false),
+            response(&[message("OK", None)], false),
+        ]);
+        let models = provider(http.clone()).with_blobs(store.clone());
+        let mut context = context();
+        for model in ["gpt-6.3-astra", "other"] {
+            context.model.name = model.into();
+            futures_executor::block_on(
+                models
+                    .generate(&context, None, &input)
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        let requests = http.requests();
+        let native: Value = serde_json::from_slice(requests[0].body()).unwrap();
+        let fallback: Value = serde_json::from_slice(requests[1].body()).unwrap();
+        let part = &native["input"][0]["content"][1];
+        assert_eq!(part["type"], "input_audio");
+        assert!(
+            part["audio_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:audio/wav;base64,")
+        );
+        let parts = fallback["input"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        let text = parts[0]["text"].as_str().unwrap();
+        assert!(text.contains("fleet://blob/"));
+        assert!(text.contains("clip"));
+        assert!(text.contains("This model does not support direct audio input."));
     }
-    let requests = http.requests();
-    let native: Value = serde_json::from_slice(requests[0].body()).unwrap();
-    let fallback: Value = serde_json::from_slice(requests[1].body()).unwrap();
-    let part = &native["input"][0]["content"][1];
-    assert_eq!(part["type"], "input_audio");
-    assert!(
-        part["audio_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:audio/wav;base64,")
-    );
-    assert!(fallback.to_string().contains("fleet://blob/"));
-    assert!(fallback.to_string().contains("clip"));
-    assert!(!fallback.to_string().contains("base64"));
 }

@@ -7,8 +7,16 @@ use fleet_core::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy)]
+pub enum Recordings {
+    ByReference,
+    Audio,
+    AudioAndVideo,
+}
+
 pub fn encode(
     service: Service,
+    recordings: Recordings,
     mut prompt: Option<&str>,
     continuation: Option<&ModelContinuation>,
     input: &[ModelInput],
@@ -23,14 +31,14 @@ pub fn encode(
     let mut prompt_index = 0;
     for input in input {
         match input {
-            ModelInput::User(_, content) => items.push(encode_user(content)),
+            ModelInput::User(_, content) => items.push(encode_user(content, recordings)),
             ModelInput::Assistant(source, output) => {
                 let output = encode_output(output, source == provenance, names)?;
                 track_calls(&mut pending, &output);
                 items.extend(output);
             }
             ModelInput::ToolResult(result) if detached.contains(&result.call_id) => {
-                items.push(encode_late_result(result));
+                items.push(encode_late_result(result, recordings));
             }
             ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result) => {
                 if matches!(input, ModelInput::ToolCallDetached(_)) {
@@ -38,9 +46,9 @@ pub fn encode(
                 }
                 let matched = pending.remove(result.call_id.as_ref());
                 if compacted && continuation.is_none() && !matched {
-                    items.push(encode_compacted_result(result));
+                    items.push(encode_compacted_result(result, recordings));
                 } else {
-                    encode_result(&mut items, result);
+                    encode_result(&mut items, result, recordings);
                 }
             }
             ModelInput::Compaction(source, compaction) => {
@@ -150,16 +158,16 @@ fn track_calls(pending: &mut BTreeSet<String>, items: &[Value]) {
 }
 
 /// Labels a result whose call or detach was replaced by compaction.
-fn encode_compacted_result(result: &ToolResult) -> Value {
+fn encode_compacted_result(result: &ToolResult, recordings: Recordings) -> Value {
     let mut content = vec![ContentBlock::Text(
         "[Result of a tool call made before compaction]".into(),
     )];
     content.extend_from_slice(&result.output.content);
-    encode_user(&content)
+    encode_user(&content, recordings)
 }
 
-fn encode_result(items: &mut Vec<Value>, result: &ToolResult) {
-    let (media, output): (Vec<_>, Vec<_>) = encode_content(&result.output.content)
+fn encode_result(items: &mut Vec<Value>, result: &ToolResult, recordings: Recordings) {
+    let (media, output): (Vec<_>, Vec<_>) = encode_content(&result.output.content, recordings)
         .into_iter()
         .partition(|part| {
             matches!(
@@ -180,19 +188,19 @@ fn encode_result(items: &mut Vec<Value>, result: &ToolResult) {
 /// Encodes the result of a call whose output was already given when it detached.
 ///
 /// A function call has one output, so the result follows as a user message.
-fn encode_late_result(result: &ToolResult) -> Value {
-    encode_user(&result.output.content)
+fn encode_late_result(result: &ToolResult, recordings: Recordings) -> Value {
+    encode_user(&result.output.content, recordings)
 }
 
-fn encode_user(content: &[ContentBlock]) -> Value {
+fn encode_user(content: &[ContentBlock], recordings: Recordings) -> Value {
     json!({
         "type": "message",
         "role": "user",
-        "content": encode_content(content),
+        "content": encode_content(content, recordings),
     })
 }
 
-fn encode_content(content: &[ContentBlock]) -> Vec<Value> {
+fn encode_content(content: &[ContentBlock], recordings: Recordings) -> Vec<Value> {
     let mut encoded = Vec::new();
     for block in content {
         match block {
@@ -202,6 +210,24 @@ fn encode_content(content: &[ContentBlock]) -> Vec<Value> {
             })),
             ContentBlock::Attachment(a) => {
                 let uri = fleet_kit::blob_uri(a.blob_id);
+                let unsupported = match (recordings, a.media_type.as_str()) {
+                    (Recordings::ByReference, "audio/mpeg" | "audio/mp4" | "audio/wav") => {
+                        Some("Audio")
+                    }
+                    (Recordings::ByReference | Recordings::Audio, "video/mp4") => Some("Video"),
+                    _ => None,
+                };
+                if let Some(kind) = unsupported {
+                    let name = a.name.as_deref().unwrap_or("(unnamed)");
+                    let text = format!(
+                        "{kind} attachment: {name}\nReference: {uri}\nMedia type: {}\n\
+                         This model does not support direct {} input.",
+                        a.media_type,
+                        kind.to_ascii_lowercase()
+                    );
+                    encoded.push(json!({"type": "input_text", "text": text}));
+                    continue;
+                }
                 let image = a.media_type.starts_with("image/");
                 let mut label = if image {
                     super::inline::label(&uri)
