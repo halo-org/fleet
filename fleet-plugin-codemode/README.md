@@ -67,13 +67,19 @@ filesystem. Besides the standard built-in objects, they can use:
   messages this driving call sent to its own agent qualify, including through nested tools.
   Invalid IDs, unknown IDs, other senders' messages and missing agents access reject the promise.
 
-**Avoid deadlock.** Use `consumed` for backpressure in a background task, for example to wait
-before sending another update. The agent has to finish its current turn to take queued input.
-A synchronous `execute` blocking that turn, or `tasks.wait` on the task that is waiting for
-consumption, can prevent that from ever happening. Detach the driving call and let the agent
-finish the turn. A stall can also leave the wait pending indefinitely. Cancelling the task stops
-its wait without withdrawing the message. If still pending, the message is consumed immediately
-before the task's result.
+Use `consumed` for backpressure in a background task, for example before sending another
+update. The agent has to finish its turn to take queued input. In a foreground call, `consumed`
+rejects if the input is still pending when the host checks it, even if a concurrent withdrawal
+could release the wait. If the withdrawal already took effect, the answer is `false` as usual.
+A detach timer on the outermost `execute` lets the turn continue, whether the delay is zero or
+positive. A nested timer does not.
+If a foreground `tasks.wait` depends on consumption, even through other tasks, Fleet rejects
+the foreground wait so the producer can keep running.
+
+Fleet counts live waits even if JavaScript hasn't awaited their promises. It doesn't detect
+cycles involving arbitrary code, other resources or other agents. A stall can leave a wait
+pending indefinitely. Cancelling a task stops its wait without withdrawing the message. If still
+pending, the message is consumed immediately before the task's result.
 
 `Date.now()`, `new Date()` without arguments, `Date()` and `Math.random()` throw, since a run must
 be reproducible. Other uses of `Date` work.
@@ -98,7 +104,7 @@ messaging service also fail the call rather than returning a script result.
 ## Replay and ordering
 
 Tools, sleeps and consumption waits can run concurrently. Message changes run in call order.
-A pending wait does not prevent a concurrent withdrawal within the 64-call limit. All results
+A background wait does not prevent a concurrent withdrawal within the 64-call limit. All results
 reach the script one at a time in call order. A later result cannot reach JavaScript until the
 wait settles, so do not rely on that result to decide whether to withdraw.
 After each result, the script runs until it waits again. A run therefore makes the same calls

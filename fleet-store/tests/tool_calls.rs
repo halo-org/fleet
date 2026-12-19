@@ -27,7 +27,7 @@ fn call(id: &str) -> ToolCall {
     ToolCall {
         id: id.into(),
         tool: ToolKey::Tool("task".into()),
-        is_async: true,
+        is_async: id != "foreground",
         input: JsonObject::new(),
     }
 }
@@ -175,6 +175,76 @@ async fn woken<T, U>(
     assert!(ready(store, &mut future).await.is_none());
     let event = event.await;
     (ready(store, future).await.unwrap(), event)
+}
+
+#[cfg(feature = "subagents")]
+#[test]
+fn either_order_releases_the_foreground_wait_without_a_revision_change() {
+    use fleet_kit::{Agents as _, TaskWait};
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["foreground"]).await;
+        let foreground = store.tool_call_access(1.into(), "foreground".into());
+        let producer = store.agent_access(1.into()).for_call("drive".into());
+        let id = producer.send("tick", 1.into(), &[]).await.unwrap();
+        let revision = foreground
+            .state(None, &[], &BTreeMap::new())
+            .await
+            .unwrap()
+            .revision;
+        let wait = || foreground.wait(revision, TaskWait::All(vec!["drive".into()]));
+        let mut first = pin!(wait());
+        assert!(ready(&store, &mut first).await.is_none());
+
+        let mut consumed = Box::pin(producer.consumed(id));
+        assert!(ready(&store, &mut consumed).await.is_none());
+        let error = ready(&store, first).await.unwrap().unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        let error = ready(&store, pin!(wait())).await.unwrap().unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        assert!(ready(&store, &mut consumed).await.is_none());
+
+        drop(consumed);
+        let steer = message(2, MessageMode::Steer);
+        let (woke, sent) = woken(
+            &store,
+            wait(),
+            store.send_message("steer", 1.into(), &steer),
+        )
+        .await;
+        sent.unwrap();
+        woke.unwrap();
+        foreground
+            .wait(revision, TaskWait::All(vec!["foreground".into()]))
+            .await
+            .unwrap();
+    });
+}
+
+#[cfg(feature = "subagents")]
+#[test]
+fn only_the_current_driving_attempts_timer_allows_pending_consumption() {
+    use fleet_kit::Agents as _;
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["foreground"]).await;
+        let access = || store.tool_call_access(1.into(), "foreground".into());
+        let messages = store.agent_access(1.into()).for_call("foreground".into());
+        let id = messages.send("tick", 1.into(), &[]).await.unwrap();
+        let nested = access().nested(vec![(0, "inner".into())]);
+        nested.detaching();
+        let error = messages.consumed(id).await.unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+
+        let attempt = access();
+        attempt.detaching();
+        assert!(ready(&store, pin!(messages.consumed(id))).await.is_none());
+        drop(attempt);
+        let error = messages.consumed(id).await.unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        messages.withdraw("remove", id).await.unwrap();
+        assert!(!messages.consumed(id).await.unwrap());
+    });
 }
 
 #[test]

@@ -1,9 +1,9 @@
 /// Tool calls of the calling agent, within its driving tool call.
 ///
 /// Access closes once the driving call is absent, resolved or being interrupted. The driving call
-/// is not listed and cannot be interrupted.
+/// is not listed among pending calls and cannot be interrupted. Its handles still resolve to it.
 ///
-/// Every tool call can bind task handles. Reading the state and interrupting need tool call access
+/// Every tool call can bind task handles and signal a detach timer. Other operations need access
 /// granted to the provider, and fail with `other` without it.
 ///
 /// Task handles let a model name its tool calls. A driving call binds its own handles with `bind`
@@ -114,12 +114,29 @@ interface tool-calls {
     /// and a refused bind must be reported before the model learns anything of the call.
     bind: async func(task-handle: string) -> result<_, tool-calls-error>;
 
+    /// Signals that this call will detach independently of its waits if it does not finish first.
+    /// Signal before starting any waits, on each attempt. Ignored for nested calls.
+    detaching: async func() -> result<_, tool-calls-error>;
+
     /// Returns the state once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the requested task handles
     /// in the driving call's context.
     state: async func(after: option<revision>, task-handles: list<string>)
         -> result<tool-calls-state, tool-calls-error>;
+
+    /// Pending calls a task wait depends on.
+    variant task-wait {
+        /// Every call must finish.
+        all(list<tool-call-id>),
+        /// Any one call can finish the wait.
+        any(list<tool-call-id>),
+    }
+
+    /// Waits for a revision newer than `after` while depending on the given pending calls.
+    /// Pass the revision and call IDs from the same state. Recheck the condition on wake.
+    /// A dependency cycle can end the wait with `conflict` even without a revision change.
+    wait: async func(after: revision, tasks: task-wait) -> result<_, tool-calls-error>;
 
     /// Interrupts unresolved tool calls of the agent.
     ///

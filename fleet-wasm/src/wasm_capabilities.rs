@@ -10,8 +10,8 @@ use wasmtime_wasi::{FsPerms, WasiCtx, filesystem::WasiFilesystemCtx};
 ///
 /// Defaults to no access. Components may import every host interface regardless.
 /// Fleet interface calls without the matching grant are denied, except binding task
-/// handles, HTTP requests are denied unless an origin is listed, and only mounted
-/// directories are visible.
+/// handles and signaling detach timers. HTTP requests are denied unless an origin is
+/// listed, and only mounted directories are visible.
 #[derive(Clone, Debug, Default)]
 pub struct WasmCapabilities {
     /// Blobs available to model and tool calls.
@@ -36,7 +36,7 @@ pub struct WasmCapabilities {
     pub agents: Option<WasmAgents>,
     /// Access to the calling agent's own tool calls, available within tool calls.
     ///
-    /// Access restricted to binding task handles is not a grant.
+    /// Access restricted to binding handles and signaling detach timers is not a grant.
     pub tool_calls: Option<WasmToolCalls>,
     /// Private checkpoints for tool calls. This is not a capability grant.
     pub call_state: Option<crate::WasmCallState>,

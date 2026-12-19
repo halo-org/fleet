@@ -183,7 +183,8 @@ interface agents {
     ///
     /// Returns true when committed as input, without waiting for a response, or false if
     /// withdrawn. Unknown IDs and other senders' messages return `access-denied`.
-    /// Closing the scope ends the wait with `scope-closed`.
+    /// Closing the scope ends the wait with `scope-closed`. A pending wait that blocks
+    /// consumption can fail with `conflict`.
     consumed: async func(message: message-id) -> result<bool, agents-error>;
 }
 

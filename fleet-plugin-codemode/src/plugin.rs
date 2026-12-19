@@ -36,8 +36,9 @@ with the tool's message. Start independent calls together and await them with `P
 return false if it is no longer pending, true on success. `await agent.consumed(id)` waits for \
 your message to enter the conversation as input (true) or be withdrawn (false), not for a \
 response or turn end. Use IDs from this call's own sends. Invalid or unauthorized IDs reject. \
-Only wait in a background task that leaves the agent free to take queued input. Blocking the \
-turn or using `tasks.wait` on that task can deadlock. Concurrent results are delivered in call \
+Only wait in a background task that leaves the agent free to take queued input. In the \
+foreground, `consumed` rejects if the message is still pending when the wait starts. Task \
+waits that would block consumption also reject. Concurrent results are delivered in call \
 order, so racing a wait against `sleep` is not a timeout.
 
 The value the code returns comes back after the lines logged with `console.log`, as JSON \
@@ -169,6 +170,10 @@ async fn execute(
         Ok(deadline) => deadline,
         Err(error) => return Ok(error_output(error.stopped()?.into())),
     };
+    tool_calls::detaching().await.map_err(|error| ToolsError {
+        recovery: Recovery::Unknown,
+        message: format!("failed to signal detach timer: {}", error.message),
+    })?;
     let run = pin!(crate::script::run(&input.code, agent, replay));
     match future::select(pin!(replay::wait(deadline)), run).await {
         Either::Right((result, _)) => result,

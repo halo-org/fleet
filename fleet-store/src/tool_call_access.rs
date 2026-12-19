@@ -2,13 +2,19 @@ use crate::{
     Store, StoreError, Topic, data,
     records::{self, AgentRecord, EventRecord, MessageRecord, Records, Request, ToolCallRecord},
     scope_records::REQUESTS,
+    waits::Registration,
 };
 use fleet_core::{AgentId, ToolCall, ToolCallId};
 use fleet_kit::{
-    MessageCounts, PendingToolCall, Revision, TaskStatus, ToolCallsErrorKind, ToolCallsState,
+    MessageCounts, PendingToolCall, Revision, TaskStatus, TaskWait, ToolCallsErrorKind,
+    ToolCallsState,
 };
+use futures_util::future::{self, Either};
 use redb::{ReadableDatabase as _, ReadableTable as _};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
 
 /// Access to an agent's own tool calls within a driving tool call.
 ///
@@ -21,12 +27,14 @@ pub struct ToolCallAccess {
     agent: AgentId,
     call: ToolCallId,
     keys: Vec<(u64, String)>,
+    timer: Arc<OnceLock<Registration>>,
 }
 
 type ReadRecords = Records<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>;
 
 impl Store {
-    /// Grants access to an agent's own tool calls within a driving tool call.
+    /// Grants access to an agent's own tool calls for one attempt of a driving tool call.
+    /// Drop the access and its clones when the attempt ends.
     #[must_use]
     pub fn tool_call_access(&self, agent: AgentId, call: ToolCallId) -> ToolCallAccess {
         ToolCallAccess {
@@ -34,6 +42,7 @@ impl Store {
             agent,
             call,
             keys: Vec::new(),
+            timer: Arc::default(),
         }
     }
 
@@ -115,6 +124,17 @@ impl ToolCallAccess {
             .await
     }
 
+    /// Signals an independent detach timer for this execution. Nested detaches are ignored.
+    pub fn detaching(&self) {
+        if self.keys.is_empty() {
+            self.timer.get_or_init(|| {
+                self.store
+                    .waits()
+                    .detaching(self.agent.into(), self.call.clone())
+            });
+        }
+    }
+
     /// Returns the other unresolved calls in the driving call's context that have bound no task
     /// handle, in event order.
     ///
@@ -182,6 +202,47 @@ impl ToolCallAccess {
             }
             notified.await;
         }
+    }
+
+    /// Waits for a newer revision while depending on pending calls from `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] for a dependency cycle. Other errors are as for
+    /// [`state`](Self::state).
+    pub async fn wait(&self, after: Revision, tasks: TaskWait) -> Result<(), StoreError> {
+        let agent_id = u128::from(self.agent);
+        let call = self.call.to_string();
+        let pending = self
+            .store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                let agent = records.agent(agent_id)?;
+                let driver = driving_call(&records, &agent, &call)?;
+                match u128::from(after).cmp(&agent.revision) {
+                    core::cmp::Ordering::Greater => Err(StoreError::InvalidRevision),
+                    core::cmp::Ordering::Less => Ok(None),
+                    core::cmp::Ordering::Equal => {
+                        let changed = worker.listeners.listen(Topic::Agent(agent_id));
+                        Ok(Some((changed, driver.is_async())))
+                    }
+                }
+            })
+            .await?;
+        let Some((changed, is_async)) = pending else {
+            return Ok(());
+        };
+        let foreground = !is_async && !self.store.waits().has_timer(agent_id, &self.call);
+        let (_registration, rejected) =
+            self.store
+                .waits()
+                .tasks(agent_id, after.into(), self.call.clone(), tasks, foreground);
+        if let Either::Right(_) = future::select(changed, rejected).await {
+            return Err(StoreError::Conflict("task wait dependency cycle"));
+        }
+        Ok(())
     }
 
     /// Interrupts unresolved tool calls of the agent.

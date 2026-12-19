@@ -262,6 +262,9 @@ impl Started {
                     Err(error) if error.kind == AgentsErrorKind::ScopeClosed => {
                         return Err(Error::Stopped("The script was interrupted."));
                     }
+                    Err(error) if error.kind == AgentsErrorKind::Conflict => {
+                        Reply::Rejected(error.message)
+                    }
                     Err(error) => message_error(error, "wait for message consumption")?,
                 };
                 Ok(Response::Wait { position, reply })

@@ -41,8 +41,16 @@ enum OwnMessage {
     Withdraw(u128),
 }
 
+/// The driving call's state and the agents that keep its scope open.
+#[derive(Default)]
+struct OpenScope {
+    agents: BTreeSet<u128>,
+    revision: u128,
+    is_async: bool,
+}
+
 enum Consumption {
-    Pending(Vec<Notified>),
+    Pending(Vec<Notified>, OpenScope),
     Consumed,
     Withdrawn,
 }
@@ -463,10 +471,10 @@ impl Agents for AgentAccess {
 
     async fn consumed(&self, message: MessageId) -> Result<bool, StoreError> {
         let owner = u128::from(self.agent);
-        let call = self.call.as_ref().ok_or(StoreError::ScopeClosed)?;
+        let driver = self.call.as_ref().ok_or(StoreError::ScopeClosed)?;
         let message = u128::from(message);
         loop {
-            let call = call.to_string();
+            let call = driver.to_string();
             let state = self
                 .store
                 .worker()
@@ -485,10 +493,11 @@ impl Agents for AgentAccess {
                             return Err(StoreError::MessageDenied);
                         }
                         let changes = scope
-                            .into_iter()
-                            .map(|id| worker.listeners.listen(Topic::Agent(id)))
+                            .agents
+                            .iter()
+                            .map(|id| worker.listeners.listen(Topic::Agent(*id)))
                             .collect();
-                        return Ok(Consumption::Pending(changes));
+                        return Ok(Consumption::Pending(changes, scope));
                     }
                     if record.sender.as_deref() != Some(&call) {
                         return Err(StoreError::MessageDenied);
@@ -505,7 +514,23 @@ impl Agents for AgentAccess {
             match state {
                 Consumption::Consumed => return Ok(true),
                 Consumption::Withdrawn => return Ok(false),
-                Consumption::Pending(changes) => drop(future::select_all(changes).await),
+                Consumption::Pending(changes, scope) => {
+                    #[cfg(feature = "tool-calls")]
+                    let detaching = self.store.waits().has_timer(owner, driver);
+                    #[cfg(not(feature = "tool-calls"))]
+                    let detaching = false;
+                    if !scope.is_async && !detaching {
+                        return Err(StoreError::Conflict(
+                            "Cannot wait for pending input in a foreground call. Detach and let the agent finish its turn.",
+                        ));
+                    }
+                    #[cfg(feature = "tool-calls")]
+                    let _wait =
+                        self.store
+                            .waits()
+                            .consumption(owner, scope.revision, driver.clone());
+                    drop(future::select_all(changes).await);
+                }
             }
         }
     }
@@ -571,15 +596,15 @@ fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     }
 }
 
-/// Returns the agents whose calls keep the scope open, or none if it has closed.
+/// Returns the driving call's state and the agents keeping its scope open, or none if closed.
 fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
     mut agent: u128,
     call: &str,
-) -> Result<Option<BTreeSet<u128>>, StoreError> {
+) -> Result<Option<OpenScope>, StoreError> {
     let mut call = call.to_owned();
-    let mut visited = BTreeSet::new();
+    let mut open = OpenScope::default();
     loop {
         let record = records.agent(agent)?;
         let Some(call_record) = records
@@ -591,13 +616,17 @@ fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
         if record.interrupts_tool_call(&call_record) {
             return Ok(None);
         }
-        if !visited.insert(agent) {
+        if open.agents.is_empty() {
+            open.is_async = call_record.is_async();
+            open.revision = record.revision;
+        }
+        if !open.agents.insert(agent) {
             return Err(StoreError::UnsupportedFormat);
         }
         let Some(scope) = scopes.get(agent)? else {
             return Ok(crate::metadata::agent_parent(&record.agent.extensions)
                 .is_none()
-                .then_some(visited));
+                .then_some(open));
         };
         let scope: Scope = serde_json::from_slice(scope.value())?;
         if scope.closing {

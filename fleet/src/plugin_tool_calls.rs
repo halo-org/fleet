@@ -4,7 +4,8 @@ use fleet_core::{
     ToolKey, ToolName, Tools,
 };
 use fleet_kit::{
-    Extension as _, Revision, TaskHandleProperty, ToolCalls, ToolCallsErrorKind, ToolCallsState,
+    Extension as _, Revision, TaskHandleProperty, TaskWait, ToolCalls, ToolCallsErrorKind,
+    ToolCallsState,
 };
 use fleet_store::{Store, StoreError, ToolCallAccess};
 use std::{
@@ -172,6 +173,10 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
             .map_err(PluginToolCallsError::Store)
     }
 
+    fn detaching(&self) {
+        self.access.detaching();
+    }
+
     async fn state(
         &self,
         after: Option<Revision>,
@@ -193,6 +198,13 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
         let declared = self.declarations(calls, task_handles).await?;
         self.access
             .state(None, task_handles, &declared)
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
+    async fn wait(&self, after: Revision, tasks: TaskWait) -> Result<(), Self::Error> {
+        self.access
+            .wait(after, tasks)
             .await
             .map_err(PluginToolCallsError::Store)
     }

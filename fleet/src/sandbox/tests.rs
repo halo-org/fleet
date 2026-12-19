@@ -2129,7 +2129,7 @@ fn code_can_change_its_own_pending_messages() {
 }
 
 #[test]
-fn code_waits_for_its_message_without_blocking_a_nested_withdrawal() {
+fn foreground_consumption_rejects_even_with_a_concurrent_nested_withdrawal() {
     run_config(codemode_config(), async |fleet, _| {
         put_coder(fleet, &[]).await;
         enable_code_messages(fleet).await;
@@ -2137,7 +2137,7 @@ fn code_waits_for_its_message_without_blocking_a_nested_withdrawal() {
             const id = await agent.send("pending");
             const order = [];
             await Promise.all([
-                agent.consumed(id).then(value => order.push(value)),
+                agent.consumed(id).catch(error => order.push(error.message)),
                 tools.execute({ code: `return await agent.withdraw(${JSON.stringify(id)})` })
                     .then(value => order.push(value)),
             ]);
@@ -2153,7 +2153,7 @@ fn code_waits_for_its_message_without_blocking_a_nested_withdrawal() {
         assert_eq!(
             results,
             json!([
-                false,
+                "Cannot wait for pending input in a foreground call. Detach and let the agent finish its turn.",
                 "true",
                 false,
                 "message access denied",
@@ -2174,7 +2174,9 @@ fn interrupting_code_stops_the_wait_and_consumes_the_message() {
                 code: `return await agent.edit(${JSON.stringify(id)}, "waiting")`,
             })]);
         "#;
-        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": {
+            "code": code, "task": "watch", "background_after_ms": 60000,
+        } }] });
         let agent = json!({ "id": "1", "role": "coder", "message": message(1, &script) });
         let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
         assert_eq!(status, StatusCode::CREATED);
@@ -2209,40 +2211,153 @@ fn interrupting_code_stops_the_wait_and_consumes_the_message() {
 }
 
 #[test]
-fn background_code_waits_for_queued_input() {
+fn nested_code_cannot_detach_or_wait_for_its_driving_call() {
     run_config(codemode_config(), async |fleet, _| {
         put_coder(fleet, &[]).await;
         enable_code_messages(fleet).await;
         let code = r#"
-            const id = await agent.send("tick");
-            return [await agent.consumed(id), await agent.consumed(id)];
+            return await tools.execute({ task: "nested", background_after_ms: 0, code: `
+                const id = await agent.send("pending");
+                return [await agent.consumed(id).catch(e => e.message),
+                        await agent.withdraw(id),
+                        await tools.tasks.wait({tasks: ["nested"]}).catch(e => e.message),
+                        await tools.tasks.cancel({tasks: ["nested"]}).catch(e => e.message)];
+            ` });
         "#;
+
+        let outputs = run_code(fleet, &[code]).await;
+        let results: Value =
+            serde_json::from_str(outputs[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+
+        assert!(results[0].as_str().unwrap().contains("foreground"));
+        assert_eq!(results[1], true);
+        assert_eq!(
+            results[2],
+            "Waiting for these tasks would create a dependency cycle. Let the agent finish its turn instead."
+        );
+        assert_eq!(results[3], "A call cannot cancel itself.");
+    });
+}
+
+#[test]
+fn same_response_tasks_can_escape_any_but_not_a_mutual_wait() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let task = |name: &str, code: &str| {
+            json!({ "tool": "execute", "input": {
+                "task": name, "background_after_ms": 60000, "code": code,
+            } })
+        };
         let script = json!({ "steps": [
-            { "tool_calls": [{ "tool": "execute", "input": {
-                "code": code, "task": "watch", "background_after_ms": 0,
-            } }] },
+            { "tool_calls": [
+                task("a", "return await tools.tasks.wait({tasks: ['a', 'b'], until: 'any'})"),
+                task("b", "return 'done'"),
+            ] },
+            { "tool_calls": [
+                task("c", "return await tools.tasks.wait({tasks: ['d']})"),
+                task("d", "return await tools.tasks.wait({tasks: ['c']})"),
+            ] },
+            { "text": "Done." },
+        ] });
+
+        start(fleet, "coder", &script).await;
+        let history = events(fleet, "1").await;
+
+        assert_eq!(
+            history[3]["output"]["content"][0]["text"],
+            "Finished: b.\nStill running: a."
+        );
+        assert_eq!(history[5]["output"]["is_error"], true);
+        assert!(
+            history[5]["output"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("dependency cycle")
+        );
+        assert_eq!(history[6]["output"]["is_error"], false);
+    });
+}
+
+/// Collects tool results from agent 1, including calls that outlive their turn.
+async fn code_results(fleet: &Fleet, count: usize) -> Vec<ToolOutput> {
+    let mut results = Vec::new();
+    let mut revision = fleet_kit::Revision::default();
+    while results.len() < count {
+        let updates = fleet.updates(1.into(), revision).await.unwrap();
+        revision = updates.revision;
+        for record in updates.events {
+            if let fleet_kit::EventRecord::Settled(event) = record
+                && let fleet_core::EventPayload::ToolResult(result) = event.payload
+            {
+                results.push(result.output);
+            }
+        }
+    }
+    results
+}
+
+#[test]
+fn foreground_wait_releases_a_chain_of_background_tasks_waiting_for_input() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        enable_code_messages(fleet).await;
+        let script = json!({ "steps": [
+            { "tool_calls": [
+                { "tool": "tasks__wait", "input": { "tasks": ["a"] } },
+                { "tool": "execute", "input": {
+                    "task": "a", "background_after_ms": 30,
+                    "code": "return await tools.tasks.wait({tasks: ['b']})",
+                } },
+                { "tool": "execute", "input": {
+                    "task": "b", "background_after_ms": 0,
+                    "code": "return await agent.consumed(await agent.send('tick'))",
+                } },
+            ] },
             { "text": "Ready." },
         ] });
 
         start(fleet, "coder", &script).await;
-        let mut revision = fleet_kit::Revision::default();
-        let output = 'wait: loop {
-            let updates = fleet.updates(1.into(), revision).await.unwrap();
-            revision = updates.revision;
-            for record in updates.events {
-                if let fleet_kit::EventRecord::Settled(event) = record
-                    && let fleet_core::EventPayload::ToolResult(result) = event.payload
-                {
-                    break 'wait result.output;
-                }
-            }
-        };
+        let results = code_results(fleet, 3).await;
 
-        assert_eq!(json_text(&output), json!([true, true]));
-        let history = events(fleet, "1").await;
-        assert_eq!(history[5]["type"], "input");
-        assert_eq!(history[5]["content"][0]["text"], "tick");
+        assert!(results[0].is_error);
+        core::assert_matches!(
+            &results[0].content[0],
+            ContentBlock::Text(message) if message.contains("dependency cycle")
+        );
+        assert_eq!(json_text(&results[1]), true);
+        assert_eq!(
+            results[2].content,
+            [ContentBlock::Text("Finished: b.".into())]
+        );
     });
+}
+
+#[test]
+fn background_code_waits_for_queued_input() {
+    for delay in [0, 50] {
+        run_config(codemode_config(), async |fleet, _| {
+            put_coder(fleet, &[]).await;
+            enable_code_messages(fleet).await;
+            let code = r#"
+                const id = await agent.send("tick");
+                return [await agent.consumed(id), await agent.consumed(id)];
+            "#;
+            let script = json!({ "steps": [
+                { "tool_calls": [{ "tool": "execute", "input": {
+                    "code": code, "task": "watch", "background_after_ms": delay,
+                } }] },
+                { "text": "Ready." },
+            ] });
+
+            start(fleet, "coder", &script).await;
+            let results = code_results(fleet, 1).await;
+
+            assert_eq!(json_text(&results[0]), json!([true, true]));
+            let history = events(fleet, "1").await;
+            assert_eq!(history[5]["type"], "input");
+            assert_eq!(history[5]["content"][0]["text"], "tick");
+        });
+    }
 }
 
 /// Runs a script until calling the unapproved registry provider stalls the agent.
@@ -2275,7 +2390,9 @@ fn code_replays_completed_consumption_and_restarts_pending_waits() {
             ]);
             return [done, retried];
         "#;
-        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": {
+            "code": code, "task": "watch", "background_after_ms": 60000,
+        } }] });
         stall_code(fleet, &script).await;
         let approved = json!({ "plugin": "registry", "capabilities": { "registry": "read" } });
         replace_provider(fleet, "guarded", &approved).await;
