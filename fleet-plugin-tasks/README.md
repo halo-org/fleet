@@ -15,11 +15,23 @@ name.
   end a wait: they are delivered once the turn ends, and the wait is part of the
   turn. Each task's result arrives as its own tool result.
 - `cancel` interrupts the named tasks that are still running and returns once they
-  stop. Tasks that already finished are reported as such.
+  stop. Tasks that already finished are reported as such. A call cannot cancel itself.
 
 Both tools are synchronous and have no timeout. Send a steering message or
 interrupt the call to stop a wait early. To wait for whichever comes first, a task
 or a queued message, a model can end its turn instead: both start a new turn.
+
+Fleet returns a tool error rather than waiting in a cycle, for example when a
+call waits for itself or two tasks wait for each other. With `"until": "any"`,
+one task that can finish independently is enough to keep waiting. If a foreground
+wait would block the agent from consuming input a task needs, Fleet ends that
+wait with an error, even if the task starts waiting for consumption later. An
+unrelated queued message does not end the wait.
+
+Nested tools belong to their outermost call. Every live task or consumption wait
+counts, even if its caller isn't awaiting it. This can reject a wait
+that could otherwise escape, for example through a concurrent withdrawal. Fleet
+doesn't track arbitrary JavaScript, external resources or waits between agents.
 
 Tasks are looked up among the calls the model could see when it called the tool.
 A reused name refers to its running call, or to the call that finished last once

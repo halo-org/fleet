@@ -1414,9 +1414,10 @@ or adds to its pending messages is up to the tool.
 `consumed` waits for a message this driving call sent to its own agent. It returns `true` once
 committed as input, without waiting for a response or turn end, or `false` if withdrawn. Unknown
 IDs and other senders' messages both return `access-denied`. So do messages that left the queue
-before the store retained their sender. **Waiting can deadlock** if the call blocks the turn
-that must finish before the agent can take queued input, including if the agent uses `tasks.wait`
-on the waiting call. Leave the agent free to finish its turn.
+before the store retained their sender. A foreground call waiting on pending input blocks the
+turn that must finish before the agent can take the input. This returns `conflict`, even if a
+concurrent withdrawal could release it. If a foreground task wait blocks consumption instead,
+Fleet refuses that wait so the producer can continue. See [tool calls](#tool-calls).
 
 Neither sending a message from a tool call nor consuming it with the result wakes a stalled agent
 or clears its [stall](#stalled-agents). Access closes once the driving call is absent, resolved or
@@ -1517,9 +1518,9 @@ events now include `suspended`.
 Approve `"tool_calls": true` in a provider's capabilities and import
 `fleet:providers/tool-calls@0.0.0`. A tool call can read the state of its agent's other
 unresolved tool calls, wait for that state to change and interrupt them. The driving call is
-excluded. Access closes once the driving call is absent, resolved or being interrupted. Binding
-task handles needs no approval, since it only names the driving call, so any tool call can use
-`bind`. Without approval, `state` and `interrupt` are denied.
+excluded from the pending list but its handles still resolve to it. Access closes once the
+driving call is absent, resolved or being interrupted. Any tool call can use `bind` and
+`detaching`. Without approval, `state`, `wait` and `interrupt` are denied.
 
 Task handles let a model name its tool calls. A call binds a handle to itself with `bind`, such
 as a name from its input or an ID it receives from a service. Fleet stores the binding with the
@@ -1567,12 +1568,24 @@ the wait returns, while queued messages wait for the turn to end unless consumed
 result. For calls made before this version of Fleet, messages consumed before upgrading are not
 counted.
 
+To wait for tasks, use `wait` with the revision and pending call IDs from `state`, then read
+`state` again on wake. Pass `all` if every call must finish or `any` if one is enough. A name
+left out until a call binds is still a possible escape for `any`: wait for a revision with
+`state` instead. State reads and cancellation do not declare task dependencies.
+
+Fleet tracks live `wait` and `consumed` operations by outermost driving call within one agent.
+A task wait can return `conflict` for a dependency cycle even without a revision change. A
+provider that will detach on an independent timer signals `detaching` before starting waits
+on each attempt. This counts as an escape for consumption even before the detach commits.
+It does not detach the call or allow it to wait for its own result. Nested signals are ignored.
+The graph is not persisted. Rebuild providers importing `tool-calls` with the new WIT and
+update the host and plugins together.
+
 Bindings survive restarts and do not change with the agent's role or its tools. Calls made before
 this version of Fleet lose the handles their tools declared. Finished calls keep none, and running
 calls have none until their tools bind them, as the agents plugin does when it retries such a call.
 The database format is unchanged, since the new fields are optional. An older version can drop
-them when it rewrites a call, which loses its handles but nothing else. Providers that import the interface must be rebuilt
-against the updated WIT files.
+them when it rewrites a call, which loses its handles but nothing else.
 
 The [tasks plugin](../fleet-plugin-tasks) provides `wait` and `cancel` tools on this
 interface, and `oneshot_agent_async` in the [agents plugin](../fleet-plugin-agents) declares and

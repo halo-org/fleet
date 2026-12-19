@@ -93,6 +93,8 @@ mod tool_call_access;
 #[cfg(feature = "usage")]
 mod usage;
 mod usage_records;
+#[cfg(feature = "tool-calls")]
+mod waits;
 mod worker;
 
 #[cfg(feature = "queries")]

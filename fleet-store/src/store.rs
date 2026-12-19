@@ -23,6 +23,8 @@ use std::{
 pub struct Store {
     worker: Arc<WorkerHandle>,
     listeners: Listeners,
+    #[cfg(feature = "tool-calls")]
+    waits: crate::waits::Waits,
 }
 
 struct WakeStream {
@@ -110,7 +112,12 @@ impl Store {
         transaction.commit()?;
         let listeners = Listeners::default();
         let worker = Arc::new(WorkerHandle::new(database, listeners.clone())?);
-        Ok(Self { worker, listeners })
+        Ok(Self {
+            worker,
+            listeners,
+            #[cfg(feature = "tool-calls")]
+            waits: crate::waits::Waits::default(),
+        })
     }
 
     pub(crate) const fn worker(&self) -> &Arc<WorkerHandle> {
@@ -119,6 +126,11 @@ impl Store {
 
     pub(crate) const fn listeners(&self) -> &Listeners {
         &self.listeners
+    }
+
+    #[cfg(feature = "tool-calls")]
+    pub(crate) const fn waits(&self) -> &crate::waits::Waits {
+        &self.waits
     }
 
     pub(crate) async fn request(

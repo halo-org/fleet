@@ -8,7 +8,9 @@ pub(crate) use self::bindings::{
         tools::{Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError},
     },
     fleet::providers::{
-        tool_calls::{self, TaskStatus, ToolCallsError, ToolCallsErrorKind, ToolCallsState},
+        tool_calls::{
+            self, TaskStatus, TaskWait, ToolCallsError, ToolCallsErrorKind, ToolCallsState,
+        },
         types::{ContentBlock, Tool, ToolContext, ToolOutput},
     },
 };
@@ -55,7 +57,8 @@ impl Guest for Tasks {
                 "wait",
                 "Wait for tasks",
                 "Waits until the named tasks finish or a steering message arrives. Each task's \
-                 result arrives as its own tool result.",
+                 result arrives as its own tool result. A wait that would create a dependency \
+                 cycle, including waiting on your own call, returns an error.",
                 &json!({
                     "tasks": tasks_schema(),
                     "until": {
@@ -132,7 +135,38 @@ async fn wait(input: &str) -> Result<String, Error> {
         if let Some(text) = wait_output(&state, &tasks, input.until)? {
             return Ok(text);
         }
-        state = read_state(Some(state.revision), &tasks).await?;
+        state = if let Some(wait) = dependencies(&state, &tasks, input.until) {
+            tool_calls::wait(state.revision, wait)
+                .await
+                .map_err(|error| match error.kind {
+                    ToolCallsErrorKind::Conflict => Error::Input(
+                        "Waiting for these tasks would create a dependency cycle. \
+                         Let the agent finish its turn instead."
+                            .into(),
+                    ),
+                    _ => tool_calls_error("failed to wait for tasks", &error),
+                })?;
+            read_state(None, &tasks).await?
+        } else {
+            read_state(Some(state.revision), &tasks).await?
+        };
+    }
+}
+
+/// An unbound declaration can still satisfy an `any` wait. Binding changes the revision.
+fn dependencies(state: &ToolCallsState, tasks: &[String], until: Until) -> Option<TaskWait> {
+    let calls = state
+        .task_handles
+        .iter()
+        .filter_map(|(_, status)| match status {
+            TaskStatus::Pending(id) => Some(id.clone()),
+            TaskStatus::Completed(_) | TaskStatus::Unknown => None,
+        })
+        .collect::<Vec<_>>();
+    match until {
+        Until::All if !calls.is_empty() => Some(TaskWait::All(calls)),
+        Until::Any if state.task_handles.len() == tasks.len() => Some(TaskWait::Any(calls)),
+        _ => None,
     }
 }
 
@@ -179,6 +213,13 @@ async fn cancel(input: &str) -> Result<String, Error> {
     let mut state = read_state(None, &tasks).await?;
     while !found(&state, &tasks)? {
         state = read_state(Some(state.revision), &tasks).await?;
+    }
+    for (_, status) in &state.task_handles {
+        if let TaskStatus::Pending(id) = status
+            && !state.pending_tool_calls.iter().any(|call| call.id == *id)
+        {
+            return Err(Error::Input("A call cannot cancel itself.".into()));
+        }
     }
     let mut lines = Vec::new();
     let running = tasks_with(&state, |status| matches!(status, TaskStatus::Pending(_)));
@@ -465,6 +506,22 @@ mod tests {
             output(&steered, &["tests"], Until::All).unwrap(),
             "Finished: build.\nNot found yet: tests.\nA new message arrived."
         );
+    }
+
+    #[test]
+    fn an_unbound_task_is_an_escape_only_for_any() {
+        let waiting = state(
+            &[("first", TaskStatus::Pending("a".into()))],
+            MessageCounts {
+                steering: 0,
+                queued: 0,
+            },
+        );
+        let tasks = ["first".into(), "second".into()];
+
+        assert!(dependencies(&waiting, &tasks, Until::Any).is_none());
+        let all = dependencies(&waiting, &tasks, Until::All).unwrap();
+        core::assert_matches!(all, TaskWait::All(calls) if calls == ["a"]);
     }
 
     #[test]

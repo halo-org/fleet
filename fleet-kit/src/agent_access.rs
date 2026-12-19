@@ -91,7 +91,8 @@ pub trait Agents {
     /// Returns true when committed as input, without waiting for a response, or false if
     /// withdrawn. Unknown IDs and other senders' messages return
     /// [`AccessDenied`](AgentsErrorKind::AccessDenied). Closing the scope ends the wait with
-    /// [`ScopeClosed`](AgentsErrorKind::ScopeClosed).
+    /// [`ScopeClosed`](AgentsErrorKind::ScopeClosed). A pending wait that blocks consumption
+    /// can fail with [`Conflict`](AgentsErrorKind::Conflict).
     fn consumed(
         &self,
         message: MessageId,

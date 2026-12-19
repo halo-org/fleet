@@ -1,7 +1,7 @@
 use crate::{WasmCapability, WasmState, bindings::tool_calls};
 use core::fmt;
 use fleet_core::{AgentId, ToolCallId};
-use fleet_kit::{Revision, TaskStatus, ToolCalls, ToolCallsErrorKind, ToolCallsState};
+use fleet_kit::{Revision, TaskStatus, TaskWait, ToolCalls, ToolCallsErrorKind, ToolCallsState};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf};
@@ -18,11 +18,17 @@ type ToolCallsFactory = dyn Fn(AgentId, ToolCallId) -> Arc<dyn ToolCallsObject> 
 
 trait ToolCallsObject: Send + Sync {
     fn bind(&self, task_handle: String) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
+    fn detaching(&self);
     fn state(
         &self,
         after: Option<Revision>,
         task_handles: Vec<String>,
     ) -> BoxFuture<'_, Result<tool_calls::ToolCallsState, tool_calls::ToolCallsError>>;
+    fn wait(
+        &self,
+        after: Revision,
+        tasks: TaskWait,
+    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn interrupt(
         &self,
         key: String,
@@ -42,7 +48,7 @@ impl WasmToolCalls {
         }
     }
 
-    /// Restricts access to binding task handles, which does not count as a grant.
+    /// Signaling a timer and binding task handles do not require a grant.
     #[must_use]
     pub const fn bind_only(mut self) -> Self {
         self.bind_only = true;
@@ -77,6 +83,10 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
         })
     }
 
+    fn detaching(&self) {
+        ToolCalls::detaching(self);
+    }
+
     fn state(
         &self,
         after: Option<Revision>,
@@ -86,6 +96,18 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
             ToolCalls::state(self, after, &task_handles)
                 .await
                 .map(Into::into)
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn wait(
+        &self,
+        after: Revision,
+        tasks: TaskWait,
+    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::wait(self, after, tasks)
+                .await
                 .map_err(|source| error(&source))
         })
     }
@@ -113,6 +135,12 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         host(store)?.bind(task_handle).await
     }
 
+    fn detaching(
+        store: &Accessor<WasmState, Self>,
+    ) -> impl Future<Output = Result<(), tool_calls::ToolCallsError>> + Send {
+        core::future::ready(host(store).map(|access| access.detaching()))
+    }
+
     async fn state(
         store: &Accessor<WasmState, Self>,
         after: Option<tool_calls::Revision>,
@@ -121,6 +149,19 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         granted(store)?
             .state(after.map(Into::into), task_handles)
             .await
+    }
+
+    async fn wait(
+        store: &Accessor<WasmState, Self>,
+        after: tool_calls::Revision,
+        tasks: tool_calls::TaskWait,
+    ) -> Result<(), tool_calls::ToolCallsError> {
+        let calls = |ids: Vec<String>| ids.into_iter().map(Into::into).collect();
+        let tasks = match tasks {
+            tool_calls::TaskWait::All(ids) => TaskWait::All(calls(ids)),
+            tool_calls::TaskWait::Any(ids) => TaskWait::Any(calls(ids)),
+        };
+        granted(store)?.wait(after.into(), tasks).await
     }
 
     async fn interrupt(
@@ -252,12 +293,20 @@ mod tests {
             self.0.bind(task_handle).await
         }
 
+        fn detaching(&self) {
+            self.0.detaching();
+        }
+
         async fn state(
             &self,
             after: Option<Revision>,
             task_handles: &[String],
         ) -> Result<ToolCallsState, Self::Error> {
             self.0.state(after, task_handles, &BTreeMap::new()).await
+        }
+
+        async fn wait(&self, after: Revision, tasks: TaskWait) -> Result<(), Self::Error> {
+            self.0.wait(after, tasks).await
         }
 
         async fn interrupt(&self, key: &str, calls: &[ToolCallId]) -> Result<(), Self::Error> {
@@ -372,6 +421,9 @@ mod tests {
                 .await;
                 run(bind_only, "b", async |accessor| {
                     bind(accessor, "x").await.unwrap();
+                    <Host as tool_calls::HostWithStore<WasmState>>::detaching(accessor)
+                        .await
+                        .unwrap();
                     let taken = bind(accessor, "y").await.unwrap_err();
                     let denied = [
                         <Host as tool_calls::HostWithStore<WasmState>>::state(
@@ -381,6 +433,12 @@ mod tests {
                         )
                         .await
                         .map(drop),
+                        <Host as tool_calls::HostWithStore<WasmState>>::wait(
+                            accessor,
+                            Revision::default().into(),
+                            tool_calls::TaskWait::All(vec!["a".into()]),
+                        )
+                        .await,
                         <Host as tool_calls::HostWithStore<WasmState>>::interrupt(
                             accessor,
                             "key".into(),

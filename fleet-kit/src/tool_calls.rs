@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 /// Access to the calling agent's own tool calls within a driving tool call.
 ///
 /// Access closes once the driving call is absent, resolved or being interrupted. The driving call
-/// is not listed and cannot be interrupted through this access.
+/// is not listed among pending calls and cannot be interrupted through this access. Its handles
+/// still resolve to it.
 ///
 /// Task handles let a model name its tool calls. A driving call binds its own handles before it
 /// reads the state or detaches. No two unresolved calls of an agent hold the same handle, and a
@@ -43,6 +44,11 @@ pub trait ToolCalls {
     /// agent holds the handle.
     fn bind(&self, task_handle: &str) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// Signals that the call will detach independently of its waits if it does not finish first.
+    ///
+    /// Signal before starting any waits, on each attempt. Nested calls cannot detach.
+    fn detaching(&self) {}
+
     /// Returns the state of the caller's tool calls once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the status of the requested
@@ -52,6 +58,19 @@ pub trait ToolCalls {
         after: Option<Revision>,
         task_handles: &[String],
     ) -> impl Future<Output = Result<ToolCallsState, Self::Error>> + Send;
+
+    /// Waits for a revision newer than `after` while depending on the given pending calls.
+    ///
+    /// Pass the revision and call IDs from the same state. Recheck the condition on wake.
+    /// Hosts tracking dependencies may refuse a cycle with [`ToolCallsErrorKind::Conflict`].
+    fn wait(
+        &self,
+        after: Revision,
+        _tasks: TaskWait,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        let state = self.state(Some(after), &[]);
+        async move { state.await.map(drop) }
+    }
 
     /// Interrupts unresolved tool calls of the caller.
     ///
@@ -101,6 +120,15 @@ pub enum TaskStatus {
     Pending(ToolCallId),
     /// Every tool call with the handle has a committed result. This call's came last.
     Completed(ToolCallId),
+}
+
+/// Pending calls a task wait depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskWait {
+    /// Every call must finish.
+    All(Vec<ToolCallId>),
+    /// Any one call can finish the wait.
+    Any(Vec<ToolCallId>),
 }
 
 /// Message counts by mode.
