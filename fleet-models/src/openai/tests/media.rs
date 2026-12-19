@@ -122,7 +122,7 @@ fn read_preserves_the_tool_list_and_replays_native_observations() {
     let models = codex(http.clone())
         .with_blobs(store.clone())
         .with_media(Samples);
-    let mut context = context();
+    let mut context = context_with_prompt();
     context.model.name = "gpt-6.3-astra".into();
     context.tools.push(ModelTool {
         key: ToolKey::Tool("read".into()),
