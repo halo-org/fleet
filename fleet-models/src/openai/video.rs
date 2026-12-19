@@ -10,7 +10,7 @@ use fleet_kit::{
     MediaErrorKind, MediaInfo, MediaOutput,
 };
 use futures_util::future::BoxFuture;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,6 @@ const NEW_READ_RESERVE: usize = 16 * 1024 * 1024;
 
 pub enum Failure {
     Diagnostic(&'static str),
-    Unavailable(OpenAiError),
     Provider(OpenAiError),
 }
 
@@ -34,7 +33,7 @@ fn failure(error: impl fleet_core::Error<MediaErrorKind> + Send + Sync + 'static
             "Media limit exceeded. Request a shorter interval or fewer, smaller images.",
         ),
         MediaErrorKind::Unavailable => {
-            Failure::Unavailable(OpenAiError::source("media processor unavailable", error))
+            Failure::Provider(OpenAiError::source("media processor unavailable", error))
         }
         MediaErrorKind::Other => {
             Failure::Provider(OpenAiError::source("failed to process recording", error))
@@ -111,7 +110,7 @@ impl Videos {
         match observe(processor, id, call, &mut self.remaining).await {
             Ok(result) => Ok(result),
             Err(Failure::Diagnostic(message)) => Ok(message.into()),
-            Err(Failure::Unavailable(error) | Failure::Provider(error)) => Err(error),
+            Err(Failure::Provider(error)) => Err(error),
         }
     }
 
@@ -168,7 +167,7 @@ fn output(call: &Value, result: Value) -> Value {
     Value::Object(item)
 }
 
-fn digest(value: &(impl Serialize + ?Sized)) -> Result<String, OpenAiError> {
+fn digest(value: &Value) -> Result<String, OpenAiError> {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, value)
         .map_err(|error| OpenAiError::source("failed to hash video samples", error))?;
@@ -325,61 +324,10 @@ fn jpeg(bytes: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))
 }
 
-fn note(text: &str) -> Value {
-    json!({"type":"input_text","text":text})
-}
-
-async fn overview(
-    processor: &dyn Processor,
-    id: BlobId,
-    remaining: &mut usize,
-) -> Result<Vec<Value>, Failure> {
-    let info = processor.inspect(id).await?;
-    let size = info
-        .video
-        .ok_or(Failure::Diagnostic("No video track."))?
-        .size;
-    let scale = size.width.max(size.height).max(768);
-    let fit = |d: u32| d.saturating_mul(768).checked_div(scale).unwrap_or(0).max(1);
-    let duration = info.duration.as_secs_f64();
-    let images = ImageSampling {
-        fps: (12.0 / duration).min(2.0),
-        crop: None,
-        size: Some(ImageDimensions {
-            width: fit(size.width),
-            height: fit(size.height),
-        }),
-    };
-    let samples = processor
-        .extract(
-            id,
-            Extraction {
-                start: Duration::ZERO,
-                end: info.duration,
-                output: MediaOutput::Images(images),
-            },
-        )
-        .await?;
-    charge(&samples, remaining)?;
-    let mut parts = Vec::new();
-    for frame in samples.images {
-        parts.push(note(&format!("{:.3}s", frame.timestamp.as_secs_f64())));
-        parts.push(json!({"type":"input_image","image_url":jpeg(&frame.bytes)}));
-    }
-    Ok(parts)
-}
-
 pub struct Prepared {
     pub videos: Videos,
     pub references: BTreeMap<String, Vec<String>>,
     pub calls: BTreeMap<String, Value>,
-    pub overviews: BTreeMap<String, Overview>,
-}
-
-pub struct Overview {
-    reference: Value,
-    parts: usize,
-    digest: String,
 }
 
 impl Prepared {
@@ -437,28 +385,6 @@ impl Prepared {
         };
         Ok(output(call, result))
     }
-
-    fn restore_overviews(&self, content: &mut Vec<Value>) -> Result<(), OpenAiError> {
-        if self.overviews.is_empty() {
-            return Ok(());
-        }
-        let mut input = core::mem::take(content).into_iter();
-        while let Some(part) = input.next() {
-            if let Some(overview) = part
-                .get("text")
-                .and_then(Value::as_str)
-                .and_then(|text| self.overviews.get(text))
-                && let Some(samples) = input.as_slice().get(..overview.parts)
-                && digest(samples)? == overview.digest
-            {
-                input.by_ref().take(overview.parts).for_each(drop);
-                content.push(overview.reference.clone());
-            } else {
-                content.push(part);
-            }
-        }
-        Ok(())
-    }
 }
 
 pub async fn resolve<B: Blobs + Sync>(
@@ -469,99 +395,56 @@ pub async fn resolve<B: Blobs + Sync>(
 where
     B::Error: Send + Sync,
 {
-    let astra = request.model == "gpt-6.3-astra" || request.model.starts_with("gpt-6.3-astra-");
-    if !astra {
-        for part in parts(&mut request.input) {
-            if part["type"] == "input_audio" {
-                *part = note("[Attachment available by reference only.]");
-            }
-        }
-    }
-    let references = inline::resolve(&mut request.input, blobs).await?;
+    let processor = processor.filter(|_| {
+        request
+            .tools
+            .iter()
+            .any(|tool| matches!(tool, api::Tool::VideoRead { .. }))
+    });
     let mut prepared = Prepared {
         videos: Videos::new(),
-        references,
+        references: inline::resolve(&mut request.input, blobs).await?,
         calls: BTreeMap::new(),
-        overviews: BTreeMap::new(),
     };
-    if astra && processor.is_some() {
-        request.tools.push(api::Tool::VideoRead {
-            r#type: "video_read",
-            execution: "client",
-        });
+    if request
+        .input
+        .iter()
+        .any(|item| item["type"] == "input_video_reference")
+    {
+        return Err(invalid_reference());
     }
-    for item in &mut request.input {
-        if item["type"] == "input_video_reference" {
+    for part in parts(&mut request.input) {
+        if part["type"] != "input_video_reference" {
+            continue;
+        }
+        if processor.is_none() {
             return Err(invalid_reference());
         }
-        if item["type"] == "message"
-            && let Some(content) = item.get_mut("content").and_then(Value::as_array_mut)
-        {
-            for part in core::mem::take(content) {
-                if part.get("type").and_then(Value::as_str) != Some("input_video_reference") {
-                    content.push(part);
-                    continue;
-                }
-                let source = part
-                    .get("video_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid_reference)?;
-                let id = fleet_kit::parse_blob_uri(source).ok_or_else(invalid_reference)?;
-                let Some(processor) = processor else {
-                    content.push(note("[Video processing unavailable.]"));
-                    continue;
-                };
-                match blobs.get(id).await {
-                    Ok(Some(info)) if info.media_type == "video/mp4" => {}
-                    Ok(None) => {
-                        content.push(note("[Video no longer available.]"));
-                        continue;
-                    }
-                    Ok(Some(_)) => return Err(invalid_reference()),
-                    Err(error) if error.kind() == BlobsErrorKind::NotFound => {
-                        content.push(note("[Video no longer available.]"));
-                        continue;
-                    }
-                    Err(error) => return Err(OpenAiError::blob(ModelsErrorKind::Other, id, error)),
-                }
-                prepared.videos.sources.insert(source.to_owned());
-                if astra {
-                    content.push(part);
-                } else {
-                    match overview(processor, id, &mut prepared.videos.remaining).await {
-                        Ok(images) => {
-                            let header = format!("Sampled video {source} (no audio):");
-                            prepared.overviews.insert(
-                                header.clone(),
-                                Overview {
-                                    reference: part,
-                                    parts: images.len(),
-                                    digest: digest(&images)?,
-                                },
-                            );
-                            content.push(note(&header));
-                            content.extend(images);
-                        }
-                        Err(Failure::Diagnostic(message)) => content.push(note(message)),
-                        Err(Failure::Unavailable(_)) => {
-                            content.push(note("[Video processing unavailable.]"));
-                        }
-                        Err(Failure::Provider(error)) => return Err(error),
-                    }
-                }
-            }
+        let source = part["video_id"].as_str().ok_or_else(invalid_reference)?;
+        let id = fleet_kit::parse_blob_uri(source).ok_or_else(invalid_reference)?;
+        let info = match blobs.get(id).await {
+            Ok(info) => info,
+            Err(error) if error.kind() == BlobsErrorKind::NotFound => None,
+            Err(error) => return Err(OpenAiError::blob(ModelsErrorKind::Other, id, error)),
+        };
+        let Some(info) = info else {
+            *part = json!({"type": "input_text", "text": "[Video no longer available.]"});
+            continue;
+        };
+        if info.media_type != "video/mp4" {
+            return Err(invalid_reference());
         }
+        prepared.videos.sources.insert(source.to_owned());
     }
     request.store &= prepared.videos.is_empty();
-    prepared
-        .replay(&mut request.input, processor.filter(|_| astra))
-        .await?;
+    prepared.replay(&mut request.input, processor).await?;
     Ok(prepared)
 }
 
 fn parts(items: &mut [Value]) -> impl Iterator<Item = &mut Value> {
     items
         .iter_mut()
+        .filter(|item| item["type"] == "message")
         .filter_map(|item| item.get_mut("content")?.as_array_mut())
         .flatten()
 }
@@ -581,12 +464,6 @@ pub fn retain(output: &mut Vec<Value>, prepared: &Prepared) -> Result<(), OpenAi
         }
         !is_output(item)
     });
-    for content in output
-        .iter_mut()
-        .filter_map(|item| item.get_mut("content")?.as_array_mut())
-    {
-        prepared.restore_overviews(content)?;
-    }
     let mut missing = videos.sources.clone();
     for part in parts(output) {
         if part["type"] == "input_video_reference" {

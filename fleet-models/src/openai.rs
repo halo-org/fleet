@@ -40,7 +40,7 @@ pub struct OpenAiConfig {
     /// The models available through this provider.
     pub models: Vec<Model>,
     /// Whether to store responses and return continuation tokens.
-    /// Requests with video use stateless replay to keep source attachments in scope.
+    /// Native video requests use stateless replay to keep source attachments in scope.
     ///
     /// Stored responses retain input messages across turns. In this mode the role
     /// prompt uses request-scoped instructions so edits replace the previous prompt.
@@ -64,7 +64,8 @@ impl Default for OpenAiConfig {
 /// reasoning effort and service tier. Missing or null values leave them unset.
 /// Reasoning summaries are always requested.
 /// The optional `tools` array accepts `web_search` tool definitions.
-/// Missing, null or empty `tools` disables provider tools.
+/// Missing, null or empty `tools` disables web search. With [`Self::with_media`],
+/// Astra on the API service also receives `video_read` independently of this setting.
 ///
 /// Fleet tools are offered as functions named by [`ToolNames`]. Function names may contain only
 /// ASCII letters, digits, `_` and `-`, and at most 64 characters. A request whose tools would share
@@ -246,15 +247,25 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             Service::Api => None,
             Service::Codex => Some(context.agent_id.to_string()),
         };
+        let model = context.model.name.as_ref();
+        let recordings = if model == "gpt-6.3-astra" || model.starts_with("gpt-6.3-astra-") {
+            match self.service {
+                Service::Api if self.media.is_some() => input::Recordings::AudioAndVideo,
+                Service::Api | Service::Codex => input::Recordings::Audio,
+            }
+        } else {
+            input::Recordings::ByReference
+        };
         let input = input::encode(
             self.service,
+            recordings,
             developer,
             continuation,
             input,
             &self.provenance(context),
             &names,
         )?;
-        let tools = context
+        let mut tools: Vec<_> = context
             .tools
             .iter()
             .map(|tool| api::FunctionTool {
@@ -268,6 +279,12 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             .map(api::Tool::Function)
             .chain(config.tools.into_iter().flatten().map(api::Tool::Provider))
             .collect();
+        if matches!(recordings, input::Recordings::AudioAndVideo) {
+            tools.push(api::Tool::VideoRead {
+                r#type: "video_read",
+                execution: "client",
+            });
+        }
 
         let request = api::Request {
             model: context.model.name.to_string(),
