@@ -1856,14 +1856,24 @@ Tools can read by ID and create blobs owned by the executing agent. The host ass
 media type and bytes returns the same ID, not another agent's ID. The Rust `fleet_kit::Blobs`
 port follows the same contract. `Store` itself is read-only; use `Store::agent_blobs` to write.
 
-Model providers can use `cache-reference` and `cached-reference` to reuse remote file IDs
-across calls. The cache holds up to 128 references of at most 256 bytes per configured model
-provider. It is not durable. Always recheck the source and the remote copy. Tools cannot access
-it. See the [OpenAI plugin](../fleet-plugin-openai/README.md#attachments) for upload behavior
-and provider limitations.
+With the same blob grant, model calls can import `fleet:providers/media@0.0.0` to inspect
+recordings and extract samples over a half-open time interval. Tools and metadata lookups
+cannot use it. The host decodes in an isolated Linux process, not in the plugin. The Nix
+server package supplies the programs. For a Cargo build, install `ffmpeg`, `ffprobe`,
+`bwrap` and `prlimit` in `/usr/bin`. The runtime must allow Bubblewrap to create user and
+network namespaces and have a writable temporary directory. Processing fails rather than
+running the decoder without isolation.
 
-Native model providers use `OpenAiModels::with_blobs(...)`. The OpenAI adapter stores durable
-references rather than data URLs in compactions. For out-of-tree adapters including Claude,
+Each provider can run two decoders at once and cache up to four seekable source files and
+40 MiB of derived samples. Each use checks that the source is still available. Extraction is limited
+to 128 images, 16 MiB of JPEG data and five minutes of mono WAV audio. The deadline is
+30 seconds per process. See the [OpenAI plugin](../fleet-plugin-openai/README.md#attachments)
+for delivery and replay behavior.
+
+Native model providers use `OpenAiModels::with_blobs(...)` and optionally
+`with_media(fleet_media::Ffmpeg::new(...))` with the same blob access.
+The OpenAI adapter stores durable references rather than data URLs in compactions.
+For out-of-tree adapters including Claude,
 regenerate bindings and update any `Blobs` implementation (deny `put` for models). Use
 `fleet_kit::blob_uri` for labels and include the Markdown hint. Resolve only typed attachments,
 including on replay. Replace an absent attachment or a read racing deletion (`not-found`) with a

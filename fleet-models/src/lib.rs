@@ -2,7 +2,8 @@
 //!
 //! Providers accept an HTTP client and credentials. The `reqwest` feature adds
 //! a native HTTP client. No async runtime is required when using a custom client.
-//! Use [`OpenAiModels::with_blobs`] to supply image access through [`fleet_kit::Blobs`].
+//! Use [`OpenAiModels::with_blobs`] for attachments and [`OpenAiModels::with_media`] to
+//! inspect and sample recordings through [`fleet_kit::Media`].
 //! Image bytes are resolved only while preparing requests, not while loading conversation history.
 //! [`OpenAiModels`] sends up to 1,500 images and 40 MiB of image data before base64 encoding.
 //! It keeps the newest images and replaces older ones with a note in the request.

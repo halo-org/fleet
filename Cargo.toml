@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["fleet", "fleet-core", "fleet-kit", "fleet-models", "fleet-plugin-agents", "fleet-plugin-codemode", "fleet-plugin-host", "fleet-plugin-mcp", "fleet-plugin-openai", "fleet-plugin-registry", "fleet-plugin-roles", "fleet-plugin-sandbox", "fleet-plugin-skills", "fleet-plugin-sprites", "fleet-plugin-tasks", "fleet-plugin-tools", "fleet-simulator", "fleet-store", "fleet-workspaces", "fleet-wasm", "fleet-wasm/tests/worker"]
+members = ["fleet", "fleet-core", "fleet-kit", "fleet-media", "fleet-models", "fleet-plugin-agents", "fleet-plugin-codemode", "fleet-plugin-host", "fleet-plugin-mcp", "fleet-plugin-openai", "fleet-plugin-registry", "fleet-plugin-roles", "fleet-plugin-sandbox", "fleet-plugin-skills", "fleet-plugin-sprites", "fleet-plugin-tasks", "fleet-plugin-tools", "fleet-simulator", "fleet-store", "fleet-workspaces", "fleet-wasm", "fleet-wasm/tests/worker"]
 
 [workspace.package]
 edition = "2024"
@@ -67,6 +67,7 @@ use_debug = "warn"
 [workspace.dependencies]
 fleet-core.path = "fleet-core"
 fleet-kit.path = "fleet-kit"
+fleet-media.path = "fleet-media"
 fleet-models.path = "fleet-models"
 fleet-simulator.path = "fleet-simulator"
 fleet-store.path = "fleet-store"
@@ -99,6 +100,7 @@ serde = { version = "1.0.229", default-features = false }
 serde_json = { version = "1.0.151", default-features = false }
 sha2 = { version = "0.10.9", default-features = false }
 sse-stream = { version = "0.2.5", default-features = false }
+tempfile = { version = "3.27.0", default-features = false }
 tokio = { version = "1.54.0", default-features = false }
 url = { version = "2.5.8", default-features = false }
 wasmtime = { version = "50.0.1", default-features = false }

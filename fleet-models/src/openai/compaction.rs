@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 pub async fn compact<H, C, B>(
     client: &Client<H, C>,
     blobs: &B,
+    media: Option<&dyn super::video::Processor>,
     mut request: api::Request,
     provenance: ModelProvenance,
     instructions: Option<&str>,
@@ -25,8 +26,7 @@ where
     B: Blobs + Sync,
     B::Error: Send + Sync,
 {
-    let videos = super::video::resolve(&mut request, client, blobs, scope).await?;
-    let references = inline::resolve(&mut request.input, blobs).await?;
+    let prepared = super::video::resolve(&mut request, blobs, media).await?;
     let mut response = if scope.codex_session.is_some() {
         if let Some(instructions) = instructions {
             request.input.push(input::developer(instructions));
@@ -48,8 +48,12 @@ where
     if response.output.is_empty() {
         return Err(invalid("compaction returned no context"));
     }
-    super::video::retain(&mut response.output, &videos, scope.continuation)?;
-    inline::retain(&mut response.output, &references, scope.continuation)?;
+    super::video::retain(&mut response.output, &prepared)?;
+    inline::retain(
+        &mut response.output,
+        &prepared.references,
+        scope.continuation,
+    )?;
     let state = api::Compaction {
         version: 1,
         output: response.output,

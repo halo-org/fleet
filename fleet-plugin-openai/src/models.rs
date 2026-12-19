@@ -1,9 +1,6 @@
 use crate::{
     Config, HostBlobs, HostCredentials, ModelsError, OpenAi, WasiHttp, bindings,
-    bindings::{
-        exports::fleet::providers::models::Guest,
-        fleet::providers::{blobs, types},
-    },
+    bindings::{exports::fleet::providers::models::Guest, fleet::providers::types},
 };
 use core::pin::pin;
 use fleet_core::Models as _;
@@ -67,10 +64,7 @@ fn provider() -> Result<OpenAiModels<WasiHttp, HostCredentials, HostBlobs>, Mode
     Ok(config
         .provider()?
         .with_clock(crate::now)
-        .with_file_cache(
-            |id| blobs::cached_reference(id.into()),
-            |id, file| blobs::cache_reference(id.into(), file),
-        )
+        .with_media(crate::host_media::HostMedia)
         .with_blobs(HostBlobs))
 }
 

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 pub enum Step {
     Chunk(ModelResponseChunk),
     Continue,
+    Video,
     Skip,
 }
 
@@ -32,12 +33,13 @@ pub struct Decoder<'a> {
     store: bool,
     started: Vec<Start>,
     output: BTreeMap<u32, ModelOutput>,
-    raw_output: BTreeMap<u32, Value>,
+    raw_output: BTreeMap<u32, (Value, Option<Value>)>,
     offset: u32,
     last_phase: Option<api::Phase>,
     has_tool_call: bool,
     usage: ModelUsage,
-    videos: super::video::Files,
+    videos: super::video::Videos,
+    has_video: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -58,7 +60,8 @@ impl<'a> Decoder<'a> {
             offset: 0,
             last_phase: None,
             has_tool_call: false,
-            videos: BTreeMap::new(),
+            videos: super::video::Videos::new(),
+            has_video: false,
             usage: ModelUsage {
                 input: 0,
                 output: 0,
@@ -69,11 +72,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    pub fn set_videos(&mut self, files: super::video::Files) {
-        self.videos = files;
+    pub fn set_videos(&mut self, videos: super::video::Videos) {
+        self.store &= videos.is_empty();
+        self.videos = videos;
     }
 
-    pub fn decode(&mut self, event: api::Event) -> Result<Step, OpenAiError> {
+    pub async fn decode(
+        &mut self,
+        event: api::Event,
+        media: Option<&dyn super::video::Processor>,
+    ) -> Result<Step, OpenAiError> {
         let chunk = match event {
             api::Event::OutputAdded { output_index, item } => {
                 let item = api::Output::deserialize(item)
@@ -117,7 +125,7 @@ impl<'a> Decoder<'a> {
                 ModelResponseChunk::ToolInputDelta(index, delta)
             }
             api::Event::OutputDone { output_index, item } => {
-                self.finish_output(output_index, item)?
+                self.finish_output(output_index, item, media).await?
             }
             api::Event::Completed { response } => return self.finish(response, false),
             api::Event::Incomplete { response } => return self.finish(response, true),
@@ -140,7 +148,11 @@ impl<'a> Decoder<'a> {
         self.offset = offset;
         self.last_phase = None;
         self.has_tool_call = false;
-        Ok(self.raw_output.values().cloned().collect())
+        self.has_video = false;
+        Ok(core::mem::take(&mut self.raw_output)
+            .into_values()
+            .flat_map(|(item, result)| core::iter::once(item).chain(result))
+            .collect())
     }
 
     fn index(&self, output_index: u32) -> Result<u32, OpenAiError> {
@@ -214,11 +226,13 @@ impl<'a> Decoder<'a> {
         Ok(chunk)
     }
 
-    fn finish_output(
+    async fn finish_output(
         &mut self,
         output_index: u32,
-        item: Value,
+        mut item: Value,
+        media: Option<&dyn super::video::Processor>,
     ) -> Result<ModelResponseChunk, OpenAiError> {
+        let mut result = None;
         let index = self.index(output_index)?;
         let output = api::Output::deserialize(&item)
             .map_err(|error| OpenAiError::source("failed to decode model output", error))?;
@@ -303,12 +317,15 @@ impl<'a> Decoder<'a> {
                 })
             }
             (Start::Video(start), api::Output::Video { id }) if *start == id => {
-                ModelOutput::ProviderToolCall(super::video::record(id, item.clone(), &self.videos)?)
+                let (call, output) = self.videos.record(id, &mut item, media).await?;
+                self.has_video = true;
+                result = Some(output);
+                ModelOutput::ProviderToolCall(call)
             }
             _ => return Err(protocol("model output does not match its start")),
         };
 
-        self.raw_output.insert(index, item);
+        self.raw_output.insert(index, (item, result));
         self.output.insert(index, output.clone());
         Ok(ModelResponseChunk::OutputEnd(index, output))
     }
@@ -337,6 +354,9 @@ impl<'a> Decoder<'a> {
         self.usage.cache_read = self.usage.cache_read.saturating_add(usage.cache_read);
         self.usage.cache_write = self.usage.cache_write.saturating_add(usage.cache_write);
 
+        if !self.has_tool_call && self.has_video {
+            return Ok(Step::Video);
+        }
         if !self.has_tool_call && (incomplete || self.last_phase == Some(api::Phase::Commentary)) {
             return Ok(Step::Continue);
         }

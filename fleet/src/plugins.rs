@@ -646,7 +646,9 @@ pub fn capabilities_for(
     let blob_store = fleet.blob_store().clone();
     Ok(WasmCapabilities {
         blobs: capabilities.blobs.then(|| {
-            WasmBlobs::new(blob_store.clone()).with_agents(move |id, _| blob_store.agent_blobs(id))
+            WasmBlobs::new(blob_store.clone())
+                .with_media(fleet_media::Ffmpeg::new(blob_store.clone()))
+                .with_agents(move |id, _| blob_store.agent_blobs(id))
         }),
         http,
         filesystem: capabilities

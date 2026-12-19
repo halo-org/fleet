@@ -176,8 +176,8 @@ fn encode_content(content: &[ContentBlock]) -> Vec<Value> {
                     })),
                     "video/mp4" => encoded.push(json!({
                         "type": "input_video_reference",
-                        "execution": "server",
-                        "file_id": uri,
+                        "execution": "client",
+                        "video_id": uri,
                     })),
                     _ if image => encoded.push(json!({
                         "type": "input_image",
@@ -263,7 +263,8 @@ fn encode_output(
                 let item: Value = serde_json::from_str(&call.payload).map_err(|error| {
                     OpenAiError::source("failed to decode provider tool call", error)
                 })?;
-                if super::video::name(&item) == Some(call.name.as_ref())
+                if call.name.as_ref() == "video_read"
+                    && (super::video::is_call(&item) || super::video::is_output(&item))
                     && item.get("id").and_then(Value::as_str) == Some(call.call_id.as_ref())
                 {
                     items.push(item);

@@ -182,27 +182,32 @@ Explicit attachments carry `fleet://blob/<decimal>` references. Bare references 
 bytes. A deleted attachment becomes a note. Other blob failures propagate. The plugin uses
 blob access and the configured HTTP origin, not process or filesystem access.
 
-For `gpt-6.3-astra` and its suffixed variants, audio is inline and video uses hosted
-`video_read`. Other models receive audio and video by reference, without uploading them.
+For `gpt-6.3-astra` and its suffixed variants, audio is inline. Video uses client-side
+`video_read` from the first request so attaching an MP4 does not change the tool list.
+Both services use the same protocol. Codex subscription support is unverified. A backend
+that rejects the protocol returns a provider error, even on requests without attachments.
 Audio and video in a tool result follow its function output in a user message.
 
-Video sends the entire MP4 to the service's `/files` endpoint with purpose `user_data` and
-one-hour expiry. Fleet caches up to 128 file IDs per provider, even when the model does not
-read the video. It checks the source blob and remote copy before reuse. Expired copies are
-uploaded again. After cache eviction or restart, Fleet can still reuse a retained read's ID.
-Deleting a Fleet blob does not revoke a copy already sent. Hosted calls and metadata replay
-only with the same model and provider. Fleet does not store returned frame or audio samples
-in history. A later request can ask for the video again.
+The plugin sends a stable video reference and handles metadata and interval requests
+internally. Only explicitly attached recordings can be inspected. The original MP4 is not
+uploaded. The host supplies timestamped JPEGs and WAV clips through the
+[media capability](../fleet/README.md#plugin-access). Other models get a visual overview
+of up to 12 timestamped images, not audio or continuous playback. If the host cannot
+start the sandbox, these models get a note and the reference instead. Standalone audio on
+these models is available by reference only.
 
-The service must accept hosted reads alongside any other tools offered by the role. This
-combination is unverified. Fleet does not disable function tools or change parallel calling.
-Codex tries multipart uploads at `/backend-api/codex/files` on its own origin. This endpoint
-is unconfirmed. If it returns 404, 405, 415 or 501, the model gets a reference and a note
-instead. Other upload failures and rejected Responses requests remain provider errors.
+Compatible history keeps the original calls, metadata and a digest of each successful
+read, not inline samples. Stateless requests resend the observations. Cached extractions
+avoid decoding again and unchanged observations preserve the prompt prefix. If a read
+cannot be reproduced exactly the model gets a note instead. Compaction can remove
+observations but keeps access to the original recording. Switching models reinterprets
+attachments without rewriting the stored history.
 
 Generation and compaction include the newest images and audio that fit within 1,500 parts and
 40 MiB before base64 encoding. Each occurrence counts. Individual audio data URLs must also
 fit in 50 MiB after encoding. Fleet does not decode tracks to check provider duration or
-codec limits. A separate 40 MiB budget applies to distinct videos. Omitted attachments retain
+codec limits. A separate 40 MiB budget applies to encoded video observations before base64,
+including replay. Native reads replay newest first, reserving 16 MiB for new observations.
+A generation can perform up to 32 rounds of native video reads. Omitted attachments retain
 their references. Original messages and blobs are unchanged. Omitting older media can reduce
 prompt cache reuse from that point in the conversation.

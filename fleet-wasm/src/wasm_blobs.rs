@@ -6,9 +6,10 @@ use core::fmt;
 use fleet_core::{AgentId, BlobId, ContentBlock, ToolCallId};
 use fleet_kit::{Blobs, BlobsErrorKind};
 use futures_util::future::BoxFuture;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf};
 
+mod media;
 #[cfg(test)]
 mod tests;
 
@@ -21,7 +22,7 @@ pub struct WasmBlobs {
     provider: Arc<dyn BlobsObject>,
     agents: Option<Arc<dyn Fn(AgentId, ToolCallId) -> Self + Send + Sync>>,
     writable: bool,
-    references: Option<Arc<Mutex<fleet_kit::BlobReferences>>>,
+    media: Option<Arc<dyn media::MediaObject>>,
 }
 
 trait BlobsObject: Send + Sync {
@@ -44,8 +45,15 @@ impl WasmBlobs {
             provider: Arc::new(provider),
             agents: None,
             writable: true,
-            references: None,
+            media: None,
         }
+    }
+
+    /// Supplies processing for the same blobs during model calls only.
+    #[must_use]
+    pub fn with_media(mut self, media: impl fleet_kit::Media + Send + Sync + 'static) -> Self {
+        self.media = Some(Arc::new(media));
+        self
     }
 
     /// Supplies a factory for agent-authorized tool access.
@@ -63,7 +71,7 @@ impl WasmBlobs {
             provider: self.provider,
             agents: None,
             writable: false,
-            references: Some(Arc::default()),
+            media: self.media,
         }
     }
 
@@ -173,20 +181,7 @@ impl<B: Blobs + Send + Sync> BlobsObject for B {
     }
 }
 
-impl blobs::Host for WasmState {
-    fn cached_reference(&mut self, id: types::BlobId) -> Option<String> {
-        let references = self.blobs()?.references?;
-        references.lock().ok()?.get(id.into()).map(str::to_owned)
-    }
-
-    fn cache_reference(&mut self, id: types::BlobId, reference: String) {
-        if let Some(references) = self.blobs().and_then(|host| host.references)
-            && let Ok(mut cache) = references.lock()
-        {
-            cache.insert(id.into(), reference);
-        }
-    }
-}
+impl blobs::Host for WasmState {}
 
 impl blobs::HostWithStore<WasmState> for HasSelf<WasmState> {
     async fn get(

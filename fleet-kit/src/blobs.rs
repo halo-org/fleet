@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, collections::VecDeque, rc::Rc, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
 use fleet_core::BlobId;
 
@@ -16,32 +16,6 @@ pub fn parse_blob_uri(value: &str) -> Option<BlobId> {
         return None;
     }
     decimal.parse::<u128>().ok().map(Into::into)
-}
-
-/// A bounded cache of remote file references for one model provider.
-///
-/// References are hints. Check access to the source and availability of the remote file before reuse.
-#[derive(Default)]
-pub struct BlobReferences(VecDeque<(BlobId, String)>);
-
-impl BlobReferences {
-    /// Looks up a previously uploaded blob.
-    #[must_use]
-    pub fn get(&self, id: BlobId) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, value)| value.as_str())
-    }
-
-    /// Remembers up to 128 references of at most 256 bytes each.
-    pub fn insert(&mut self, id: BlobId, reference: String) {
-        if reference.len() <= 256 {
-            self.0.retain(|(key, _)| *key != id);
-            self.0.push_front((id, reference));
-            self.0.truncate(128);
-        }
-    }
 }
 
 /// The metadata of an immutable blob.

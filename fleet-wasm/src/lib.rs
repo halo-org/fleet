@@ -24,7 +24,8 @@
 //! program or only the exact commands listed in [`WasmProcessAccess`].
 //! Blob imports delegate through [`WasmBlobs`]. Model calls have read-only access by ID.
 //! An agent-scoped factory supplies tool access. A plugin must declare the
-//! `fleet:providers/blobs` import to use it.
+//! `fleet:providers/blobs` import to use it. With [`WasmBlobs::with_media`], model calls
+//! can also inspect and sample recordings through `fleet:providers/media`.
 //! Metadata lookups receive no blob capability. Role imports delegate to an agent-scoped
 //! [`fleet_kit::RoleStore`] through [`WasmRoles`] and are available only to tool calls.
 //! Skill imports delegate to an agent-scoped [`WasmSkillStore`] through [`WasmSkills`] and are

@@ -40,6 +40,7 @@ pub struct OpenAiConfig {
     /// The models available through this provider.
     pub models: Vec<Model>,
     /// Whether to store responses and return continuation tokens.
+    /// Requests with video use stateless replay to keep source attachments in scope.
     pub store: bool,
 }
 
@@ -71,6 +72,7 @@ impl Default for OpenAiConfig {
 /// compaction endpoint for the API and a streamed checkpoint for [`Self::codex`].
 pub struct OpenAiModels<H, C, B = NoBlobs> {
     blobs: B,
+    media: Option<Box<dyn video::Processor>>,
     client: Client<H, C>,
     config: OpenAiConfig,
     service: Service,
@@ -87,7 +89,7 @@ struct ResponseStream<'a> {
     scope: RequestScope,
     decoder: Decoder<'a>,
     events: Option<Events>,
-    input_len: usize,
+    video_rounds: u8,
     continuations: u8,
     done: bool,
     prepared: bool,
@@ -106,6 +108,7 @@ impl<H, C> OpenAiModels<H, C> {
             config,
             service: Service::Api,
             blobs: NoBlobs,
+            media: None,
         })
     }
 
@@ -154,14 +157,10 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         }
     }
 
-    /// Shares remote file references across short-lived instances of one provider.
+    /// Supplies a processor authorized for the same attachments as the blob provider.
     #[must_use]
-    pub fn with_file_cache(
-        mut self,
-        get: fn(fleet_core::BlobId) -> Option<String>,
-        insert: fn(fleet_core::BlobId, &str),
-    ) -> Self {
-        self.client.set_file_cache(get, insert);
+    pub fn with_media(mut self, media: impl fleet_kit::Media + Send + Sync + 'static) -> Self {
+        self.media = Some(Box::new(media));
         self
     }
 
@@ -173,6 +172,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             config: self.config,
             service: self.service,
             blobs,
+            media: self.media,
         }
     }
 
@@ -320,7 +320,7 @@ where
                 self.config.store,
             ),
             events: None,
-            input_len: request.input.len(),
+            video_rounds: 0,
             request,
             continuations: 0,
             done: false,
@@ -332,23 +332,16 @@ where
                 return None;
             }
             if !state.prepared {
-                match video::resolve(&mut state.request, &self.client, &self.blobs, state.scope)
-                    .await
-                {
-                    Ok(files) => state.decoder.set_videos(files),
+                match video::resolve(&mut state.request, &self.blobs, self.media.as_deref()).await {
+                    Ok(prepared) => state.decoder.set_videos(prepared.videos),
                     Err(error) => {
                         state.done = true;
                         return Some((Err(error), state));
                     }
                 }
-                if let Err(error) = inline::resolve(&mut state.request.input, &self.blobs).await {
-                    state.done = true;
-                    return Some((Err(error), state));
-                }
-                state.input_len = state.request.input.len();
                 state.prepared = true;
             }
-            let result = state.next(&self.client).await;
+            let result = state.next(&self.client, self.media.as_deref()).await;
             state.done = matches!(result, Err(_) | Ok(ModelResponseChunk::ResponseEnd(_)));
             Some((result, state))
         }))
@@ -365,6 +358,7 @@ where
         compaction::compact(
             &self.client,
             &self.blobs,
+            self.media.as_deref(),
             request,
             self.provenance(context),
             instructions,
@@ -378,6 +372,7 @@ impl ResponseStream<'_> {
     async fn next<H: Http + Sync, C: Credentials + Sync>(
         &mut self,
         client: &Client<H, C>,
+        media: Option<&dyn video::Processor>,
     ) -> Result<ModelResponseChunk, OpenAiError> {
         loop {
             let events = match &mut self.events {
@@ -390,18 +385,22 @@ impl ResponseStream<'_> {
                     "model response ended before completion",
                 )
             })??;
-            match self.decoder.decode(event)? {
+            match self.decoder.decode(event, media).await? {
                 Step::Chunk(chunk) => return Ok(chunk),
                 Step::Skip => {}
-                Step::Continue => {
-                    if self.continuations == MAX_CONTINUATIONS {
+                step @ (Step::Continue | Step::Video) => {
+                    let (count, limit) = if matches!(step, Step::Video) {
+                        (&mut self.video_rounds, 32)
+                    } else {
+                        (&mut self.continuations, MAX_CONTINUATIONS)
+                    };
+                    if *count == limit {
                         return Err(OpenAiError::new(
                             ModelsErrorKind::Other,
                             "model response exceeded its continuation limit",
                         ));
                     }
-                    self.continuations = self.continuations.saturating_add(1);
-                    self.request.input.truncate(self.input_len);
+                    *count = count.saturating_add(1);
                     self.request.input.extend(self.decoder.continuation()?);
                     self.events = None;
                 }
