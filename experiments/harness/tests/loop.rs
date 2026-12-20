@@ -1,5 +1,6 @@
-//! Real runtime and child processes; simulated Fleet store and one deterministic tool.
+//! Real runtime and child processes; simulated Fleet store and deterministic tools.
 
+mod scheduling;
 mod workspace;
 
 use core::{assert_matches, convert::Infallible, time::Duration};
@@ -11,12 +12,12 @@ use fleet_core::{
     ToolOutput, ToolResult, Toolkit, ToolkitName, Tools, TurnEnd,
 };
 use fleet_kit::{CapturedOutput, WorkspaceExit, WorkspaceOutput};
-use fleet_simulator::{AgentSnapshot, Scheduler, Simulator};
-use futures_util::{Stream, TryStreamExt as _, stream};
+use fleet_simulator::{AgentSnapshot, PartitionId, Scheduler, Simulator};
+use futures_util::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use harness_experiment::{Error, Harness};
 use serde_json::json;
-use std::sync::Mutex;
-use tokio::time::timeout;
+use std::{collections::BTreeMap, sync::Mutex};
+use tokio::{sync::Notify, time::timeout};
 use workspace::Host;
 
 fn configured<N: From<&'static str>>(name: &'static str) -> Configured<N> {
@@ -44,7 +45,19 @@ fn result(text: &str) -> ToolOutput {
 }
 
 #[derive(Default)]
-struct Lookup(Mutex<Vec<String>>);
+struct Lookup {
+    calls: Mutex<Vec<String>>,
+    scripted: Mutex<BTreeMap<String, Vec<ToolEvent>>>,
+    gate: Option<&'static str>,
+    release: Notify,
+    returned: Notify,
+}
+
+impl Lookup {
+    fn script(&self, query: &str, events: Vec<ToolEvent>) {
+        self.scripted.lock().unwrap().insert(query.into(), events);
+    }
+}
 
 impl Tools for Lookup {
     type Error = Infallible;
@@ -54,16 +67,18 @@ impl Tools for Lookup {
         tools: &[ToolName],
         _: &[ToolkitName],
     ) -> Result<(Vec<Tool>, Vec<Toolkit>), Infallible> {
-        assert_eq!(tools, [ToolName::from("lookup")]);
         Ok((
-            vec![Tool {
-                name: "lookup".into(),
-                description: Some("Look it up".into()),
-                is_async: false,
-                input_schema: schema(),
-                output_schema: None,
-                extensions: JsonObject::new(),
-            }],
+            tools
+                .iter()
+                .map(|name| Tool {
+                    name: name.clone(),
+                    description: Some("Look it up".into()),
+                    is_async: name.as_ref() == "background",
+                    input_schema: schema(),
+                    output_schema: None,
+                    extensions: JsonObject::new(),
+                })
+                .collect(),
             vec![],
         ))
     }
@@ -77,12 +92,25 @@ impl Tools for Lookup {
         assert!(!is_retry);
         assert_eq!(input["system"], "instructions");
         let query = input["query"].as_str().unwrap();
-        self.0.lock().unwrap().push(query.into());
-        stream::iter([Ok(ToolEvent::Output(result(query)))])
+        self.calls.lock().unwrap().push(query.into());
+        if let Some(events) = self.scripted.lock().unwrap().remove(query) {
+            return stream::iter(events.into_iter().map(Ok)).left_stream();
+        }
+        stream::once(async move {
+            if self.gate == Some(query) {
+                self.release.notified().await;
+                self.returned.notify_one();
+            }
+            Ok(ToolEvent::Output(result(query)))
+        })
+        .right_stream()
     }
 
     async fn interrupt(&self, _: &ToolContext, _: &JsonObject) -> Result<ToolOutput, Infallible> {
-        unreachable!()
+        Ok(ToolOutput {
+            is_error: true,
+            ..result("interrupted")
+        })
     }
 
     async fn unknown_tool_output(
@@ -102,6 +130,7 @@ struct Run<'s> {
     sim: Simulator<'s>,
     lookup: Lookup,
     agent: Agent,
+    partition: PartitionId,
 }
 
 impl<'s> Run<'s> {
@@ -118,14 +147,18 @@ impl<'s> Run<'s> {
             name: agent.role.name.clone(),
             model: configured("fake-loop"),
             system_prompt: "instructions".into(),
-            tools: [(
-                "find.it".into(),
-                RoleTool {
-                    tool: configured("lookup"),
-                    is_hidden: false,
-                },
-            )]
-            .into(),
+            tools: [("find.it", "lookup"), ("later", "background")]
+                .into_iter()
+                .map(|(alias, name)| {
+                    (
+                        alias.into(),
+                        RoleTool {
+                            tool: configured(name),
+                            is_hidden: false,
+                        },
+                    )
+                })
+                .collect(),
             toolkits: Default::default(),
             parameters: Default::default(),
             compaction: None,
@@ -136,27 +169,37 @@ impl<'s> Run<'s> {
             .await
             .unwrap();
         Self {
+            partition: sim.store.add_partition(),
             sim,
             lookup: Lookup::default(),
             agent,
         }
     }
 
+    async fn crash(&mut self, host: &Host) -> AgentSnapshot {
+        tokio::select! {
+            _ = self.drive(host) => panic!("expected a lost reply"),
+            () = host.paused.notified() => {}
+        }
+        self.sim.store.remove_partition(self.partition);
+        self.partition = self.sim.store.add_partition();
+        self.snapshot()
+    }
+
     async fn drive(&self, host: &Host) -> AgentSnapshot {
-        let partition = self.sim.store.add_partition();
         let run = fleet_core::run(
             &self.sim.idle_handler,
             &self.sim.error_handler,
-            self.sim.store.partition(partition),
+            self.sim.store.partition(self.partition),
             &self.sim.roles,
             Harness(host),
             &self.lookup,
         );
-        tokio::select! {
-            result = timeout(Duration::from_secs(10), run) => result.unwrap(),
-            () = host.lost.notified() => {}
-        }
-        self.sim.store.remove_partition(partition);
+        timeout(Duration::from_secs(20), run).await.unwrap();
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> AgentSnapshot {
         self.sim.store.snapshot().remove(&self.agent.id).unwrap()
     }
 }
@@ -207,29 +250,29 @@ async fn error_result_reaches_harness_and_next_turn_sees_history() {
     let second = run.drive(&host).await;
     assert_eq!(final_text(&second), final_text(&first));
     assert_eq!(&second.events[..first.events.len()], first.events);
-    assert_eq!(*run.lookup.0.lock().unwrap(), ["fail"]);
+    assert_eq!(*run.lookup.calls.lock().unwrap(), ["fail"]);
 }
 
 #[tokio::test]
 async fn restart_after_remote_resume_with_or_without_live_session() {
     for lose_workspace in [false, true] {
         let scheduler = Scheduler::new(0);
-        let run = Run::new(&scheduler, "twice").await;
+        let mut run = Run::new(&scheduler, "twice").await;
         let mut host = Host::new();
-        host.lose_second = true;
-        let interrupted = run.drive(&host).await;
+        host.pause_at = 2;
+        let interrupted = run.crash(&host).await;
         assert_matches!(
             interrupted.events.last().unwrap().payload,
             EventPayload::ToolResult(_)
         );
         let lost_reply = host.replies.lock().unwrap()[1].clone();
-        assert_eq!(lost_reply["type"], "call");
+        assert_eq!(lost_reply["type"], "batch");
         if lose_workspace {
             host = Host::new();
         }
         let resumed = run.drive(&host).await;
         assert_eq!(final_text(&resumed), "found found twice: fleet");
-        assert_eq!(*run.lookup.0.lock().unwrap(), ["twice", "found twice"]);
+        assert_eq!(*run.lookup.calls.lock().unwrap(), ["twice", "found twice"]);
         assert_eq!(
             &resumed.events[..interrupted.events.len()],
             interrupted.events
@@ -238,10 +281,14 @@ async fn restart_after_remote_resume_with_or_without_live_session() {
         let replies = host.replies.lock().unwrap();
         if lose_workspace {
             assert_eq!(replies[0]["type"], "expired");
-            assert_eq!(replies[1]["arguments"], lost_reply["arguments"]);
-            assert_ne!(replies[1]["id"], lost_reply["id"]);
+            let regenerated = &replies[1]["calls"][0];
+            let lost = &lost_reply["calls"][0];
+            assert_eq!(regenerated["arguments"], lost["arguments"]);
+            assert_ne!(regenerated["id"], lost["id"]);
+            assert_eq!(host.callbacks().len(), 1);
         } else {
             assert_eq!(replies[2], lost_reply);
+            assert_eq!(host.callbacks().len(), 2);
         }
     }
 }
@@ -249,10 +296,10 @@ async fn restart_after_remote_resume_with_or_without_live_session() {
 #[tokio::test]
 async fn steering_restarts_the_loop_and_its_budget_not_the_turn() {
     let scheduler = Scheduler::new(0);
-    let run = Run::new(&scheduler, "twice").await;
+    let mut run = Run::new(&scheduler, "twice").await;
     let mut host = Host::new();
-    host.lose_second = true;
-    run.drive(&host).await;
+    host.pause_at = 2;
+    run.crash(&host).await;
     let steer = Message {
         mode: MessageMode::Steer,
         ..message(2, "twice")
@@ -265,7 +312,7 @@ async fn steering_restarts_the_loop_and_its_budget_not_the_turn() {
     let snapshot = run.drive(&host).await;
     assert_eq!(final_text(&snapshot), "found found twice: fleet");
     assert_eq!(
-        *run.lookup.0.lock().unwrap(),
+        *run.lookup.calls.lock().unwrap(),
         ["twice", "twice", "found twice"]
     );
     let ends = snapshot
@@ -311,7 +358,10 @@ async fn call_limit_stalls_without_completing_or_executing_excess_work() {
     let replayed = run.drive(&Host::new()).await;
     assert_eq!(replayed.stalled, snapshot.stalled);
     assert_eq!(replayed.events, snapshot.events);
-    assert_eq!(*run.lookup.0.lock().unwrap(), ["forever", "found forever"]);
+    assert_eq!(
+        *run.lookup.calls.lock().unwrap(),
+        ["forever", "found forever"]
+    );
 }
 
 fn context() -> ModelContext {
@@ -350,7 +400,7 @@ async fn generate(
 }
 
 #[tokio::test]
-async fn incompatible_continuations_and_divergent_replay_fail_closed() {
+async fn incompatible_continuations_allow_history_import_not_live_callbacks() {
     let host = Host::new();
     let mut context = context();
     let first = generate(&host, &context, None, &[user("once")])
@@ -387,23 +437,77 @@ async fn incompatible_continuations_and_divergent_replay_fail_closed() {
         ModelInput::Assistant(first.provenance, first.output),
         reply,
     ];
-    let error = generate(&host, &context, None, &history).await.unwrap_err();
-    assert_eq!(error.to_string(), "replay diverged");
-    assert_eq!(error.recovery(), Recovery::Never);
+    let response = generate(&host, &context, None, &history).await.unwrap();
+    assert_eq!(
+        response.output,
+        [ModelOutput::Text("imported: changed".into())]
+    );
 
     let ModelInput::Assistant(provider, _) = &mut history[1] else {
         unreachable!()
     };
     provider.provider_id = "foreign".into();
-    let error = generate(&host, &context, None, &history).await.unwrap_err();
-    assert_eq!(error.to_string(), "unsupported replay prefix");
+    let foreign = generate(&host, &context, None, &history).await.unwrap();
+    assert_eq!(foreign.output, response.output);
+    assert!(host.callbacks().is_empty());
+}
+
+#[tokio::test]
+async fn bad_deltas_cannot_partially_release_a_batch_or_reuse_a_consumed_token() {
+    let host = Host::new();
+    let context = context();
+    let first = generate(&host, &context, None, &[user("parallel")])
+        .await
+        .unwrap();
+    let token = ModelContinuation {
+        token: first.continuation_token.unwrap(),
+        provenance: first.provenance,
+    };
+    let [ModelOutput::ToolCall(left), ModelOutput::ToolCall(right)] = &first.output[..] else {
+        panic!()
+    };
+    let output = |id: &str, text| {
+        ModelInput::ToolResult(ToolResult {
+            call_id: id.into(),
+            output: result(text),
+        })
+    };
+    let a = output(left.id.as_ref(), "left");
+    let b = output(right.id.as_ref(), "right");
+    for bad in [
+        vec![],
+        vec![a.clone()],
+        vec![a.clone(), a.clone()],
+        vec![a.clone(), output("stale", "wrong")],
+    ] {
+        let error = generate(&host, &context, Some(&token), &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ModelsErrorKind::InvalidContinuation);
+        assert!(host.callbacks().is_empty());
+    }
+    let pair = [a.clone(), b];
+    let answer = generate(&host, &context, Some(&token), &pair)
+        .await
+        .unwrap();
+    let retry = generate(&host, &context, Some(&token), &pair)
+        .await
+        .unwrap();
+    assert_eq!(retry, answer);
+    let changed = [a, output(right.id.as_ref(), "changed")];
+    let error = generate(&host, &context, Some(&token), &changed)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ModelsErrorKind::InvalidContinuation);
+    assert_eq!(host.callbacks().len(), 2);
 }
 
 #[tokio::test]
 async fn adapter_rejects_unoffered_calls_and_failed_exchanges() {
     let mut host = Host::new();
     let forged = json!({
-        "type": "call", "name": "hidden", "id": "forged", "arguments": {},
+        "type": "batch", "token": "forged",
+        "calls": [{"name": "hidden", "id": "forged", "arguments": {}}],
     });
     let mut output = WorkspaceOutput {
         exit: WorkspaceExit::Code(0),
@@ -433,11 +537,12 @@ async fn adapter_rejects_unoffered_calls_and_failed_exchanges() {
 }
 
 #[tokio::test]
-async fn bounded_protocol_and_synchronous_allowlist() {
+async fn bounded_protocol_and_allowlist() {
     let host = Host::new();
     let mut context = context();
     for (prompt, reason) in [
         ("forbidden", "tool not offered"),
+        ("duplicate", "duplicate RPC id"),
         ("oversize", "harness frame too large"),
         ("envelope", "harness reply too large"),
         (&"x".repeat(65536), "harness request exceeds 64 KiB"),
@@ -448,7 +553,7 @@ async fn bounded_protocol_and_synchronous_allowlist() {
             .unwrap_err();
         assert_eq!(error.to_string(), reason);
     }
-    context.tools[0].is_async = true;
+    context.tools.clear();
     let response = generate(&host, &context, None, &[user("once")])
         .await
         .unwrap();

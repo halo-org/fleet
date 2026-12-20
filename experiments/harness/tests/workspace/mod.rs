@@ -1,9 +1,10 @@
-use core::{convert::Infallible, future, time::Duration};
+use core::{convert::Infallible, time::Duration};
 use fleet_core::Configured;
 use fleet_kit::{
     CapturedOutput, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand, WorkspaceContext,
     WorkspaceExit, WorkspaceOutput, WorkspaceWrite,
 };
+use serde_json::Value;
 use std::{
     fs,
     io::{BufRead as _, BufReader, Write as _},
@@ -17,13 +18,34 @@ use tokio::{io::AsyncWriteExt as _, sync::Notify, time::timeout};
 pub struct Host {
     directory: TempDir,
     supervisor: Child,
-    pub replies: Mutex<Vec<serde_json::Value>>,
-    pub lose_second: bool,
-    pub lost: Notify,
+    pub replies: Mutex<Vec<Value>>,
+    pub requests: Mutex<Vec<Value>>,
+    pub pause_at: usize,
+    pub paused: Notify,
+    pub release: Notify,
     pub stub: Option<WorkspaceOutput>,
 }
 
 impl Host {
+    pub fn callbacks(&self) -> Vec<Value> {
+        let path = self.directory.path().join("callbacks.jsonl");
+        if !path.try_exists().unwrap() {
+            return vec![];
+        }
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    pub fn history(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().last().unwrap()["action"]["history"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
     pub fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         for name in ["host.py", "fake.py"] {
@@ -46,8 +68,10 @@ impl Host {
             directory,
             supervisor,
             replies: Mutex::default(),
-            lose_second: false,
-            lost: Notify::new(),
+            requests: Mutex::default(),
+            pause_at: 0,
+            paused: Notify::new(),
+            release: Notify::new(),
             stub: None,
         }
     }
@@ -92,6 +116,10 @@ impl WorkspaceAccess for &Host {
         if let Some(output) = &self.stub {
             return Ok(output.clone());
         }
+        self.requests
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&command.stdin).unwrap());
         let mut child = tokio::process::Command::new(&command.program)
             .args(&command.args)
             .current_dir(self.directory.path())
@@ -121,9 +149,9 @@ impl WorkspaceAccess for &Host {
             replies.push(serde_json::from_slice(&output.stdout).unwrap());
             replies.len()
         };
-        if self.lose_second && count == 2 {
-            self.lost.notify_one();
-            future::pending::<()>().await;
+        if self.pause_at == count {
+            self.paused.notify_one();
+            self.release.notified().await;
         }
         Ok(WorkspaceOutput {
             exit: WorkspaceExit::Code(0),

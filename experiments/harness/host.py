@@ -11,7 +11,8 @@ from pathlib import Path
 
 SOCKET = 'harness.sock'
 LIMIT = 64 * 1024
-MAX_CALLS = 2
+MAX_BATCHES = 2
+MAX_WIDTH = 2
 
 
 class Rejected(Exception):
@@ -22,29 +23,25 @@ def encode(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
 
 
-def split_history(history):
-    """Remove the current loop's completed calls from the bootstrap transcript."""
-    tape = []
-    while len(history) >= 2 and 'reply' in history[-1] and history[-2].get('local'):
-        reply = history.pop()
-        call = history.pop()
-        if reply['reply'] != call['call']:
-            raise Rejected('unpaired result')
-        tape.append((call, reply['result']))
-    if not history or 'user' not in history[-1]:
-        raise Rejected('unsupported replay prefix')
-    return history, tape
+def trailing_batches(history):
+    batches = 0
+    for item in reversed(history):
+        if 'user' in item:
+            break
+        if item.get('local') and any('call' in block for block in item['assistant']):
+            batches += 1
+    return batches
 
 
 class Loop:
     def __init__(self):
         self.process = None
-        self.pending = None
-        self.last_resume = None
-        self.last_reply = None
+        self.stop()
 
     def stop(self):
-        self.pending = None
+        self.token = None
+        self.pending = {}
+        self.last_resume = self.last_reply = None
         if self.process:
             self.process.kill()
             self.process.wait()
@@ -71,9 +68,8 @@ class Loop:
 
     def start(self, context, history):
         self.stop()
-        self.last_resume = self.last_reply = None
         self.context = encode(context)
-        self.calls = 0
+        self.batches = trailing_batches(history)
         self.tools = {t['definition']['name']: t for t in context['tools']}
         self.process = subprocess.Popen(
             [sys.executable, '-I', 'fake.py'], stdin=subprocess.PIPE, stdout=subprocess.PIPE
@@ -84,7 +80,8 @@ class Loop:
                      'serverInfo': {'name': 'fleet-scratch', 'version': '0'}})
         self.request('notifications/initialized')
         self.request('tools/list')
-        self.answer({'tools': [t['definition'] for t in self.tools.values()]})
+        self.answer({'tools': [dict(t['definition'], _meta={'async': t['async']})
+                               for t in self.tools.values()]})
 
     def request(self, method, message=None):
         if message is None:
@@ -95,48 +92,76 @@ class Loop:
             self.rpc_id = message['id']
         return message.get('params', {})
 
-    def advance(self, tape):
-        while True:
-            message = self.receive()
-            if 'final' in message:
-                if tape:
-                    raise Rejected('replay ended early')
-                self.stop()
-                return {'type': 'final', 'text': message['final']}
+    def advance(self):
+        frame = self.receive()
+        if 'final' in frame:
+            self.stop()
+            return {'type': 'final', 'text': frame['final']}
+        self.batches += 1
+        if self.batches > MAX_BATCHES or not 1 <= len(frame['batch']) <= MAX_WIDTH:
+            raise Rejected('harness call limit')
+        calls = []
+        seen = set()
+        for message in frame['batch']:
             params = self.request('tools/call', message)
-            self.calls += 1
-            if self.calls > MAX_CALLS:
-                raise Rejected('harness call limit')
+            if self.rpc_id in seen:
+                raise Rejected('duplicate RPC id')
+            seen.add(self.rpc_id)
             name = params['name']
             if name not in self.tools:
                 raise Rejected('tool not offered')
-            arguments = params.get('arguments', {})
-            if not tape:
-                self.pending = 'loop-' + secrets.token_hex(16)
-                return {'type': 'call', 'id': self.pending, 'name': name, 'arguments': arguments}
-            expected, result = tape.pop()
-            if (self.tools[name]['key'] != expected['key'] or
-                    encode(arguments) != encode(expected['arguments'])):
-                raise Rejected('replay diverged')
-            self.answer(result)
+            call = 'loop-' + secrets.token_hex(16)
+            self.pending[call] = (self.rpc_id, self.tools[name]['async'])
+            calls.append({'id': call, 'name': name, 'arguments': params.get('arguments', {})})
+        self.token = secrets.token_hex(16)
+        return {'type': 'batch', 'token': self.token, 'calls': calls}
+
+    def match_delta(self, delta):
+        """Validate the whole generation before answering even one callback."""
+        remaining = self.pending.copy()
+        answers = []
+        has_sync = any(not background for _, background in remaining.values())
+        for event in delta:
+            call = event['reply']
+            if call not in remaining:
+                return None
+            rpc, background = remaining.pop(call)
+            if event['detached'] and background:
+                return None
+            state = 'detached' if event['detached'] else 'result'
+            answers.append((rpc, call, state, event['result']))
+        for call, (rpc, background) in remaining.items():
+            if not has_sync or not background:
+                return None
+            ack = {'content': [{'type': 'text', 'text': 'Pending: ' + call}], 'isError': False}
+            answers.append((rpc, call, 'pending', ack))
+        return answers
 
     def exchange(self, request):
         action = request['action']
         context = request['context']
         if 'history' in action:
-            history, tape = split_history(action['history'])
-            self.start(context, history)
-            return self.advance(tape)
+            self.start(context, action['history'])
+            return self.advance()
 
         fingerprint = encode(request)
         if fingerprint == self.last_resume:
             return self.last_reply
-        if (action['resume'] != self.pending or encode(context) != self.context or
-                self.process.poll() is not None):
+        if (not self.token or action['resume'] != self.token or encode(context) != self.context
+                or self.process.poll() is not None):
             return {'type': 'expired'}
-        self.pending = None
-        self.answer(action['result'])
-        self.last_reply = self.advance([])
+        answers = self.match_delta(action['delta'])
+        if not answers:
+            return {'type': 'expired'}
+        self.token = None
+        self.pending.clear()
+        self.last_resume = self.last_reply = None
+        for rpc, call, state, result in answers:
+            result['_meta'] = {'call': call, 'state': state}
+            self.send({'jsonrpc': '2.0', 'id': rpc, 'result': result})
+            with open('callbacks.jsonl', 'ab') as trace:
+                trace.write(encode(result) + b'\n')
+        self.last_reply = self.advance()
         self.last_resume = fingerprint
         return self.last_reply
 

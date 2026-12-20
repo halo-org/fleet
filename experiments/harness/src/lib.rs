@@ -12,6 +12,8 @@ use fleet_models::{ToolNameRules, ToolNames};
 use futures_util::{Stream, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
 
 const MODEL: &str = "fake-loop";
 const LIMIT: u64 = 64 * 1024;
@@ -28,20 +30,19 @@ pub struct Error {
 }
 
 #[derive(Deserialize)]
+struct Call {
+    id: String,
+    name: String,
+    arguments: JsonObject,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Reply {
-    Call {
-        id: String,
-        name: String,
-        arguments: JsonObject,
-    },
-    Final {
-        text: String,
-    },
+    Batch { token: String, calls: Vec<Call> },
+    Final { text: String },
     Expired,
-    Rejected {
-        reason: String,
-    },
+    Rejected { reason: String },
 }
 
 impl<W> Models for Harness<W>
@@ -68,27 +69,28 @@ where
     ) -> impl Stream<Item = Result<ModelResponseChunk, Error>> + Send {
         stream::once(async move {
             let provenance = ModelProvenance {
-                provider_id: "scratch.harness.v1".into(),
+                provider_id: "scratch.harness.v2".into(),
                 model_id: MODEL.into(),
             };
             if context.model.name.as_ref() != MODEL || !context.model.config.is_empty() {
                 return Err(Error::reject("unsupported harness configuration"));
             }
             let action = action(continuation, input, &provenance)?;
-            let mut tools = context.tools.iter().filter(|tool| !tool.is_async);
+            let tools = &context.tools;
             let names = ToolNames::new(
                 ToolNameRules {
                     allowed: |c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'),
                     max_chars: 64,
                 },
-                tools.clone().map(|tool| &tool.key),
+                tools.iter().map(|tool| &tool.key),
             )
             .map_err(|e| Error::reject(e.to_string()))?;
             let catalog: Vec<_> = tools
-                .clone()
+                .iter()
                 .map(|tool| {
                     json!({
                         "key": key(&tool.key),
+                        "async": tool.is_async,
                         "definition": {
                             "name": names.name(&tool.key),
                             "description": tool.description,
@@ -97,37 +99,46 @@ where
                     })
                 })
                 .collect();
+            let extensions = serde_json::to_vec(&context.role_extensions).expect("JSON object");
             let request = json!({
                 "context": {
                     "agent": context.agent_id.to_string(),
                     "system": context.system_prompt,
+                    "extensionsHash": format!("{:x}", Sha256::digest(extensions)),
                     "tools": catalog,
                 },
                 "action": action,
             });
-            let (block, continuation_token) = match self.exchange(context, request).await? {
+            let (output, continuation_token) = match self.exchange(context, request).await? {
                 Reply::Expired => return Err(Error::expired()),
                 Reply::Rejected { reason } => return Err(Error::reject(reason)),
-                Reply::Final { text } => (ModelOutput::Text(text), None),
-                Reply::Call {
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    let offered = tools
-                        .find(|t| names.name(&t.key) == name)
-                        .ok_or_else(|| Error::reject("tool not offered"))?;
-                    let call = ToolCall {
-                        id: id.clone().into(),
-                        tool: offered.key.clone(),
-                        is_async: false,
-                        input: arguments,
-                    };
-                    (ModelOutput::ToolCall(call), Some(id))
+                Reply::Final { text } => (vec![ModelOutput::Text(text)], None),
+                Reply::Batch { token, calls } => {
+                    let mut ids = BTreeSet::new();
+                    if token.is_empty()
+                        || calls.is_empty()
+                        || calls.iter().any(|c| c.id.is_empty() || !ids.insert(&c.id))
+                    {
+                        return Err(Error::reject("invalid harness batch"));
+                    }
+                    let mut output = Vec::new();
+                    for call in calls {
+                        let offered = tools
+                            .iter()
+                            .find(|t| names.name(&t.key) == call.name)
+                            .ok_or_else(|| Error::reject("tool not offered"))?;
+                        output.push(ModelOutput::ToolCall(ToolCall {
+                            id: call.id.into(),
+                            tool: offered.key.clone(),
+                            is_async: offered.is_async,
+                            input: call.arguments,
+                        }));
+                    }
+                    (output, Some(token))
                 }
             };
             Ok(ModelResponseChunk::ResponseEnd(ModelResponse {
-                output: vec![block],
+                output,
                 continuation_token,
                 provenance,
                 usage: ModelUsage {
@@ -236,13 +247,18 @@ fn action(
     let Some(continuation) = continuation else {
         return Ok(json!({"history": history(input, provenance)?}));
     };
-    let [ModelInput::ToolResult(result)] = input else {
-        return Err(Error::expired());
-    };
-    if &continuation.provenance != provenance || continuation.token != result.call_id.as_ref() {
+    if &continuation.provenance != provenance
+        || input.is_empty()
+        || !input.iter().all(|item| {
+            matches!(
+                item,
+                ModelInput::ToolResult(_) | ModelInput::ToolCallDetached(_)
+            )
+        })
+    {
         return Err(Error::expired());
     }
-    Ok(json!({"resume": continuation.token, "result": output(&result.output)?}))
+    Ok(json!({"resume": continuation.token, "delta": history(input, provenance)?}))
 }
 
 fn history(input: &[ModelInput], provenance: &ModelProvenance) -> Result<Vec<Value>, Error> {
@@ -257,21 +273,25 @@ fn history(input: &[ModelInput], provenance: &ModelProvenance) -> Result<Vec<Val
                 history.push(json!({"user": content(blocks)?, "sender": sender}));
             }
             ModelInput::Assistant(provider, blocks) => {
+                let mut assistant = Vec::new();
                 for block in blocks {
                     match block {
-                        ModelOutput::Text(text) => history.push(json!({"assistant": text})),
-                        ModelOutput::ToolCall(call) => history.push(json!({
+                        ModelOutput::Text(text) => assistant.push(json!({"text": text})),
+                        ModelOutput::ToolCall(call) => assistant.push(json!({
                             "call": call.id.as_ref(), "key": key(&call.tool),
-                            "arguments": call.input, "local": provider == provenance,
+                            "arguments": call.input, "async": call.is_async,
                         })),
                         ModelOutput::ProviderToolCall(_) | ModelOutput::Reasoning(_) => {}
                     }
                 }
+                history.push(json!({"assistant": assistant, "local": provider == provenance}));
             }
-            ModelInput::ToolResult(result) => history.push(json!({
-                "reply": result.call_id.as_ref(), "result": output(&result.output)?,
-            })),
-            ModelInput::ToolCallDetached(_) => return Err(Error::reject("detached tool")),
+            ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) => {
+                history.push(json!({
+                    "reply": result.call_id.as_ref(), "result": output(&result.output)?,
+                    "detached": matches!(item, ModelInput::ToolCallDetached(_)),
+                }));
+            }
             ModelInput::Compaction(..) => {
                 return Err(Error {
                     kind: ModelsErrorKind::InvalidCompaction,
