@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "harness-experiment"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fleet-core = { path = "../../fleet-core" }
+fleet-kit = { path = "../../fleet-kit" }
+fleet-models = { path = "../../fleet-models" }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = { version = "0.4.3", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+fleet-simulator = { path = "../../fleet-simulator" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "process", "time", "io-util"] }
