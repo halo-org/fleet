@@ -1,5 +1,9 @@
 //! Tests for the runtime with simulated providers.
 
+#[cfg(test)]
+#[path = "runtime/continue_turn.rs"]
+mod continue_turn;
+
 use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,

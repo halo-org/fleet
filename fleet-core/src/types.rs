@@ -243,8 +243,12 @@ pub enum ModelResponseChunk {
     ToolInputDelta(u32, String),
     /// The end of a block.
     OutputEnd(u32, ModelOutput),
-    /// The end of the response.
+    /// Ends the response and completes the turn unless it requests synchronous calls.
     ResponseEnd(ModelResponse),
+    /// Ends the response and requests another generation in this turn.
+    ///
+    /// Synchronous calls still block generation until they finish or detach.
+    ContinueTurn(ModelResponse),
 }
 
 /// A model output.

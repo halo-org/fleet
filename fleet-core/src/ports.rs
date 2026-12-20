@@ -50,8 +50,10 @@ pub trait Models {
 
     /// Streams a response to the provided input.
     ///
-    /// A successful stream emits exactly one [`ResponseEnd`](ModelResponseChunk::ResponseEnd) as
-    /// its final item. Ending without it means an incomplete response.
+    /// A successful stream ends with exactly one [`ResponseEnd`](ModelResponseChunk::ResponseEnd)
+    /// or [`ContinueTurn`](ModelResponseChunk::ContinueTurn). Ending without either means an
+    /// incomplete response. A request to continue does not wait for async calls. The next input
+    /// may end in [`ModelInput::Assistant`] or be empty when using a continuation token.
     ///
     /// # Errors
     ///

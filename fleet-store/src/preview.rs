@@ -110,7 +110,8 @@ impl PreviewState {
                 return !text.is_empty();
             }
             ModelResponseChunk::OutputEnd(index, value) => (*index, value.into()),
-            ModelResponseChunk::ResponseEnd(response) => {
+            ModelResponseChunk::ResponseEnd(response)
+            | ModelResponseChunk::ContinueTurn(response) => {
                 let replacement = (0..).zip(response.output.iter().map(Into::into)).collect();
                 if *output == replacement {
                     return replaced;
