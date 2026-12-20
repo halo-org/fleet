@@ -1,0 +1,139 @@
+{"case":"batch","ms":12,"label":"send Build","priority":null,"content":"Build revision 42 in the background and inspect the manifest."}
+{"case":"batch","ms":199,"label":"requesting 1"}
+{"case":"batch","ms":211,"label":"request 1","tools":["mcp__fleet__build","mcp__fleet__read"]}
+{"case":"batch","ms":211,"label":"emit build"}
+{"case":"batch","ms":215,"label":"assistant toolu_build"}
+{"case":"batch","ms":222,"label":"MCP build"}
+{"case":"batch","ms":226,"label":"waiting build"}
+{"case":"batch","ms":311,"label":"emit manifest"}
+{"case":"batch","ms":314,"label":"assistant toolu_manifest"}
+{"case":"batch","ms":315,"label":"message_stop 1"}
+{"case":"batch","ms":315,"label":"commit 1","data":["toolu_build","toolu_manifest"]}
+{"case":"batch","ms":315,"label":"return build"}
+{"case":"batch","ms":322,"label":"user toolu_build"}
+{"case":"batch","ms":324,"label":"MCP read"}
+{"case":"batch","ms":326,"label":"waiting manifest"}
+{"case":"batch","ms":326,"label":"arrived 1","data":"STEER: check the lock file too"}
+{"case":"batch","ms":326,"label":"release sync"}
+{"case":"batch","ms":326,"label":"return manifest"}
+{"case":"batch","ms":329,"label":"user toolu_manifest"}
+{"case":"batch","ms":330,"label":"batch 1","calls":[{"tool_name":"mcp__fleet__build","tool_input":{"target":"42"},"tool_use_id":"toolu_build","tool_response":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_name":"mcp__fleet__read","tool_input":{"target":"manifest.json"},"tool_use_id":"toolu_manifest","tool_response":[{"type":"text","text":"MANIFEST version 7"}]}]}
+{"case":"batch","ms":482,"label":"admit 1","data":"STEER: check the lock file too"}
+{"case":"batch","ms":482,"label":"answer 1","data":{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"STEER: check the lock file too"}}}
+{"case":"batch","ms":488,"label":"requesting 2"}
+{"case":"batch","ms":495,"label":"request 2","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 1. Checking."},{"type":"tool_use","id":"toolu_build","name":"mcp__fleet__build","input":{"target":"42"}},{"type":"tool_use","id":"toolu_manifest","name":"mcp__fleet__read","input":{"target":"manifest.json"}}]},{"role":"user","content":[{"tool_use_id":"toolu_build","type":"tool_result","content":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_use_id":"toolu_manifest","type":"tool_result","content":[{"type":"text","text":"MANIFEST version 7\n"},{"type":"text","text":"<system-reminder>\nPostToolBatch hook additional context: STEER: check the lock file too\n</system-reminder>\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"batch","ms":497,"label":"arrived 2","data":"COMPLETE toolu_build: tests passed"}
+{"case":"batch","ms":497,"label":"finish stream"}
+{"case":"batch","ms":497,"label":"emit lock"}
+{"case":"batch","ms":500,"label":"assistant toolu_lock"}
+{"case":"batch","ms":503,"label":"message_stop 2"}
+{"case":"batch","ms":503,"label":"commit 2","data":["toolu_lock"]}
+{"case":"batch","ms":511,"label":"MCP read"}
+{"case":"batch","ms":513,"label":"waiting lock"}
+{"case":"batch","ms":513,"label":"return lock"}
+{"case":"batch","ms":516,"label":"user toolu_lock"}
+{"case":"batch","ms":517,"label":"batch 2","calls":[{"tool_name":"mcp__fleet__read","tool_input":{"target":"deps.lock"},"tool_use_id":"toolu_lock","tool_response":[{"type":"text","text":"LOCK version 8"}]}]}
+{"case":"batch","ms":668,"label":"admit 2","data":"COMPLETE toolu_build: tests passed"}
+{"case":"batch","ms":668,"label":"answer 2","data":{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"COMPLETE toolu_build: tests passed"}}}
+{"case":"batch","ms":673,"label":"requesting 3"}
+{"case":"batch","ms":680,"label":"request 3","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 2. Checking."},{"type":"tool_use","id":"toolu_lock","name":"mcp__fleet__read","input":{"target":"deps.lock"}}]},{"role":"user","content":[{"tool_use_id":"toolu_lock","type":"tool_result","content":[{"type":"text","text":"LOCK version 8\n"},{"type":"text","text":"<system-reminder>\nPostToolBatch hook additional context: COMPLETE toolu_build: tests passed\n</system-reminder>\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"batch","ms":683,"label":"message_stop 3"}
+{"case":"batch","ms":686,"label":"result 1","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"batch","ms":687,"label":"send QUEUED","priority":null,"content":"QUEUED: explain the deployment"}
+{"case":"batch","ms":695,"label":"requesting 4"}
+{"case":"batch","ms":701,"label":"request 4","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 3. Done."}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"},{"type":"text","text":"QUEUED: explain the deployment","cache_control":{"type":"ephemeral"}}]}]}
+{"case":"batch","ms":704,"label":"message_stop 4"}
+{"case":"batch","ms":707,"label":"result 2","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"mixed","ms":12,"label":"send Build","priority":null,"content":"Build revision 42 in the background and inspect the manifest."}
+{"case":"mixed","ms":196,"label":"requesting 1"}
+{"case":"mixed","ms":209,"label":"request 1","tools":["mcp__fleet__build","mcp__fleet__read"]}
+{"case":"mixed","ms":314,"label":"message_stop 1"}
+{"case":"mixed","ms":324,"label":"send QUEUED","priority":"later","content":"QUEUED: explain the deployment"}
+{"case":"mixed","ms":325,"label":"send STEER","priority":"next","content":"STEER: check the lock file too"}
+{"case":"mixed","ms":326,"label":"release sync"}
+{"case":"mixed","ms":334,"label":"requesting 2"}
+{"case":"mixed","ms":344,"label":"request 2","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 1. Checking."},{"type":"tool_use","id":"toolu_build","name":"mcp__fleet__build","input":{"target":"42"}},{"type":"tool_use","id":"toolu_manifest","name":"mcp__fleet__read","input":{"target":"manifest.json"}}]},{"role":"user","content":[{"tool_use_id":"toolu_build","type":"tool_result","content":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_use_id":"toolu_manifest","type":"tool_result","content":[{"type":"text","text":"MANIFEST version 7\n"},{"type":"text","text":"<system-reminder>\nThe user sent a new message while you were working:\nSTEER: check the lock file too\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"mixed","ms":347,"label":"send COMPLETE","priority":"next","content":"COMPLETE toolu_build: tests passed"}
+{"case":"mixed","ms":349,"label":"finish stream"}
+{"case":"mixed","ms":355,"label":"message_stop 2"}
+{"case":"mixed","ms":370,"label":"requesting 3"}
+{"case":"mixed","ms":377,"label":"request 3","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 2. Checking."},{"type":"tool_use","id":"toolu_lock","name":"mcp__fleet__read","input":{"target":"deps.lock"}}]},{"role":"user","content":[{"tool_use_id":"toolu_lock","type":"tool_result","content":[{"type":"text","text":"LOCK version 8\n"},{"type":"text","text":"<system-reminder>\nThe user sent a new message while you were working:\nCOMPLETE toolu_build: tests passed\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"mixed","ms":383,"label":"message_stop 3"}
+{"case":"mixed","ms":388,"label":"result 1","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"mixed","ms":399,"label":"requesting 4"}
+{"case":"mixed","ms":405,"label":"request 4","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 3. Done."}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"},{"type":"text","text":"QUEUED: explain the deployment","cache_control":{"type":"ephemeral"}}]}]}
+{"case":"mixed","ms":409,"label":"message_stop 4"}
+{"case":"mixed","ms":413,"label":"result 2","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"requesting","ms":10,"label":"send Build","priority":null,"content":"Build revision 42 in the background and inspect the manifest."}
+{"case":"requesting","ms":178,"label":"command_lifecycle","state":"queued"}
+{"case":"requesting","ms":179,"label":"command_lifecycle","state":"started"}
+{"case":"requesting","ms":195,"label":"requesting 1"}
+{"case":"requesting","ms":208,"label":"request 1","tools":["mcp__fleet__build","mcp__fleet__read"]}
+{"case":"requesting","ms":313,"label":"message_stop 1"}
+{"case":"requesting","ms":323,"label":"release sync"}
+{"case":"requesting","ms":328,"label":"requesting 2"}
+{"case":"requesting","ms":328,"label":"send STEER","priority":"next","content":"STEER: check the lock file too"}
+{"case":"requesting","ms":334,"label":"command_lifecycle","state":"queued"}
+{"case":"requesting","ms":337,"label":"request 2","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 1. Checking."},{"type":"tool_use","id":"toolu_build","name":"mcp__fleet__build","input":{"target":"42"}},{"type":"tool_use","id":"toolu_manifest","name":"mcp__fleet__read","input":{"target":"manifest.json"}}]},{"role":"user","content":[{"tool_use_id":"toolu_build","type":"tool_result","content":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_use_id":"toolu_manifest","type":"tool_result","content":[{"type":"text","text":"MANIFEST version 7\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"requesting","ms":340,"label":"finish stream"}
+{"case":"requesting","ms":360,"label":"message_stop 2"}
+{"case":"requesting","ms":377,"label":"command_lifecycle","state":"started"}
+{"case":"requesting","ms":377,"label":"requesting 3"}
+{"case":"requesting","ms":391,"label":"request 3","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 2. Checking."},{"type":"tool_use","id":"toolu_lock","name":"mcp__fleet__read","input":{"target":"deps.lock"}}]},{"role":"user","content":[{"tool_use_id":"toolu_lock","type":"tool_result","content":[{"type":"text","text":"LOCK version 8\n"},{"type":"text","text":"<system-reminder>\nThe user sent a new message while you were working:\nSTEER: check the lock file too\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"requesting","ms":396,"label":"message_stop 3"}
+{"case":"requesting","ms":399,"label":"command_lifecycle","state":"completed"}
+{"case":"requesting","ms":403,"label":"result 1","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"requesting","ms":405,"label":"command_lifecycle","state":"completed"}
+{"case":"later","ms":12,"label":"send Build","priority":null,"content":"Build revision 42 in the background and inspect the manifest."}
+{"case":"later","ms":238,"label":"requesting 1"}
+{"case":"later","ms":251,"label":"request 1","tools":["mcp__fleet__build","mcp__fleet__read"]}
+{"case":"later","ms":359,"label":"message_stop 1"}
+{"case":"later","ms":375,"label":"send QUEUED","priority":"later","content":"QUEUED: explain the deployment"}
+{"case":"later","ms":377,"label":"release sync"}
+{"case":"later","ms":386,"label":"requesting 2"}
+{"case":"later","ms":398,"label":"request 2","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 1. Checking."},{"type":"tool_use","id":"toolu_build","name":"mcp__fleet__build","input":{"target":"42"}},{"type":"tool_use","id":"toolu_manifest","name":"mcp__fleet__read","input":{"target":"manifest.json"}}]},{"role":"user","content":[{"tool_use_id":"toolu_build","type":"tool_result","content":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_use_id":"toolu_manifest","type":"tool_result","content":[{"type":"text","text":"MANIFEST version 7\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"later","ms":401,"label":"send COMPLETE","priority":"later","content":"COMPLETE toolu_build: tests passed"}
+{"case":"later","ms":403,"label":"finish stream"}
+{"case":"later","ms":412,"label":"message_stop 2"}
+{"case":"later","ms":431,"label":"requesting 3"}
+{"case":"later","ms":439,"label":"request 3","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 2. Checking."},{"type":"tool_use","id":"toolu_lock","name":"mcp__fleet__read","input":{"target":"deps.lock"}}]},{"role":"user","content":[{"tool_use_id":"toolu_lock","type":"tool_result","content":[{"type":"text","text":"LOCK version 8\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"later","ms":443,"label":"message_stop 3"}
+{"case":"later","ms":447,"label":"result 1","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"later","ms":456,"label":"requesting 4"}
+{"case":"later","ms":463,"label":"request 4","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 3. Done."}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"},{"type":"text","text":"QUEUED: explain the deployment\nCOMPLETE toolu_build: tests passed","cache_control":{"type":"ephemeral"}}]}]}
+{"case":"later","ms":466,"label":"message_stop 4"}
+{"case":"later","ms":469,"label":"result 2","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"blocks","ms":13,"label":"send Build","priority":null,"content":"Build revision 42 in the background and inspect the manifest."}
+{"case":"blocks","ms":365,"label":"requesting 1"}
+{"case":"blocks","ms":385,"label":"request 1","tools":["mcp__fleet__build","mcp__fleet__read"]}
+{"case":"blocks","ms":491,"label":"message_stop 1"}
+{"case":"blocks","ms":505,"label":"release sync"}
+{"case":"blocks","ms":515,"label":"requesting 2"}
+{"case":"blocks","ms":524,"label":"request 2","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 1. Checking."},{"type":"tool_use","id":"toolu_build","name":"mcp__fleet__build","input":{"target":"42"}},{"type":"tool_use","id":"toolu_manifest","name":"mcp__fleet__read","input":{"target":"manifest.json"}}]},{"role":"user","content":[{"tool_use_id":"toolu_build","type":"tool_result","content":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_use_id":"toolu_manifest","type":"tool_result","content":[{"type":"text","text":"MANIFEST version 7\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"blocks","ms":526,"label":"send blocks","priority":null,"content":[{"type":"tool_result","tool_use_id":"toolu_build","content":"COMPLETE toolu_build: tests passed"}]}
+{"case":"blocks","ms":529,"label":"finish stream"}
+{"case":"blocks","ms":536,"label":"message_stop 2"}
+{"case":"blocks","ms":557,"label":"requesting 3"}
+{"case":"blocks","ms":565,"label":"request 3","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 2. Checking."},{"type":"tool_use","id":"toolu_lock","name":"mcp__fleet__read","input":{"target":"deps.lock"}}]},{"role":"user","content":[{"tool_use_id":"toolu_lock","type":"tool_result","content":[{"type":"text","text":"LOCK version 8\n"},{"type":"text","text":"<system-reminder>\nThe user sent a new message while you were working:\n\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"blocks","ms":569,"label":"message_stop 3"}
+{"case":"blocks","ms":573,"label":"result 1","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}
+{"case":"restart","ms":10,"label":"send Build","priority":null,"content":"Build revision 42 in the background and inspect the manifest."}
+{"case":"restart","ms":318,"label":"requesting 1"}
+{"case":"restart","ms":341,"label":"request 1","tools":["mcp__fleet__build","mcp__fleet__read"]}
+{"case":"restart","ms":445,"label":"message_stop 1"}
+{"case":"restart","ms":455,"label":"release sync"}
+{"case":"restart","ms":462,"label":"requesting 2"}
+{"case":"restart","ms":470,"label":"request 2","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 1. Checking."},{"type":"tool_use","id":"toolu_build","name":"mcp__fleet__build","input":{"target":"42"}},{"type":"tool_use","id":"toolu_manifest","name":"mcp__fleet__read","input":{"target":"manifest.json"}}]},{"role":"user","content":[{"tool_use_id":"toolu_build","type":"tool_result","content":[{"type":"text","text":"STARTED toolu_build revision 42"}]},{"tool_use_id":"toolu_manifest","type":"tool_result","content":[{"type":"text","text":"MANIFEST version 7\n"},{"type":"text","text":"<system-reminder>\n<total_tokens>14999925 tokens left</total_tokens>\n</system-reminder>"}],"cache_control":{"type":"ephemeral"}}]}]}
+{"case":"restart","ms":471,"label":"interrupt"}
+{"case":"restart","ms":473,"label":"disconnect 2"}
+{"case":"restart","ms":473,"label":"receipt","data":{"still_queued":[]}}
+{"case":"restart","ms":475,"label":"message_delta 2","stop_reason":null}
+{"case":"restart","ms":475,"label":"message_stop 2"}
+{"case":"restart","ms":478,"label":"result 1","subtype":"error_during_execution","terminal_reason":"aborted_streaming","stop_reason":"tool_use"}
+{"case":"restart","ms":478,"label":"finish stream"}
+{"case":"restart","ms":498,"label":"resume"}
+{"case":"restart","ms":506,"label":"send COMPLETE","priority":null,"content":"COMPLETE toolu_build: tests passed"}
+{"case":"restart","ms":747,"label":"requesting 3"}
+{"case":"restart","ms":757,"label":"request 3","messages":[{"role":"assistant","content":[{"type":"text","text":"Step 2. "}]},{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},{"role":"assistant","content":[{"type":"text","text":"No response requested."}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"},{"type":"text","text":"COMPLETE toolu_build: tests passed","cache_control":{"type":"ephemeral"}}]}]}
+{"case":"restart","ms":764,"label":"message_stop 3"}
+{"case":"restart","ms":773,"label":"result 2","subtype":"success","terminal_reason":"completed","stop_reason":"end_turn"}

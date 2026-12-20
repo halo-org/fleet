@@ -1,5 +1,9 @@
 # Claude Code gate experiment
 
+For the streaming input, async completion, one-step control and interruption
+experiments, see [Native loop boundaries](LOOP.md). They run separately from
+the original session seeding probe below.
+
 In an empty directory copy `probe.mjs`, then run:
 
 ```sh
