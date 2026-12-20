@@ -67,7 +67,7 @@ async fn read(pipe: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, Error
 async fn run(mut command: Command) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let mut child = command.spawn().map_err(|error| Error {
         kind: Kind::Unavailable,
-        message: "failed to start media sandbox with prlimit",
+        message: "failed to start media sandbox with prlimit".into(),
         source: Some(Box::new(error)),
     })?;
     let stdout = child.stdout.take().expect("piped stdout");
@@ -229,6 +229,7 @@ fn filters(video: VideoInfo, sampling: ImageSampling, length: Duration) -> Resul
 
 fn audio_output(
     command: &mut Command,
+    directory: &Path,
     info: MediaInfo,
     length: Duration,
 ) -> Result<tempfile::TempPath, Error> {
@@ -238,8 +239,8 @@ fn audio_output(
     if length > Duration::from_secs(300) {
         return Err(Error::limit());
     }
-    let path = tempfile::NamedTempFile::new()
-        .map_err(Error::io)?
+    let path = tempfile::NamedTempFile::new_in(directory)
+        .map_err(Error::cache)?
         .into_temp_path();
     command.arg("--bind").arg(&path).arg("/clip.wav");
     Ok(path)
@@ -247,6 +248,7 @@ fn audio_output(
 
 pub async fn extract(
     file: &Path,
+    directory: &Path,
     info: MediaInfo,
     request: Extraction,
 ) -> Result<ExtractedMedia, Error> {
@@ -264,7 +266,7 @@ pub async fn extract(
     };
     let mut command = sandbox("ffmpeg", file);
     let wav = audio
-        .then(|| audio_output(&mut command, info, length))
+        .then(|| audio_output(&mut command, directory, info, length))
         .transpose()?;
     command.args([
         "/decoder",

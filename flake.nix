@@ -90,12 +90,19 @@
 
       decoder = lib.getBin pkgs.ffmpeg-headless;
       decoderClosure = pkgs.closureInfo { rootPaths = [ decoder ]; };
+      # Bubblewrap mounts its private root over /tmp, which the OCI image lacks.
+      bubblewrap = pkgs.bubblewrap.overrideAttrs (prev: {
+        postPatch = prev.postPatch + ''
+          substituteInPlace bubblewrap.c \
+            --replace-fail 'base_path = "/tmp";' 'base_path = "${pkgs.emptyDirectory}";'
+        '';
+      });
       sandbox = pkgs.writeShellScript "media-sandbox" ''
         mounts=()
         while read -r path; do
           mounts+=(--ro-bind "$path" "$path")
         done < ${decoderClosure}/store-paths
-        exec ${lib.getExe pkgs.bubblewrap} "''${mounts[@]}" "$@"
+        exec ${lib.getExe bubblewrap} "''${mounts[@]}" "$@"
       '';
       mediaBin = pkgs.linkFarm "fleet-media-bin" {
         bwrap = sandbox;

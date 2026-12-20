@@ -291,6 +291,7 @@ pub struct PinnedPlugin {
 pub struct Plugins {
     wasm: Arc<Wasm>,
     cache: Option<PathBuf>,
+    media_dir: PathBuf,
     bundled: BTreeMap<String, PluginEntry>,
     installed: Mutex<BTreeMap<String, PluginEntry>>,
 }
@@ -337,11 +338,13 @@ impl Plugins {
         config: &Config,
         directory: &Path,
         cache: Option<&Path>,
+        media_dir: PathBuf,
         installed: BTreeMap<String, StoredPlugin>,
     ) -> Result<Self, WasmError> {
         let mut plugins = Self {
             wasm: Arc::new(Wasm::new()?),
             cache: cache.map(Into::into),
+            media_dir,
             bundled: BTreeMap::new(),
             installed: Mutex::default(),
         };
@@ -607,6 +610,7 @@ async fn read(
     reason = "capabilities draw on each part of Fleet"
 )]
 pub fn capabilities_for(
+    plugins: &Plugins,
     capabilities: &ProviderCapabilities,
     registry: &Arc<WasmRegistry>,
     nested_calls: &Arc<NestedCalls<WasmRegistry>>,
@@ -647,7 +651,10 @@ pub fn capabilities_for(
     Ok(WasmCapabilities {
         blobs: capabilities.blobs.then(|| {
             WasmBlobs::new(blob_store.clone())
-                .with_media(fleet_media::Ffmpeg::new(blob_store.clone()))
+                .with_media(fleet_media::Ffmpeg::new(
+                    blob_store.clone(),
+                    plugins.media_dir.clone(),
+                ))
                 .with_agents(move |id, _| blob_store.agent_blobs(id))
         }),
         http,

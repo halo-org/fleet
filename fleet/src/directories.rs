@@ -1,5 +1,10 @@
 use core::cfg_select;
-use std::{fs::DirBuilder, io, path::PathBuf};
+use sha2::{Digest as _, Sha256};
+use std::{
+    fs::{self, DirBuilder},
+    io,
+    path::{Path, PathBuf},
+};
 
 /// Creates and returns the config directory.
 pub fn create_config_dir() -> io::Result<PathBuf> {
@@ -57,6 +62,21 @@ pub fn create_cache_dir() -> io::Result<PathBuf> {
     }?;
 
     create_dir(path)
+}
+
+/// Clears temporary recordings left by this store after acquiring its exclusive lock.
+pub fn reset_media_cache(cache: &Path, data: &Path) -> PathBuf {
+    let key = Sha256::digest(data.as_os_str().as_encoded_bytes());
+    let directory = cache.join("media").join(format!("{key:x}"));
+    if let Err(error) = fs::remove_dir_all(&directory)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "Could not clear media cache {}: {error}",
+            directory.display()
+        );
+    }
+    directory
 }
 
 fn root_dir() -> io::Result<Option<PathBuf>> {
@@ -129,4 +149,26 @@ fn windows_dir(folder_id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     unsafe { CoTaskMemFree(path.cast()) };
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_removes_only_recordings_for_the_open_store() {
+        let cache = std::env::temp_dir().join(format!("fleet-media-cache-{}", std::process::id()));
+        fs::create_dir(&cache).unwrap();
+        let first = reset_media_cache(&cache, Path::new("first"));
+        let second = reset_media_cache(&cache, Path::new("second"));
+        for directory in [&first, &second] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("recording"), b"video").unwrap();
+        }
+
+        reset_media_cache(&cache, Path::new("first"));
+        assert!(!first.exists());
+        assert!(second.join("recording").exists());
+        fs::remove_dir_all(cache).unwrap();
+    }
 }
