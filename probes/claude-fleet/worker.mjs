@@ -10,7 +10,7 @@ async function* prompts() {
   while (true) {
     const { content, sent } = await prompt.promise;
     prompt = Promise.withResolvers();
-    yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
+    yield { client_composed: true, type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
     sent();
   }
 }
@@ -18,6 +18,13 @@ async function* prompts() {
 const gate = Promise.withResolvers();
 const returned = [];
 let generation = 0;
+let stop = false;
+let confirmed = false;
+async function afterBatch(input) {
+  assert.deepEqual(input.tool_calls.map(t => t.tool_use_id).sort(), returned.map(r => r.id).sort());
+  confirmed = true;
+  return stop ? { continue: false, stopReason: 'Fleet will supply the next input.' } : {};
+}
 function start({ model, system, tools }) {
   const fleet = createSdkMcpServer({
     name: 'fleet',
@@ -34,6 +41,7 @@ function start({ model, system, tools }) {
   return query({
     prompt: prompts(),
     options: {
+      hooks: { PostToolBatch: [{ hooks: [afterBatch], onFailure: 'block' }] },
       model, systemPrompt: system, settingSources: [], tools: [], strictMcpConfig: true,
       includePartialMessages: true, persistSession: false,
       mcpServers: { fleet }, allowedTools: tools.map(name => `mcp__fleet__${name}`),
@@ -50,12 +58,16 @@ function start({ model, system, tools }) {
   });
 }
 
-async function generate(q, { user, replies }) {
+async function generate(q, { user, replies, background }) {
   generation++;
-  assert.equal(Boolean(replies), generation === 2);
-  if (generation === 2) assert.deepEqual(returned, []);
+  if (replies) {
+    assert.equal(generation, 2);
+    assert.deepEqual(returned, []);
+    stop = Boolean(user);
+    gate.resolve(replies);
+    if (stop) await stopped(q);
+  }
   if (user) await new Promise(sent => prompt.resolve({ content: user, sent }));
-  if (replies) gate.resolve(replies);
   const blocks = [];
   while (true) {
     const { value: message, done } = await q.next();
@@ -65,6 +77,12 @@ async function generate(q, { user, replies }) {
       assert.equal(generation, 1);
       assert.deepEqual(returned, []);
       console.error('SDK message_stop; yielding proposals', blocks.map(b => b.id));
+      const calls = blocks.filter(b => b.type === 'tool_use');
+      if (calls.every(c => background.includes(c.name))) {
+        stop = true;
+        gate.resolve(Object.fromEntries(calls.map(c => [c.id, { text: 'proposal only', error: false }])));
+        await stopped(q);
+      }
       return blocks;
     }
     if (message.type === 'result') {
@@ -79,6 +97,20 @@ async function generate(q, { user, replies }) {
         assert.deepEqual(returned.map(call => call.id).sort(), Object.keys(replies).sort());
       }
       return blocks;
+    }
+  }
+}
+
+async function stopped(q) {
+  while (true) {
+    const {value: m, done} = await q.next();
+    assert(!done);
+    assert.notEqual(m.type, 'assistant');
+    assert.notEqual(m.event?.type, 'message_start');
+    if (m.type === 'result') {
+      assert(confirmed && !m.is_error && !m.result);
+      console.error('Native loop stopped before next inference');
+      return;
     }
   }
 }

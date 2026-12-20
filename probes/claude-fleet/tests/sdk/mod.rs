@@ -153,6 +153,19 @@ impl Worker {
                 assert!(self.history.is_empty());
                 command["model"] = json!(provenance.model_id);
                 command["system"] = json!(context.system_prompt);
+                command["background"] = json!(
+                    context
+                        .tools
+                        .iter()
+                        .filter(|t| t.is_async)
+                        .map(|t| {
+                            let ToolKey::Tool(name) = &t.key else {
+                                unreachable!()
+                            };
+                            format!("mcp__fleet__{name}")
+                        })
+                        .collect::<Vec<_>>()
+                );
                 command["tools"] = json!(
                     context
                         .tools
@@ -234,6 +247,9 @@ impl Worker {
                 }
                 _ => panic!("unexpected block: {block}"),
             }
+        }
+        if self.waiting.iter().all(|call| call.is_async) {
+            self.waiting.clear(); // Native batch stopped with proposal receipts.
         }
         output
     }

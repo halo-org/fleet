@@ -23,10 +23,11 @@ function verify(messages, scenario, calls, answers, n) {
     const id = `toolu_${name}`;
     const result = messages[2].content.find(b => b.type === 'tool_result' && b.tool_use_id === id);
     const text = typeof result.content === 'string' ? result.content : result.content[0].text;
-    const slow = { async: 'pending', mixed: 'pending', detach: 'detached', interrupt: 'stopped' };
+    const slow = { async: 'proposal only', mixed: 'pending', detach: 'detached', interrupt: 'stopped' };
     assert.equal(text.split('\n')[0], name === 'slow' ? slow[scenario] : 'fast finished');
     assert.equal(result.is_error ?? false, scenario === 'interrupt');
-    if (queue === 1) assert.match(JSON.stringify(result.content), /queued question/);
+    assert.doesNotMatch(JSON.stringify(result.content), /queued question/);
+    if (queue === 1) assert(messages[2].content.some(b => b.type === 'text' && b.text === 'queued question'));
   }
   for (let i = 2; i <= n; i++) {
     const assistant = messages[i * 2 - 1];
@@ -35,7 +36,7 @@ function verify(messages, scenario, calls, answers, n) {
     const user = messages[i * 2];
     assert.equal(user.role, 'user');
     const expected = i === queue ? 'queued question' : 'Fleet result toolu_slow: slow finished';
-    assert.ok(user.content.some(b => b.type === 'text' && b.text === expected));
+    assert.ok(user.content === expected || user.content.some(b => b.type === 'text' && b.text === expected));
   }
 }
 
