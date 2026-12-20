@@ -10,7 +10,7 @@ use crate::{
     ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance, Roles, RuntimeError,
     RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, Stall, StallToken,
     Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent, ToolKey, ToolOutput, ToolResult,
-    Tools, Wake,
+    Tools, TurnDriver, TurnStep, Wake,
 };
 use alloc::{
     boxed::Box,
@@ -42,6 +42,36 @@ pub async fn run<I, E, S, R, M, T>(
     M: Models,
     T: Tools,
 {
+    run_with_driver(
+        idle_handler,
+        error_handler,
+        store,
+        roles,
+        models,
+        tools,
+        crate::turn_driver::NoDriver,
+    )
+    .await;
+}
+
+/// Runs agents, delegating selected turns to a stateful driver instead of `Models`.
+pub async fn run_with_driver<I, E, S, R, M, T, D>(
+    idle_handler: I,
+    error_handler: E,
+    store: S,
+    roles: R,
+    models: M,
+    tools: T,
+    driver: D,
+) where
+    I: IdleHandler,
+    E: ErrorHandler,
+    S: RuntimeStore,
+    R: Roles,
+    M: Models,
+    T: Tools,
+    D: TurnDriver,
+{
     Runtime {
         idle_handler,
         error_handler,
@@ -49,18 +79,20 @@ pub async fn run<I, E, S, R, M, T>(
         roles,
         models,
         tools,
+        driver,
     }
     .run()
     .await;
 }
 
-struct Runtime<I, E, S, R, M, T> {
+struct Runtime<I, E, S, R, M, T, D> {
     idle_handler: I,
     error_handler: E,
     store: S,
     roles: R,
     models: M,
     tools: T,
+    driver: D,
 }
 
 struct ReconcileState {
@@ -176,7 +208,7 @@ macro_rules! retry_or_stall {
     };
 }
 
-impl<I, E, S, R, M, T> Runtime<I, E, S, R, M, T>
+impl<I, E, S, R, M, T, D> Runtime<I, E, S, R, M, T, D>
 where
     I: IdleHandler,
     E: ErrorHandler,
@@ -184,6 +216,7 @@ where
     R: Roles,
     M: Models,
     T: Tools,
+    D: TurnDriver,
 {
     // === Scheduling ===
 
@@ -285,6 +318,7 @@ where
         idle_cursor: Option<EventCursor>,
     ) -> Option<EventCursor> {
         let mut state = ReconcileState::new(idle_cursor);
+        let mut session = None;
         let mut tool_call_futures = FuturesUnordered::new();
 
         loop {
@@ -292,7 +326,7 @@ where
             let mut received_check = false;
 
             let action = {
-                let mut step = pin!(self.reconcile_step(agent_id, &state));
+                let mut step = pin!(self.reconcile_step(agent_id, &state, &mut session));
                 let mut abort = pin!(Fuse::terminated());
 
                 loop {
@@ -329,6 +363,9 @@ where
                 }
             };
 
+            if matches!(action, ReconcileAction::Stall) {
+                session = None;
+            }
             let step_is_stale = received_check || !tool_outcomes.is_empty();
 
             for tool_outcome in tool_outcomes {
@@ -420,7 +457,12 @@ where
         }
     }
 
-    async fn reconcile_step(&self, agent_id: AgentId, state: &ReconcileState) -> ReconcileAction {
+    async fn reconcile_step(
+        &self,
+        agent_id: AgentId,
+        state: &ReconcileState,
+        session: &mut Option<D::Session>,
+    ) -> ReconcileAction {
         let Some(agent) = self
             .retry(agent_id, async || {
                 self.store
@@ -446,6 +488,7 @@ where
         }
 
         if agent.interrupt_intent {
+            *session = None;
             return self
                 .reconcile_interrupt_intent(agent_id, state, &agent)
                 .await;
@@ -490,7 +533,7 @@ where
             return self.reconcile_parked(agent_id, None).await;
         };
 
-        self.reconcile_conversation(agent_id, &agent, state, latest_event, is_parked)
+        self.reconcile_conversation(agent_id, &agent, state, latest_event, is_parked, session)
             .await
     }
 
@@ -681,6 +724,7 @@ where
         state: &ReconcileState,
         latest_event: EventCursor,
         is_parked: bool,
+        session: &mut Option<D::Session>,
     ) -> ReconcileAction {
         let mut event_log = EventLog::new(self.events(agent_id, latest_event, None));
 
@@ -691,6 +735,7 @@ where
             };
 
             if turn_is_finished {
+                *session = None;
                 self.retry(agent_id, async || {
                     match self.store.park(agent_id, Some(latest_event)).await {
                         Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),
@@ -716,18 +761,25 @@ where
                         source,
                     })?;
 
-            let model = self.model(&agent_role).await?;
-
-            let compaction_threshold = agent_role
-                .role
-                .compaction
-                .as_ref()
-                .and_then(|compaction| compaction.threshold)
-                .unwrap_or(model.compaction_threshold);
-
-            let should_compact = match event_log.last_token_count().await {
-                Ok(tokens) => tokens.is_some_and(|tokens| tokens >= compaction_threshold),
-                Err(AgentNotFound) => return Ok(ReconcileAction::Stop),
+            let model = if self.driver.handles(&agent_role.role.model) {
+                None
+            } else {
+                *session = None;
+                Some(self.model(&agent_role).await?)
+            };
+            let should_compact = if let Some(model) = &model {
+                let threshold = agent_role
+                    .role
+                    .compaction
+                    .as_ref()
+                    .and_then(|compaction| compaction.threshold)
+                    .unwrap_or(model.compaction_threshold);
+                match event_log.last_token_count().await {
+                    Ok(tokens) => tokens.is_some_and(|tokens| tokens >= threshold),
+                    Err(AgentNotFound) => return Ok(ReconcileAction::Stop),
+                }
+            } else {
+                false
             };
 
             if !should_compact {
@@ -746,6 +798,15 @@ where
                     Err(error) => return Err(OperationError::ConsumeMessages(error)),
                 }
             }
+
+            let Some(model) = model else {
+                let Ok(history) = event_log.history().await else {
+                    return Ok(ReconcileAction::Stop);
+                };
+                return self
+                    .drive_turn(&agent_role, latest_event, history, session)
+                    .await;
+            };
 
             let Outcome::Completed(model_result) = self
                 .run_model(
@@ -974,6 +1035,56 @@ where
 
     // === Model ===
 
+    async fn drive_turn(
+        &self,
+        role: &AgentRole,
+        latest_event: EventCursor,
+        history: &[Event],
+        session: &mut Option<D::Session>,
+    ) -> Result<ReconcileAction, OperationError<S::Error, R::Error, M::Error, T::Error>> {
+        let context = self.model_context(role).await?;
+        let step = self
+            .driver
+            .step(&context, history, session.take())
+            .await
+            .map_err(|source| OperationError::DriveTurn {
+                model: context.model.name.clone(),
+                source: Box::new(source),
+            })?;
+        let (response, next) = match step {
+            TurnStep::Yield(response, next) => (response, Some(next)),
+            TurnStep::Complete(response) if has_synchronous_calls(&response) => {
+                return Err(OperationError::PrematureTurnEnd {
+                    model: context.model.name,
+                });
+            }
+            TurnStep::Complete(response) => (response, None),
+        };
+        let ends_turn = next.is_none();
+        let commit = self
+            .retry(context.agent_id, async || {
+                match self
+                    .store
+                    .append_model_response(context.agent_id, latest_event, ends_turn, &response)
+                    .await
+                {
+                    Ok(()) => Ok(Outcome::Completed(())),
+                    Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => {
+                        Ok(Outcome::Obsolete)
+                    }
+                    Err(source) => Err(OperationError::AppendModelResponse {
+                        model: context.model.name.clone(),
+                        source,
+                    }),
+                }
+            })
+            .await;
+        if matches!(commit, Outcome::Completed(())) {
+            *session = next;
+        }
+        Ok(ReconcileAction::Continue)
+    }
+
     async fn run_model<L>(
         &self,
         agent_role: &AgentRole,
@@ -1144,10 +1255,7 @@ where
 
         let result = match model_result {
             ModelResult::Response(response) => {
-                let ends_turn = !response
-                    .output
-                    .iter()
-                    .any(|output| matches!(output, ModelOutput::ToolCall(call) if !call.is_async));
+                let ends_turn = !has_synchronous_calls(&response);
 
                 self.store
                     .append_model_response(agent_id, latest_event, ends_turn, &response)
@@ -1606,6 +1714,13 @@ impl AgentRole {
             role_extensions: self.role.extensions.clone(),
         }))
     }
+}
+
+fn has_synchronous_calls(response: &ModelResponse) -> bool {
+    response
+        .output
+        .iter()
+        .any(|output| matches!(output, ModelOutput::ToolCall(call) if !call.is_async))
 }
 
 fn _assert_run_is_send<I, E, S, R, M, T>(

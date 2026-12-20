@@ -221,6 +221,7 @@
           // {
             nativeBuildInputs = workspace.nativeBuildInputs ++ [ pkgs.util-linux ];
             SSL_CERT_FILE = certificates;
+            FLEET_TEST_PYTHON = "${pkgs.python3}/bin/python3";
             FLEET_TEST_WASM = testComponents;
           }
         );

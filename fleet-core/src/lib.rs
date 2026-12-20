@@ -15,6 +15,7 @@ mod role_instance;
 mod runtime;
 mod runtime_error;
 mod signal;
+mod turn_driver;
 mod types;
 
 pub(crate) use self::{
@@ -37,7 +38,8 @@ pub use self::{
         Prompts, Roles, RuntimeStore, RuntimeStoreErrorKind, Tools, ToolsErrorKind,
     },
     role_instance::RoleInstance,
-    runtime::run,
+    runtime::{run, run_with_driver},
+    turn_driver::{TurnDriver, TurnStep},
     types::{
         Agent, AgentId, AgentState, Attachment, BlobId, Compaction, Configured, ConfiguredTool,
         ContentBlock, Event, EventCursor, EventPayload, JsonObject, JsonValue, Message, MessageId,

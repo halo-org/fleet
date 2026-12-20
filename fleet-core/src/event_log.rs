@@ -35,6 +35,11 @@ where
         Ok(self.events.get(index))
     }
 
+    pub async fn history(&mut self) -> Result<&[Event], S::Error> {
+        while self.get(self.events.len()).await?.is_some() {}
+        Ok(&self.events)
+    }
+
     pub async fn is_turn_finished(&mut self) -> Result<bool, S::Error> {
         for index in 0.. {
             match self.get(index).await?.map(|event| &event.payload) {

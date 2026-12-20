@@ -3,11 +3,11 @@
 use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
-    ErrorHandler, EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin,
-    ModelName, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName,
-    RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit, RuntimeStore as _, StallReason,
-    Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent, ToolKey, ToolName, ToolOutput,
-    Toolkit, ToolkitName, Tools, TurnEnd,
+    ErrorHandler, Event, EventPayload, IdleHandler, JsonObject, Message, MessageMode,
+    MessageOrigin, ModelContext, ModelName, ModelOutput, ModelProvenance, ModelResponse,
+    ModelUsage, Recovery, RoleName, RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit,
+    RuntimeStore as _, StallReason, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent,
+    ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools, TurnDriver, TurnEnd, TurnStep,
 };
 use fleet_simulator::{PartitionId, Scheduler, Simulator, ToolsSimulatorError};
 use futures_util::{Stream, StreamExt as _, future::join, stream};
@@ -336,6 +336,59 @@ fn run_interrupts_a_turn_without_its_async_tool_calls() {
             EventPayload::ToolResult(result) if result.call_id == "async".into()
         );
     }
+}
+
+#[test]
+fn driver_cannot_complete_a_turn_with_a_synchronous_call() {
+    struct Premature;
+
+    impl TurnDriver for Premature {
+        type Session = ();
+        type Error = core::convert::Infallible;
+
+        fn handles(&self, _: &Configured<ModelName>) -> bool {
+            true
+        }
+
+        fn step(
+            &self,
+            _: &ModelContext,
+            _: &[Event],
+            _: Option<()>,
+        ) -> impl Future<Output = Result<TurnStep<()>, Self::Error>> + Send {
+            future::ready(Ok(TurnStep::Complete(response([tool_call(
+                "id", "tool", false,
+            )]))))
+        }
+    }
+
+    let scheduler = Scheduler::new(0);
+    scheduler.disable_faults();
+    let simulator = Simulator::new(&scheduler, 0);
+    let partition = simulator.store.add_partition();
+    let agent = agent(simulator.roles.role_names()[0].clone());
+    scheduler.run(async {
+        simulator
+            .store
+            .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
+            .await
+            .unwrap();
+        fleet_core::run_with_driver(
+            &simulator.idle_handler,
+            &simulator.error_handler,
+            simulator.store.partition(partition),
+            &simulator.roles,
+            &simulator.models,
+            &simulator.tools,
+            Premature,
+        )
+        .await;
+    });
+
+    let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+    assert_matches!(snapshot.stalled, Some(StallReason::ModelError { .. }));
+    assert_eq!(snapshot.events.len(), 1);
+    assert_matches!(snapshot.events[0].payload, EventPayload::Input(..));
 }
 
 #[test]
@@ -2086,15 +2139,8 @@ fn tool_call(id: &str, alias: &str, is_async: bool) -> ModelOutput {
     })
 }
 
-/// Answers a first message with the given output and, if that ends the turn, sends another.
-async fn start_turn(
-    simulator: &Simulator<'_>,
-    partition: PartitionId,
-    agent: &Agent,
-    output: impl IntoIterator<Item = ModelOutput>,
-) {
-    let store = simulator.store.partition(partition);
-    let response = ModelResponse {
+fn response(output: impl IntoIterator<Item = ModelOutput>) -> ModelResponse {
+    ModelResponse {
         output: output.into_iter().collect(),
         usage: ModelUsage {
             input: 1,
@@ -2108,7 +2154,18 @@ async fn start_turn(
             model_id: "model".into(),
         },
         continuation_token: None,
-    };
+    }
+}
+
+/// Answers a first message with the given output and, if that ends the turn, sends another.
+async fn start_turn(
+    simulator: &Simulator<'_>,
+    partition: PartitionId,
+    agent: &Agent,
+    output: impl IntoIterator<Item = ModelOutput>,
+) {
+    let store = simulator.store.partition(partition);
+    let response = response(output);
     let ends_turn = !response
         .output
         .iter()

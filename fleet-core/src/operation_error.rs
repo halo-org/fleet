@@ -3,6 +3,7 @@ use crate::{
     RoleName, StallReason, Timestamp, ToolAlias, ToolCallId, ToolKey, ToolName, ToolkitAlias,
     ToolkitName, ToolsErrorKind,
 };
+use alloc::boxed::Box;
 use core::fmt;
 
 #[derive(Debug)]
@@ -78,6 +79,10 @@ pub enum OperationError<S, R, M, T> {
         role: RoleName,
         source: ParametersError,
     },
+    DriveTurn {
+        model: ModelName,
+        source: Box<dyn Error<ModelsErrorKind> + Send>,
+    },
     GenerateModelResponse {
         model: ModelName,
         source: M,
@@ -117,6 +122,9 @@ pub enum OperationError<S, R, M, T> {
         role: RoleName,
         alias: ToolkitAlias,
         toolkit: ToolkitName,
+    },
+    PrematureTurnEnd {
+        model: ModelName,
     },
     IncompleteModelResponse {
         model: ModelName,
@@ -194,6 +202,18 @@ where
             Self::LoadModel { model, source }
             | Self::GenerateModelResponse { model, source }
             | Self::CompactModelInput { model, source } => (
+                StallReason::ModelError {
+                    model: model.clone(),
+                },
+                source.recovery(),
+            ),
+            Self::PrematureTurnEnd { model } => (
+                StallReason::ModelError {
+                    model: model.clone(),
+                },
+                Recovery::Never,
+            ),
+            Self::DriveTurn { model, source } => (
                 StallReason::ModelError {
                     model: model.clone(),
                 },
@@ -338,6 +358,13 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
                     r#"could not apply extension parameters for role "{role}""#,
                 )
             }
+            Self::PrematureTurnEnd { model } => write!(
+                f,
+                r#"turn driver for "{model}" ended a turn with synchronous tool calls"#
+            ),
+            Self::DriveTurn { model, source: _ } => {
+                write!(f, r#"could not drive turn using "{model}""#)
+            }
             Self::GenerateModelResponse { model, source: _ } => {
                 write!(f, r#"could not generate response using model "{model}""#)
             }
@@ -467,6 +494,7 @@ where
             | Self::PublishModelResponseChunk { source, .. }
             | Self::PublishCompactionStarted { source, .. } => Some(source),
             Self::LoadRole { source, .. } => Some(source),
+            Self::DriveTurn { source, .. } => Some(source.as_ref()),
             Self::LoadModel { source, .. }
             | Self::GenerateModelResponse { source, .. }
             | Self::CompactModelInput { source, .. } => Some(source),
@@ -479,6 +507,7 @@ where
             | Self::ApplyToolkitParameters { source, .. }
             | Self::ApplyExtensionParameters { source, .. } => Some(source),
             Self::RoleNotFound { .. }
+            | Self::PrematureTurnEnd { .. }
             | Self::ModelNotFound { .. }
             | Self::ToolNotFound { .. }
             | Self::ToolkitNotFound { .. }

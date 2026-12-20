@@ -1,0 +1,25 @@
+[package]
+name = "fleet-native-turn"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fleet-core.workspace = true
+fleet-kit.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["io-util", "process", "time"] }
+
+[dev-dependencies]
+fleet-store = { workspace = true, features = ["roles", "subagents", "tool-access"] }
+fleet-wasm.workspace = true
+fleet-workspaces.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
