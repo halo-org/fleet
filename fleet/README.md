@@ -1874,8 +1874,16 @@ recordings and extract samples over a half-open time interval. Tools and metadat
 cannot use it. The host decodes in an isolated Linux process, not in the plugin. The Nix
 server package supplies the programs. For a Cargo build, install `ffmpeg`, `ffprobe`,
 `bwrap` and `prlimit` in `/usr/bin`. The runtime must allow Bubblewrap to create user and
-network namespaces and have a writable temporary directory. Processing fails rather than
-running the decoder without isolation.
+network namespaces. Processing fails rather than running the decoder without isolation.
+
+The server creates temporary recordings and audio clips under `media` in its cache
+(`$FLEET_DIR/cache/media` when `FLEET_DIR` is set). Each data directory has a separate
+subdirectory. The server clears leftover recordings there on startup. Do not remove these
+files while the server is running.
+
+The packaged server does not require `/tmp` for media processing. A system installation
+of Bubblewrap may still require `/tmp` as a mount point. `fleet sandbox` has no Fleet cache
+and uses the system temporary directory instead.
 
 Each provider can run two decoders at once and cache up to four seekable source files and
 40 MiB of derived samples. Each use checks that the source is still available. Extraction is limited
@@ -1884,7 +1892,8 @@ to 128 images, 16 MiB of JPEG data and five minutes of mono WAV audio. The deadl
 for delivery and replay behavior.
 
 Native model providers use `OpenAiModels::with_blobs(...)` and optionally
-`with_media(fleet_media::Ffmpeg::new(...))` with the same blob access.
+`with_media(fleet_media::Ffmpeg::new(blobs, directory))` with the same blob access and a
+private directory for temporary files.
 The OpenAI adapter stores durable references rather than data URLs in compactions.
 For out-of-tree adapters including Claude,
 regenerate bindings and update any `Blobs` implementation (deny `put` for models). Use

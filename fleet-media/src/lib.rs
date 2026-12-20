@@ -7,7 +7,7 @@ use fleet_core::BlobId;
 use fleet_kit::{
     Blobs, BlobsErrorKind, ExtractedMedia, Extraction, Media, MediaErrorKind as Kind, MediaInfo,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, path::PathBuf, sync::Arc};
 use tempfile::TempPath;
 use tokio::{
     io::AsyncWriteExt as _,
@@ -20,6 +20,7 @@ use tokio::{
 /// the first inspection. Dropping a request stops its decoder.
 pub struct Ffmpeg<B> {
     blobs: B,
+    directory: PathBuf,
     cache: Mutex<Cache>,
     decoders: Semaphore,
 }
@@ -52,10 +53,12 @@ impl Cache {
 }
 
 impl<B> Ffmpeg<B> {
-    /// Reads recordings through the given blob capability.
-    pub fn new(blobs: B) -> Self {
+    /// Reads recordings through the given blob capability and creates temporary files
+    /// in `directory`. The directory is created on first use.
+    pub fn new(blobs: B, directory: PathBuf) -> Self {
         Self {
             blobs,
+            directory,
             cache: Mutex::default(),
             decoders: Semaphore::new(2),
         }
@@ -84,8 +87,16 @@ where
         if let Some(source) = cached {
             return Ok(source);
         }
-        let (handle, file) = tempfile::NamedTempFile::new()
-            .map_err(MediaError::io)?
+        tokio::fs::create_dir_all(&self.directory)
+            .await
+            .map_err(|error| MediaError {
+                kind: Kind::Other,
+                message: format!("failed to create media cache {}", self.directory.display())
+                    .into(),
+                source: Some(Box::new(error)),
+            })?;
+        let (handle, file) = tempfile::NamedTempFile::new_in(&self.directory)
+            .map_err(MediaError::cache)?
             .into_parts();
         let bytes = self
             .blobs
@@ -135,7 +146,7 @@ where
         }
         let permit = self.decoders.acquire().await.expect("never closed");
         let (file, info) = self.source(source).await?;
-        let result = decoder::extract(&file, info, request).await?;
+        let result = decoder::extract(&file, &self.directory, info, request).await?;
         drop(permit);
         let mut cache = self.cache.lock().await;
         cache
@@ -165,7 +176,7 @@ where
 #[derive(Debug)]
 pub struct MediaError {
     kind: Kind,
-    message: &'static str,
+    message: Cow<'static, str>,
     source: Option<Box<dyn core::error::Error + Send + Sync>>,
 }
 
@@ -173,7 +184,7 @@ impl MediaError {
     const fn new(kind: Kind, message: &'static str) -> Self {
         Self {
             kind,
-            message,
+            message: Cow::Borrowed(message),
             source: None,
         }
     }
@@ -186,10 +197,18 @@ impl MediaError {
         Self::new(Kind::TooLarge, "media extraction limit exceeded")
     }
 
+    fn cache(error: std::io::Error) -> Self {
+        Self {
+            kind: Kind::Other,
+            message: "failed to create temporary media file".into(),
+            source: Some(Box::new(error)),
+        }
+    }
+
     fn io(error: std::io::Error) -> Self {
         Self {
             kind: Kind::Other,
-            message: "failed to run sandboxed media processor",
+            message: "failed to run sandboxed media processor".into(),
             source: Some(Box::new(error)),
         }
     }
@@ -202,7 +221,7 @@ impl MediaError {
         };
         Self {
             kind,
-            message: "failed to load recording",
+            message: "failed to load recording".into(),
             source: Some(Box::new(error)),
         }
     }
@@ -210,7 +229,7 @@ impl MediaError {
 
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message)
+        f.write_str(&self.message)
     }
 }
 

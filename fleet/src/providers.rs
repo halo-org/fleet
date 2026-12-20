@@ -776,6 +776,7 @@ impl Providers {
         }
         let credentials = state.authentication.scope(name);
         let capabilities = crate::plugins::capabilities_for(
+            &state.plugins,
             &provider.capabilities,
             &state.registry,
             &state.nested_calls,

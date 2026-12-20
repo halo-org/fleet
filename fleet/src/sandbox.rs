@@ -49,7 +49,14 @@ async fn open_store(
     });
     let authentication =
         Authentication::sandbox(provider, client, fleet.idle_handler().clone()).await?;
-    let plugins = Plugins::load(&config, directory, None, BTreeMap::new()).await?;
+    let plugins = Plugins::load(
+        &config,
+        directory,
+        None,
+        std::env::temp_dir(),
+        BTreeMap::new(),
+    )
+    .await?;
     let store = ProviderStore::memory()?;
     seed_providers(&store, &directory.join("providers")).await?;
     let providers = Providers::open(

@@ -190,7 +190,8 @@ async fn open(
     let notifications = Notifications::open(&data_dir.join("notifications")).await?;
     let provider_store = ProviderStore::open(&data_dir.join("providers"))?;
     let installed = provider_store.plugins()?;
-    let plugins = Plugins::load(&config, config_dir, Some(cache_dir), installed).await?;
+    let media_dir = directories::reset_media_cache(cache_dir, data_dir);
+    let plugins = Plugins::load(&config, config_dir, Some(cache_dir), media_dir, installed).await?;
     let providers = Providers::open(
         provider_store,
         plugins,
