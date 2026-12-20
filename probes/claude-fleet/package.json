@@ -1,0 +1,7 @@
+{
+  "name": "claude-fleet-probe",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.353"
+  }
+}
