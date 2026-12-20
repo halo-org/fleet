@@ -827,6 +827,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-wasm-test-duplex"
+version = "0.0.0"
+dependencies = [
+ "fleet-core",
+ "fleet-wasm",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "fleet-wasm-test-worker"
 version = "0.0.0"
 dependencies = [
