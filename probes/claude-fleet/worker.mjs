@@ -1,10 +1,10 @@
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import assert from 'node:assert/strict';
-import { createInterface } from 'node:readline';
+import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { listen } from './messages.mjs';
 
 const server = await listen(process.argv[2]);
-const commands = createInterface({ input: process.stdin });
 let prompt = Promise.withResolvers();
 async function* prompts() {
   while (true) {
@@ -58,7 +58,7 @@ function start({ model, system, tools }) {
   });
 }
 
-async function generate(q, { user, replies, background }) {
+async function generate(q, { user, replies, background }, publish) {
   generation++;
   if (replies) {
     assert.equal(generation, 2);
@@ -72,6 +72,7 @@ async function generate(q, { user, replies, background }) {
   while (true) {
     const { value: message, done } = await q.next();
     assert.ok(!done);
+    if (message.event?.delta?.type === "text_delta") publish({preview: message.event.delta.text});
     if (message.type === 'assistant') blocks.push(...message.message.content);
     if (message.event?.type === 'message_stop' && blocks.some(b => b.type === 'tool_use')) {
       assert.equal(generation, 1);
@@ -115,16 +116,51 @@ async function stopped(q) {
   }
 }
 
-let q;
-try {
-  for await (const line of commands) {
-    const command = JSON.parse(line);
-    console.error('generate', line);
+// One session per server in the test. No inbound connection to Fleet.
+const secret = randomUUID();
+let q, last;
+const host = http.createServer(async (req, res) => {
+  if(req.headers.authorization !== `Bearer ${secret}`) return res.writeHead(401).end();
+  assert.equal(req.method, 'POST');
+  assert.equal(req.url, '/generate');
+  let raw='';
+  for await (const bytes of req) raw+=bytes;
+  const {step,command}=JSON.parse(raw);
+  if (last?.step === step) {
+    if(last.raw !== raw) return res.writeHead(409).end();
+    console.error('Reattaching to generation',step);
+  } else {
+    if (step !== (last?.step ?? 0)+1 || (last && !last.complete)) return res.writeHead(409).end();
+    // Reserve before dispatch. A connection loss is not proof the command failed.
+    const entry = {raw,step,frames:[],subscribers:new Set()};
+    last = entry;
+    const publish = frame => {
+      const line = JSON.stringify(frame)+'\n';
+      entry.frames.push(line);
+      for (const sub of entry.subscribers) sub.write(line);
+    };
+    publish({accepted:step});
     q ??= start(command);
-    console.log(JSON.stringify(await generate(q, command)));
+    entry.done = generate(q, command, publish).then(blocks=>{
+      publish({blocks});
+      entry.complete=true;
+      for (const sub of entry.subscribers) sub.end();
+    });
   }
+  const entry=last;
+  res.writeHead(200,{'content-type':'application/x-ndjson'});
+  for (const line of entry.frames) res.write(line);
+  if(entry.complete) return res.end();
+  entry.subscribers.add(res);
+  res.on('close',()=>entry.subscribers.delete(res));
+});
+host.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({url:`http://127.0.0.1:${host.address().port}/generate`,secret})));
+// Test harness only: parent closes stdin to tear down the service.
+process.stdin.resume();
+process.stdin.on('end',async()=>{
+  host.close();
+  await last?.done;
   server.check();
-} finally {
   q?.close();
   server.close();
-}
+});

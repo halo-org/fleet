@@ -10,7 +10,7 @@ use futures_util::{Stream, stream};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines},
+    io::{AsyncBufReadExt as _, BufReader, Lines},
     process::{Child, ChildStdout, Command},
     sync::Mutex,
 };
@@ -23,6 +23,8 @@ struct Worker {
     _home: TempDir,
     history: Vec<ModelInput>,
     waiting: Vec<ToolCall>,
+    endpoint: Option<Value>,
+    step: u64,
 }
 
 impl Claude {
@@ -48,6 +50,8 @@ impl Claude {
             _home: home,
             history: vec![],
             waiting: vec![],
+            endpoint: None,
+            step: 0,
         }))
     }
 
@@ -107,18 +111,51 @@ impl Worker {
             model_id: context.model.name.to_string(),
         };
         let command = self.command(context, &provenance, continuation, input);
-        let stdin = self.child.stdin.as_mut().unwrap();
-        stdin
-            .write_all(format!("{command}\n").as_bytes())
-            .await
+        if self.endpoint.is_none() {
+            let line = self.stdout.next_line().await.unwrap().unwrap();
+            self.endpoint = Some(serde_json::from_str(&line).unwrap());
+        }
+        let endpoint = self.endpoint.as_ref().unwrap();
+        self.step += 1;
+        let step = self.step;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |body: Value| {
+            client
+                .post(endpoint["url"].as_str().unwrap())
+                .bearer_auth(endpoint["secret"].as_str().unwrap())
+                .header("connection", "close")
+                .body(body.to_string())
+                .send()
+        };
+        let body = json!({"command":command,"step":step});
+        // Lose the first connection after admission. Also drop a delivery of actual MCP results.
+        if step <= 2 {
+            let mut lost = post(body.clone()).await.unwrap();
+            assert!(lost.status().is_success());
+            let bytes = lost.chunk().await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("accepted"));
+            drop(lost);
+            assert_eq!(
+                post(json!({"command":{},"step":step}))
+                    .await
+                    .unwrap()
+                    .status(),
+                409
+            );
+        }
+        let response = post(body.clone()).await.unwrap();
+        assert!(response.status().is_success());
+        let bytes = response.bytes().await.unwrap();
+        let frames = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let line = self
-            .stdout
-            .next_line()
-            .await
-            .unwrap()
-            .expect("worker exited");
-        let blocks = serde_json::from_str(&line).unwrap();
+        assert_eq!(frames[0]["accepted"], step);
+        if step > 1 {
+            assert!(frames.iter().any(|f| f.get("preview").is_some()));
+        }
+        assert_eq!(post(body).await.unwrap().bytes().await.unwrap(), bytes);
+        let blocks = serde_json::from_value(frames.last().unwrap()["blocks"].clone()).unwrap();
         let output = self.proposals(context, blocks);
         self.history
             .push(ModelInput::Assistant(provenance.clone(), output.clone()));

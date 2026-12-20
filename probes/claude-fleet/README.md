@@ -2,6 +2,14 @@
 
 Scratch integration test. One real `fleet_core::run` drives one live Claude Agent SDK `query` per test, including bundled Claude Code and SDK MCP. No changes to core or the parent workspace. The store and roles are from `fleet-simulator` with delays and faults disabled. The Fleet `Tools` and loopback Messages SSE responses are deterministic fixtures.
 
+## HTTP host experiment
+
+The Rust model adapter and Claude process need not share a machine. A separate Node service hosts the SDK and its MCP gate. All operational data travels over one HTTP POST per generation (plus injected retries). Test-only parent pipes convey the random loopback address and bearer credential at startup and signal teardown at EOF. No inbound calls to Fleet, general shell endpoint, reverse MCP connection, shared working files, or long-lived socket between steps.
+
+The probe explicitly closes HTTP connections. It drops delivery just after receiving an accepted frame on **both** of the first two steps (including when returning MCP results). It retries each with conflicting content (409), then with the original content. Repeated POSTs attach to the in-progress response or replay a completed one. Every completed step is requested again and the replay is byte-identical. The fake Messages endpoint asserts the original request counts and order. Preview text is emitted as NDJSON; the test adapter checks the frames after collecting the full reply, not as live UI previews.
+
+One trusted session per service here. Step numbers, history offsets and exact request bytes are test stand-ins, not a durable identity protocol. A real deployment needs authenticated HTTPS, bounded requests, frames and sessions, binding to provider/agent/context, a distinct attempt key, expiration, and explicit cancellation/cleanup. A restart loses this in-memory duplicate cache. A retry after loss is not guaranteed to avoid another inference. No production WASM, actual Sprites, live credentials, or remote proxy behavior tested.
+
 ## Run
 
 Tested on Linux x64, Node 26.10.0, npm 11.19.1 and Rust 1.98.1. Keep npm optional dependencies enabled for the bundled executable.
@@ -43,6 +51,6 @@ This preserves Fleet scheduling, **not a one-to-one mapping of turns or results*
 | `detached_sync` | `ToolEvent::Detached` supplies the MCP reply. The queue runs before the final output. In the recorded run core selected the earlier proposal continuation (offset 2, not 6) to keep the detach visible. The live adapter verifies and skips four already applied inputs rather than submitting them again. |
 | `interrupted_sync` | While the sync tool waits, `interrupt_agent` supplies a replacement queued question. Core commits `Tools::interrupt` output and `Interrupted`. The next generation sends the error result and question; the server checks `is_error` and that the question follows separately after stopping the native batch. This tests Fleet interruption of the tool, not cancellation of an in-flight SDK generation. |
 
-`tests/gate.rs` drives core and checks commits. `tests/sdk/mod.rs` adapts the port to line-delimited JSON. `worker.mjs` owns the SDK query, MCP gate and prompt stream. `messages.mjs` checks actual HTTP bodies before emitting the next scripted response. A 30 s test deadline bounds deadlocks; elapsed time never releases a tool.
+`tests/gate.rs` drives core and checks commits. `tests/sdk/mod.rs` adapts the port to HTTP with line-delimited JSON responses. `worker.mjs` owns the SDK query, MCP gate and prompt stream. `messages.mjs` checks actual HTTP bodies before emitting the next scripted response. A 30 s test deadline bounds deadlocks; elapsed time never releases a tool.
 
 This only tests one tool batch per live worker, fixed tools, empty arguments and text. Continuations are offsets in a matching in-memory history, not restorable sessions. Unexpected inputs fail the test. No retry, crash, commit conflict, stale worker, long idle timeout, provider switch, compaction, real effects, billing or model quality claims. A blocked synchronous tool can still outlast the MCP timeout; a production adapter would need to discard expired workers and handle history recovery.
