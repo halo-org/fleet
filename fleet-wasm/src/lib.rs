@@ -103,6 +103,9 @@
 //! # }
 //! ```
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../probes/agy/fixture.rs"]
+mod agy_probe;
 mod bindings;
 mod convert;
 mod wasm;
