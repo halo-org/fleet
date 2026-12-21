@@ -1,5 +1,8 @@
 # Can agy yield a Fleet model response?
 
+**Follow-up:** [Constrained print jobs](CONSTRAINTS.md) tests the actual tool
+surface, prompts, side effects and limits of isolation on the same executable.
+
 **Not reliably at a native MCP batch boundary.** In agy 1.6.1 the first call can
 block both the execution **and the announcement** of the others. For `Models`
 I'd use a restricted headless process and make one structured final answer the
