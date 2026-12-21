@@ -72,6 +72,7 @@ class Fixture:
     async def read_request(self, reader):
         head = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
         headers = dict(line.lower().split(": ", 1) for line in head[1:] if line)
+        assert headers["x-goog-api-key"] == "offline_dummy"
         request = json.loads(await reader.readexactly(int(headers["content-length"])))
         return head[0], request
 

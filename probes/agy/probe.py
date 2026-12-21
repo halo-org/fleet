@@ -92,7 +92,7 @@ class Client:
         self.results = asyncio.Queue()
         self.updates = []
 
-    async def start(self, resume=None, structured=False):
+    async def start(self, resume=None, structured=False, *, replay=False):
         if self.acp:
             args = ["acp", "--disable-telemetry"]
         else:
@@ -131,9 +131,8 @@ class Client:
             )
             params = {"cwd": str(self.home / "work"), "mcpServers": []}
             if resume:
-                response = await self.rpc(
-                    "session/resume", dict(params, sessionId=resume)
-                )
+                method = "session/load" if replay else "session/resume"
+                response = await self.rpc(method, dict(params, sessionId=resume))
                 self.session = response["result"]["sessionId"]
                 assert self.session == resume
             else:

@@ -6,7 +6,9 @@ cp "${1:?expected path to agy 1.6.1}" "$lab/antigravity"
 shift
 src=$(dirname "$0")
 cp "$src"/{probe,server,mcp}.py "$lab"
-if [[ ${1:-} == history ]]; then
+if [[ ${1:-} == crash ]]; then
+    cp "$src/crash.py" "$lab"
+elif [[ ${1:-} == history ]]; then
     cargo build --locked --manifest-path "$src/Cargo.toml" --target-dir "$src/target"
     cp "$src"/{history.py,target/debug/agy-history} "$lab"
 fi
@@ -21,7 +23,11 @@ env -i PATH=/usr/bin:/usr/sbin:/bin unshare -rn --mount --pid --fork --kill-chil
     mount --bind "$PWD" /run/probe
     cd /run/probe
     mount -t tmpfs tmpfs /tmp
-    if [[ ${1:-} == history ]]; then
+    if [[ ${1:-} == crash ]]; then
+        if [[ -d /opt ]]; then mount -t tmpfs tmpfs /opt; fi
+        shift
+        exec python3 -B -u crash.py "$@"
+    elif [[ ${1:-} == history ]]; then
         shift
         exec python3 -B history.py "$@"
     fi

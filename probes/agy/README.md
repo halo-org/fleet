@@ -1,5 +1,6 @@
 # Can agy yield a Fleet model response?
 
+For Fleet as a UI around the native loop, see [ACP crash recovery](CRASH.md).
 For `--resume`, native checkpoints and a scratch Rust `Models` implementation,
 see [History recovery and compaction](HISTORY.md).
 
@@ -128,4 +129,4 @@ observation windows, never suggested as a way to decide a batch is complete.
 
 These are version-specific observations and a simulated handoff, not a plugin,
 a guarantee about every tool or provider, or a test of real-model compliance,
-subscriptions, recovery after crashes, billing or actual parallel execution.
+subscriptions, billing or actual parallel execution.
