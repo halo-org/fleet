@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "bash-stream-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+fleet-core = { path = "../../fleet-core" }
+fleet-kit = { path = "../../fleet-kit" }
+fleet-store = { path = "../../fleet-store", features = ["tool-access", "tool-calls"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.0", features = ["macros", "rt", "time", "sync", "process", "io-util"] }
