@@ -1,5 +1,5 @@
 use crate::{
-    Config, Directory, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceOutput,
+    Config, Directory, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent,
     WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
     bindings::exports::fleet::providers::workspaces::Guest,
 };
@@ -107,7 +107,8 @@ impl Guest for Host {
         context: WorkspaceContext,
         is_retry: bool,
         command: WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspacesError> {
+    ) -> Result<wit_bindgen::StreamReader<Result<WorkspaceEvent, WorkspacesError>>, WorkspacesError>
+    {
         if is_retry {
             return Err(crate::error(
                 WorkspacesErrorKind::UnsafeToRetry,
@@ -116,7 +117,7 @@ impl Guest for Host {
         }
         let config = load(&context).await?;
         let cwd = config.path(command.cwd.as_deref().unwrap_or(""))?;
-        crate::process::run(cwd, command).await
+        crate::process::run(cwd, command)
     }
 
     #[expect(

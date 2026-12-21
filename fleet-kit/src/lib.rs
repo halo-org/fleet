@@ -61,8 +61,8 @@ pub use self::{
         WorkspaceAccess, WorkspaceBinding, WorkspaceResolution, WorkspaceResolvers, WorkspaceSource,
     },
     workspaces::{
-        CapturedOutput, RoleWorkspace, Workspace, WorkspaceCommand, WorkspaceContext,
-        WorkspaceExit, WorkspaceId, WorkspaceName, WorkspaceOutput, WorkspaceWrite, Workspaces,
+        RoleWorkspace, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent,
+        WorkspaceEvents, WorkspaceExit, WorkspaceId, WorkspaceName, WorkspaceWrite, Workspaces,
         WorkspacesErrorKind,
     },
 };

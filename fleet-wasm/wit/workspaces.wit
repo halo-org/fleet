@@ -7,7 +7,7 @@
 /// Absolute paths refer to the workspace environment. Access is controlled by the provider.
 interface workspaces {
     use types.{
-        workspace, workspace-context, workspace-write, workspace-command, workspace-output,
+        workspace, workspace-context, workspace-write, workspace-command, workspace-event,
         workspaces-error,
     };
 
@@ -44,7 +44,9 @@ interface workspaces {
     write: async func(context: workspace-context, file: workspace-write)
         -> result<_, workspaces-error>;
 
-    /// Runs a command to completion in an open workspace.
+    /// Runs a command with fixed input in an open workspace.
+    /// Drain the stream until exit or error. A slow reader may block the command.
+    /// Dropping the stream abandons observation. Request cancellation separately.
     ///
     /// is-retry indicates that this execution may have been attempted before. An earlier attempt
     /// may still be running or may have completed. Reuse the command ID when retrying.
@@ -52,7 +54,7 @@ interface workspaces {
     /// Timeouts and nonzero exit codes are returned as command outcomes.
     /// A retry that could repeat effects returns unsafe-to-retry.
     exec: async func(context: workspace-context, is-retry: bool, command: workspace-command)
-        -> result<workspace-output, workspaces-error>;
+        -> result<stream<result<workspace-event, workspaces-error>>, workspaces-error>;
 
     /// Requests termination after dropping exec. Use the original context and command ID.
     /// Repeated requests and requests for an absent command succeed.

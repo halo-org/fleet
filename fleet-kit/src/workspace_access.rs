@@ -2,7 +2,7 @@ use alloc::{string::String, vec::Vec};
 use fleet_core::{AgentId, Configured};
 
 use crate::{
-    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceOutput,
+    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvents, WorkspaceId, WorkspaceName,
     WorkspaceWrite, WorkspacesErrorKind,
 };
 
@@ -89,7 +89,7 @@ pub trait WorkspaceAccess {
         binding: &WorkspaceBinding,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<WorkspaceEvents<Self::Error>, Self::Error>> + Send;
 
     /// Cancels a command in the bound environment. See [`crate::Workspaces::cancel`].
     fn cancel(

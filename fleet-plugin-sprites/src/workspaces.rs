@@ -1,8 +1,8 @@
 use crate::{
-    Config, Sprite, Sprites, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
-    WorkspaceOutput, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
+    Config, Sprite, Sprites, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent,
+    WorkspaceExit, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
     bindings::{self, exports::fleet::providers::workspaces::Guest},
-    config::{Credential, HOME, ProviderConfig, Variable},
+    config::{Credential, ProviderConfig, Variable},
 };
 use std::collections::BTreeMap;
 
@@ -278,7 +278,8 @@ impl Guest for Sprites {
         context: WorkspaceContext,
         is_retry: bool,
         mut command: WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspacesError> {
+    ) -> Result<wit_bindgen::StreamReader<Result<WorkspaceEvent, WorkspacesError>>, WorkspacesError>
+    {
         if is_retry {
             return Err(crate::error(
                 WorkspacesErrorKind::UnsafeToRetry,
@@ -288,7 +289,12 @@ impl Guest for Sprites {
         let (config, sprite) = load(&context)?;
         let env = env(&config).await?;
         command.id = execution(&context, &command.id);
-        run(&sprite, &config.directory(&context.id), &env, command).await
+        command.env.splice(0..0, env);
+        let cwd = crate::config::path(
+            &config.directory(&context.id),
+            command.cwd.as_deref().unwrap_or(""),
+        )?;
+        sprite.stream(command, &cwd).await
     }
 
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
@@ -374,13 +380,16 @@ async fn provision(
         id: String::new(),
         program: "bash".into(),
         args,
-        env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
+        env: env
+            .iter()
+            .cloned()
+            .chain([("GIT_TERMINAL_PROMPT".into(), "0".into())])
+            .collect(),
         cwd: None,
         stdin: Vec::new(),
         timeout_ms: PROVISION_TIMEOUT_MS,
-        output_limit: PROVISION_OUTPUT_LIMIT,
     };
-    let output = run(sprite, HOME, env, command).await?;
+    let output = crate::exec::parse(&sprite.provision(command, PROVISION_OUTPUT_LIMIT).await?)?;
     let failure = match output.exit {
         WorkspaceExit::Code(0) => return Ok(()),
         WorkspaceExit::Code(code) => format!("exited with code {code}"),
@@ -418,15 +427,4 @@ async fn replace(
     let temporary = format!("{parent}/.{name}.fleet-{random:016x}");
     sprite.write(&temporary, content, create_parents).await?;
     sprite.rename(&temporary, path).await
-}
-
-async fn run(
-    sprite: &Sprite,
-    directory: &str,
-    env: &[(String, String)],
-    mut command: WorkspaceCommand,
-) -> Result<WorkspaceOutput, WorkspacesError> {
-    command.env.splice(0..0, env.iter().cloned());
-    let cwd = crate::config::path(directory, command.cwd.as_deref().unwrap_or(""))?;
-    crate::exec::parse(&sprite.exec(command, &cwd).await?)
 }

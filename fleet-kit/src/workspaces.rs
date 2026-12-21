@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, string::String, sync::Arc, vec::Vec};
-use core::fmt;
+use core::{fmt, pin::Pin};
 use fleet_core::{AgentId, Configured, JsonObject};
+use futures_util::Stream;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::Extension;
@@ -86,34 +87,20 @@ pub struct WorkspaceCommand {
     pub stdin: Vec<u8>,
     /// The maximum execution time in milliseconds.
     pub timeout_ms: u64,
-    /// The maximum bytes to retain from each output stream.
-    ///
-    /// Longer streams retain their first and last halves of the limit.
-    pub output_limit: u64,
 }
 
-/// The result of running a workspace command.
+/// The output and outcome of one execution.
+pub type WorkspaceEvents<E> = Pin<Box<dyn Stream<Item = Result<WorkspaceEvent, E>> + Send>>;
+
+/// A chunk of command output or the final outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WorkspaceOutput {
-    /// How the program ended.
-    pub exit: WorkspaceExit,
-    /// The captured standard output.
-    pub stdout: CapturedOutput,
-    /// The captured standard error.
-    pub stderr: CapturedOutput,
-}
-
-/// Output captured from a stream.
-///
-/// The stream consists of `head`, then `omitted` bytes, then `tail`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct CapturedOutput {
-    /// The first bytes of the stream.
-    pub head: Vec<u8>,
-    /// The number of bytes left out between the head and tail.
-    pub omitted: u64,
-    /// The last bytes of the stream. This is empty when no bytes were omitted.
-    pub tail: Vec<u8>,
+pub enum WorkspaceEvent {
+    /// Bytes read from standard output.
+    Stdout(Vec<u8>),
+    /// Bytes read from standard error.
+    Stderr(Vec<u8>),
+    /// The command ended. No more output follows.
+    Exit(WorkspaceExit),
 }
 
 /// How a workspace command ended.
@@ -123,7 +110,7 @@ pub enum WorkspaceExit {
     Code(i32),
     /// The program was terminated without an exit code.
     Terminated,
-    /// The program exceeded its time limit and was terminated.
+    /// Execution exceeded its deadline. Output may be incomplete.
     TimedOut,
 }
 
@@ -207,7 +194,13 @@ pub trait Workspaces {
         file: &WorkspaceWrite,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Runs a command to completion in an open workspace.
+    /// Runs a command in an open workspace with fixed input.
+    ///
+    /// Drain both channels in one stream. Preserve byte order within each channel, not
+    /// chunk boundaries or ordering between channels. A slow reader can block the command.
+    /// A provider's deadline may include time blocked delivering output.
+    /// The first exit or error ends the stream. EOF before either means observation failed.
+    /// Dropping the stream abandons observation. Request cancellation separately.
     ///
     /// `is_retry` indicates that this execution may have been attempted before. An earlier attempt
     /// may still be running or may have completed. Reuse the command ID when retrying.
@@ -223,7 +216,7 @@ pub trait Workspaces {
         context: &WorkspaceContext,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<WorkspaceEvents<Self::Error>, Self::Error>> + Send;
 
     /// Requests termination of the command after dropping its execution.
     ///
@@ -314,7 +307,7 @@ macro_rules! impl_workspaces_for_pointer {
                 context: &WorkspaceContext,
                 is_retry: bool,
                 command: &WorkspaceCommand,
-            ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send {
+            ) -> impl Future<Output = Result<WorkspaceEvents<Self::Error>, Self::Error>> + Send {
                 (**self).exec(context, is_retry, command)
             }
 

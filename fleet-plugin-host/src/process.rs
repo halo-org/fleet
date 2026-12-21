@@ -1,63 +1,18 @@
 use crate::{
-    CapturedOutput, WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspacesError,
-    WorkspacesErrorKind, bindings,
+    WorkspaceCommand, WorkspaceEvent, WorkspaceExit, WorkspacesError, WorkspacesErrorKind, bindings,
 };
 use bindings::{fleet::providers::process, wasi::clocks::monotonic_clock};
-use futures_util::future::{self, Either};
-use std::collections::VecDeque;
-use wit_bindgen::{StreamReader, StreamResult};
+use core::pin::pin;
+use futures_util::{
+    Stream, TryStreamExt as _,
+    future::{self, Either},
+    stream,
+};
+use wit_bindgen::{StreamReader, StreamResult, StreamWriter};
 
-#[derive(Default)]
-struct Capture {
-    head: Vec<u8>,
-    omitted: u64,
-    tail: VecDeque<u8>,
-}
+type Item = Result<WorkspaceEvent, WorkspacesError>;
 
-impl Capture {
-    async fn read(&mut self, mut stream: StreamReader<u8>, limit: usize) {
-        loop {
-            let (status, bytes) = stream.read(Vec::with_capacity(16 * 1024)).await;
-            self.push(&bytes, limit);
-            if matches!(status, StreamResult::Dropped) {
-                return;
-            }
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8], limit: usize) {
-        let head = limit
-            .div_ceil(2)
-            .saturating_sub(self.head.len())
-            .min(bytes.len());
-        let (head, tail) = bytes.split_at(head);
-        self.head.extend_from_slice(head);
-        self.tail.extend(tail);
-        let excess = self.tail.len().saturating_sub(limit.div_euclid(2));
-        self.tail.drain(..excess);
-        self.omitted = self
-            .omitted
-            .saturating_add(u64::try_from(excess).unwrap_or(u64::MAX));
-    }
-
-    fn finish(self) -> CapturedOutput {
-        let mut head = self.head;
-        let mut tail = Vec::from(self.tail);
-        if self.omitted == 0 {
-            head.append(&mut tail);
-        }
-        CapturedOutput {
-            head,
-            omitted: self.omitted,
-            tail,
-        }
-    }
-}
-
-pub async fn run(
-    cwd: String,
-    command: WorkspaceCommand,
-) -> Result<WorkspaceOutput, WorkspacesError> {
+pub fn run(cwd: String, command: WorkspaceCommand) -> Result<StreamReader<Item>, WorkspacesError> {
     let child = process::spawn(&process::Command {
         program: command.program,
         args: command.args,
@@ -70,94 +25,92 @@ pub async fn run(
             .collect(),
     })
     .map_err(error)?;
-    let output = child.stdout().map_err(error)?;
-    let errors = child.stderr().map_err(error)?;
-    let (mut writer, reader) = bindings::wit_stream::new();
-    let written = child.write_stdin(reader).map_err(error)?;
-    let mut stdout = Capture::default();
-    let mut stderr = Capture::default();
-    let limit = usize::try_from(command.output_limit).unwrap_or(usize::MAX);
-    let exit = {
-        let run = future::try_join4(
-            async move {
-                let (remaining, result) = future::join(
-                    async move {
-                        let remaining = writer.write_all(command.stdin).await;
-                        drop(writer);
-                        remaining
-                    },
-                    async { written.await },
-                )
-                .await;
-                result?;
-                if !remaining.is_empty() {
-                    return Err("standard input closed early".into());
-                }
-                Ok(())
-            },
-            async {
-                stdout.read(output.data, limit).await;
-                output.result.await
-            },
-            async {
-                stderr.read(errors.data, limit).await;
-                errors.result.await
-            },
-            child.wait(),
+    let (mut events, reader) = bindings::wit_stream::new();
+    drop(wit_bindgen::spawn_local(async move {
+        let result = execute(child, command.stdin, command.timeout_ms, &mut events).await;
+        drop(
+            events
+                .write_one(result.map(WorkspaceEvent::Exit).map_err(error))
+                .await,
         );
-        let timeout = monotonic_clock::wait_for(command.timeout_ms.saturating_mul(1_000_000));
-        match future::select(core::pin::pin!(run), core::pin::pin!(timeout)).await {
-            Either::Left((result, _)) => {
-                let ((), (), (), exit) = result.map_err(error)?;
-                match exit {
-                    process::ExitStatus::Code(code) => WorkspaceExit::Code(code),
-                    process::ExitStatus::Terminated => WorkspaceExit::Terminated,
+    }));
+    Ok(reader)
+}
+
+async fn execute(
+    child: process::Child,
+    input: Vec<u8>,
+    timeout_ms: u64,
+    events: &mut StreamWriter<Item>,
+) -> Result<WorkspaceExit, String> {
+    let output = pipe(child.stdout()?, WorkspaceEvent::Stdout);
+    let errors = pipe(child.stderr()?, WorkspaceEvent::Stderr);
+    let (mut writer, reader) = bindings::wit_stream::new();
+    let written = child.write_stdin(reader)?;
+    let run = future::try_join3(
+        async move {
+            let (remaining, result) = future::join(
+                async move {
+                    let remaining = writer.write_all(input).await;
+                    drop(writer);
+                    remaining
+                },
+                async { written.await },
+            )
+            .await;
+            result?;
+            if !remaining.is_empty() {
+                return Err("standard input closed early".into());
+            }
+            Ok(())
+        },
+        async {
+            let mut pipes = pin!(stream::select(output, errors));
+            while let Some(event) = pipes.try_next().await? {
+                if events.write_one(Ok(event)).await.is_some() {
+                    return Err("workspace reader closed".into());
                 }
             }
-            Either::Right(_) => {
-                child.kill().map_err(error)?;
-                WorkspaceExit::TimedOut
-            }
+            Ok(())
+        },
+        child.wait(),
+    );
+    let timeout = monotonic_clock::wait_for(timeout_ms.saturating_mul(1_000_000));
+    match future::select(pin!(run), pin!(timeout)).await {
+        Either::Left((result, _)) => {
+            let ((), (), exit) = result?;
+            Ok(match exit {
+                process::ExitStatus::Code(code) => WorkspaceExit::Code(code),
+                process::ExitStatus::Terminated => WorkspaceExit::Terminated,
+            })
         }
-    };
-    Ok(WorkspaceOutput {
-        exit,
-        stdout: stdout.finish(),
-        stderr: stderr.finish(),
-    })
+        Either::Right(_) => {
+            child.kill()?;
+            Ok(WorkspaceExit::TimedOut)
+        }
+    }
+}
+
+fn pipe(
+    output: process::Output,
+    channel: fn(Vec<u8>) -> WorkspaceEvent,
+) -> impl Stream<Item = Result<WorkspaceEvent, String>> {
+    stream::try_unfold(
+        (Some(output.data), output.result),
+        move |(data, result)| async move {
+            if let Some(mut data) = data {
+                let (status, bytes) = data.read(Vec::with_capacity(16 * 1024)).await;
+                let data = (!matches!(status, StreamResult::Dropped)).then_some(data);
+                if !bytes.is_empty() || data.is_some() {
+                    return Ok(Some((channel(bytes), (data, result))));
+                }
+            }
+            result.await?;
+            Ok(None)
+        },
+    )
 }
 
 fn error(message: String) -> WorkspacesError {
     crate::error(WorkspacesErrorKind::Other, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_keeps_head_and_tail() {
-        let mut capture = Capture::default();
-        for chunk in [b"abc".as_slice(), b"defg", b"hij"] {
-            capture.push(chunk, 5);
-        }
-
-        let output = capture.finish();
-
-        assert_eq!(output.head, b"abc");
-        assert_eq!(output.omitted, 5);
-        assert_eq!(output.tail, b"ij");
-    }
-
-    #[test]
-    fn capture_keeps_short_output_in_head() {
-        let mut capture = Capture::default();
-        capture.push(b"abcd", 5);
-
-        let output = capture.finish();
-
-        assert_eq!(output.head, b"abcd");
-        assert_eq!(output.omitted, 0);
-        assert_eq!(output.tail, b"");
-    }
 }

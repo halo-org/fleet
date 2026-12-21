@@ -7,9 +7,13 @@
     reason = "the registry remains available through execution"
 )]
 
+use core::time::Duration;
 use fleet_core::{Configured, JsonObject};
-use fleet_kit::{WorkspaceCommand, WorkspaceContext, WorkspaceExit, Workspaces as _};
+use fleet_kit::{
+    WorkspaceCommand, WorkspaceContext, WorkspaceEvent, WorkspaceExit, Workspaces as _,
+};
 use fleet_wasm::{Wasm, WasmCapabilities, WasmCommand, WasmMount, WasmProcessAccess, WasmRegistry};
+use futures_util::StreamExt as _;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -52,9 +56,21 @@ fn build() -> PathBuf {
     target.join("wasm32-unknown-unknown/debug")
 }
 
-#[test]
-fn commands_require_the_process_grant() {
-    let directory = std::env::temp_dir().join(format!("fleet-process-{}", std::process::id()));
+fn command(name: &str) -> WorkspaceCommand {
+    WorkspaceCommand {
+        id: name.into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo {name} >> ran")],
+        env: BTreeMap::new(),
+        cwd: None,
+        stdin: Vec::new(),
+        timeout_ms: 5000,
+    }
+}
+
+fn host(test: &str) -> (PathBuf, WasmRegistry) {
+    let directory =
+        std::env::temp_dir().join(format!("fleet-process-{test}-{}", std::process::id()));
     drop(fs::remove_dir_all(&directory));
     let wasm = Wasm::new().unwrap();
     let component = wasm.compile(&module()).unwrap();
@@ -94,25 +110,24 @@ fn commands_require_the_process_grant() {
             .unwrap();
         registry.insert(name, provider).unwrap();
     }
-    let context = |name: &str| WorkspaceContext {
+    (directory, registry)
+}
+
+fn context(directory: &Path, name: &str) -> WorkspaceContext {
+    WorkspaceContext {
         workspace: Configured {
             name: format!("{name}:default").into(),
             config: json!({ "cwd": directory }).as_object().unwrap().clone(),
         },
         agent_id: 1.into(),
         id: 1.into(),
-    };
-    let command = |name: &str| WorkspaceCommand {
-        id: name.into(),
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), format!("echo {name} >> ran")],
-        env: BTreeMap::new(),
-        cwd: None,
-        stdin: Vec::new(),
-        timeout_ms: 5000,
-        output_limit: 1024,
-    };
+    }
+}
 
+#[test]
+fn commands_require_the_process_grant() {
+    let (directory, registry) = host("grant");
+    let context = |name| context(&directory, name);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -124,29 +139,94 @@ fn commands_require_the_process_grant() {
             let error = registry
                 .exec(&context("denied"), false, &command("denied"))
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert_eq!(error.to_string(), "this provider was not granted process");
-            let output = registry
+            let mut output = registry
                 .exec(&context("granted"), false, &command("granted"))
                 .await
                 .unwrap();
-            assert_eq!(output.exit, WorkspaceExit::Code(0));
+            assert_eq!(
+                output.next().await.unwrap().unwrap(),
+                WorkspaceEvent::Exit(WorkspaceExit::Code(0))
+            );
             let error = registry
                 .exec(&context("listed"), false, &command("unlisted"))
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert_eq!(
                 error.to_string(),
                 "this provider was not granted the command /bin/sh"
             );
-            let output = registry
+            let mut output = registry
                 .exec(&context("listed"), false, &command("listed"))
                 .await
                 .unwrap();
-            assert_eq!(output.exit, WorkspaceExit::Code(0));
+            assert_eq!(
+                output.next().await.unwrap().unwrap(),
+                WorkspaceEvent::Exit(WorkspaceExit::Code(0))
+            );
         });
 
     let ran = fs::read_to_string(directory.join("ran")).unwrap();
     fs::remove_dir_all(&directory).unwrap();
     assert_eq!(ran, "granted\nlisted\n");
+}
+
+#[test]
+fn exec_streams_with_backpressure_and_enforces_the_deadline() {
+    let (directory, registry) = host("stream");
+    let context = context(&directory, "granted");
+    let mut command = command("pipes");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            registry.open(&context).await.unwrap();
+            command.stdin = (0..=255).cycle().take(256 * 1024).collect();
+            let script = "printf x
+while [ ! -f go ]; do sleep .01; done
+head -c 4194304 /dev/zero >&2
+touch done
+cat
+exit 7";
+            command.args = vec!["-c".into(), script.into()];
+            let mut events = registry.exec(&context, false, &command).await.unwrap();
+            let first = events.next().await.unwrap().unwrap();
+            assert_eq!(first, WorkspaceEvent::Stdout(vec![b'x']));
+            fs::write(directory.join("go"), []).unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!directory.join("done").exists());
+            let mut stdout = Vec::new();
+            let mut stderr = 0_usize;
+            let exit = loop {
+                match events.next().await.unwrap().unwrap() {
+                    WorkspaceEvent::Stdout(bytes) => stdout.extend(bytes),
+                    WorkspaceEvent::Stderr(bytes) => {
+                        assert!(bytes.iter().all(|&byte| byte == 0));
+                        stderr = stderr.saturating_add(bytes.len());
+                    }
+                    WorkspaceEvent::Exit(exit) => break exit,
+                }
+            };
+            assert!(events.next().await.is_none());
+            assert_eq!(exit, WorkspaceExit::Code(7));
+            assert_eq!(stdout, command.stdin);
+            assert_eq!(stderr, 4 * 1024 * 1024);
+            assert!(directory.join("done").exists());
+
+            command.id = "blocked".into();
+            command.stdin.clear();
+            command.args = vec!["-c".into(), "exec cat /dev/zero".into()];
+            command.timeout_ms = 200;
+            let mut events = registry.exec(&context, false, &command).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let first = events.next().await.unwrap().unwrap();
+            assert!(matches!(first, WorkspaceEvent::Stdout(_)));
+            let last = events.next().await.unwrap().unwrap();
+            assert_eq!(last, WorkspaceEvent::Exit(WorkspaceExit::TimedOut));
+        });
+    fs::remove_dir_all(directory).unwrap();
 }

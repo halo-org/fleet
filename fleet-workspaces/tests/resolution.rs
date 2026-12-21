@@ -9,8 +9,8 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentParent, Extension as _, RoleStore as _, Workspace, WorkspaceAccess as _, WorkspaceCommand,
-    WorkspaceContext, WorkspaceName, WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers,
-    WorkspaceSource, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
+    WorkspaceContext, WorkspaceEvent, WorkspaceEvents, WorkspaceName, WorkspaceResolution,
+    WorkspaceResolvers, WorkspaceSource, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::Store;
 use fleet_workspaces::AgentWorkspaces;
@@ -120,16 +120,14 @@ impl Workspaces for Providers {
         context: &WorkspaceContext,
         _: bool,
         command: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<WorkspaceEvents<Self::Error>, Self::Error>> + Send {
         self.0
             .lock()
             .unwrap()
             .push((context.clone(), command.cwd.clone().unwrap_or_default()));
-        ready(Ok(WorkspaceOutput {
-            exit: fleet_kit::WorkspaceExit::Code(0),
-            stdout: fleet_kit::CapturedOutput::default(),
-            stderr: fleet_kit::CapturedOutput::default(),
-        }))
+        let exit = WorkspaceEvent::Exit(fleet_kit::WorkspaceExit::Code(0));
+        let events: WorkspaceEvents<_> = Box::pin(futures_util::stream::iter([Ok(exit)]));
+        ready(Ok(events))
     }
 }
 
@@ -279,11 +277,10 @@ fn references_load_each_roles_parameters_and_compose_views() {
             cwd: None,
             stdin: vec![],
             timeout_ms: 1000,
-            output_limit: 1000,
         };
-        access.exec(&second, false, &command).await.unwrap();
+        drop(access.exec(&second, false, &command).await.unwrap());
         command.cwd = Some("../src".into());
-        access.exec(&second, false, &command).await.unwrap();
+        drop(access.exec(&second, false, &command).await.unwrap());
 
         assert_eq!(second.directory.as_deref(), Some("new/tests"));
         let paths: Vec<_> = providers

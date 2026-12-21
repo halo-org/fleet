@@ -2,15 +2,29 @@ use crate::{
     WasmCapability, WasmState,
     bindings::{types, workspace_access},
 };
-use core::fmt;
+use core::{
+    fmt,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use fleet_core::{AgentId, Configured};
 use fleet_kit::{
-    CapturedOutput, WorkspaceAccess, WorkspaceBinding, WorkspaceContext, WorkspaceExit,
-    WorkspaceOutput, WorkspacesErrorKind,
+    WorkspaceAccess, WorkspaceBinding, WorkspaceContext, WorkspaceEvent, WorkspaceExit,
+    WorkspacesErrorKind,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt as _, future::BoxFuture, stream::BoxStream};
 use std::sync::Arc;
-use wasmtime::component::{Accessor, HasSelf};
+use wasmtime::{
+    StoreContextMut,
+    component::{Accessor, Destination, HasSelf, StreamProducer, StreamReader, StreamResult},
+};
+
+type Item = Result<types::WorkspaceEvent, types::WorkspacesError>;
+
+struct Output {
+    events: BoxStream<'static, Item>,
+    _access: Arc<dyn AccessObject>,
+}
 
 /// Role-driven workspace access available to WebAssembly tool calls.
 #[derive(Clone)]
@@ -39,7 +53,7 @@ trait AccessObject: Send + Sync {
         binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>>;
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Item>, types::WorkspacesError>>;
     fn cancel(
         &self,
         binding: workspace_access::WorkspaceBinding,
@@ -135,7 +149,7 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
         binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>> {
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Item>, types::WorkspacesError>> {
         Box::pin(async move {
             let command = fleet_kit::WorkspaceCommand {
                 id: command.id,
@@ -145,13 +159,14 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
                 cwd: command.cwd,
                 stdin: command.stdin,
                 timeout_ms: command.timeout_ms,
-                output_limit: command.output_limit,
             };
             let output =
                 WorkspaceAccess::exec(self, &convert_binding(binding)?, is_retry, &command)
                     .await
                     .map_err(|source| error(&source))?;
-            Ok(convert_output(output))
+            Ok(output
+                .map(|item| item.map(convert_event).map_err(|source| error(&source)))
+                .boxed())
         })
     }
 
@@ -196,8 +211,19 @@ impl workspace_access::HostWithStore<WasmState> for HasSelf<WasmState> {
         binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> Result<types::WorkspaceOutput, types::WorkspacesError> {
-        host(store)?.exec(binding, is_retry, command).await
+    ) -> Result<StreamReader<Item>, types::WorkspacesError> {
+        let access = host(store)?;
+        let events = access.exec(binding, is_retry, command).await?;
+        let output = Output {
+            events,
+            _access: access,
+        };
+        store
+            .with(|mut access| StreamReader::new(&mut access, output))
+            .map_err(|source| types::WorkspacesError {
+                kind: types::WorkspacesErrorKind::Other,
+                message: format!("could not stream workspace output: {source}"),
+            })
     }
     async fn cancel(
         store: &Accessor<WasmState, Self>,
@@ -249,20 +275,41 @@ fn convert_context(
     })
 }
 
-fn convert_output(output: WorkspaceOutput) -> types::WorkspaceOutput {
-    let captured = |output: CapturedOutput| types::CapturedOutput {
-        head: output.head,
-        omitted: output.omitted,
-        tail: output.tail,
-    };
-    types::WorkspaceOutput {
-        exit: match output.exit {
+impl StreamProducer<WasmState> for Output {
+    type Item = Item;
+    type Buffer = Option<Item>;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<'a, WasmState>,
+        mut dest: Destination<'a, Item, Option<Item>>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        if dest.remaining(&mut store) == Some(0) {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        match self.events.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                dest.set_buffer(Some(item));
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Poll::Ready(None) => Poll::Ready(Ok(StreamResult::Dropped)),
+            Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn convert_event(event: WorkspaceEvent) -> types::WorkspaceEvent {
+    match event {
+        WorkspaceEvent::Stdout(bytes) => types::WorkspaceEvent::Stdout(bytes),
+        WorkspaceEvent::Stderr(bytes) => types::WorkspaceEvent::Stderr(bytes),
+        WorkspaceEvent::Exit(exit) => types::WorkspaceEvent::Exit(match exit {
             WorkspaceExit::Code(code) => types::WorkspaceExit::Code(code),
             WorkspaceExit::Terminated => types::WorkspaceExit::Terminated,
             WorkspaceExit::TimedOut => types::WorkspaceExit::TimedOut,
-        },
-        stdout: captured(output.stdout),
-        stderr: captured(output.stderr),
+        }),
     }
 }
 

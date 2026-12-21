@@ -3,8 +3,8 @@ use crate::{
     bindings::{
         exports::fleet::providers::workspaces::Guest,
         fleet::providers::types::{
-            CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
-            WorkspaceOutput, WorkspaceWrite,
+            Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent, WorkspaceExit,
+            WorkspaceWrite,
         },
     },
     files::{self, Reply, Request},
@@ -89,9 +89,18 @@ impl Guest for Sandbox {
         context: WorkspaceContext,
         _is_retry: bool,
         command: WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspacesError> {
+    ) -> Result<wit_bindgen::StreamReader<Result<WorkspaceEvent, WorkspacesError>>, WorkspacesError>
+    {
         workspace(&context)?;
-        Ok(simulate(&command))
+        let (exit, stdout) = simulate(&command);
+        let (mut writer, reader) = crate::bindings::wit_stream::new();
+        drop(wit_bindgen::spawn_local(async move {
+            if !stdout.is_empty() {
+                drop(writer.write_one(Ok(WorkspaceEvent::Stdout(stdout))).await);
+            }
+            drop(writer.write_one(Ok(WorkspaceEvent::Exit(exit))).await);
+        }));
+        Ok(reader)
     }
 
     #[expect(
@@ -134,9 +143,9 @@ fn resolve(path: &str) -> String {
 }
 
 /// Reports a command without running it. `exit N` exits with that code.
-fn simulate(command: &WorkspaceCommand) -> WorkspaceOutput {
+fn simulate(command: &WorkspaceCommand) -> (WorkspaceExit, Vec<u8>) {
     let script = command.args.last().unwrap_or(&command.program);
-    let (exit, stdout) = script
+    script
         .strip_prefix("exit ")
         .and_then(|code| code.trim().parse().ok())
         .map_or_else(
@@ -147,32 +156,7 @@ fn simulate(command: &WorkspaceCommand) -> WorkspaceOutput {
                 )
             },
             |code| (WorkspaceExit::Code(code), Vec::new()),
-        );
-    WorkspaceOutput {
-        exit,
-        stdout: captured(stdout, command.output_limit),
-        stderr: captured(Vec::new(), command.output_limit),
-    }
-}
-
-/// Keeps the first and last halves of the limit from longer output.
-fn captured(mut head: Vec<u8>, limit: u64) -> CapturedOutput {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    if head.len() <= limit {
-        return CapturedOutput {
-            head,
-            omitted: 0,
-            tail: Vec::new(),
-        };
-    }
-    let tail = head.split_off(head.len().saturating_sub(limit.div_euclid(2)));
-    let omitted = head.len().saturating_sub(limit.div_ceil(2));
-    head.truncate(limit.div_ceil(2));
-    CapturedOutput {
-        head,
-        omitted: u64::try_from(omitted).unwrap_or(u64::MAX),
-        tail,
-    }
+        )
 }
 
 fn error(kind: WorkspacesErrorKind, message: impl Into<String>) -> WorkspacesError {
@@ -202,7 +186,6 @@ mod tests {
             cwd: None,
             stdin: Vec::new(),
             timeout_ms: 1000,
-            output_limit: 1000,
         }
     }
 
@@ -215,25 +198,13 @@ mod tests {
     }
 
     #[test]
-    fn long_output_keeps_its_head_and_tail() {
-        let mut long = command("abcdefghijklmnop");
-        long.output_limit = 8;
-
-        let output = simulate(&long).stdout;
-
-        assert_eq!(output.head, b"Simu");
-        assert_eq!(output.omitted, 20);
-        assert_eq!(output.tail, b"nop\n");
-    }
-
-    #[test]
     fn commands_are_reported_without_running() {
         let ran = simulate(&command("ls -la"));
         let failed = simulate(&command("exit 3"));
 
-        assert!(matches!(ran.exit, WorkspaceExit::Code(0)));
-        assert_eq!(ran.stdout.head, b"Simulated: ls -la\n");
-        assert!(matches!(failed.exit, WorkspaceExit::Code(3)));
-        assert_eq!(failed.stdout.head, b"");
+        assert!(matches!(ran.0, WorkspaceExit::Code(0)));
+        assert_eq!(ran.1, b"Simulated: ls -la\n");
+        assert!(matches!(failed.0, WorkspaceExit::Code(3)));
+        assert_eq!(failed.1, b"");
     }
 }

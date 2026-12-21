@@ -1336,7 +1336,8 @@ mod tests {
             _: &fleet_kit::WorkspaceContext,
             _: bool,
             _: &fleet_kit::WorkspaceCommand,
-        ) -> impl Future<Output = Result<fleet_kit::WorkspaceOutput, Unavailable>> + Send {
+        ) -> impl Future<Output = Result<fleet_kit::WorkspaceEvents<Unavailable>, Unavailable>> + Send
+        {
             future::ready(Err(Unavailable))
         }
     }

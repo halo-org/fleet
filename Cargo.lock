@@ -843,6 +843,7 @@ dependencies = [
  "fleet-kit",
  "fleet-store",
  "futures-executor",
+ "futures-util",
  "serde_json",
 ]
 

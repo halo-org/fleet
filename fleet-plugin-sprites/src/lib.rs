@@ -9,10 +9,11 @@ mod workspaces;
 
 pub(crate) use self::{
     bindings::fleet::providers::types::{
-        CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
-        WorkspaceOutput, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
+        Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent, WorkspaceExit, WorkspaceId,
+        WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
     },
     config::Config,
+    exec::CapturedCommand,
     sprites::Sprite,
 };
 

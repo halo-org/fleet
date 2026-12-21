@@ -11,8 +11,8 @@ use self::workspaces::Host;
 
 pub(crate) use self::{
     bindings::fleet::providers::types::{
-        CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
-        WorkspaceOutput, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
+        Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent, WorkspaceExit,
+        WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
     },
     config::Config,
     filesystem::Directory,

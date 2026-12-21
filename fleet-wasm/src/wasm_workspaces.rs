@@ -2,8 +2,22 @@ use crate::{
     WasmEnvironment, WasmError, WasmState, WasmWorkers,
     bindings::{types, workspaces::WorkspaceProviderPre},
 };
-use fleet_kit::{Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceOutput, WorkspaceWrite};
-use wasmtime::{Store, component::InstancePre};
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use fleet_kit::{
+    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceEvent, WorkspaceEvents, WorkspaceExit,
+    WorkspaceWrite,
+};
+use futures_channel::{mpsc, oneshot};
+use futures_util::{Sink as _, StreamExt as _, future::BoxFuture, stream};
+use std::sync::{Arc, Mutex};
+use tokio::task::JoinSet;
+use wasmtime::{
+    Store, StoreContextMut,
+    component::{InstancePre, Source, StreamConsumer, StreamResult},
+};
 
 /// A WebAssembly workspace provider.
 #[derive(Clone)]
@@ -196,7 +210,7 @@ impl WasmWorkspaces {
         context: &WorkspaceContext,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WasmError> {
+    ) -> Result<WorkspaceEvents<WasmError>, WasmError> {
         let mut store = self.store();
         let instance = self
             .instance
@@ -220,6 +234,112 @@ impl WasmWorkspaces {
             .map_err(WasmError::runtime)?
             .map_err(WasmError::from_workspace)?;
 
-        Ok(output.into())
+        let (sender, receiver) = mpsc::channel(0);
+        let (exit, finished) = oneshot::channel();
+        output
+            .pipe(
+                &mut store,
+                Output {
+                    sender,
+                    exit: Some(exit),
+                },
+            )
+            .map_err(WasmError::runtime)?;
+
+        let run = async move {
+            store
+                .run_concurrent(async |_| finished.await)
+                .await
+                .map_err(WasmError::runtime)?
+                .map_err(|_| WasmError::provider("workspace stream ended without exit".into()))?
+        };
+        let owner = Execution(Arc::new(Mutex::new(Some(Box::pin(run)))));
+        let mut driver = JoinSet::new();
+        driver.spawn(Execution(owner.0.clone()));
+        let terminal = stream::once(async move {
+            let exit = driver
+                .join_next()
+                .await
+                .expect("one execution")
+                .map_err(|source| WasmError::runtime(wasmtime::Error::new(source)))?;
+            drop(owner);
+            exit.map(WorkspaceEvent::Exit)
+        });
+        Ok(Box::pin(receiver.map(Ok).chain(terminal)))
+    }
+}
+
+type Run = BoxFuture<'static, Result<WorkspaceExit, WasmError>>;
+
+/// Either the reader or the driver can drop the Store synchronously between polls.
+struct Execution(Arc<Mutex<Option<Run>>>);
+
+impl Future for Execution {
+    type Output = Result<WorkspaceExit, WasmError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut run = self.0.lock().expect("execution lock is not poisoned");
+        run.as_mut().map_or_else(
+            || Poll::Ready(Err(WasmError::provider("workspace reader closed".into()))),
+            |run| run.as_mut().poll(cx),
+        )
+    }
+}
+
+impl Drop for Execution {
+    fn drop(&mut self) {
+        let mut run = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *run = None;
+    }
+}
+
+struct Output {
+    sender: mpsc::Sender<WorkspaceEvent>,
+    exit: Option<oneshot::Sender<Result<WorkspaceExit, WasmError>>>,
+}
+
+impl Output {
+    fn finish(
+        &mut self,
+        result: Result<WorkspaceExit, WasmError>,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        drop(self.exit.take().expect("first terminal event").send(result));
+        Poll::Ready(Ok(StreamResult::Dropped))
+    }
+}
+
+impl StreamConsumer<WasmState> for Output {
+    type Item = Result<types::WorkspaceEvent, types::WorkspacesError>;
+
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        store: StoreContextMut<WasmState>,
+        mut source: Source<'_, Self::Item>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        match Pin::new(&mut self.sender).poll_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) => return Poll::Ready(Ok(StreamResult::Dropped)),
+            Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
+            Poll::Pending => return Poll::Pending,
+        }
+        let mut item = None;
+        source.read(store, &mut item)?;
+        if let Some(item) = item {
+            let event = match item {
+                Ok(types::WorkspaceEvent::Stdout(bytes)) => WorkspaceEvent::Stdout(bytes),
+                Ok(types::WorkspaceEvent::Stderr(bytes)) => WorkspaceEvent::Stderr(bytes),
+                Ok(types::WorkspaceEvent::Exit(exit)) => return self.finish(Ok(exit.into())),
+                Err(error) => return self.finish(Err(WasmError::from_workspace(error))),
+            };
+            if Pin::new(&mut self.sender).start_send(event).is_err() {
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+        }
+        Poll::Ready(Ok(StreamResult::Completed))
     }
 }

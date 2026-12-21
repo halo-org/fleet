@@ -594,7 +594,6 @@ mod tests {
             cwd: None,
             stdin: Vec::new(),
             timeout_ms: 1000,
-            output_limit: 1,
         };
         run(async |accessor| {
             for error in [

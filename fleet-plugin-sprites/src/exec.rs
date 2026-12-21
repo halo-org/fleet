@@ -1,8 +1,22 @@
 use crate::{
-    CapturedOutput, WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspacesError,
-    WorkspacesErrorKind,
+    WorkspaceCommand, WorkspaceEvent, WorkspaceExit, WorkspacesError, WorkspacesErrorKind,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+/// Private captures for file operations and provisioning, not workspace exec.
+#[derive(Debug)]
+pub struct CapturedCommand {
+    pub exit: WorkspaceExit,
+    pub stdout: CapturedOutput,
+    pub stderr: CapturedOutput,
+}
+
+#[derive(Debug)]
+pub struct CapturedOutput {
+    pub head: Vec<u8>,
+    pub omitted: u64,
+    pub tail: Vec<u8>,
+}
 
 /// Fences a late start and waits for the timeout watchdog to signal the command's group.
 pub const CANCEL: &str = r#"d=/tmp/fleet-exec-$1
@@ -14,7 +28,7 @@ if [ -p "$d/stop" ]; then
     rm -rf -- "$d"
 fi"#;
 
-/// Reads the command from standard input, runs it and reports buffered output.
+/// Reads the command from standard input, runs it and reports its output.
 ///
 /// Exports variables with a builtin so their values stay out of process arguments. Unsetting them
 /// first keeps special shell variables from altering their values.
@@ -35,6 +49,32 @@ if [ -n "$id" ]; then
 else
     d=$(mktemp -d) || exit 1
 fi
+if [ -z "$l" ]; then
+    command -v python3 >/dev/null || { echo 'workspace streaming requires python3' >&2; rm -rf -- "$d"; exit 1; }
+    mkfifo -m 600 "$d/1" "$d/2" || { rm -rf -- "$d"; exit 1; }
+    python3 -IS -c '
+import base64, fcntl, os, select, struct, sys, termios
+root = sys.argv[1]
+pipes = {os.open(root+"/"+tag, os.O_RDWR):tag for tag in ("1", "2")}
+def emit(fd, size=16384):
+    chunk = os.read(fd, size)
+    print(pipes[fd]+base64.b64encode(chunk).decode("ascii"), flush=True)
+    return len(chunk)
+idle = 0
+while not os.path.exists(root+"/done"):
+    ready = select.select(list(pipes), [], [], 0.05)[0]
+    idle = 0 if ready else idle+1
+    if idle == 200:
+        print(".", flush=True)
+        idle = 0
+    for fd in ready:
+        emit(fd)
+for fd in pipes:
+    left, = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
+    while left:
+        left -= emit(fd, min(left, 16384))
+' "$d" 9>&- & k=$!
+fi
 x() { unset -v -- a e "${@%%=*}"; [ "$#" = 0 ] || export -- "$@"; }
 (set -- "${a[@]}"; x "${e[@]}" 2>/dev/null || { echo 'could not set environment variables' >&2; exit 125; }; exec env -- "$@") <&0 9>&- >"$d/1" 2>"$d/2" & p=$!
 (if [ -n "$id" ]; then
@@ -44,11 +84,18 @@ else
 fi
 kill -KILL -- -"$p"
 kill -0 "$$" || rm -rf -- "$d") >/dev/null 2>&1 & w=$!
-(while sleep 10; do echo .; done) 9>&- & k=$!
+if [ -n "$l" ]; then (while sleep 10; do echo .; done) 9>&- & k=$!; fi
 trap 'rm -f -- "$d/1" "$d/2" "$d/t"' EXIT
 wait "$p"; s=$?
 trap 'rm -rf -- "$d"' EXIT
-kill -- -"$w" -"$k" 2>/dev/null; wait
+kill -- -"$w" 2>/dev/null
+if [ -z "$l" ]; then
+    : >"$d/done"
+    wait "$k" || exit 1
+    if [ -e "$d/t" ]; then echo timeout; else echo "exit $s"; fi
+    exit 0
+fi
+kill -- -"$k" 2>/dev/null; wait
 if [ -e "$d/t" ]; then echo timeout; else echo "exit $s"; fi
 for f in "$d/1" "$d/2"; do
 z=$(stat -c %s -- "$f"); echo "$z"; h=$((z>l?l-l/2:z)); r=$((z>l?l/2:0))
@@ -67,7 +114,11 @@ pub fn query() -> String {
     ])
 }
 
-pub fn body(command: WorkspaceCommand, cwd: &str) -> Result<Vec<u8>, WorkspacesError> {
+pub fn body(
+    command: WorkspaceCommand,
+    cwd: &str,
+    limit: Option<u64>,
+) -> Result<Vec<u8>, WorkspacesError> {
     if command.program.contains('=') {
         return Err(crate::error(
             WorkspacesErrorKind::Other,
@@ -91,10 +142,9 @@ pub fn body(command: WorkspaceCommand, cwd: &str) -> Result<Vec<u8>, WorkspacesE
     );
     let mut fields = vec![
         timeout,
-        command
-            .output_limit
-            .min(i64::MAX.unsigned_abs())
-            .to_string(),
+        limit
+            .map(|limit| limit.min(i64::MAX.unsigned_abs()).to_string())
+            .unwrap_or_default(),
         cwd.to_owned(),
         command.env.len().to_string(),
     ];
@@ -131,10 +181,87 @@ pub fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Legacy channel markers can split any line. Only the mux writes stdout.
+#[derive(Default)]
+pub struct Decoder {
+    channel: u8,
+    line: Vec<u8>,
+    errors: Vec<u8>,
+    exit: Option<WorkspaceExit>,
+}
+
+impl Decoder {
+    pub fn push(&mut self, byte: u8) -> Result<Option<WorkspaceEvent>, WorkspacesError> {
+        if self.channel == 3 {
+            return Ok(None);
+        }
+        if matches!(byte, 1..=3) {
+            self.channel = byte;
+        } else if self.channel == 2 {
+            if self.errors.len() < 4096 {
+                self.errors.push(byte);
+            }
+        } else if self.channel == 1 {
+            if self.exit.is_some() || self.line.len() > 24 * 1024 {
+                return Err(invalid());
+            }
+            if byte == b'\n' {
+                let event = match self.line.as_slice() {
+                    b"." => None,
+                    b"timeout" => {
+                        self.exit = Some(WorkspaceExit::TimedOut);
+                        None
+                    }
+                    [tag @ (b'1' | b'2'), bytes @ ..] => {
+                        let bytes = STANDARD.decode(bytes).map_err(|_| invalid())?;
+                        Some(if *tag == b'1' {
+                            WorkspaceEvent::Stdout(bytes)
+                        } else {
+                            WorkspaceEvent::Stderr(bytes)
+                        })
+                    }
+                    line => {
+                        let code = str::from_utf8(line)
+                            .ok()
+                            .and_then(|line| line.strip_prefix("exit "))
+                            .and_then(|code| code.parse().ok())
+                            .ok_or_else(invalid)?;
+                        self.exit = Some(WorkspaceExit::Code(code));
+                        None
+                    }
+                };
+                self.line.clear();
+                return Ok(event);
+            }
+            self.line.push(byte);
+        }
+        Ok(None)
+    }
+
+    pub fn finish(self) -> Result<WorkspaceExit, WorkspacesError> {
+        if self.errors.trim_ascii() == b"exec_timeout" {
+            return Ok(WorkspaceExit::TimedOut);
+        }
+        self.exit.ok_or_else(|| {
+            crate::error(
+                WorkspacesErrorKind::Other,
+                format!(
+                    "Sprites stream ended without exit: {}",
+                    String::from_utf8_lossy(&self.errors).trim()
+                ),
+            )
+        })
+    }
+}
+
+fn invalid() -> WorkspacesError {
+    crate::error(WorkspacesErrorKind::Other, "invalid Sprites command record")
+}
+
 /// Parses the wrapper's output.
 ///
 /// Reports a command as timed out without output when Sprites ends its exec first.
-pub fn parse(response: &[u8]) -> Result<WorkspaceOutput, WorkspacesError> {
+pub fn parse(response: &[u8]) -> Result<CapturedCommand, WorkspacesError> {
     let (stdout, stderr) = demultiplex(response);
     if let Some(output) = output(&stdout) {
         return Ok(output);
@@ -145,7 +272,7 @@ pub fn parse(response: &[u8]) -> Result<WorkspaceOutput, WorkspacesError> {
             omitted: 0,
             tail: Vec::new(),
         };
-        return Ok(WorkspaceOutput {
+        return Ok(CapturedCommand {
             exit: WorkspaceExit::TimedOut,
             stdout: empty(),
             stderr: empty(),
@@ -179,7 +306,7 @@ fn demultiplex(response: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (stdout, stderr)
 }
 
-fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
+fn output(stdout: &[u8]) -> Option<CapturedCommand> {
     let stdout = str::from_utf8(stdout).ok()?;
     let mut lines = stdout.split('\n').skip_while(|line| *line == ".");
     let exit = match lines.next()? {
@@ -197,7 +324,7 @@ fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
             tail,
         })
     };
-    Some(WorkspaceOutput {
+    Some(CapturedCommand {
         exit,
         stdout: captured()?,
         stderr: captured()?,
@@ -207,6 +334,11 @@ fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
 /// Runs a command through the wrapper with local bash and returns its output as Sprites would.
 #[cfg(test)]
 pub fn local(command: WorkspaceCommand, cwd: &str) -> Vec<u8> {
+    wrap(command, cwd, Some(u64::MAX))
+}
+
+#[cfg(test)]
+fn wrap(command: WorkspaceCommand, cwd: &str, limit: Option<u64>) -> Vec<u8> {
     use std::{
         io::Write as _,
         process::{Command, Stdio},
@@ -219,7 +351,9 @@ pub fn local(command: WorkspaceCommand, cwd: &str) -> Vec<u8> {
         .spawn()
         .unwrap();
     let mut stdin = bash.stdin.take().unwrap();
-    stdin.write_all(&body(command, cwd).unwrap()).unwrap();
+    stdin
+        .write_all(&body(command, cwd, limit).unwrap())
+        .unwrap();
     drop(stdin);
     [&[1], bash.wait_with_output().unwrap().stdout.as_slice()].concat()
 }
@@ -237,7 +371,6 @@ mod tests {
             cwd: None,
             stdin: b"input".to_vec(),
             timeout_ms: 1500,
-            output_limit: 100,
         }
     }
 
@@ -251,7 +384,7 @@ mod tests {
 
     #[test]
     fn body_encodes_fields_before_stdin() {
-        let body = body(command(), "/home/sprite").unwrap();
+        let body = body(command(), "/home/sprite", Some(100)).unwrap();
 
         assert_eq!(
             body,
@@ -261,10 +394,7 @@ mod tests {
 
     #[test]
     fn body_limits_output_to_shell_integers() {
-        let mut command = command();
-        command.output_limit = u64::MAX;
-
-        let body = body(command, "/home/sprite").unwrap();
+        let body = body(command(), "/home/sprite", Some(u64::MAX)).unwrap();
 
         assert!(body.starts_with(b"1.500\x009223372036854775807\x00"));
     }
@@ -283,7 +413,7 @@ mod tests {
         name.env.push(("A-B".into(), "c".into()));
 
         for command in [nul, value, program, assignment, name] {
-            let error = body(command, "/home/sprite").unwrap_err();
+            let error = body(command, "/home/sprite", None).unwrap_err();
 
             assert!(matches!(error.kind, WorkspacesErrorKind::Other));
         }
@@ -387,6 +517,47 @@ mod tests {
             "'$(a)\"\n=`b`\nsecret\n0007\n1\nb\nf\n",
         );
         assert_eq!(output.stderr.head, b"");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stream_preserves_binary_output_and_requires_exit() {
+        let command = WorkspaceCommand {
+            id: format!("stream-{}", std::process::id()),
+            program: "bash".into(),
+            args: vec![
+                "-c".into(),
+                "cat; head -c 1048576 /dev/zero >&2; exit 8".into(),
+            ],
+            stdin: vec![0, 1, 2, 3, 255],
+            ..command()
+        };
+        let mut decoder = Decoder::default();
+        let mut stdout = Vec::new();
+        let mut errors = 0_usize;
+        for chunk in wrap(command, "/", None).chunks(19) {
+            decoder.push(1).unwrap();
+            for &byte in chunk {
+                match decoder.push(byte).unwrap() {
+                    Some(WorkspaceEvent::Stdout(bytes)) => stdout.extend(bytes),
+                    Some(WorkspaceEvent::Stderr(bytes)) => {
+                        errors = errors.saturating_add(bytes.len());
+                    }
+                    Some(WorkspaceEvent::Exit(_)) => unreachable!(),
+                    None => {}
+                }
+            }
+        }
+        let exit = decoder.finish().unwrap();
+        assert!(matches!(exit, WorkspaceExit::Code(8)));
+        assert_eq!(stdout, [0, 1, 2, 3, 255]);
+        assert_eq!(errors, 1024 * 1024);
+
+        let mut decoder = Decoder::default();
+        for &byte in b"\x011YQ==\nexit 0" {
+            decoder.push(byte).unwrap();
+        }
+        assert!(decoder.finish().is_err());
     }
 
     #[test]

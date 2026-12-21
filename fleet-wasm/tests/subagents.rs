@@ -2,6 +2,9 @@
 
 #![cfg(test)]
 
+#[cfg(target_os = "linux")]
+#[path = "subagents/bash.rs"]
+mod bash;
 mod common;
 
 use core::{assert_matches, convert::Infallible, future::ready, pin::pin, time::Duration};
@@ -14,8 +17,8 @@ use fleet_core::{
 use fleet_kit::{
     AgentCollection as _, AgentsFilter, AgentsQuery, Blobs as _, ChildFilter, Queries as _,
     Revision, RoleStore as _, ToolCalls, ToolCallsState, Workspace, WorkspaceCommand,
-    WorkspaceContext, WorkspaceName, WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers,
-    WorkspaceWrite, Workspaces,
+    WorkspaceContext, WorkspaceEvent, WorkspaceEvents, WorkspaceName, WorkspaceResolution,
+    WorkspaceResolvers, WorkspaceWrite, Workspaces,
 };
 use fleet_store::Store;
 use fleet_wasm::{
@@ -64,6 +67,8 @@ fn build() -> PathBuf {
             "fleet-plugin-agents",
             "-p",
             "fleet-plugin-tools",
+            "-p",
+            "fleet-plugin-host",
             "--target",
             "wasm32-unknown-unknown",
             "--config",
@@ -164,16 +169,16 @@ impl Workspaces for Providers {
         &self,
         _: &WorkspaceContext,
         is_retry: bool,
-        _: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, Self::Error> {
-        if !is_retry {
+        command: &WorkspaceCommand,
+    ) -> Result<WorkspaceEvents<Self::Error>, Self::Error> {
+        let event = if command.id.ends_with(":lost") {
+            WorkspaceEvent::Stdout(b"partial".to_vec())
+        } else if is_retry {
+            WorkspaceEvent::Exit(fleet_kit::WorkspaceExit::Terminated)
+        } else {
             return core::future::pending().await;
-        }
-        Ok(WorkspaceOutput {
-            exit: fleet_kit::WorkspaceExit::Terminated,
-            stdout: fleet_kit::CapturedOutput::default(),
-            stderr: fleet_kit::CapturedOutput::default(),
-        })
+        };
+        Ok(Box::pin(futures_util::stream::iter([Ok(event)])))
     }
 }
 
@@ -318,10 +323,14 @@ fn providers(
 }
 
 async fn start(store: &Store) {
+    start_in(store, Path::new("/repo")).await;
+}
+
+async fn start_in(store: &Store, cwd: &Path) {
     for (name, workspace) in [
         (
             "parent",
-            json!({ "name": "native:default", "config": { "cwd": "/repo" } }),
+            json!({ "name": "native:default", "config": { "cwd": cwd } }),
         ),
         (
             "child",
@@ -424,6 +433,19 @@ fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
                 &Arc::default(),
                 &Arc::default(),
             );
+            let lost = context(1.into(), "tools:bash", "lost");
+            let input = object(json!({ "command": "echo partial" }));
+            let output = tool_output(registry.execute(&lost, false, &input))
+                .await
+                .unwrap();
+            assert!(output.is_error);
+            assert_eq!(
+                output.content,
+                [ContentBlock::Text(
+                    "workspace stream ended without exit".into()
+                )]
+            );
+
             let context = context(1.into(), "tools:bash", "drive");
             let input = object(json!({ "command": "sleep 30", "background_after_ms": 0 }));
             let first_event = async |is_retry| {

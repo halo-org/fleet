@@ -4,9 +4,10 @@ use core::{error::Error, fmt};
 use fleet_core::{Agent, AgentId, Configured, RoleInstance, RoleName, Roles};
 use fleet_kit::{
     Agents, Extension as _, RoleWorkspace, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand,
-    WorkspaceContext, WorkspaceOutput, WorkspaceResolvers, WorkspaceSource, WorkspaceWrite,
+    WorkspaceContext, WorkspaceEvents, WorkspaceResolvers, WorkspaceSource, WorkspaceWrite,
     Workspaces, WorkspacesErrorKind,
 };
+use futures_util::TryStreamExt as _;
 use std::collections::BTreeSet;
 
 /// Workspace access for one acting agent.
@@ -231,7 +232,7 @@ where
         binding: &WorkspaceBinding,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspaceError> {
+    ) -> Result<WorkspaceEvents<WorkspaceError>, WorkspaceError> {
         self.check(binding)?;
         let cwd = command.cwd.as_ref().map_or_else(
             || binding.directory.clone(),
@@ -241,10 +242,14 @@ where
             cwd,
             ..command.clone()
         };
-        self.workspaces
+        let events = self
+            .workspaces
             .exec(&binding.context, is_retry, &command)
             .await
-            .map_err(|source| provider_error("could not execute workspace command", source))
+            .map_err(|source| provider_error("could not execute workspace command", source))?;
+        Ok(Box::pin(events.map_err(|source| {
+            provider_error("could not observe workspace command", source)
+        })))
     }
 
     async fn cancel(&self, binding: &WorkspaceBinding, id: &str) -> Result<(), WorkspaceError> {

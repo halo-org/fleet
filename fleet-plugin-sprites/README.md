@@ -165,8 +165,9 @@ stops on the sprite one byte past its limit.
 
 Commands run through a bash wrapper that reads the command and its environment
 from standard input, so values are not part of request URLs or process arguments.
-Output is spooled to files on the sprite, and the start and end of each stream
-within the output limit are returned when the command ends. Timeouts and explicit cancellation
+In this scratch build, workspace exec uses a Python 3 helper on the sprite to
+read both pipes and stream tagged base64 records. Private file and provisioning
+commands still spool to files. Timeouts and explicit cancellation
 signal the command's process group. The wrapper listens on a private pipe for its command ID.
 Cancellation leaves an empty stop directory under `/tmp` so a request still in transit cannot
 start the program later. Closing the HTTP connection alone does not cancel a command.
@@ -186,7 +187,7 @@ Processes that leave the group can survive. Exits caused by signals are reported
 - A changed setup runs while other workspaces may be using the sprite. Workspaces
   sharing a sprite with different setups run them in turn as they open.
 - Retried commands return `unsafe-to-retry` because Sprites exec is not idempotent.
-- Spooled output is not capped on the sprite's disk.
+- File and provisioning output is not capped on the sprite's disk.
 - Keys are visible to the plugin, and keys passed through `env` are visible to
   every command in the workspace. HTTP is limited to `api.sprites.dev`.
 - Bash's read-only variables such as `UID` cannot be set.
@@ -199,6 +200,6 @@ Processes that leave the group can survive. Exits caused by signals are reported
 - With `api_beta`, Sprites limits each exec to 10 minutes, so a command, including each setup
   and repository step, times out after at most 9 minutes 50 seconds. The 10 seconds left let
   the wrapper report the timeout with the command's output. If Sprites ends a command before the
-  wrapper reports it, the command is reported as timed out without output. Longer work must run in the background and be polled.
+  wrapper reports it, the command is reported as timed out. Longer work must run in the background and be polled.
   Background processes do not keep a sprite awake.
 - Only API keys are supported.

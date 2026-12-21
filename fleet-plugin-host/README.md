@@ -70,7 +70,7 @@ WASI resolves file paths and rejects symlinks with absolute targets.
 Commands run with the host process's permissions. The plugin runs whatever
 commands agents request, so it needs `"process": true` rather than a list of commands.
 File writes replace the destination atomically. Commands enforce the requested
-timeout and retain the start and end of each stream within the output limit
-while draining the rest. Retried commands return `UnsafeToRetry` because an earlier attempt may
+timeout and stream stdout and stderr to their caller. The caller decides how
+much to retain. Retried commands return `UnsafeToRetry` because an earlier attempt may
 have taken effect. Cancellation and timeouts terminate the direct child, not
 its descendants.

@@ -1,6 +1,6 @@
 use crate::{
-    WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspacesError, WorkspacesErrorKind,
-    bindings, config::HOME,
+    CapturedCommand, WorkspaceCommand, WorkspaceEvent, WorkspaceExit, WorkspacesError,
+    WorkspacesErrorKind, bindings, config::HOME,
 };
 use bindings::{
     fleet::providers::credentials,
@@ -176,13 +176,27 @@ impl Sprite {
         }
     }
 
-    /// Runs a command through the wrapper and returns its multiplexed output.
-    pub async fn exec(
+    pub async fn provision(
+        &self,
+        command: WorkspaceCommand,
+        limit: u64,
+    ) -> Result<Vec<u8>, WorkspacesError> {
+        self.send_exec(&self.exec_request(command, HOME, Some(limit))?)
+            .await
+    }
+
+    pub async fn stream(
         &self,
         command: WorkspaceCommand,
         cwd: &str,
-    ) -> Result<Vec<u8>, WorkspacesError> {
-        self.send_exec(&self.exec_request(command, cwd)?).await
+    ) -> Result<StreamReader<Result<WorkspaceEvent, WorkspacesError>>, WorkspacesError> {
+        let response = self.start(&self.exec_request(command, cwd, None)?).await?;
+        let (mut writer, reader) = bindings::wit_stream::new();
+        drop(wit_bindgen::spawn_local(async move {
+            let result = response.forward(&mut writer).await;
+            drop(writer.write_one(result.map(WorkspaceEvent::Exit)).await);
+        }));
+        Ok(reader)
     }
 
     /// Returns the request running a command through the wrapper.
@@ -193,6 +207,7 @@ impl Sprite {
         &self,
         mut command: WorkspaceCommand,
         cwd: &str,
+        limit: Option<u64>,
     ) -> Result<Request, WorkspacesError> {
         let parameter = if self.api_beta.is_some() {
             command.timeout_ms = command
@@ -213,7 +228,7 @@ impl Sprite {
                 .saturating_add(60 * SECOND),
             between_bytes: 60 * SECOND,
         };
-        let body = crate::exec::body(command, cwd)?;
+        let body = crate::exec::body(command, cwd, limit)?;
         let mut request =
             Request::new(Method::Post, path).with_body("application/octet-stream", body);
         request.timeouts = Some(timeouts);
@@ -221,9 +236,13 @@ impl Sprite {
     }
 
     async fn send_exec(&self, request: &Request) -> Result<Vec<u8>, WorkspacesError> {
+        self.start(request).await?.read(usize::MAX).await
+    }
+
+    async fn start(&self, request: &Request) -> Result<Response, WorkspacesError> {
         let response = self.send(request).await?;
         match response.status {
-            200 => response.read(usize::MAX).await,
+            200 => Ok(response),
             404 => Err(self.missing(WorkspacesErrorKind::Other, "command").await),
             _ => Err(response.failure("run command").await),
         }
@@ -237,7 +256,7 @@ impl Sprite {
         mut command: WorkspaceCommand,
     ) -> Result<Vec<u8>, WorkspacesError> {
         let stdin = core::mem::take(&mut command.stdin);
-        let mut request = self.exec_request(command, HOME)?;
+        let mut request = self.exec_request(command, HOME, Some(u64::MAX))?;
         if request.body.len().saturating_add(stdin.len()) > EXEC_LIMIT {
             return Err(crate::error(
                 WorkspacesErrorKind::Other,
@@ -254,7 +273,7 @@ impl Sprite {
         &self,
         operation: &str,
         path: &str,
-        output: WorkspaceOutput,
+        output: CapturedCommand,
     ) -> Result<Vec<u8>, WorkspacesError> {
         let stderr = String::from_utf8_lossy(&output.stderr.head);
         let stderr = stderr.trim();
@@ -335,6 +354,31 @@ impl Request {
 }
 
 impl Response {
+    async fn forward(
+        mut self,
+        writer: &mut wit_bindgen::StreamWriter<Result<WorkspaceEvent, WorkspacesError>>,
+    ) -> Result<WorkspaceExit, WorkspacesError> {
+        let mut decoder = crate::exec::Decoder::default();
+        loop {
+            let (status, chunk) = self.body.read(Vec::with_capacity(16 * 1024)).await;
+            for byte in chunk {
+                if let Some(event) = decoder.push(byte)?
+                    && writer.write_one(Ok(event)).await.is_some()
+                {
+                    return Err(other("workspace reader closed".into()));
+                }
+            }
+            if matches!(status, StreamResult::Dropped) {
+                break;
+            }
+        }
+        drop(self.body);
+        self.trailers
+            .await
+            .map_err(|error| other(format!("could not read Sprites response: {error}")))?;
+        decoder.finish()
+    }
+
     /// Reads the body, stopping once it exceeds the limit.
     async fn read(self, limit: usize) -> Result<Vec<u8>, WorkspacesError> {
         let Self {
@@ -389,7 +433,6 @@ fn command(program: &str, args: &[&str]) -> WorkspaceCommand {
         cwd: None,
         stdin: Vec::new(),
         timeout_ms: FILE_TIMEOUT_MS,
-        output_limit: u64::MAX,
     }
 }
 
@@ -587,7 +630,7 @@ fn other(message: String) -> WorkspacesError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CapturedOutput;
+    use crate::exec::CapturedOutput;
     use core::time::Duration;
     use futures_util::FutureExt as _;
 
@@ -659,7 +702,7 @@ mod tests {
             ..command("true", &[])
         };
 
-        let request = sprite.exec_request(command, HOME).unwrap();
+        let request = sprite.exec_request(command, HOME, None).unwrap();
 
         let query = crate::exec::query();
         assert_eq!(request.path, format!("/v1/sprites/dev/exec?{query}"));
@@ -683,7 +726,7 @@ mod tests {
                 ..command("true", &[])
             };
 
-            let request = sprite.exec_request(command, HOME).unwrap();
+            let request = sprite.exec_request(command, HOME, None).unwrap();
 
             let query = crate::exec::query();
             assert_eq!(
@@ -814,7 +857,7 @@ mod tests {
     #[test]
     fn output_reports_other_failures() {
         let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
-        let output = |exit, stdout: &[u8], omitted, stderr: &[u8]| WorkspaceOutput {
+        let output = |exit, stdout: &[u8], omitted, stderr: &[u8]| CapturedCommand {
             exit,
             stdout: CapturedOutput {
                 head: stdout.to_vec(),

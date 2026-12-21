@@ -7,8 +7,7 @@ use fleet_core::{
     ToolContext, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
-    CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
-    WorkspaceOutput, WorkspaceWrite,
+    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId, WorkspaceWrite,
 };
 
 pub fn json(object: &JsonObject) -> String {
@@ -633,31 +632,16 @@ impl From<&WorkspaceCommand> for types::WorkspaceCommand {
             cwd: value.cwd.clone(),
             stdin: value.stdin.clone(),
             timeout_ms: value.timeout_ms,
-            output_limit: value.output_limit,
         }
     }
 }
 
-impl From<types::WorkspaceOutput> for WorkspaceOutput {
-    fn from(value: types::WorkspaceOutput) -> Self {
-        Self {
-            exit: match value.exit {
-                types::WorkspaceExit::Code(code) => WorkspaceExit::Code(code),
-                types::WorkspaceExit::Terminated => WorkspaceExit::Terminated,
-                types::WorkspaceExit::TimedOut => WorkspaceExit::TimedOut,
-            },
-            stdout: value.stdout.into(),
-            stderr: value.stderr.into(),
-        }
-    }
-}
-
-impl From<types::CapturedOutput> for CapturedOutput {
-    fn from(value: types::CapturedOutput) -> Self {
-        Self {
-            head: value.head,
-            omitted: value.omitted,
-            tail: value.tail,
+impl From<types::WorkspaceExit> for WorkspaceExit {
+    fn from(value: types::WorkspaceExit) -> Self {
+        match value {
+            types::WorkspaceExit::Code(code) => Self::Code(code),
+            types::WorkspaceExit::Terminated => Self::Terminated,
+            types::WorkspaceExit::TimedOut => Self::TimedOut,
         }
     }
 }
