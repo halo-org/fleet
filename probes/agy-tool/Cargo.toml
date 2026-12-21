@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "agy-tool-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "agy-tool-probe"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+fleet-core.path = "../../fleet-core"
+fleet-kit.path = "../../fleet-kit"
+fleet-store = { path = "../../fleet-store", features = ["roles", "tool-access"] }
+futures-util = "0.3"
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
