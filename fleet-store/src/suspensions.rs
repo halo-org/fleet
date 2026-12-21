@@ -17,11 +17,16 @@ pub fn suspend(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     agent: &mut AgentRecord,
     call: &mut ToolCallRecord,
-    until: u64,
+    until: Option<u64>,
     now: u64,
 ) -> Result<bool, StoreError> {
     remove(records, agent, call)?;
     call.prepared = false;
+    let Some(until) = until else {
+        assert!(call.is_async());
+        agent.suspended_tool_calls.insert(call.call.id.clone());
+        return Ok(true);
+    };
     call.suspension = Some(ToolCallSuspension { until });
     if until <= now {
         return Ok(false);
@@ -40,8 +45,9 @@ pub fn remove(
     agent: &mut AgentRecord,
     call: &mut ToolCallRecord,
 ) -> Result<(), StoreError> {
+    let waiting = agent.suspended_tool_calls.remove(&call.call.id);
     if let Some(suspension) = call.suspension.take()
-        && agent.suspended_tool_calls.remove(&call.call.id)
+        && waiting
     {
         records.remove(&wake_key(suspension.until, agent.agent.id, &call.call.id))?;
     }

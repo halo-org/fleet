@@ -940,7 +940,12 @@ where
         .await;
     }
 
-    async fn suspend_tool_call(&self, agent_id: AgentId, call_id: &ToolCallId, until: Timestamp) {
+    async fn suspend_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        until: Option<Timestamp>,
+    ) {
         self.retry(agent_id, async || {
             match self.store.suspend_tool_call(agent_id, call_id, until).await {
                 Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),

@@ -593,7 +593,7 @@ pub trait RuntimeStore {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        until: Timestamp,
+        until: Option<Timestamp>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends a tool result to the agent's event log.
@@ -1084,7 +1084,7 @@ macro_rules! impl_runtime_store_for_pointer {
                 &self,
                 agent_id: AgentId,
                 call_id: &ToolCallId,
-                until: Timestamp,
+                until: Option<Timestamp>,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
                 (**self).suspend_tool_call(agent_id, call_id, until)
             }

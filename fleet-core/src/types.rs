@@ -473,7 +473,7 @@ pub enum ToolEvent {
     /// The output is shown to the model unless the call was already async.
     Detached(ToolOutput),
     /// The call waits until the given time. This ends the execution without resolving the call.
-    Suspended(Timestamp),
+    Suspended(Option<Timestamp>),
     /// The output of the call, which ends its execution.
     Output(ToolOutput),
 }

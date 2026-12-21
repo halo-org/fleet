@@ -1,3 +1,17 @@
+## Follow-up: detach at readiness, suspend without a timer
+
+This scratch variant replaces step 1 of the original notes below. A foreground
+spawn detaches with its child's ID then emits `Suspended(None)`. The parent
+immediately issues two messages without an extra ready turn. After each restart
+point the core runtime finishes both replies, returns idle without running spawn
+again, then runs again on targeted cancellation, committing an empty result.
+The store has no wake deadline. This uses a scripted native tool, not WASM.
+
+Only the test target below is wired. The changed prototype signatures aren't
+propagated through other crates, tests, or WIT. The product's run_agent_scopes
+also keeps a mutation guard for every live scope even when core is idle; letting
+the binary idle out requires a separate policy change there. Do not merge.
+
 # Scratch: many senders, one child owner
 
 ```sh

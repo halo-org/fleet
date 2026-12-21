@@ -11,7 +11,7 @@ use fleet_store::AgentAccess;
 use futures_channel::mpsc;
 use futures_util::{
     Stream,
-    future::{Either, join, select},
+    future::{Either, select},
     stream,
 };
 
@@ -268,7 +268,7 @@ impl Tools for Calls<'_> {
             .map(|name| Tool {
                 name: name.clone(),
                 description: None,
-                is_async: name.as_ref() == "spawn",
+                is_async: false,
                 input_schema: JsonObject::new(),
                 output_schema: None,
                 extensions: JsonObject::new(),
@@ -291,11 +291,11 @@ impl Tools for Calls<'_> {
                 .for_call(context.call_id.clone());
             if context.call_id.as_ref() == "spawn" {
                 let child = spawn(&access).await;
-                access
-                    .send("ready", context.agent_id, &[text(&child.to_string())])
-                    .await
-                    .unwrap();
-                return future::pending().await;
+                assert!(!is_retry);
+                return Ok(ToolEvent::Detached(ToolOutput {
+                    content: vec![text(&child.to_string())],
+                    ..result("spawn").output
+                }));
             }
             let child = input
                 .get("child")
@@ -324,6 +324,7 @@ impl Tools for Calls<'_> {
                 is_error: false,
             }))
         })
+        .chain(stream::iter([Ok(ToolEvent::Suspended(None))]))
     }
 
     fn interrupt(
@@ -413,10 +414,11 @@ impl Models for Calls<'_> {
             ModelInput::User(MessageOrigin::Client, _) => vec![ModelOutput::ToolCall(ToolCall {
                 id: "spawn".into(),
                 tool: ToolKey::Tool("spawn".into()),
-                is_async: true,
+                is_async: false,
                 input: JsonObject::new(),
             })],
-            ModelInput::User(MessageOrigin::ToolCall(_), blocks) => {
+            ModelInput::ToolCallDetached(ready) => {
+                let blocks = &ready.output.content;
                 let [ContentBlock::Text(id)] = blocks.as_slice() else {
                     unreachable!()
                 };
@@ -521,25 +523,30 @@ fn restart(stop: Stop) {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
         let owner = store.agent_access(parent.id).for_call("spawn".into());
-        let ready = owner
-            .send("ready", parent.id, &[text(&child.to_string())])
-            .await
-            .unwrap();
+        assert_eq!(store.next_tool_call_wake().await.unwrap(), None);
+        assert!(
+            store
+                .agent_state(parent.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .suspended_tool_calls
+                .contains(&"spawn".into())
+        );
         let calls = Calls {
             store: &store,
             hold: None,
         };
         let run = fleet_core::run(Script, Script, &store, Script, &calls, &calls);
-        let cancel = async {
-            let end = owner.wait_for_turn_end(parent.id, ready).await.unwrap();
-            assert_eq!(end.payload, TurnEnd::Completed);
-            assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
-            store
-                .interrupt_tool_calls("cancel", parent.id, &["spawn".into()])
-                .await
-                .unwrap();
-        };
-        join(run, cancel).await;
+        run.await;
+        let end = owner.wait_for_turn_end(parent.id, 1.into()).await.unwrap();
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+        store
+            .interrupt_tool_calls("cancel", parent.id, &["spawn".into()])
+            .await
+            .unwrap();
+        fleet_core::run(Script, Script, &store, Script, &calls, &calls).await;
         assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 0);
         let events = owner.events(child, EventQuery::default()).await.unwrap();
         let inputs = events
