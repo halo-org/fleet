@@ -12,7 +12,6 @@ pub struct Fake {
     pub opened: Mutex<Vec<WorkspaceContext>>,
     pub ran: Mutex<Vec<(WorkspaceContext, WorkspaceCommand)>>,
     pub released: Mutex<Vec<WorkspaceContext>>,
-    pub fail_release: Mutex<bool>,
     pub operations: Mutex<Vec<(WorkspaceContext, String)>>,
 }
 
@@ -73,11 +72,7 @@ impl Workspaces for Fake {
         context: &WorkspaceContext,
     ) -> impl Future<Output = Result<(), Error>> + Send {
         self.released.lock().unwrap().push(context.clone());
-        ready(if *self.fail_release.lock().unwrap() {
-            Err(Error(WorkspacesErrorKind::Other))
-        } else {
-            Ok(())
-        })
+        ready(Ok(()))
     }
 
     fn read(

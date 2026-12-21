@@ -84,7 +84,12 @@ pub fn capabilities(description: &str) -> Value {
             },
             "workers": boolean("Whether the provider can keep private workers between calls."),
             "credentials": boolean("Whether the provider can read its saved credentials."),
-            "workspaces": strings("Workspace providers its tool calls can use."),
+            "workspaces": {
+                "anyOf": [
+                    strings("Workspace providers its tool calls can use through the role."),
+                    backend(),
+                ],
+            },
             "roles": read_or_write(
                 "true lets tool calls read, write and delete roles, and \"read\" only read them.",
             ),
@@ -99,6 +104,21 @@ pub fn capabilities(description: &str) -> Value {
                  and preview providers.",
             ),
         },
+        "additionalProperties": false,
+    })
+}
+
+fn backend() -> Value {
+    json!({
+        "type": "object",
+        "description": "Give model generation its own persistent workspace. Review both components and the backend account before approval. Deleting this provider destroys all its workspaces.",
+        "properties": {
+            "provider": { "type": "string" },
+            "version": { "type": "string" },
+            "sha256": { "type": "string" },
+            "consumer_sha256": { "type": "string" },
+        },
+        "required": ["provider", "version", "sha256", "consumer_sha256"],
         "additionalProperties": false,
     })
 }

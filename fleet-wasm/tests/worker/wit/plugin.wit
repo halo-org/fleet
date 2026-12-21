@@ -5,6 +5,7 @@ world plugin {
     import fleet:providers/blobs@0.0.0;
     import fleet:providers/call-state@0.0.0;
     import fleet:providers/configuration@0.0.0;
+    import fleet:providers/credentials@0.0.0;
     import fleet:providers/tool-access@0.0.0;
     import fleet:providers/workers@0.0.0;
     import fleet:providers/workspace-access@0.0.0;
@@ -15,4 +16,5 @@ world plugin {
     export fleet:providers/setup@0.0.0;
     export fleet:providers/tools@0.0.0;
     export fleet:providers/worker@0.0.0;
+    export fleet:providers/workspaces@0.0.0;
 }

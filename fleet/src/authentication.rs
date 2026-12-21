@@ -1378,7 +1378,47 @@ impl Session {
     }
 }
 
+impl PreparedConnections {
+    pub fn has_key(&self, name: &str) -> bool {
+        self.connections
+            .get(&format!("{}:{name}", self.namespace))
+            .is_some_and(|connection| {
+                connection
+                    .definition
+                    .methods
+                    .iter()
+                    .any(|method| matches!(method.kind, AuthenticationKind::ApiKey))
+            })
+    }
+}
+
 impl ProviderCredentials {
+    /// Reads only a saved API key. Never starts or renews a sign-in.
+    pub async fn key(&self, name: &str) -> Result<String, AuthenticationError> {
+        let id = self.id(name)?;
+        let connection = self.authentication.connection(&id)?;
+        let session = connection.session.lock().await;
+        if !session.removed
+            && !session.dirty
+            && !self.retired.load(Ordering::Acquire)
+            && let Some(SavedCredential {
+                secret: Secret::ApiKey(key),
+                method,
+                ..
+            }) = &session.record.credential
+            && connection.definition.methods.iter().any(|candidate| {
+                candidate.name == *method && matches!(candidate.kind, AuthenticationKind::ApiKey)
+            })
+        {
+            return Ok(key.clone());
+        }
+        Err(AuthenticationError::Unauthorized)
+    }
+
+    pub fn same_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.retired, &other.retired)
+    }
+
     /// Ends this access, as when the provider it was granted to is replaced or removed.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);

@@ -1,3 +1,5 @@
+mod private_workspaces;
+
 use super::*;
 use crate::{AdminToken, PinnedPlugin};
 use core::{
@@ -5822,6 +5824,7 @@ fn worker_imports() -> Value {
         "fleet:providers/blobs@0.0.0",
         "fleet:providers/call-state@0.0.0",
         "fleet:providers/configuration@0.0.0",
+        "fleet:providers/credentials@0.0.0",
         "fleet:providers/tool-access@0.0.0",
         "fleet:providers/workers@0.0.0",
         "fleet:providers/workspace-access@0.0.0",

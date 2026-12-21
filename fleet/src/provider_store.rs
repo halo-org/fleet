@@ -1,5 +1,6 @@
 use crate::{PinnedPlugin, ProviderConfig, ProvidersError};
 use redb::{ReadableDatabase as _, ReadableTable as _, Table, TableDefinition};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 const PROVIDERS: TableDefinition<&str, (u128, &[u8])> = TableDefinition::new("providers");
@@ -134,6 +135,29 @@ impl ProviderStore {
         .expect("provider writer completes")
     }
 
+    /// Records an irreversible deletion before the first remote release. Keep the same
+    /// precondition so the original DELETE can resume after a crash.
+    pub async fn retire(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
+        let database = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let transaction = database.begin_write().map_err(save)?;
+            let mut providers = transaction.open_table(PROVIDERS).map_err(save)?;
+            let mut provider = providers
+                .get(name.as_str())
+                .map_err(save)?
+                .map(|record| decode(record.value()))
+                .filter(|current| current.version == expected)
+                .and_then(|current| current.provider)
+                .ok_or(ProvidersError::PreconditionFailed)?;
+            provider.homes.releasing = true;
+            insert_provider(&mut providers, &name, &provider, expected)?;
+            drop(providers);
+            transaction.commit().map_err(save)
+        })
+        .await
+        .expect("provider writer completes")
+    }
+
     /// Deletes a provider if its version matches.
     pub async fn delete(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
         let database = self.0.clone();
@@ -246,14 +270,29 @@ fn next_version(versions: &mut Table<&str, u128>) -> Result<u128, redb::StorageE
     Ok(version)
 }
 
+/// Keep host allocations out of the API type's wire format. Providers without
+/// allocations continue to use the original record format.
+#[derive(Deserialize, Serialize)]
+struct WithHomes {
+    provider: ProviderConfig,
+    homes: crate::providers::Homes,
+}
+
 fn insert_provider(
     providers: &mut Table<&str, (u128, &[u8])>,
     name: &str,
     provider: &ProviderConfig,
     version: u128,
 ) -> Result<(), ProvidersError> {
-    let record = serde_json::to_vec(provider)
-        .map_err(|error| ProvidersError::store("could not encode provider", error))?;
+    let record = if provider.homes.records.is_empty() {
+        serde_json::to_vec(provider)
+    } else {
+        serde_json::to_vec(&WithHomes {
+            provider: provider.clone(),
+            homes: provider.homes.clone(),
+        })
+    }
+    .map_err(|error| ProvidersError::store("could not encode provider", error))?;
     providers
         .insert(name, (version, record.as_slice()))
         .map_err(save)?;
@@ -261,7 +300,14 @@ fn insert_provider(
 }
 
 fn decode((version, provider): (u128, &[u8])) -> StoredProvider {
-    let provider = serde_json::from_slice(provider).ok();
+    let provider = serde_json::from_slice(provider).ok().or_else(|| {
+        let WithHomes {
+            mut provider,
+            homes,
+        } = serde_json::from_slice(provider).ok()?;
+        provider.homes = homes;
+        Some(provider)
+    });
     StoredProvider { provider, version }
 }
 

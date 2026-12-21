@@ -158,7 +158,13 @@ pub async fn delete_provider(
     providers
         .delete(name.into(), expected)
         .await
-        .map_err(ApiError::from)
+        .map_err(|error| match error {
+            ProvidersError::Load(source) => ApiError::ProviderConflict(format!(
+                "Could not delete provider: {}",
+                ErrorChain(source.as_ref())
+            )),
+            error => error.into(),
+        })
 }
 
 fn plugin_error(action: &str, error: ProvidersError) -> ApiError {

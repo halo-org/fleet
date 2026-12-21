@@ -3,20 +3,18 @@
 #![cfg(test)]
 #![expect(
     clippy::significant_drop_tightening,
-    reason = "catalog guards and registries live through the operations under test"
+    reason = "registries live through the operations under test"
 )]
 
 mod fake;
-mod host;
 mod sprites;
 
 use core::assert_matches;
 use fake::Fake;
 use fleet_core::{Configured, JsonObject, ModelContext, ModelResponseChunk, Models as _};
-use fleet_kit::{WorkspaceAccess as _, WorkspaceContext};
+use fleet_kit::WorkspaceContext;
 use fleet_wasm::{Wasm, WasmCapabilities, WasmComponent, WasmRegistry, WasmWorkspaceAccess};
 use futures_util::StreamExt as _;
-use host::{Approval, Backend, Failure, Host, Records};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -72,137 +70,6 @@ fn build() -> PathBuf {
     target.join("wasm32-unknown-unknown/debug")
 }
 
-fn approval(version: &str) -> Approval {
-    Approval {
-        provider: "dev".into(),
-        version: version.into(),
-    }
-}
-
-fn backend<W>(workspaces: W, version: &str, scope: &str) -> Backend<W> {
-    Backend {
-        workspaces,
-        publication: approval(version),
-        scope: scope.into(),
-    }
-}
-
-#[test]
-fn no_role_settings_or_self_grant() {
-    for extra in [
-        json!({"agent_id":"1"}),
-        json!({"id":"1"}),
-        json!({"sprite":"team"}),
-        json!({"env":{"TOKEN":{"connection":"github"}}}),
-        json!({"config":{}}),
-    ] {
-        let mut value = json!({"provider":"dev","version":"7"});
-        value
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        assert!(serde_json::from_value::<Approval>(value).is_err());
-    }
-    let host = Host::new(Records::default(), backend((), "7", "org-a"));
-    assert_matches!(host.access("personal").map(drop), Err(Failure::Denied));
-    assert_matches!(
-        host.publish("dev", "cli", approval("7")),
-        Err(Failure::Denied)
-    );
-    assert_matches!(
-        host.publish("personal", "cli", approval("6")),
-        Err(Failure::BackendChanged)
-    );
-    host.replace_backend(backend((), "7", "")).unwrap();
-    assert_matches!(
-        host.publish("personal", "cli", approval("7")),
-        Err(Failure::Denied)
-    );
-}
-
-#[test]
-fn reapproval_preserves_identity_but_never_redirects_a_grant() {
-    run(async {
-        let vm = Arc::new(Fake::default());
-        let host = Host::new(Records::default(), backend(vm.clone(), "7", "org-a"));
-        let id = host.publish("personal", "cli", approval("7")).unwrap();
-        let old = host.access("personal").unwrap();
-        let view = old.open().await.unwrap();
-        assert_matches!(host.revoke("personal"), Err(Failure::Busy));
-        drop(view);
-        host.replace_backend(backend(vm.clone(), "8", "org-a"))
-            .unwrap();
-        assert_matches!(old.open().await.map(drop), Err(Failure::BackendChanged));
-        assert_eq!(host.publish("personal", "cli", approval("8")).unwrap(), id);
-        assert_matches!(old.open().await.map(drop), Err(Failure::Denied));
-        let saved = host.snapshot();
-        drop(host);
-
-        let host = Host::new(
-            serde_json::from_slice(&saved).unwrap(),
-            backend(vm.clone(), "8", "org-a"),
-        );
-        let current = host.access("personal").unwrap();
-        drop(current.open().await.unwrap());
-        let opened = vm.opened.lock().unwrap().clone();
-        assert_eq!(opened[0], opened[1]);
-        assert_ne!(host.publish("work", "cli", approval("8")).unwrap(), id);
-        let other = Arc::new(Fake::default());
-        host.replace_backend(backend(other.clone(), "8", "org-b"))
-            .unwrap();
-        assert_matches!(current.open().await.map(drop), Err(Failure::BackendChanged));
-        let new = host.publish("personal", "cli", approval("8")).unwrap();
-        assert_ne!(id, new);
-        assert_ne!(
-            new,
-            host.publish("personal", "different", approval("8"))
-                .unwrap()
-        );
-        assert_matches!(
-            host.purge(id, &approval("8")).await,
-            Err(Failure::BackendChanged)
-        );
-        assert!(other.opened.lock().unwrap().is_empty());
-        assert!(other.released.lock().unwrap().is_empty());
-    });
-}
-
-#[test]
-fn explicit_cleanup_retries_the_detached_target_without_opening() {
-    run(async {
-        let vm = Arc::new(Fake::default());
-        let host = Host::new(Records::default(), backend(vm.clone(), "7", "org-a"));
-        let id = host.publish("personal", "cli", approval("7")).unwrap();
-        assert_matches!(host.purge(id, &approval("7")).await, Err(Failure::Denied));
-        host.revoke("personal").unwrap();
-        assert!(vm.released.lock().unwrap().is_empty());
-        *vm.fail_release.lock().unwrap() = true;
-        assert_matches!(
-            host.purge(id, &approval("7")).await,
-            Err(Failure::Release(_))
-        );
-        let saved = host.snapshot();
-        drop(host);
-
-        let host = Host::new(
-            serde_json::from_slice(&saved).unwrap(),
-            backend(vm.clone(), "8", "org-a"),
-        );
-        let new = host.publish("personal", "cli", approval("8")).unwrap();
-        assert_ne!(id, new);
-        *vm.fail_release.lock().unwrap() = false;
-        assert_matches!(
-            host.purge(id, &approval("7")).await,
-            Err(Failure::BackendChanged)
-        );
-        host.purge(id, &approval("8")).await.unwrap();
-        assert_matches!(host.purge(id, &approval("8")).await, Err(Failure::Denied));
-        let target = WorkspaceContext::private("dev:default".into(), id, "personal".into());
-        assert_eq!(*vm.released.lock().unwrap(), [target.clone(), target]);
-        assert!(vm.opened.lock().unwrap().is_empty());
-    });
-}
-
 fn model(
     wasm: &Wasm,
     component: &WasmComponent,
@@ -242,9 +109,13 @@ fn model_generation_borrows_one_private_workspace_across_agents() {
     let wasm = Wasm::new().unwrap();
     let component = module(&wasm, "fleet_wasm_test_worker");
     let vm = Arc::new(Fake::default());
-    let host = Host::new(Records::default(), backend(vm.clone(), "7", "org-a"));
-    let id = host.publish("personal", "cli", approval("7")).unwrap();
-    let grant = WasmWorkspaceAccess::generation(host.access("personal").unwrap());
+    let id = 3.into();
+    let grant = WasmWorkspaceAccess::generation(fleet_workspaces::ProviderWorkspace::new(
+        vm.clone(),
+        "dev:default".into(),
+        id,
+        "personal".into(),
+    ));
     let registry = model(&wasm, &component, Some(grant));
     run(async {
         let denied = model(&wasm, &component, None);
@@ -270,9 +141,6 @@ fn model_generation_borrows_one_private_workspace_across_agents() {
             let end = generate(&registry, agent).await.unwrap();
             assert_matches!(end, ModelResponseChunk::ResponseEnd(_));
         }
-        host.revoke("personal").unwrap();
-        let error = generate(&registry, 1).await.unwrap_err();
-        assert_eq!(error.to_string(), "environment grant is not active");
     });
     let target = WorkspaceContext::private("dev:default".into(), id, "personal".into());
     assert_eq!(*vm.opened.lock().unwrap(), [target.clone(), target.clone()]);

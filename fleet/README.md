@@ -242,7 +242,10 @@ Pending sign-ins are cancelled. Connections whose names remain keep their saved
 credentials. When a provider loads, at startup or through the API, the saved
 credentials of connections it no longer has are deleted. Deleting a provider
 deletes the saved credentials and client registrations of all its connections.
-Anything a provider created outside Fleet, such as a VM, is left in place.
+External resources are left in place **except** the provider's own persistent
+workspaces on this scratch branch. `GET /providers` lists their `workspace_backends`,
+including parked ones. Deleting their owner releases them and destroys any login
+state inside. See [Workspaces](#workspaces) before granting access or deleting.
 
 ### Installing plugins
 
@@ -1126,8 +1129,14 @@ Workspace providers must implement `cancel` and `release`. Check the host's
 `workspace-target` and `workspace-actor` on all operations. Reject private targets
 unless the backend isolates them from ordinary environments, including aliases.
 Rebuild components against the changed WIT and drain pending commands first.
-See the [ownership probe](tests/unified_workspaces/README.md) for the private grant
-prototype and upgrade limits.
+`capabilities.workspaces` is either a list of providers for role-driven tool
+calls, or one reviewed backend for model generation. The latter gives all callers
+of this configured model provider the same trusted CLI home. Do not use it to
+run untrusted commands. Changing the grant retains prior homes. Deleting the
+provider releases **all** of them before removing its saved credentials. Retry
+a pending deletion with the original `If-Match`. Keep the backend, approved
+component and original key available. See the [product probe](tests/unified_workspaces/README.md)
+for the grant format, account restrictions and upgrade procedure.
 
 ## Subagents
 

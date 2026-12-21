@@ -11,8 +11,6 @@ use futures_util::StreamExt as _;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
-use crate::host::{Host, Records};
-
 #[derive(Clone, Default)]
 struct SignedOut(Arc<Mutex<Vec<String>>>);
 
@@ -50,7 +48,8 @@ async fn snapshot(live: &WasmRegistry) -> Option<WasmRegistry> {
         return None;
     }
     let metadata = Workspaces::get(&backend, &name).await.unwrap()?;
-    (metadata.extensions.get("fleet.private-environments") == Some(&json!(true))).then_some(backend)
+    (metadata.extensions.get("fleet.private-connection") == Some(&json!("sprites")))
+        .then_some(backend)
 }
 
 #[test]
@@ -88,10 +87,7 @@ fn sprites_checks_every_operation_before_requesting_a_credential() {
         let pinned = snapshot(&registry).await.unwrap();
         registry.insert("dev", local).unwrap();
         assert!(snapshot(&registry).await.is_none());
-        let host = Host::new(Records::default(), crate::backend(pinned, "7", "org-a"));
-        let id = host
-            .publish("personal", "cli", crate::approval("7"))
-            .unwrap();
+        let id = 3.into();
         let private = WorkspaceContext::private("alias:default".into(), id, "personal".into());
         let ordinary = WorkspaceContext::agent(
             Configured {
@@ -138,7 +134,12 @@ fn sprites_checks_every_operation_before_requesting_a_credential() {
         assert_eq!(error.to_string(), "connection github is not signed in");
         let error = registry.exec(&private, false, &command).await.unwrap_err();
         assert_eq!(error.to_string(), "Sprites is not signed in");
-        let grant = WasmWorkspaceAccess::generation(host.access("personal").unwrap());
+        let grant = WasmWorkspaceAccess::generation(fleet_workspaces::ProviderWorkspace::new(
+            pinned,
+            "dev:default".into(),
+            id,
+            "personal".into(),
+        ));
         let model = crate::model(&wasm, &consumer, Some(grant));
         let context = crate::context(42);
         let mut stream = core::pin::pin!(model.generate(&context, None, &[]));

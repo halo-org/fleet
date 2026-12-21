@@ -104,7 +104,7 @@ impl Guest for Sprites {
             name,
             extensions: serde_json::json!({
                 "fleet.title": "Sprites",
-                "fleet.private-environments": true,
+                "fleet.private-connection": crate::sprites::CONNECTION,
                 "fleet.description": "Run commands and access files in a Sprites VM.",
                 "fleet.schema": {
                     "type": "object",

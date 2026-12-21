@@ -1,3 +1,7 @@
+mod workspaces;
+
+pub use workspaces::Homes;
+
 use crate::conventions::Name;
 use crate::{
     Authentication, AuthenticationError, ErrorChain, Fleet, NestedCalls, PinnedPlugin, Plugin,
@@ -85,6 +89,8 @@ pub enum ProvidersError {
     ProviderChanged(String),
     /// The provider or plugin could not be loaded, described or changed.
     Load(Box<dyn Error + Send + Sync>),
+    /// The backend failed to release a provider workspace.
+    Release(Box<dyn Error + Send + Sync>),
     /// The provider store failed.
     Store(&'static str, Box<dyn Error + Send + Sync>),
     /// The provider's connections could not be updated.
@@ -150,6 +156,15 @@ impl Providers {
         }));
         let state = &*providers.0;
         let stored = state.store.list()?;
+        for (name, record) in &stored {
+            providers.entries().insert(
+                name.clone(),
+                ProviderEntry {
+                    stored: record.clone(),
+                    status: ProviderStatus::Failed("not loaded".into()),
+                },
+            );
+        }
         for (name, stored) in stored {
             let loaded = match &stored.provider {
                 Some(provider) => match state.plugins.get(&provider.plugin) {
@@ -368,14 +383,21 @@ impl Providers {
         let _write = state.writes.lock().await;
         let current = self.entries().get(&name).cloned();
         let plugin = state.plugins.get(&provider.plugin);
-        if let Some(stored) = current
-            .as_ref()
-            .and_then(|current| current.stored.provider.as_ref())
-            && stored.plugin == provider.plugin
-            && let Ok(plugin) = &plugin
-            && let Some(schema) = plugin.schema()
+        if let Some(entry) = &current
+            && let Some(stored) = &entry.stored.provider
         {
-            crate::plugins::keep_secrets(schema, &stored.config, &mut provider.config);
+            if stored.plugin == provider.plugin {
+                provider.homes = stored.homes.clone();
+                if let Ok(plugin) = &plugin
+                    && let Some(schema) = plugin.schema()
+                {
+                    crate::plugins::keep_secrets(schema, &stored.config, &mut provider.config);
+                }
+            } else if !stored.homes.records.is_empty() && Some(entry.stored.version) == expected {
+                return Err(ProvidersError::Load(
+                    "delete the workspace owner before replacing its plugin".into(),
+                ));
+            }
         }
         let unchanged = current
             .as_ref()
@@ -396,6 +418,18 @@ impl Providers {
                 .delete_unregistered(&name)
                 .await
                 .map_err(ProvidersError::Authentication);
+        }
+        if unchanged.is_none() {
+            if current
+                .as_ref()
+                .is_some_and(|entry| !entry.uses(&provider.plugin))
+                && self.hosts_workspaces(&name)
+            {
+                return Err(ProvidersError::Load(
+                    "cannot replace the plugin of a workspace backend".into(),
+                ));
+            }
+            self.approve(&name, &mut provider, &plugin).await?;
         }
         let loaded = self.load(&name, &provider, &plugin).await?;
         let version = match state
@@ -426,12 +460,23 @@ impl Providers {
 
     async fn remove(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
         let state = &*self.0;
-        let _write = state.writes.lock().await;
+        let write = state.writes.lock().await;
         let Some(mut entry) = self.entries().get(&name).cloned() else {
             return Err(ProvidersError::PreconditionFailed);
         };
         if entry.stored.version != expected {
             return Err(ProvidersError::PreconditionFailed);
+        }
+        let releases = self.releases(&name, &entry).await?;
+        if !releases.is_empty() {
+            let owner = entry.stored.provider.as_mut().expect("workspace owner");
+            if !owner.homes.releasing {
+                state.store.retire(name.clone(), expected).await?;
+                owner.homes.releasing = true;
+                entry.status =
+                    ProviderStatus::Failed("workspace deletion pending; retry DELETE".into());
+                self.entries().insert(name.clone(), entry.clone());
+            }
         }
         let credentials = self.credentials().remove(&name);
         if let Some(credentials) = credentials {
@@ -441,6 +486,15 @@ impl Providers {
             provider.shutdown().await;
         }
         state.authentication.unregister(&name).await;
+        let _write = if releases.is_empty() {
+            write
+        } else {
+            drop(write);
+            for release in &releases {
+                release.run().await?;
+            }
+            state.writes.lock().await
+        };
         let result = match state.authentication.delete_unregistered(&name).await {
             Ok(()) => state.store.delete(name.clone(), expected).await,
             Err(error) => Err(ProvidersError::Authentication(error)),
@@ -558,15 +612,11 @@ impl Providers {
                 })
                 .map(|(provider, _)| provider.clone())
         };
-        let providers = self.replace_providers(&name, &plugin, replacements)?;
-        let changed: BTreeMap<_, _> = providers
-            .iter()
-            .filter(|(_, (provider, entry))| entry.stored.provider.as_ref() != Some(provider))
-            .map(|(name, (provider, entry))| {
-                (name.clone(), (provider.clone(), entry.stored.version))
-            })
-            .collect();
-        if pin_unchanged && changed.is_empty() {
+        let mut providers = self.replace_providers(&name, &plugin, replacements)?;
+        let changed_providers = providers
+            .values()
+            .any(|(provider, entry)| entry.stored.provider.as_ref() != Some(provider));
+        if pin_unchanged && !changed_providers {
             let loaded =
                 |(_, entry): &(_, ProviderEntry)| matches!(entry.status, ProviderStatus::Loaded);
             if was_loaded && providers.values().all(loaded) {
@@ -578,6 +628,9 @@ impl Providers {
             return Err(ProvidersError::ProviderChanged(provider));
         }
 
+        let changed = self
+            .provider_changes(&name, &plugin, &mut providers)
+            .await?;
         let loaded = self.load_all(&name, &plugin, &providers).await?;
         let (version, versions) = match state
             .store
@@ -657,6 +710,14 @@ impl Providers {
             let stored = entry.stored.provider.as_ref()?;
             (stored.plugin == plugin_name).then_some((name, entry, stored))
         }) {
+            if stored.homes.releasing {
+                if replacements.contains_key(name) {
+                    return Err(ProvidersError::Load(
+                        "workspace deletion pending; retry DELETE".into(),
+                    ));
+                }
+                continue;
+            }
             let mut provider = stored.clone();
             if let Some(replacement) = replacements.remove(name) {
                 if let Some(mut config) = replacement.config {
@@ -672,6 +733,33 @@ impl Providers {
             providers.insert(name.clone(), (provider, entry.clone()));
         }
         Ok(providers)
+    }
+
+    /// Checks the grants of a plugin's replacements and collects the records to commit.
+    async fn provider_changes(
+        &self,
+        name: &str,
+        plugin: &Plugin,
+        providers: &mut BTreeMap<String, (ProviderConfig, ProviderEntry)>,
+    ) -> Result<BTreeMap<String, (ProviderConfig, u128)>, ProvidersError> {
+        let mut changed = BTreeMap::new();
+        for (owner, (provider, entry)) in providers {
+            if entry.stored.provider.as_ref() != Some(provider) {
+                if let Some(grant) = provider.capabilities.backend()
+                    && self
+                        .entries()
+                        .get(&grant.provider)
+                        .is_some_and(|entry| entry.uses(name))
+                {
+                    return Err(ProvidersError::Load(
+                        "approve the workspace after publishing its backend".into(),
+                    ));
+                }
+                self.approve(owner, provider, plugin).await?;
+                changed.insert(owner.clone(), (provider.clone(), entry.stored.version));
+            }
+        }
+        Ok(changed)
     }
 
     /// Loads providers from a plugin after checking their requirements, or none if any fails.
@@ -766,6 +854,11 @@ impl Providers {
         plugin: &Plugin,
     ) -> Result<Loaded, ProvidersError> {
         let state = &*self.0;
+        if provider.homes.releasing {
+            return Err(ProvidersError::Load(
+                "workspace deletion pending; retry DELETE".into(),
+            ));
+        }
         WasmRegistry::check_namespace(name).map_err(|error| ProvidersError::Load(error.into()))?;
         if state.fleet.sandbox().is_some()
             && let Some(access) = provider.outside_access()
@@ -788,6 +881,7 @@ impl Providers {
         )
         .map_err(ProvidersError::Load)?;
         let origins = capabilities.http.clone();
+        let config = provider;
         let provider = state
             .plugins
             .provider(plugin, &provider.config, capabilities)
@@ -811,6 +905,10 @@ impl Providers {
                     AuthenticationError::Invalid(_) => ProvidersError::Load(error.into()),
                     error => ProvidersError::Authentication(error),
                 })
+        });
+        let connections = connections.and_then(|connections| {
+            self.check_backend(name, config, &connections)?;
+            Ok(connections)
         });
         let connections = match connections {
             Ok(connections) => connections,
@@ -928,6 +1026,7 @@ impl fmt::Display for ProvidersError {
             Self::PreconditionFailed => f.write_str("version does not match"),
             Self::ProviderChanged(name) => write!(f, "version of provider {name} does not match"),
             Self::Load(_) => f.write_str("could not load provider"),
+            Self::Release(_) => f.write_str("could not release provider workspace; retry DELETE"),
             Self::Store(context, _) => f.write_str(context),
             Self::Authentication(_) => f.write_str("could not update provider connections"),
         }
@@ -937,7 +1036,9 @@ impl fmt::Display for ProvidersError {
 impl Error for ProvidersError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Load(source) | Self::Store(_, source) => Some(source.as_ref()),
+            Self::Load(source) | Self::Release(source) | Self::Store(_, source) => {
+                Some(source.as_ref())
+            }
             Self::Authentication(source) => Some(source),
             Self::ShuttingDown | Self::PreconditionFailed | Self::ProviderChanged(_) => None,
         }

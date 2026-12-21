@@ -88,6 +88,9 @@ pub struct ApiProvider {
     /// The approved capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ProviderCapabilities>,
+    /// Workspace backends retained until this provider is deleted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workspace_backends: Vec<String>,
     /// The provider version, used by edits' If-Match precondition.
     #[serde(serialize_with = "serialize_id")]
     pub version: u128,
@@ -1683,6 +1686,10 @@ impl ApiProvider {
             .and_then(Plugin::schema)
             .zip(provider.as_ref())
             .map(|(schema, provider)| crate::plugins::withhold_secrets(schema, &provider.config));
+        let workspace_backends = provider
+            .iter()
+            .flat_map(|p| p.homes.records.keys().cloned())
+            .collect();
         let (plugin, capabilities) = provider
             .map(|provider| (provider.plugin, provider.capabilities))
             .unzip();
@@ -1693,6 +1700,7 @@ impl ApiProvider {
             error,
             config,
             capabilities,
+            workspace_backends,
             version: entry.stored.version,
         }
     }
@@ -2455,7 +2463,7 @@ const fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-fn serialize_id<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+pub fn serialize_id<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(id)
 }
 
@@ -2470,7 +2478,7 @@ fn serialize_optional_id<S: Serializer>(
     }
 }
 
-fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+pub fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
     String::deserialize(deserializer)?
         .parse()
         .map_err(serde::de::Error::custom)

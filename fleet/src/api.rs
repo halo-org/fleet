@@ -1075,6 +1075,7 @@ pub enum ApiError {
     PreconditionFailed,
     ProviderChanged(String),
     ProviderNotFound,
+    ProviderConflict(String),
     ProviderFailed(String),
     Providers(ProvidersError),
 }
@@ -1161,6 +1162,9 @@ impl ApiError {
                 "provider_not_found",
                 "Provider not found",
             ),
+            Self::ProviderConflict(message) => {
+                (StatusCode::CONFLICT, "provider_conflict", message.as_str())
+            }
             Self::ProviderFailed(message) => {
                 (StatusCode::BAD_GATEWAY, "provider_failed", message.as_str())
             }
@@ -1272,6 +1276,9 @@ impl From<ProvidersError> for ApiError {
                 "Could not load provider: {}",
                 ErrorChain(source.as_ref())
             )),
+            error @ ProvidersError::Release(_) => {
+                Self::ProviderFailed(ErrorChain(&error).to_string())
+            }
             error @ (ProvidersError::Store(..) | ProvidersError::Authentication(_)) => {
                 Self::Providers(error)
             }

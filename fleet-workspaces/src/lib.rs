@@ -403,6 +403,14 @@ fn provider_error(
     }
 }
 
+impl WorkspaceError {
+    /// The host could not authorize the workspace selected for this call.
+    #[must_use]
+    pub fn authorization(source: impl Error + Send + 'static) -> Self {
+        failure("could not authorize workspace", source)
+    }
+}
+
 impl fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.message)

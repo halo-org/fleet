@@ -129,7 +129,7 @@ impl Drop for ReleaseLock {
 }
 
 impl<W: Sync> LockingWorkspaces<W> {
-    async fn use_environment(&self, context: &WorkspaceContext) {
+    pub async fn use_environment(&self, context: &WorkspaceContext) {
         let environment = (context.workspace.name.clone(), context.target);
         if self.used().contains(&environment) {
             return;

@@ -66,6 +66,9 @@ pub struct ProviderConfig {
     /// The approved capabilities.
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
+    /// Fleet's records, never input from a provider writer or passed to the plugin.
+    #[serde(skip)]
+    pub homes: crate::providers::Homes,
 }
 
 /// Access approved for a provider.
@@ -89,7 +92,7 @@ pub struct ProviderCapabilities {
     #[serde(default)]
     credentials: bool,
     #[serde(default)]
-    workspaces: Vec<String>,
+    workspaces: WorkspaceCapability,
     #[serde(default)]
     roles: RoleCapability,
     #[serde(default)]
@@ -102,6 +105,36 @@ pub struct ProviderCapabilities {
     tool_access: bool,
     #[serde(default)]
     registry: RegistryCapability,
+}
+
+/// How the host selects a workspace. A list restricts role resolution for tools.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    untagged,
+    expecting = "workspaces takes a list of role backends or a backend provider, version, sha256 and consumer_sha256"
+)]
+enum WorkspaceCapability {
+    Role(Vec<String>),
+    Backend(Backend),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backend {
+    pub provider: String,
+    #[serde(
+        serialize_with = "crate::api_types::serialize_id",
+        deserialize_with = "crate::api_types::deserialize_id"
+    )]
+    pub version: u128,
+    pub sha256: String,
+    pub consumer_sha256: String,
+}
+
+impl Default for WorkspaceCapability {
+    fn default() -> Self {
+        Self::Role(Vec::new())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -321,6 +354,7 @@ pub enum PluginSource {
 
 /// A plugin that is loaded.
 pub struct Plugin {
+    sha256: String,
     component: WasmComponent,
     schema: Option<JsonObject>,
 }
@@ -462,11 +496,10 @@ impl Plugins {
             .as_deref()
             .ok_or("remote plugins need a cache directory")?;
         let bytes = download(url).await?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let path = cache.join(format!("{sha256}.wasm"));
         let plugin = self.compile(name, bytes.clone()).await?;
+        let path = cache.join(format!("{}.wasm", plugin.sha256));
         write_file(&path, &bytes)?;
-        Ok((sha256, plugin))
+        Ok((plugin.sha256.clone(), plugin))
     }
 
     /// Configures a provider of a plugin.
@@ -510,9 +543,15 @@ impl Plugins {
         bytes: Vec<u8>,
     ) -> Result<Plugin, Box<dyn Error + Send + Sync>> {
         let wasm = self.wasm.clone();
-        let component = tokio::task::spawn_blocking(move || wasm.compile(&bytes))
-            .await
-            .expect("compilation completes")?;
+        let (sha256, component) = tokio::task::spawn_blocking(move || {
+            (
+                format!("{:x}", Sha256::digest(&bytes)),
+                wasm.compile(&bytes),
+            )
+        })
+        .await
+        .expect("compilation completes");
+        let component = component?;
         let schema = describe(name, "its config", self.wasm.schema(&component))
             .await
             .unwrap_or_else(|error| {
@@ -522,7 +561,11 @@ impl Plugins {
                 );
                 None
             });
-        Ok(Plugin { component, schema })
+        Ok(Plugin {
+            sha256,
+            component,
+            schema,
+        })
     }
 
     fn installed(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PluginEntry>> {
@@ -547,6 +590,10 @@ impl PluginEntry {
 }
 
 impl Plugin {
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
     /// Returns the plugin's config schema, if it describes one.
     pub const fn schema(&self) -> Option<&JsonObject> {
         self.schema.as_ref()
@@ -620,40 +667,42 @@ pub fn capabilities_for(
     directory: &Path,
     credentials: &ProviderCredentials,
 ) -> Result<WasmCapabilities, Box<dyn Error + Send + Sync>> {
-    let http = capabilities
-        .http
-        .iter()
-        .map(|origin| origin.parse::<WasmOrigin>())
-        .collect::<Result<_, _>>()?;
-    let workspace_access = (!capabilities.workspaces.is_empty()).then(|| {
-        let store = fleet.blob_store().clone();
-        let locks = fleet.workspace_locks().clone();
-        let names = capabilities.workspaces.clone();
-        let registry = Arc::downgrade(registry);
-        let calls = nested_calls.clone();
-        WasmWorkspaceAccess::tools(move |agent, call, executing| {
-            let workspaces = WasmRegistry::new();
-            for name in &names {
-                if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name)) {
-                    workspaces
-                        .insert(name, provider)
-                        .expect("registered namespaces are valid");
+    let http = capabilities.origins()?;
+    let workspace_access = match &capabilities.workspaces {
+        WorkspaceCapability::Backend(_) => Some(providers.workspace(name, credentials)),
+        WorkspaceCapability::Role(names) if names.is_empty() => None,
+        WorkspaceCapability::Role(names) => {
+            let store = fleet.blob_store().clone();
+            let locks = fleet.workspace_locks().clone();
+            let names = names.clone();
+            let registry = Arc::downgrade(registry);
+            let calls = nested_calls.clone();
+            Some(WasmWorkspaceAccess::tools(move |agent, call, executing| {
+                let workspaces = WasmRegistry::new();
+                for name in &names {
+                    if let Some(provider) =
+                        registry.upgrade().and_then(|registry| registry.get(name))
+                    {
+                        workspaces
+                            .insert(name, provider)
+                            .expect("registered namespaces are valid");
+                    }
                 }
-            }
-            let live = fleet_workspaces::AgentWorkspaces::new(
-                agent,
-                store.agent_access(agent),
-                store.clone(),
-                locks.wrap(workspaces),
-            );
-            let scope = calls.scope(agent, call);
-            let pin = store
-                .tool_access_scope(agent, scope.call)
-                .nested(scope.keys)
-                .workspace_pin(calls.budget());
-            (live.clone(), live.pinned(pin, executing))
-        })
-    });
+                let live = fleet_workspaces::AgentWorkspaces::new(
+                    agent,
+                    store.agent_access(agent),
+                    store.clone(),
+                    locks.wrap(workspaces),
+                );
+                let scope = calls.scope(agent, call);
+                let pin = store
+                    .tool_access_scope(agent, scope.call)
+                    .nested(scope.keys)
+                    .workspace_pin(calls.budget());
+                (live.clone(), live.pinned(pin, executing))
+            }))
+        }
+    };
     let blob_store = fleet.blob_store().clone();
     Ok(WasmCapabilities {
         blobs: capabilities.blobs.then(|| {
@@ -821,6 +870,24 @@ fn is_secret(schema: &JsonObject, name: &str) -> bool {
         .and_then(|properties| properties.get(name))
         .and_then(|property| property.get("writeOnly"))
         == Some(&true.into())
+}
+
+impl ProviderCapabilities {
+    pub const fn backend(&self) -> Option<&Backend> {
+        match &self.workspaces {
+            WorkspaceCapability::Backend(grant) => Some(grant),
+            WorkspaceCapability::Role(_) => None,
+        }
+    }
+
+    pub const fn can_host(&self) -> bool {
+        self.credentials
+            && matches!(&self.workspaces, WorkspaceCapability::Role(names) if names.is_empty())
+    }
+
+    pub fn origins(&self) -> Result<Vec<WasmOrigin>, WasmError> {
+        self.http.iter().map(|origin| origin.parse()).collect()
+    }
 }
 
 impl ProviderConfig {
@@ -1083,6 +1150,27 @@ mod tests {
     use super::*;
     use core::assert_matches;
     use serde_json::json;
+
+    #[test]
+    fn workspace_grants_cannot_select_a_home_or_role_settings() {
+        let mut provider = json!({
+            "plugin": "cli",
+            "capabilities": { "workspaces": {
+                "provider": "dev",
+                "version": "7",
+                "sha256": "a".repeat(64),
+                "consumer_sha256": "b".repeat(64),
+            }},
+        });
+        serde_json::from_value::<ProviderConfig>(provider.clone()).unwrap();
+        for name in ["id", "config", "directory", "private", "agent"] {
+            let mut invalid = provider.clone();
+            invalid["capabilities"]["workspaces"][name] = json!("1");
+            serde_json::from_value::<ProviderConfig>(invalid).unwrap_err();
+        }
+        provider["homes"] = json!({});
+        serde_json::from_value::<ProviderConfig>(provider).unwrap_err();
+    }
 
     #[test]
     fn roles_can_be_read_only() {

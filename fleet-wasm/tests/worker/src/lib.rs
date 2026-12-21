@@ -41,6 +41,8 @@ mod component {
     use serde_json::{Map, Value, json};
     use wit_bindgen::{StreamReader, StreamResult};
 
+    mod workspaces;
+
     struct Component;
 
     const IMAGE: &[u8] = include_bytes!("../../../../fleet-store/tests/fixtures/image.png");
