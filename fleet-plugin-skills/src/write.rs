@@ -1,6 +1,6 @@
 use crate::{
     Config, Error, FILE_LIMIT, SKILL_FILE, SkillPrecondition, SkillsErrorKind, Tool, ToolContext,
-    ToolOutput, skills, workspace_access,
+    ToolOutput, skills,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -209,7 +209,8 @@ pub async fn save(
     let mut saved = Vec::new();
     for path in paths {
         let file = crate::join(&input.directory, &path);
-        let bytes = workspace_access::read(workspace.clone(), file, FILE_LIMIT)
+        let bytes = workspace
+            .read(file, FILE_LIMIT)
             .await
             .map_err(|error| partial(error.into(), &saved))?;
         let key = key(&context.call_id, &path);

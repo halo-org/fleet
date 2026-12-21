@@ -20,7 +20,7 @@ mod component {
             authentication::{
                 self, AuthenticationKind, AuthenticationMethod, Connection as Account,
             },
-            prompts,
+            models, prompts,
             setup::{self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess},
             tools::{self, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError},
             worker,
@@ -29,10 +29,11 @@ mod component {
             agents::{self, AgentsErrorKind, MessageId},
             blobs, call_state, configuration, tool_access,
             types::{
-                Attachment, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse,
-                Tool, ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
+                self, Attachment, ContentBlock, Prompt, PromptContext, PromptOutput,
+                PromptResponse, Tool, ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
             },
             workers::{self, Connection, Listener},
+            workspace_access,
         },
         wasi::clocks::monotonic_clock,
     };
@@ -60,6 +61,93 @@ mod component {
                 return bytes;
             }
         }
+    }
+
+    impl models::Guest for Component {
+        async fn get(_: String) -> Result<Option<types::Model>, models::ModelsError> {
+            assert!(workspace_access::open().await.is_err());
+            Ok(None)
+        }
+
+        #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
+        async fn generate(
+            _: types::ModelContext,
+            _: Option<types::ModelContinuation>,
+            _: Vec<types::ModelInput>,
+        ) -> StreamReader<Result<types::ModelResponseChunk, models::ModelsError>> {
+            let (mut writer, reader) = bindings::wit_stream::new();
+            drop(wit_bindgen::spawn_local(async move {
+                let result = probe().await.map_err(|error| models::ModelsError {
+                    kind: models::ModelsErrorKind::Other,
+                    recovery: Recovery::Unknown,
+                    message: error.message,
+                });
+                drop(writer.write_one(result).await);
+            }));
+            reader
+        }
+
+        async fn compact(
+            _: types::ModelContext,
+            _: Option<types::ModelContinuation>,
+            input: Vec<types::ModelInput>,
+            _: Option<String>,
+        ) -> Result<types::ModelCompactionResponse, models::ModelsError> {
+            assert!(workspace_access::open().await.is_err());
+            Ok(types::ModelCompactionResponse {
+                input,
+                usage: usage(),
+            })
+        }
+    }
+
+    const fn usage() -> types::ModelUsage {
+        types::ModelUsage {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            context: 0,
+        }
+    }
+
+    async fn probe() -> Result<types::ModelResponseChunk, types::WorkspacesError> {
+        assert!(workspace_access::open_pinned().await.is_err());
+        let view = workspace_access::open().await?;
+        view.write(types::WorkspaceWrite {
+            path: "state".into(),
+            content: b"ok".to_vec(),
+            expected: None,
+            create_parents: false,
+        })
+        .await?;
+        assert_eq!(view.read("state".into(), 2).await?, b"ok");
+        view.exec(
+            false,
+            types::WorkspaceCommand {
+                id: "run".into(),
+                program: "fixture".into(),
+                args: Vec::new(),
+                env: vec![("TOKEN".into(), r#"{"connection":"github"}"#.into())],
+                cwd: None,
+                stdin: Vec::new(),
+                timeout_ms: 1000,
+                output_limit: 1024,
+            },
+        )
+        .await?;
+        view.cancel("absent".into()).await?;
+        Ok(types::ModelResponseChunk::ResponseEnd(
+            types::ModelResponse {
+                output: Vec::new(),
+                usage: usage(),
+                continuation_token: None,
+                provenance: types::ModelProvenance {
+                    provider_id: "fixture".into(),
+                    model_id: "probe".into(),
+                },
+            },
+        ))
     }
 
     impl prompts::Guest for Component {

@@ -1,7 +1,7 @@
 mod background;
 
 use crate::{
-    Config, Error, Events, Recovery, Tool, ToolContext, ToolOutput, ToolsError, WorkspaceBinding,
+    Config, Error, Events, Recovery, Tool, ToolContext, ToolOutput, ToolsError,
     WorkspacesErrorKind, call_state, types, workspace_access,
 };
 use serde::Deserialize;
@@ -20,45 +20,13 @@ struct Input {
 
 #[derive(Deserialize, serde::Serialize)]
 struct Execution {
-    binding: Option<Binding>,
+    #[serde(default)]
+    pinned: bool,
     log: Option<String>,
 }
 
-#[derive(Deserialize, serde::Serialize)]
-struct Binding {
-    workspace: String,
-    config: String,
-    id: [u64; 2],
-    directory: Option<String>,
-}
-
-impl Binding {
-    fn open(self, context: &ToolContext) -> WorkspaceBinding {
-        let [high, low] = self.id;
-        WorkspaceBinding {
-            context: types::WorkspaceContext {
-                workspace: types::Configured {
-                    name: self.workspace,
-                    config: self.config,
-                },
-                agent_id: context.agent_id,
-                id: types::WorkspaceId { high, low },
-            },
-            directory: self.directory,
-        }
-    }
-}
-
-async fn checkpoint(workspace: &WorkspaceBinding, log: Option<String>) -> Result<(), Error> {
-    let execution = Execution {
-        binding: Some(Binding {
-            workspace: workspace.context.workspace.name.clone(),
-            config: workspace.context.workspace.config.clone(),
-            id: [workspace.context.id.high, workspace.context.id.low],
-            directory: workspace.directory.clone(),
-        }),
-        log,
-    };
+async fn checkpoint(log: Option<String>) -> Result<(), Error> {
+    let execution = Execution { pinned: true, log };
     call_state::checkpoint(serde_json::to_vec(&execution).expect("execution serializes"))
         .await
         .map_err(|error| Error::Tools(checkpoint_error(&error)))
@@ -80,7 +48,7 @@ async fn saved() -> Result<Option<Execution>, ToolsError> {
     };
     if bytes.starts_with(b"/tmp/fleet-bash-") {
         return Ok(Some(Execution {
-            binding: None,
+            pinned: false,
             log: Some(String::from_utf8_lossy(&bytes).into_owned()),
         }));
     }
@@ -96,8 +64,11 @@ pub async fn interrupt(context: &ToolContext) -> Result<Option<String>, ToolsErr
     let Some(execution) = saved().await? else {
         return Ok(None);
     };
-    if let Some(binding) = execution.binding {
-        workspace_access::cancel(binding.open(context), id(context))
+    if execution.pinned {
+        workspace_access::open_pinned()
+            .await
+            .map_err(crate::service_error)?
+            .cancel(id(context))
             .await
             .map_err(crate::service_error)?;
     }
@@ -148,10 +119,22 @@ pub async fn execute(
     context: &ToolContext,
     is_retry: bool,
     config: &Config,
-    workspace: WorkspaceBinding,
     input: &str,
     writer: &mut Events,
 ) -> Result<ToolOutput, Error> {
+    let previous = if is_retry {
+        saved().await.map_err(Error::Tools)?
+    } else {
+        None
+    };
+    if let Some(legacy) = &previous
+        && !legacy.pinned
+    {
+        return Ok(crate::interrupted(legacy.log.as_deref()));
+    }
+    let workspace = workspace_access::open_pinned()
+        .await
+        .map_err(crate::workspace_error)?;
     let input: Input = serde_json::from_str(input)?;
     if let Some(cwd) = &input.cwd {
         crate::files::validate_path(cwd)?;
@@ -189,21 +172,18 @@ pub async fn execute(
         timeout_ms: timeout,
         output_limit: config.output_limit.unwrap_or(65_536),
     };
-    let (workspace, resumed) =
-        if is_retry && let Some(saved) = saved().await.map_err(Error::Tools)? {
-            let workspace = saved
-                .binding
-                .map_or(workspace, |binding| binding.open(context));
-            (workspace, saved.log.is_some())
-        } else {
-            checkpoint(&workspace, None).await?;
-            (workspace, false)
-        };
+    let resumed = if let Some(saved) = previous {
+        saved.log.is_some()
+    } else {
+        checkpoint(None).await?;
+        false
+    };
     let result = if let Some(task) = task {
         task.execute(workspace, command, is_retry, resumed, writer)
             .await
     } else {
-        workspace_access::exec(workspace, is_retry, command)
+        workspace
+            .exec(is_retry, command)
             .await
             .map(|output| render(&output, None))
             .map_err(Error::Workspace)

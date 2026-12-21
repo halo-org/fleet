@@ -4,6 +4,7 @@ use crate::{
     bindings::{configuration, credentials, process},
     wasm_roles::WasmAgentRoles,
     wasm_skills::WasmAgentSkills,
+    wasm_workspace_access::Session,
 };
 use std::sync::Arc;
 use wasmtime::{
@@ -31,7 +32,7 @@ pub struct WasmEnvironment {
 pub struct WasmState {
     checkpoint: Option<crate::wasm_call_state::Checkpoint>,
     agents: Option<WasmAgents>,
-    workspace_access: Option<WasmWorkspaceAccess>,
+    workspace_access: Option<Session>,
     tool_calls: Option<WasmToolCalls>,
     tool_access: Option<WasmToolAccess>,
     blobs: Option<WasmBlobs>,
@@ -59,7 +60,7 @@ impl WasmState {
             process,
             credentials,
             agents,
-            workspace_access,
+            workspace_access: _,
             tool_calls,
             tool_access,
             granted,
@@ -70,7 +71,7 @@ impl WasmState {
         Self {
             checkpoint: None,
             agents,
-            workspace_access,
+            workspace_access: None,
             tool_calls,
             tool_access,
             blobs: None,
@@ -175,11 +176,11 @@ impl WasmState {
         self.registry = registry;
     }
 
-    pub fn workspace_access(&self) -> Option<WasmWorkspaceAccess> {
+    pub fn workspace_access(&self) -> Option<Session> {
         self.workspace_access.clone()
     }
 
-    pub fn set_workspace_access(&mut self, access: Option<WasmWorkspaceAccess>) {
+    pub fn set_workspace_access(&mut self, access: Option<Session>) {
         self.workspace_access = access;
     }
 

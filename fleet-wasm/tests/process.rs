@@ -94,13 +94,15 @@ fn commands_require_the_process_grant() {
             .unwrap();
         registry.insert(name, provider).unwrap();
     }
-    let context = |name: &str| WorkspaceContext {
-        workspace: Configured {
-            name: format!("{name}:default").into(),
-            config: json!({ "cwd": directory }).as_object().unwrap().clone(),
-        },
-        agent_id: 1.into(),
-        id: 1.into(),
+    let context = |name: &str| {
+        WorkspaceContext::agent(
+            Configured {
+                name: format!("{name}:default").into(),
+                config: json!({ "cwd": directory }).as_object().unwrap().clone(),
+            },
+            1.into(),
+            1.into(),
+        )
     };
     let command = |name: &str| WorkspaceCommand {
         id: name.into(),

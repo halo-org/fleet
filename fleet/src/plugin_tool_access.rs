@@ -435,6 +435,11 @@ impl<T> NestedCalls<T> {
         }
     }
 
+    /// The shared byte budget for one driving call.
+    pub const fn budget(&self) -> u64 {
+        self.budget
+    }
+
     /// Binds the tools that run nested calls.
     ///
     /// # Panics

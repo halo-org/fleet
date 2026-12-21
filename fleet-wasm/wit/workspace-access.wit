@@ -2,7 +2,7 @@
 interface workspace-resolvers {
     use types.{agent-id, configured, workspace, workspace-id, workspaces-error};
 
-    /// A live role reference or a concrete environment.
+    /// A live role reference or a concrete ordinary environment. Never a private target.
     variant workspace-source {
         agent(agent-id),
         environment(tuple<configured, workspace-id>),
@@ -22,38 +22,27 @@ interface workspace-resolvers {
         -> result<workspace-resolution, workspaces-error>;
 }
 
-/// Workspace access scoped to an acting agent.
+/// Access to the environment granted to this operation by the host.
 interface workspace-access {
-    use types.{
-        workspace-context, workspace-write, workspace-command, workspace-output, workspaces-error,
-    };
+    use types.{workspace-write, workspace-command, workspace-output, workspaces-error};
 
-    /// An opened environment and its relative directory view.
-    record workspace-binding {
-        context: workspace-context,
-        directory: option<string>,
+    /// A bound view. Drop ends the borrow, not the environment's lifetime.
+    resource workspace-binding {
+        /// Absolute paths remain environment-absolute.
+        read: async func(path: string, limit: u64) -> result<list<u8>, workspaces-error>;
+        write: async func(file: workspace-write) -> result<_, workspaces-error>;
+        /// The view supplies the default or relative working directory.
+        exec: async func(is-retry: bool, command: workspace-command)
+            -> result<workspace-output, workspaces-error>;
+        cancel: async func(id: string) -> result<_, workspaces-error>;
     }
 
-    /// Loads the agent's current role and workspace, resolves references and opens the environment.
-    /// Retain this binding throughout an operation, including read-modify-write.
+    /// Resolve and open the current grant. Retain through read-modify-write.
     open: async func() -> result<workspace-binding, workspaces-error>;
 
-    /// Reads through the view. Absolute paths remain environment-absolute.
-    read: async func(binding: workspace-binding, path: string, limit: u64)
-        -> result<list<u8>, workspaces-error>;
-
-    /// Writes through the view. Expected contents follow the workspaces contract.
-    write: async func(binding: workspace-binding, file: workspace-write)
-        -> result<_, workspaces-error>;
-
-    /// Executes through the view. The view supplies the default or relative working directory.
-    /// Cancellation and retry follow the workspaces contract.
-    exec: async func(binding: workspace-binding, is-retry: bool, command: workspace-command)
-        -> result<workspace-output, workspaces-error>;
-
-    /// Requests termination after dropping exec. Use the original binding and command ID.
-    /// Repeated requests and requests for an absent command succeed.
-    cancel: async func(binding: workspace-binding, id: string) -> result<_, workspaces-error>;
+    /// For tools only. Pin the first successful binding to this invocation across retries.
+    /// Interruption can recover a pin but cannot create one or provision a new environment.
+    open-pinned: async func() -> result<workspace-binding, workspaces-error>;
 }
 
 world workspace-resolver-provider {

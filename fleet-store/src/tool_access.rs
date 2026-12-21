@@ -5,7 +5,7 @@ use crate::{
 };
 use fleet_core::{AgentId, JsonObject, ToolCall, ToolCallId, ToolKey, ToolOutput};
 use fleet_kit::ToolAccessErrorKind;
-use redb::ReadableDatabase as _;
+use redb::{ReadableDatabase as _, ReadableTable as _};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
@@ -44,6 +44,11 @@ struct ReceiptGeneration {
     generation: u64,
 }
 
+struct WorkspacePin {
+    scope: ToolAccessScope,
+    budget: u64,
+}
+
 impl Store {
     /// Grants access to the receipts and state of tool access within a driving tool call.
     #[must_use]
@@ -57,7 +62,68 @@ impl Store {
     }
 }
 
+impl WorkspacePin {
+    fn keys(&self) -> Vec<Option<&(u64, String)>> {
+        self.scope.keys.iter().map(Some).chain([None]).collect()
+    }
+}
+
+impl fleet_kit::WorkspacePin for WorkspacePin {
+    type Error = StoreError;
+
+    async fn get(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let scope = &self.scope;
+        tool_access_records::read(&scope.store, scope.agent, &scope.call, &self.keys()).await
+    }
+
+    async fn pin(&self, state: &[u8]) -> Result<(), StoreError> {
+        let agent = u128::from(self.scope.agent);
+        let call = self.scope.call.to_string();
+        let size = tool_access_records::key(agent, &(&call,))?;
+        let key = tool_access_records::key(agent, &(&call, self.keys()))?;
+        let budget = self.budget;
+        if len(state) > budget {
+            return Err(StoreError::BudgetExceeded);
+        }
+        let state = state.to_vec();
+        self.scope
+            .store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_write()?;
+                {
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    check_open(&records, agent, &call)?;
+                    if let Some(previous) = records.0.get(key.as_slice())? {
+                        return if tool_access_records::checkpoint(previous.value())?.1 == state {
+                            Ok(())
+                        } else {
+                            Err(StoreError::IdempotencyConflict)
+                        };
+                    }
+                    tool_access_records::save(&mut records, &size, &key, &state, 0)?;
+                    if records.get::<u64>(&size)?.unwrap_or(0) > budget {
+                        return Err(StoreError::BudgetExceeded);
+                    }
+                }
+                transaction.commit()?;
+                Ok(())
+            })
+            .await
+    }
+}
+
 impl ToolAccessScope {
+    /// Returns the host-only workspace pin for this invocation. The first write wins.
+    /// Guest checkpoints cannot read or overwrite it. Forgetting the invocation removes it.
+    #[must_use]
+    pub fn workspace_pin(self, budget: u64) -> impl fleet_kit::WorkspacePin<Error = StoreError> {
+        WorkspacePin {
+            scope: self,
+            budget,
+        }
+    }
+
     /// Scopes receipts and state to the call made through the given generations and keys.
     #[must_use]
     pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {

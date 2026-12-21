@@ -1082,8 +1082,8 @@ agent does not own.
 Releasing an environment asks its provider to discard what it holds for it, such
 as a sprite. A later open provisions it again. Fleet releases only an agent's own
 environment, resolved from the agent's current role. It never opens or provisions
-one to release it, and does nothing for an agent that owns no environment. No
-record is kept of what an agent opened. If the role or its workspace config was
+one to release it, and does nothing for an agent that owns no environment. Release
+does not consult tool invocation pins. If the role or its workspace config was
 edited or deleted since, the release may do nothing, and the old environment must
 be removed by hand.
 
@@ -1115,11 +1115,19 @@ Failures are retried with backoff, separately for each agent. A release whose ro
 or workspace config is rejected as invalid, for example because the role was
 deleted, is logged and dropped.
 
-Dropping a workspace `exec` does not guarantee the command stops. On cancellation,
-tools can call `workspace-access.cancel` with the original binding and command ID.
-The provider requests termination. Repeated requests and absent commands are safe.
-Workspace providers must implement `cancel` alongside `release`. Rebuild workspace
-providers and tools against the updated WIT files before upgrading Fleet.
+On this exploration branch `workspace-access.open` returns an opaque resource.
+Use its methods through the operation. Dropping it does not release the workspace
+and dropping `exec` does not guarantee the command stops. Tools such as Bash use
+`open-pinned` to keep the original selection across attempts. During interruption
+use `open-pinned` to recover it and call the resource's `cancel` with the original
+command ID. Repeated requests and absent commands are safe.
+
+Workspace providers must implement `cancel` and `release`. Check the host's
+`workspace-target` and `workspace-actor` on all operations. Reject private targets
+unless the backend isolates them from ordinary environments, including aliases.
+Rebuild components against the changed WIT and drain pending commands first.
+See the [ownership probe](tests/unified_workspaces/README.md) for the private grant
+prototype and upgrade limits.
 
 ## Subagents
 

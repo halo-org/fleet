@@ -30,7 +30,7 @@ pub struct WasmCapabilities {
     pub roles: Option<WasmRoles>,
     /// Skills available to tool calls.
     pub skills: Option<WasmSkills>,
-    /// Role-driven workspaces available to tool calls.
+    /// Role-driven tool access or a provider-private generation grant.
     pub workspace_access: Option<WasmWorkspaceAccess>,
     /// Agents available within tool calls and workspace resolution.
     pub agents: Option<WasmAgents>,
@@ -172,7 +172,6 @@ mod tests {
     };
     use core::assert_matches;
     use fleet_core::{AgentId, BlobId, MessageId};
-    use fleet_kit::WorkspaceId;
     use wasmtime::{
         Config, Engine, Store,
         component::{Accessor, HasSelf},
@@ -572,59 +571,12 @@ mod tests {
 
     #[test]
     fn ungranted_workspace_access_is_denied() {
-        let binding = || workspace_access::WorkspaceBinding {
-            context: types::WorkspaceContext {
-                workspace: configured(),
-                agent_id: agent(),
-                id: WorkspaceId::from(1).into(),
-            },
-            directory: None,
-        };
-        let file = types::WorkspaceWrite {
-            path: "file".into(),
-            content: Vec::new(),
-            expected: None,
-            create_parents: false,
-        };
-        let command = types::WorkspaceCommand {
-            id: "command".into(),
-            program: "true".into(),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd: None,
-            stdin: Vec::new(),
-            timeout_ms: 1000,
-            output_limit: 1,
-        };
         run(async |accessor| {
-            for error in [
-                <Host as workspace_access::HostWithStore<WasmState>>::open(accessor)
-                    .await
-                    .map(drop),
-                <Host as workspace_access::HostWithStore<WasmState>>::read(
-                    accessor,
-                    binding(),
-                    "file".into(),
-                    1,
-                )
-                .await
-                .map(drop),
-                <Host as workspace_access::HostWithStore<WasmState>>::write(
-                    accessor,
-                    binding(),
-                    file,
-                )
-                .await,
-                <Host as workspace_access::HostWithStore<WasmState>>::exec(
-                    accessor,
-                    binding(),
-                    false,
-                    command,
-                )
-                .await
-                .map(drop),
+            for result in [
+                <Host as workspace_access::HostWithStore<WasmState>>::open(accessor).await,
+                <Host as workspace_access::HostWithStore<WasmState>>::open_pinned(accessor).await,
             ] {
-                let error = error.unwrap_err();
+                let error = result.unwrap().unwrap_err();
                 assert_matches!(error.kind, types::WorkspacesErrorKind::Other);
                 assert_eq!(
                     error.message,

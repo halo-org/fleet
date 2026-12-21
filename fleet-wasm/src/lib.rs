@@ -35,8 +35,9 @@
 //! [`WasmToolAccess`] binds access to the tools of an agent's role to its tool calls.
 //! Registry imports delegate to a [`fleet_kit::Registry`] through [`WasmPluginRegistry`] and are
 //! available only to tool calls.
-//! [`WasmWorkspaceAccess`] binds role-driven workspace access to the acting agent. Workspace
-//! resolvers return references; the host resolves them through its authorized providers.
+//! [`WasmWorkspaceAccess`] binds tools to the acting agent or generation to one provider-private
+//! environment. Only the host can open a binding. Resolvers select ordinary sources through the
+//! agent's authorized providers. A tool's invocation pin is separate from guest checkpoints.
 //! Components may export `fleet:providers/setup` to describe their configuration with
 //! [`Wasm::schema`] and the access a configuration requires with [`Wasm::requirements`].
 //! Both run with nothing granted, and requirements grant nothing.

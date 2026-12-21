@@ -185,14 +185,14 @@ fn run_config(config: Config, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
 /// Reads a file from an agent's own sandbox workspace, or returns `None` if it does not exist.
 async fn workspace_file(providers: &WasmRegistry, agent: &str, path: &str) -> Option<String> {
     let id = agent.parse::<u128>().unwrap();
-    let context = WorkspaceContext {
-        workspace: Configured {
+    let context = WorkspaceContext::agent(
+        Configured {
             name: "sandbox:default".into(),
             config: JsonObject::new(),
         },
-        agent_id: id.into(),
-        id: id.into(),
-    };
+        id.into(),
+        id.into(),
+    );
     match Workspaces::read(providers, &context, path, 1024).await {
         Ok(bytes) => Some(String::from_utf8(bytes).unwrap()),
         Err(error)
@@ -3141,14 +3141,14 @@ fn plugins_load_without_outside_access_they_import() {
                     put_provider(&fleet, plugin, None, &json!({ "plugin": plugin })).await;
                 assert_eq!(status, StatusCode::CREATED);
             }
-            let context = WorkspaceContext {
-                workspace: Configured {
+            let context = WorkspaceContext::agent(
+                Configured {
                     name: "host:default".into(),
                     config: json!({ "cwd": "/" }).as_object().unwrap().clone(),
                 },
-                agent_id: 1.into(),
-                id: 1.into(),
-            };
+                1.into(),
+                1.into(),
+            );
 
             let error = providers.registry().open(&context).await.unwrap_err();
 
@@ -5824,6 +5824,7 @@ fn worker_imports() -> Value {
         "fleet:providers/configuration@0.0.0",
         "fleet:providers/tool-access@0.0.0",
         "fleet:providers/workers@0.0.0",
+        "fleet:providers/workspace-access@0.0.0",
         "wasi:clocks/monotonic-clock@0.3.0",
     ])
 }
@@ -5988,14 +5989,14 @@ fn json_text(output: &ToolOutput) -> Value {
 }
 
 fn workspace(name: &str, agent: u128) -> WorkspaceContext {
-    WorkspaceContext {
-        workspace: Configured {
+    WorkspaceContext::agent(
+        Configured {
             name: name.into(),
             config: JsonObject::new(),
         },
-        agent_id: agent.into(),
-        id: agent.into(),
-    }
+        agent.into(),
+        agent.into(),
+    )
 }
 
 /// Creates the fixture and code mode providers and the role `coder`, whose `execute` calls the

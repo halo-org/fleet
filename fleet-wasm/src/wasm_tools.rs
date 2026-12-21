@@ -255,12 +255,16 @@ impl WasmTools {
                 .as_ref()
                 .and_then(|blobs| blobs.for_call(context.agent_id, context.call_id.clone())),
         );
-        store.data_mut().set_workspace_access(
-            self.environment
-                .workspace_access
-                .as_ref()
-                .map(|access| access.for_agent(context.agent_id)),
-        );
+        store
+            .data_mut()
+            .set_workspace_access(
+                self.environment
+                    .workspace_access
+                    .as_ref()
+                    .and_then(|access| {
+                        access.for_call(context.agent_id, context.call_id.clone(), executing)
+                    }),
+            );
         store.data_mut().set_checkpoint(
             self.call_state
                 .as_ref()

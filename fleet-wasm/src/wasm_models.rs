@@ -92,9 +92,14 @@ impl WasmModels {
         let input = input.iter().map(types::ModelInput::from).collect();
         let (sender, receiver) = mpsc::channel(0);
         let run = async move {
+            let access = environment
+                .workspace_access
+                .as_ref()
+                .and_then(crate::WasmWorkspaceAccess::for_generation);
             let mut store = WasmState::new(environment, workers)
                 .with_blobs(blobs)
                 .into_store(instance.engine());
+            store.data_mut().set_workspace_access(access);
             let instance = instance
                 .instantiate_async(&mut store)
                 .await

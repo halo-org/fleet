@@ -630,7 +630,8 @@ pub fn capabilities_for(
         let locks = fleet.workspace_locks().clone();
         let names = capabilities.workspaces.clone();
         let registry = Arc::downgrade(registry);
-        WasmWorkspaceAccess::new(move |agent| {
+        let calls = nested_calls.clone();
+        WasmWorkspaceAccess::tools(move |agent, call, executing| {
             let workspaces = WasmRegistry::new();
             for name in &names {
                 if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name)) {
@@ -639,12 +640,18 @@ pub fn capabilities_for(
                         .expect("registered namespaces are valid");
                 }
             }
-            fleet_workspaces::AgentWorkspaces::new(
+            let live = fleet_workspaces::AgentWorkspaces::new(
                 agent,
                 store.agent_access(agent),
                 store.clone(),
                 locks.wrap(workspaces),
-            )
+            );
+            let scope = calls.scope(agent, call);
+            let pin = store
+                .tool_access_scope(agent, scope.call)
+                .nested(scope.keys)
+                .workspace_pin(calls.budget());
+            (live.clone(), live.pinned(pin, executing))
         })
     });
     let blob_store = fleet.blob_store().clone();

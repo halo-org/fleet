@@ -1,7 +1,4 @@
-use crate::{
-    Config, ContentBlock, Error, SKILL_FILE, Tool, ToolOutput, blobs, skills, types,
-    workspace_access,
-};
+use crate::{Config, ContentBlock, Error, SKILL_FILE, Tool, ToolOutput, blobs, skills, types};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -174,16 +171,14 @@ pub async fn copy(config: &Config, input: &str) -> Result<ToolOutput, Error> {
                 skill.name
             )));
         };
-        workspace_access::write(
-            workspace.clone(),
-            types::WorkspaceWrite {
+        workspace
+            .write(types::WorkspaceWrite {
                 path: crate::join(&directory, &file.path),
                 content: content.content,
                 expected: None,
                 create_parents: true,
-            },
-        )
-        .await?;
+            })
+            .await?;
     }
     Ok(crate::success_output(format!(
         "Copied skill {} to {directory}.",

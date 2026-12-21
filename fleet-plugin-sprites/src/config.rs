@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const PRIVATE_PREFIX: &str = "fleet-p-";
+
 /// The home directory on each sprite.
 pub const HOME: &str = "/home/sprite";
 const REPOSITORY: &AsciiSet = &CONTROLS.add(b'%').add(b'/');
@@ -169,21 +171,37 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     })
 }
 
+fn check_shared_name(sprite: &str) -> Result<(), WorkspacesError> {
+    if sprite.starts_with(PRIVATE_PREFIX)
+        || sprite
+            .strip_prefix("fleet-")
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(crate::error(
+            WorkspacesErrorKind::InvalidConfiguration,
+            "sprite name is reserved for managed environments",
+        ));
+    }
+    if sprite.is_empty()
+        || !sprite
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(crate::error(
+            WorkspacesErrorKind::InvalidConfiguration,
+            "sprite names may only contain lowercase letters, digits and hyphens",
+        ));
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn parse(parameters: &str) -> Result<Self, WorkspacesError> {
         let config: Self = serde_json::from_str(parameters).map_err(|error| {
             crate::error(WorkspacesErrorKind::InvalidConfiguration, error.to_string())
         })?;
-        if let Some(sprite) = &config.sprite
-            && (sprite.is_empty()
-                || !sprite
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
-        {
-            return Err(crate::error(
-                WorkspacesErrorKind::InvalidConfiguration,
-                "sprite names may only contain lowercase letters, digits and hyphens",
-            ));
+        if let Some(name) = &config.sprite {
+            check_shared_name(name)?;
         }
         match &config.repos {
             None => {}

@@ -138,8 +138,7 @@ pub async fn read(config: &Config, input: &str) -> Result<ToolOutput, Error> {
             .map_err(|error| blob_error(&path, error))?
     } else {
         let workspace = crate::open_workspace().await?;
-        let bytes =
-            crate::workspace_access::read(workspace, path.clone(), limit.max(BLOB_LIMIT)).await?;
+        let bytes = workspace.read(path.clone(), limit.max(BLOB_LIMIT)).await?;
         if let Some(media_type) = image_type(&bytes).or_else(|| fleet_kit::audio_video_type(&bytes))
         {
             let (id, info) = blobs::put(media_type.into(), bytes).await?;
@@ -209,16 +208,14 @@ pub async fn write(
         _ => return Err(Error::Input("Supply either content or blob.".into())),
     };
     let length = content.len();
-    crate::workspace_access::write(
-        workspace,
-        types::WorkspaceWrite {
+    workspace
+        .write(types::WorkspaceWrite {
             path: input.path.clone(),
             content,
             expected: None,
             create_parents: true,
-        },
-    )
-    .await?;
+        })
+        .await?;
     Ok(crate::success_output(format!(
         "Wrote {length} bytes to {}.",
         input.path
@@ -236,25 +233,20 @@ pub async fn edit(
     if is_retry {
         return Ok(unsafe_retry());
     }
-    let original = crate::workspace_access::read(
-        workspace.clone(),
-        input.path.clone(),
-        config.read_limit.unwrap_or(65_536),
-    )
-    .await?;
+    let original = workspace
+        .read(input.path.clone(), config.read_limit.unwrap_or(65_536))
+        .await?;
     let text = core::str::from_utf8(&original)
         .map_err(|_| Error::Input("The file is not valid UTF-8.".into()))?;
     let updated = apply_edits(text, &input.edits)?;
-    crate::workspace_access::write(
-        workspace,
-        types::WorkspaceWrite {
+    workspace
+        .write(types::WorkspaceWrite {
             path: input.path.clone(),
             content: updated.into_bytes(),
             expected: Some(original),
             create_parents: false,
-        },
-    )
-    .await?;
+        })
+        .await?;
     Ok(crate::success_output(format!("Edited {}.", input.path)))
 }
 

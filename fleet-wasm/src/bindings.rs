@@ -146,7 +146,10 @@ pub mod workspace_access_host {
     wasmtime::component::bindgen!({
         path: "wit",
         world: "workspace-access-host",
-        with: { "fleet:providers/types": super::types },
+        imports: { default: store | trappable },
+        with: { "fleet:providers/types": super::types,
+            "fleet:providers/workspace-access.workspace-binding": crate::wasm_workspace_access::Binding,
+        },
     });
 }
 

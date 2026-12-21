@@ -3,7 +3,8 @@
 //! Keys are the agent ID and a JSON array: `[call]` for the scope's stored size, `[call, keys]`
 //! for the state of the call made through the keys, and `[call, keys, key]` for a receipt. The
 //! keys are pairs of the generation a call started in and its key. A state is stored after the
-//! caller's generation as eight big-endian bytes.
+//! caller's generation as eight big-endian bytes. Appending null instead of a pair to keys
+//! addresses the invocation's host-only workspace pin, never a guest checkpoint or receipt.
 
 use crate::{
     Store, StoreError, data,
@@ -36,7 +37,7 @@ impl Store {
         agent: AgentId,
         call: &ToolCallId,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        read(self, agent, call, &[]).await
+        read(self, agent, call, &[(); 0]).await
     }
 }
 
@@ -44,7 +45,7 @@ pub async fn read(
     store: &Store,
     agent: AgentId,
     call: &ToolCallId,
-    keys: &[(u64, String)],
+    keys: &(impl serde::Serialize + Sync),
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let agent = u128::from(agent);
     let call = call.to_string();

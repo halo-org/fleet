@@ -3,8 +3,8 @@ use crate::{
     bindings::{
         exports::fleet::providers::workspaces::Guest,
         fleet::providers::types::{
-            CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
-            WorkspaceOutput, WorkspaceWrite,
+            CapturedOutput, Workspace, WorkspaceActor, WorkspaceCommand, WorkspaceContext,
+            WorkspaceExit, WorkspaceOutput, WorkspaceTarget, WorkspaceWrite,
         },
     },
     files::{self, Reply, Request},
@@ -98,8 +98,8 @@ impl Guest for Sandbox {
         clippy::unused_async_trait_impl,
         reason = "sandbox commands run no programs"
     )]
-    async fn cancel(_: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
-        Ok(())
+    async fn cancel(context: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
+        workspace(&context).map(drop)
     }
 }
 
@@ -110,7 +110,15 @@ fn workspace(context: &WorkspaceContext) -> Result<String, WorkspacesError> {
             "workspace was not found",
         ));
     }
-    Ok(format!("{:016x}{:016x}", context.id.high, context.id.low))
+    match (&context.actor, &context.target) {
+        (WorkspaceActor::Agent(_), WorkspaceTarget::Workspace(id)) => {
+            Ok(format!("{:016x}{:016x}", id.high, id.low))
+        }
+        _ => Err(error(
+            WorkspacesErrorKind::InvalidConfiguration,
+            "sandbox workspaces are not private",
+        )),
+    }
 }
 
 /// Returns the absolute path, resolving relative paths in the workspace directory.

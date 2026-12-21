@@ -8,9 +8,10 @@ use fleet_core::{
     RoleParameterTarget,
 };
 use fleet_kit::{
-    AgentParent, Extension as _, RoleStore as _, Workspace, WorkspaceAccess as _, WorkspaceCommand,
-    WorkspaceContext, WorkspaceName, WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers,
-    WorkspaceSource, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
+    AgentParent, BoundWorkspace as _, Extension as _, RoleStore as _, Workspace,
+    WorkspaceAccess as _, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
+    WorkspaceResolution, WorkspaceResolvers, WorkspaceSource, WorkspaceWrite, Workspaces,
+    WorkspacesErrorKind,
 };
 use fleet_store::Store;
 use fleet_workspaces::AgentWorkspaces;
@@ -240,14 +241,6 @@ fn references_load_each_roles_parameters_and_compose_views() {
             providers.clone(),
         );
         let first = access.open().await.unwrap();
-        assert_eq!(first.context.id, 1.into());
-        assert_eq!(first.context.agent_id, 3.into());
-        assert_eq!(
-            first.context.workspace.config,
-            object(json!({ "cwd": "/repo" }))
-        );
-        assert_eq!(first.directory.as_deref(), Some("old/tests"));
-
         let version = store.role(&middle.name).await.unwrap().unwrap().version;
         middle.extensions = object(
             json!({ "fleet.workspace": { "name": "renamed:parent", "config": { "agent": "1", "directory": "new" } } }),
@@ -256,21 +249,18 @@ fn references_load_each_roles_parameters_and_compose_views() {
             .put_role("change", &middle, Some(version))
             .await
             .unwrap();
-        access.read(&first, "file", 100).await.unwrap();
-        access
-            .write(
-                &first,
-                &WorkspaceWrite {
-                    path: "file".into(),
-                    content: vec![],
-                    expected: Some(vec![]),
-                    create_parents: false,
-                },
-            )
+        first.read("file", 100).await.unwrap();
+        first
+            .write(WorkspaceWrite {
+                path: "file".into(),
+                content: vec![],
+                expected: Some(vec![]),
+                create_parents: false,
+            })
             .await
             .unwrap();
         let second = access.open().await.unwrap();
-        access.read(&second, "/absolute", 100).await.unwrap();
+        second.read("/absolute", 100).await.unwrap();
         let mut command = WorkspaceCommand {
             id: "command".into(),
             program: "pwd".into(),
@@ -281,11 +271,22 @@ fn references_load_each_roles_parameters_and_compose_views() {
             timeout_ms: 1000,
             output_limit: 1000,
         };
-        access.exec(&second, false, &command).await.unwrap();
+        second.exec(false, command.clone()).await.unwrap();
         command.cwd = Some("../src".into());
-        access.exec(&second, false, &command).await.unwrap();
+        second.exec(false, command).await.unwrap();
 
-        assert_eq!(second.directory.as_deref(), Some("new/tests"));
+        let context = providers.0.lock().unwrap()[0].0.clone();
+        assert_eq!(
+            context,
+            WorkspaceContext::agent(
+                Configured {
+                    name: "host:default".into(),
+                    config: object(json!({ "cwd": "/repo" }))
+                },
+                1.into(),
+                3.into()
+            )
+        );
         let paths: Vec<_> = providers
             .0
             .lock()
@@ -318,13 +319,14 @@ fn cycles_fail_and_concrete_bindings_can_share_an_environment() {
             json!({}),
         )
         .await;
+        let providers = Providers::default();
         let access = AgentWorkspaces::new(
             1.into(),
             store.agent_access(1.into()),
             store.clone(),
-            Providers::default(),
+            providers.clone(),
         );
-        let error = access.open().await.unwrap_err();
+        let error = access.open().await.map(drop).unwrap_err();
         assert_eq!(error.kind(), WorkspacesErrorKind::InvalidConfiguration);
         let version = store.role(&role.name).await.unwrap().unwrap().version;
         role.extensions = object(json!({ "fleet.workspace": { "name": "resolver:shared" } }));
@@ -333,8 +335,19 @@ fn cycles_fail_and_concrete_bindings_can_share_an_environment() {
             .await
             .unwrap();
         let binding = access.open().await.unwrap();
-        assert_eq!(binding.context.id, 42.into());
-        assert_eq!(binding.context.agent_id, 1.into());
+        binding.read("file", 100).await.unwrap();
+        let context = providers.0.lock().unwrap()[0].0.clone();
+        assert_eq!(
+            context,
+            WorkspaceContext::agent(
+                Configured {
+                    name: "host:default".into(),
+                    config: JsonObject::new()
+                },
+                42.into(),
+                1.into()
+            )
+        );
     });
 }
 
@@ -382,14 +395,14 @@ fn agents_own_only_unshared_provider_environments() {
 
         assert_eq!(
             owned(1).await,
-            Some(WorkspaceContext {
-                workspace: Configured {
+            Some(WorkspaceContext::agent(
+                Configured {
                     name: "host:default".into(),
                     config: object(json!({ "cwd": "/repo" })),
                 },
-                agent_id: 1.into(),
-                id: 1.into(),
-            })
+                1.into(),
+                1.into()
+            ))
         );
         for id in [2, 3, 4] {
             assert_eq!(owned(id).await, None);

@@ -112,10 +112,7 @@ async fn run(
 ) -> Result<ToolOutput, Error> {
     let config = Config::load(context).map_err(Error::Tools)?;
     match context.tool.name.as_str() {
-        "bash" => {
-            let workspace = open_workspace().await?;
-            bash::execute(context, is_retry, &config, workspace, input, writer).await
-        }
+        "bash" => bash::execute(context, is_retry, &config, input, writer).await,
         "read" => files::read(&config, input).await,
         "write" => files::write(open_workspace().await?, is_retry, input).await,
         "edit" => files::edit(&config, open_workspace().await?, is_retry, input).await,
@@ -124,7 +121,11 @@ async fn run(
 }
 
 async fn open_workspace() -> Result<WorkspaceBinding, Error> {
-    workspace_access::open().await.map_err(|error| match error.kind {
+    workspace_access::open().await.map_err(workspace_error)
+}
+
+fn workspace_error(error: WorkspacesError) -> Error {
+    match error.kind {
         WorkspacesErrorKind::NotFound | WorkspacesErrorKind::InvalidConfiguration => {
             Error::Input(format!(
                 "No workspace is available for this agent, so tools that require a workspace cannot run.\n\nDetails: {}",
@@ -132,7 +133,7 @@ async fn open_workspace() -> Result<WorkspaceBinding, Error> {
             ))
         }
         _ => Error::Tools(service_error(error)),
-    })
+    }
 }
 
 impl From<serde_json::Error> for Error {

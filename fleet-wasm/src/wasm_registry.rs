@@ -945,14 +945,14 @@ mod tests {
         registry.insert("example", provider("")).unwrap();
 
         for name in ["example:item", "missing:item", "item"] {
-            let context = WorkspaceContext {
-                workspace: Configured {
+            let context = WorkspaceContext::agent(
+                Configured {
                     name: name.into(),
                     config: JsonObject::new(),
                 },
-                agent_id: 1.into(),
-                id: 1.into(),
-            };
+                1.into(),
+                1.into(),
+            );
 
             let error = registry.open(&context).now_or_never().unwrap().unwrap_err();
             let kind: WorkspacesErrorKind = error.kind();

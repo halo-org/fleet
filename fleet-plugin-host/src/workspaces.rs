@@ -1,7 +1,10 @@
 use crate::{
     Config, Directory, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceOutput,
     WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
-    bindings::exports::fleet::providers::workspaces::Guest,
+    bindings::{
+        exports::fleet::providers::workspaces::Guest,
+        fleet::providers::types::{WorkspaceActor, WorkspaceTarget},
+    },
 };
 
 pub struct Host;
@@ -34,10 +37,9 @@ impl Guest for Host {
     }
 
     async fn open(context: WorkspaceContext) -> Result<(), WorkspacesError> {
-        let config = config(&context)?;
+        let (config, id) = config(&context)?;
         Directory::open(&config.cwd, false).await?;
         let state = Directory::open("/state", false).await?;
-        let id = binding_name(&context);
         match check_binding(&state, &id, &config.cwd).await {
             Err(WorkspacesError {
                 kind: WorkspacesErrorKind::NotFound,
@@ -58,8 +60,9 @@ impl Guest for Host {
                 "workspace was not found",
             ));
         }
+        let id = binding_name(&context)?;
         let state = Directory::open("/state", false).await?;
-        state.remove(&binding_name(&context)).await
+        state.remove(&id).await
     }
 
     async fn read(
@@ -123,23 +126,32 @@ impl Guest for Host {
         clippy::unused_async_trait_impl,
         reason = "dropping exec already drops the child process"
     )]
-    async fn cancel(_: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
-        Ok(())
+    async fn cancel(context: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
+        binding_name(&context).map(drop)
     }
 }
 
-fn config(context: &WorkspaceContext) -> Result<Config, WorkspacesError> {
+fn config(context: &WorkspaceContext) -> Result<(Config, String), WorkspacesError> {
     if context.workspace.name != "default" {
         return Err(crate::error(
             WorkspacesErrorKind::NotFound,
             "workspace was not found",
         ));
     }
-    Config::parse(&context.workspace.config)
+    let id = binding_name(context)?;
+    Ok((Config::parse(&context.workspace.config)?, id))
 }
 
-fn binding_name(context: &WorkspaceContext) -> String {
-    format!("{:016x}{:016x}", context.id.high, context.id.low)
+fn binding_name(context: &WorkspaceContext) -> Result<String, WorkspacesError> {
+    match (&context.actor, &context.target) {
+        (WorkspaceActor::Agent(_), WorkspaceTarget::Workspace(id)) => {
+            Ok(format!("{:016x}{:016x}", id.high, id.low))
+        }
+        _ => Err(crate::error(
+            WorkspacesErrorKind::InvalidConfiguration,
+            "host workspaces are not private",
+        )),
+    }
 }
 
 async fn check_binding(state: &Directory, id: &str, cwd: &str) -> Result<(), WorkspacesError> {
@@ -166,8 +178,8 @@ async fn check_binding(state: &Directory, id: &str, cwd: &str) -> Result<(), Wor
 }
 
 async fn load(context: &WorkspaceContext) -> Result<Config, WorkspacesError> {
-    let config = config(context)?;
+    let (config, id) = config(context)?;
     let state = Directory::open("/state", false).await?;
-    check_binding(&state, &binding_name(context), &config.cwd).await?;
+    check_binding(&state, &id, &config.cwd).await?;
     Ok(config)
 }

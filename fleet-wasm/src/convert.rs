@@ -7,8 +7,8 @@ use fleet_core::{
     ToolContext, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
-    CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
-    WorkspaceOutput, WorkspaceWrite,
+    CapturedOutput, Workspace, WorkspaceActor, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
+    WorkspaceId, WorkspaceOutput, WorkspaceTarget, WorkspaceWrite,
 };
 
 pub fn json(object: &JsonObject) -> String {
@@ -602,8 +602,14 @@ impl types::WorkspaceContext {
                 name: name.into(),
                 config: json(&value.workspace.config),
             },
-            agent_id: value.agent_id.into(),
-            id: value.id.into(),
+            actor: match &value.actor {
+                WorkspaceActor::Agent(id) => types::WorkspaceActor::Agent((*id).into()),
+                WorkspaceActor::Provider(name) => types::WorkspaceActor::Provider(name.clone()),
+            },
+            target: match value.target {
+                WorkspaceTarget::Workspace(id) => types::WorkspaceTarget::Workspace(id.into()),
+                WorkspaceTarget::Private(id) => types::WorkspaceTarget::Private(id.into()),
+            },
         }
     }
 }
@@ -696,23 +702,30 @@ mod tests {
 
     #[test]
     fn workspace_context_preserves_identity_and_config() {
-        let context = WorkspaceContext {
-            workspace: Configured {
+        let context = WorkspaceContext::agent(
+            Configured {
                 name: "example:local".into(),
                 config: JsonObject::from_iter([("cwd".into(), json!("/project"))]),
             },
-            agent_id: 1.into(),
-            id: u128::MAX.into(),
-        };
+            u128::MAX.into(),
+            1.into(),
+        );
 
         let context = types::WorkspaceContext::new("local", &context);
         let config: JsonObject = serde_json::from_str(&context.workspace.config).unwrap();
 
         assert_eq!(context.workspace.name, "local");
-        assert_eq!(context.agent_id.high, 0);
-        assert_eq!(context.agent_id.low, 1);
-        assert_eq!(context.id.high, u64::MAX);
-        assert_eq!(context.id.low, u64::MAX);
+        assert!(matches!(
+            context.actor,
+            types::WorkspaceActor::Agent(types::AgentId { high: 0, low: 1 })
+        ));
+        assert!(matches!(
+            context.target,
+            types::WorkspaceTarget::Workspace(types::WorkspaceId {
+                high: u64::MAX,
+                low: u64::MAX
+            })
+        ));
         assert_eq!(config["cwd"], "/project");
     }
 

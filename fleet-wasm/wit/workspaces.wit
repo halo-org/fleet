@@ -1,8 +1,9 @@
 /// Provides workspace environments.
 ///
-/// Environment identity survives provider restarts. Contexts with the same workspace and ID share
-/// the environment.
-/// Different IDs do not guarantee isolation, for example when they name the same local directory.
+/// Identity is the workspace and target, independent of the actor. Ordinary IDs need not
+/// isolate files. Reject private targets or isolate them from all ordinary targets, including
+/// named aliases and releases. Only agents use ordinary targets. Only providers use private
+/// targets, with empty config. The host authenticates actors and checks ownership.
 /// Paths use / separators. Relative paths start in the workspace directory.
 /// Absolute paths refer to the workspace environment. Access is controlled by the provider.
 interface workspaces {

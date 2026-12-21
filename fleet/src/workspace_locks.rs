@@ -1,7 +1,7 @@
 use fleet_core::{AgentId, Configured};
 use fleet_kit::{
-    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceOutput,
-    WorkspaceResolution, WorkspaceResolvers, WorkspaceWrite, Workspaces,
+    Workspace, WorkspaceActor, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
+    WorkspaceResolution, WorkspaceResolvers, WorkspaceTarget, WorkspaceWrite, Workspaces,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-type Environment = (WorkspaceName, WorkspaceId);
+type Environment = (WorkspaceName, WorkspaceTarget);
 
 /// Keeps workspace environments in use from being released, and their use waiting for releases.
 ///
@@ -55,7 +55,7 @@ impl WorkspaceLocks {
 
     /// Locks an environment for its release unless it is in use or already being released.
     pub fn try_release(&self, context: &WorkspaceContext) -> Option<ReleaseLock> {
-        let environment = (context.workspace.name.clone(), context.id);
+        let environment = (context.workspace.name.clone(), context.target);
         let locked = self.0.send_if_modified(|locks| {
             let lock = locks.environments.entry(environment.clone()).or_default();
             let available = lock.uses == 0 && !lock.releasing;
@@ -77,9 +77,9 @@ impl WorkspaceLocks {
         }
     }
 
-    async fn use_environment(&self, environment: &Environment, agent: AgentId) {
+    async fn use_environment(&self, environment: &Environment, actor: &WorkspaceActor) {
         let available = |locks: &Locks| {
-            !locks.deleted.contains(&agent)
+            !matches!(actor, WorkspaceActor::Agent(agent) if locks.deleted.contains(agent))
                 && locks
                     .environments
                     .get(environment)
@@ -130,12 +130,12 @@ impl Drop for ReleaseLock {
 
 impl<W: Sync> LockingWorkspaces<W> {
     async fn use_environment(&self, context: &WorkspaceContext) {
-        let environment = (context.workspace.name.clone(), context.id);
+        let environment = (context.workspace.name.clone(), context.target);
         if self.used().contains(&environment) {
             return;
         }
         self.locks
-            .use_environment(&environment, context.agent_id)
+            .use_environment(&environment, &context.actor)
             .await;
         if !self.used().insert(environment.clone()) {
             self.locks.unuse(&environment);

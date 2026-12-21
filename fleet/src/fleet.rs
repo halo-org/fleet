@@ -1284,7 +1284,9 @@ mod tests {
             context: &fleet_kit::WorkspaceContext,
         ) -> impl Future<Output = Result<(), Unavailable>> + Send {
             let releases = self.clone();
-            let agent = context.agent_id;
+            let fleet_kit::WorkspaceActor::Agent(agent) = context.actor else {
+                panic!("expected an agent")
+            };
             async move {
                 releases.entered.notify_one();
                 let _paused = releases.paused.read().await;
@@ -2624,14 +2626,14 @@ mod tests {
     }
 
     fn environment(agent: u128) -> fleet_kit::WorkspaceContext {
-        fleet_kit::WorkspaceContext {
-            workspace: Configured {
+        fleet_kit::WorkspaceContext::agent(
+            Configured {
                 name: "fake:default".into(),
                 config: JsonObject::new(),
             },
-            agent_id: agent.into(),
-            id: agent.into(),
-        }
+            agent.into(),
+            agent.into(),
+        )
     }
 
     #[test]

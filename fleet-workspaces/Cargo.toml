@@ -13,8 +13,8 @@ workspace = true
 [dependencies]
 fleet-core.workspace = true
 fleet-kit.workspace = true
+serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 fleet-store = { workspace = true, features = ["roles", "subagents"] }
 futures-executor = { workspace = true, features = ["std"] }
-serde_json = { workspace = true, features = ["std"] }

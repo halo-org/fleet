@@ -3,6 +3,11 @@
 Provides a `default` workspace on [Sprites](https://sprites.dev). Each workspace
 ID gets its own sprite named `fleet-` followed by the ID in hex.
 
+On this exploration branch, provider-private environments use `fleet-p-` and the ID
+in hex. Shared `sprite` names cannot start with `fleet-p-` or match a generated
+ordinary name (`fleet-` and 32 hex digits). Check existing names and upgrade all
+backends sharing the account before enabling this. See the [ownership probe](../fleet/tests/unified_workspaces/README.md).
+
 Build from the repository root with the `wasm32-unknown-unknown` target installed:
 
 ```sh

@@ -1,7 +1,11 @@
 use crate::{
     Config, Sprite, Sprites, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
     WorkspaceOutput, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
-    bindings::{self, exports::fleet::providers::workspaces::Guest},
+    bindings::{
+        self,
+        exports::fleet::providers::workspaces::Guest,
+        fleet::providers::types::{WorkspaceActor, WorkspaceId, WorkspaceTarget},
+    },
     config::{Credential, HOME, ProviderConfig, Variable},
 };
 use std::collections::BTreeMap;
@@ -100,6 +104,7 @@ impl Guest for Sprites {
             name,
             extensions: serde_json::json!({
                 "fleet.title": "Sprites",
+                "fleet.private-environments": true,
                 "fleet.description": "Run commands and access files in a Sprites VM.",
                 "fleet.schema": {
                     "type": "object",
@@ -107,6 +112,7 @@ impl Guest for Sprites {
                         "sprite": {
                             "type": "string",
                             "title": "Sprite",
+                            "not": { "pattern": "^fleet-(p-|[0-9a-f]{32}$)" },
                             "description": "Shares a named sprite instead of creating one per workspace.",
                         },
                         "setup": {
@@ -176,8 +182,8 @@ impl Guest for Sprites {
     }
 
     async fn open(context: WorkspaceContext) -> Result<(), WorkspacesError> {
-        let (config, sprite) = load(&context)?;
-        let id = crate::hex(&context.id);
+        let (config, sprite, target) = load(&context)?;
+        let id = crate::hex(&target);
         let marker = format!("{WORKSPACE_MARKERS}/{id}");
         let exists = match sprite.read(&marker, MARKER_LIMIT).await {
             Ok(marker)
@@ -205,7 +211,7 @@ impl Guest for Sprites {
             let args = vec!["-c".into(), SETUP.into(), "bash".into(), setup.clone()];
             provision(&sprite, &env, "setup", args).await?;
         }
-        for (url, tree) in config.worktrees(&context.id) {
+        for (url, tree) in config.worktrees(&target) {
             let args = vec![
                 "-c".into(),
                 REPO.into(),
@@ -222,7 +228,7 @@ impl Guest for Sprites {
     }
 
     async fn release(context: WorkspaceContext) -> Result<(), WorkspacesError> {
-        let (config, sprite, _) = parse(&context)?;
+        let (config, sprite, target, _) = parse(&context)?;
         if config.sprite.is_none() {
             return sprite.delete().await;
         }
@@ -230,7 +236,7 @@ impl Guest for Sprites {
             "-c".into(),
             RELEASE.into(),
             "bash".into(),
-            crate::hex(&context.id),
+            crate::hex(&target),
         ];
         match provision(&sprite, &[], "release", args).await {
             Err(WorkspacesError {
@@ -246,14 +252,14 @@ impl Guest for Sprites {
         path: String,
         limit: u64,
     ) -> Result<Vec<u8>, WorkspacesError> {
-        let (config, sprite) = load(&context)?;
-        let path = crate::config::path(&config.directory(&context.id), &path)?;
+        let (config, sprite, target) = load(&context)?;
+        let path = crate::config::path(&config.directory(&target), &path)?;
         sprite.read(&path, limit).await
     }
 
     async fn write(context: WorkspaceContext, file: WorkspaceWrite) -> Result<(), WorkspacesError> {
-        let (config, sprite) = load(&context)?;
-        let path = crate::config::path(&config.directory(&context.id), &file.path)?;
+        let (config, sprite, target) = load(&context)?;
+        let path = crate::config::path(&config.directory(&target), &file.path)?;
         if let Some(expected) = file.expected {
             let limit = u64::try_from(expected.len()).expect("byte length fits in u64");
             match sprite.read(&path, limit).await {
@@ -285,19 +291,19 @@ impl Guest for Sprites {
                 "the command may already have run",
             ));
         }
-        let (config, sprite) = load(&context)?;
+        let (config, sprite, target) = load(&context)?;
         let env = env(&config).await?;
-        command.id = execution(&context, &command.id);
-        run(&sprite, &config.directory(&context.id), &env, command).await
+        command.id = execution(&target, &command.id);
+        run(&sprite, &config.directory(&target), &env, command).await
     }
 
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
-        let (_, sprite, _) = parse(&context)?;
+        let (_, sprite, target, _) = parse(&context)?;
         let args = vec![
             "-c".into(),
             crate::exec::CANCEL.into(),
             "bash".into(),
-            execution(&context, &id),
+            execution(&target, &id),
         ];
         match provision(&sprite, &[], "cancel command", args).await {
             Err(WorkspacesError {
@@ -309,30 +315,57 @@ impl Guest for Sprites {
     }
 }
 
-fn execution(context: &WorkspaceContext, id: &str) -> String {
+fn execution(target: &WorkspaceId, id: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{}-{:x}", crate::hex(&context.id), Sha256::digest(id))
+    format!("{}-{:x}", crate::hex(target), Sha256::digest(id))
 }
 
-fn load(context: &WorkspaceContext) -> Result<(Config, Sprite), WorkspacesError> {
-    let (config, sprite, provider) = parse(context)?;
+fn load(context: &WorkspaceContext) -> Result<(Config, Sprite, WorkspaceId), WorkspacesError> {
+    let (config, sprite, target, provider) = parse(context)?;
     config.check(&provider)?;
-    Ok((config, sprite))
+    Ok((config, sprite, target))
 }
 
 /// Parses the workspace config without checking it against the provider config.
-fn parse(context: &WorkspaceContext) -> Result<(Config, Sprite, ProviderConfig), WorkspacesError> {
+fn parse(
+    context: &WorkspaceContext,
+) -> Result<(Config, Sprite, WorkspaceId, ProviderConfig), WorkspacesError> {
+    let (config, name, id) = destination(context)?;
+    let provider = ProviderConfig::load()
+        .map_err(|message| crate::error(WorkspacesErrorKind::Other, message))?;
+    let sprite = Sprite::new(name, provider.api_beta.clone());
+    Ok((config, sprite, id, provider))
+}
+
+fn destination(
+    context: &WorkspaceContext,
+) -> Result<(Config, String, WorkspaceId), WorkspacesError> {
     if context.workspace.name != "default" {
         return Err(crate::error(
             WorkspacesErrorKind::NotFound,
             "workspace was not found",
         ));
     }
-    let config = Config::parse(&context.workspace.config)?;
-    let provider = ProviderConfig::load()
-        .map_err(|message| crate::error(WorkspacesErrorKind::Other, message))?;
-    let sprite = Sprite::new(config.sprite(&context.id), provider.api_beta.clone());
-    Ok((config, sprite, provider))
+    match (&context.actor, &context.target) {
+        (WorkspaceActor::Agent(_), WorkspaceTarget::Workspace(id)) => {
+            let config = Config::parse(&context.workspace.config)?;
+            let name = config.sprite(id);
+            Ok((config, name, *id))
+        }
+        (WorkspaceActor::Provider(_), WorkspaceTarget::Private(id))
+            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &context.workspace.config,
+            )
+            .is_ok_and(|config| config.is_empty()) =>
+        {
+            let name = format!("{}{}", crate::config::PRIVATE_PREFIX, crate::hex(id));
+            Ok((Config::parse("{}")?, name, *id))
+        }
+        _ => Err(crate::error(
+            WorkspacesErrorKind::InvalidConfiguration,
+            "invalid private workspace request",
+        )),
+    }
 }
 
 /// Returns the configured environment with the current credentials of connections.
@@ -429,4 +462,53 @@ async fn run(
     command.env.splice(0..0, env.iter().cloned());
     let cwd = crate::config::path(directory, command.cwd.as_deref().unwrap_or(""))?;
     crate::exec::parse(&sprite.exec(command, &cwd).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bindings::fleet::providers::types::{AgentId, Configured};
+
+    #[test]
+    fn equal_ids_select_disjoint_managed_sprites_and_neither_can_be_named() {
+        let id = WorkspaceId {
+            high: u64::MAX,
+            low: 1,
+        };
+        let mut context = WorkspaceContext {
+            workspace: Configured {
+                name: "default".into(),
+                config: "{}".into(),
+            },
+            actor: WorkspaceActor::Provider("personal".into()),
+            target: WorkspaceTarget::Private(id),
+        };
+        let (config, private, _) = destination(&context).unwrap();
+        assert_eq!(private, "fleet-p-ffffffffffffffff0000000000000001");
+        assert!(config.sprite.is_none());
+        assert!(config.env.is_empty());
+        for config in [
+            r#"{"sprite":"dev"}"#,
+            r#"{"setup":"true"}"#,
+            r#"{"repos":"url"}"#,
+            r#"{"env":{}}"#,
+        ] {
+            context.workspace.config = config.into();
+            destination(&context).unwrap_err();
+        }
+        context.workspace.config = "{}".into();
+        context.target = WorkspaceTarget::Workspace(id);
+        destination(&context).unwrap_err();
+        context.actor = WorkspaceActor::Agent(AgentId { high: 1, low: 2 });
+        let (_, ordinary, _) = destination(&context).unwrap();
+        assert_eq!(ordinary, "fleet-ffffffffffffffff0000000000000001");
+        for name in [private, ordinary] {
+            context.workspace.config = serde_json::json!({ "sprite": name }).to_string();
+            destination(&context).unwrap_err();
+        }
+        context.workspace.config = r#"{"sprite":"dev"}"#.into();
+        let (config, shared, _) = destination(&context).unwrap();
+        assert_eq!(shared, "dev");
+        assert_eq!(config.sprite.as_deref(), Some("dev"));
+    }
 }

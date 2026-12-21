@@ -6,7 +6,6 @@ use crate::{
         wasi::clocks::monotonic_clock,
     },
     types::{CapturedOutput, WorkspaceCommand, WorkspaceExit, WorkspaceOutput},
-    workspace_access,
 };
 use core::pin::pin;
 use futures_util::future::{self, Either};
@@ -89,7 +88,7 @@ impl Task {
         let id = format!("bash-output:{}", command.id);
         let path = format!("{}/output.log", self.directory);
         command.output_limit = limit.max(1);
-        let run = pin!(workspace_access::exec(workspace.clone(), is_retry, command));
+        let run = pin!(workspace.exec(is_retry, command));
         let timer = pin!(async {
             if self.delay_ms != 0 {
                 monotonic_clock::wait_for(self.delay_ms.saturating_mul(1_000_000)).await;
@@ -104,7 +103,7 @@ impl Task {
             Either::Left((result, _)) => (result?, false),
             Either::Right(((), run)) => {
                 if !resumed {
-                    super::checkpoint(&workspace, Some(path.clone())).await?;
+                    super::checkpoint(Some(path.clone())).await?;
                 }
                 let output = self.detach(&workspace, &path).await;
                 drop(writer.write_one(Ok(ToolEvent::Detached(output))).await);
@@ -115,7 +114,7 @@ impl Task {
             return Ok(super::render(&result, None));
         }
         let collect = self.collect(id, shell, limit, detached);
-        let output = workspace_access::exec(workspace, is_retry, collect).await;
+        let output = workspace.exec(is_retry, collect).await;
         result.stdout = match output {
             Ok(output) => capture(output, limit),
             Err(error) => Err(error.message),
@@ -170,7 +169,7 @@ impl Task {
 async fn read_pid(workspace: &WorkspaceBinding, path: &str) -> Option<u32> {
     let read = async {
         loop {
-            match workspace_access::read(workspace.clone(), path.into(), 32).await {
+            match workspace.read(path.into(), 32).await {
                 Ok(bytes) if !bytes.is_empty() => {
                     return str::from_utf8(&bytes).ok()?.trim().parse().ok();
                 }

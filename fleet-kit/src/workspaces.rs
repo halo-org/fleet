@@ -25,17 +25,62 @@ pub struct WorkspaceName(String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(u128);
 
-/// A workspace environment and its configuration.
-///
-/// Retain the workspace and ID to reopen the environment or share it with another agent.
+/// An environment within a workspace backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkspaceTarget {
+    /// An ordinary environment, including shared and resolved environments.
+    Workspace(WorkspaceId),
+    /// A private environment allocated by the host for a configured provider.
+    Private(WorkspaceId),
+}
+
+/// The principal using an environment. This does not identify the environment.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WorkspaceActor {
+    /// The acting agent, even when using another agent's workspace.
+    Agent(AgentId),
+    /// The configured provider, not its plugin or a calling agent.
+    Provider(String),
+}
+
+/// An authorized backend request. Never accept this from a workspace consumer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceContext {
     /// The workspace name and config.
     pub workspace: Configured<WorkspaceName>,
-    /// The ID of the agent using the environment.
-    pub agent_id: AgentId,
-    /// The ID of the environment.
-    pub id: WorkspaceId,
+    /// The environment selected by the host.
+    pub target: WorkspaceTarget,
+    /// The principal on whose behalf the host acts.
+    pub actor: WorkspaceActor,
+}
+
+impl WorkspaceContext {
+    /// Selects an ordinary environment for an acting agent.
+    #[must_use]
+    pub const fn agent(
+        workspace: Configured<WorkspaceName>,
+        id: WorkspaceId,
+        agent: AgentId,
+    ) -> Self {
+        Self {
+            workspace,
+            target: WorkspaceTarget::Workspace(id),
+            actor: WorkspaceActor::Agent(agent),
+        }
+    }
+
+    /// Selects a host-allocated private environment without role configuration.
+    #[must_use]
+    pub fn private(name: WorkspaceName, id: WorkspaceId, provider: String) -> Self {
+        Self {
+            workspace: Configured {
+                name,
+                config: JsonObject::new(),
+            },
+            target: WorkspaceTarget::Private(id),
+            actor: WorkspaceActor::Provider(provider),
+        }
+    }
 }
 
 /// The workspace configured by a role.
@@ -131,9 +176,11 @@ pub enum WorkspaceExit {
 
 /// Provides workspace environments.
 ///
-/// Environment identity survives provider restarts. Contexts with the same workspace and ID share
-/// the environment.
-/// Different IDs do not guarantee isolation, for example when they name the same local directory.
+/// Environment identity survives provider restarts. The same workspace and target identify
+/// the same environment independently of the actor. Ordinary IDs need not isolate files.
+/// Backends must reject private targets or keep them disjoint from all ordinary targets,
+/// including named aliases and releases. Only agents use ordinary targets. Only providers use
+/// private targets, with empty config. The host authenticates actors and checks ownership.
 /// Paths use `/` separators. Relative paths start in the workspace directory.
 /// Absolute paths refer to the workspace environment. Access is controlled by the provider.
 pub trait Workspaces {

@@ -2,27 +2,16 @@ use alloc::{string::String, vec::Vec};
 use fleet_core::{AgentId, Configured};
 
 use crate::{
-    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceOutput,
-    WorkspaceWrite, WorkspacesErrorKind,
+    Workspace, WorkspaceCommand, WorkspaceId, WorkspaceName, WorkspaceOutput, WorkspaceWrite,
+    WorkspacesErrorKind,
 };
-
-/// A concrete workspace and a view into its environment.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WorkspaceBinding {
-    /// The environment and acting agent.
-    pub context: WorkspaceContext,
-    /// A relative directory within the workspace, or `None` for the provider's default.
-    ///
-    /// A view changes relative paths and the default command directory. It does not isolate files.
-    pub directory: Option<String>,
-}
 
 /// The source selected by a workspace resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WorkspaceSource {
     /// Loads the agent's current role, parameters and workspace.
     Agent(AgentId),
-    /// Opens a concrete environment without loading another role.
+    /// Opens an ordinary environment without loading another role. Never a private target.
     Environment(Configured<WorkspaceName>, WorkspaceId),
 }
 
@@ -57,44 +46,52 @@ pub trait WorkspaceResolvers {
     ) -> impl Future<Output = Result<WorkspaceResolution, Self::Error>> + Send;
 }
 
-/// Workspace access granted to an acting agent.
+/// A host-only pin for one agent tool invocation, separate from guest checkpoints.
+/// Resolution or forgetting the invocation discards the pin.
+pub trait WorkspacePin {
+    /// Storage error.
+    type Error: core::error::Error + Send + 'static;
+
+    /// Reads the pin, including during interruption.
+    fn get(&self) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send;
+
+    /// Saves the first binding. Reject a different binding or a closed scope.
+    fn pin(&self, binding: &[u8]) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// Opens an environment selected by the host, not by the consumer.
 pub trait WorkspaceAccess {
     /// Provider error.
     type Error: fleet_core::Error<WorkspacesErrorKind> + 'static;
+    /// An open view of the selected environment.
+    type Binding: BoundWorkspace<Error = Self::Error>;
 
-    /// Resolves the agent's current workspace and opens its environment.
-    ///
-    /// Retain the binding for an operation, including read-modify-write. A subsequent open loads
-    /// current configuration again. Cancellation and retry follow [`crate::Workspaces::open`].
-    fn open(&self) -> impl Future<Output = Result<WorkspaceBinding, Self::Error>> + Send;
+    /// Retain the binding through an operation, including read-modify-write.
+    fn open(&self) -> impl Future<Output = Result<Self::Binding, Self::Error>> + Send;
+}
+
+/// Operations through one bound view. Dropping the view does not release the environment.
+pub trait BoundWorkspace {
+    /// Provider error.
+    type Error: fleet_core::Error<WorkspacesErrorKind> + 'static;
 
     /// Reads through the bound view. See [`crate::Workspaces::read`].
     fn read(
         &self,
-        binding: &WorkspaceBinding,
         path: &str,
         limit: u64,
     ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
 
     /// Writes through the bound view. See [`crate::Workspaces::write`].
-    fn write(
-        &self,
-        binding: &WorkspaceBinding,
-        file: &WorkspaceWrite,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn write(&self, file: WorkspaceWrite) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Executes through the bound view. See [`crate::Workspaces::exec`].
     fn exec(
         &self,
-        binding: &WorkspaceBinding,
         is_retry: bool,
-        command: &WorkspaceCommand,
+        command: WorkspaceCommand,
     ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
 
     /// Cancels a command in the bound environment. See [`crate::Workspaces::cancel`].
-    fn cancel(
-        &self,
-        binding: &WorkspaceBinding,
-        id: &str,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn cancel(&self, id: &str) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }

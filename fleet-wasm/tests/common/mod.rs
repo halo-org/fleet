@@ -6,7 +6,7 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-struct Checkpoint(Arc<Mutex<Option<Vec<u8>>>>);
+pub struct Checkpoint(pub Arc<Mutex<Option<Vec<u8>>>>);
 
 /// Keeps checkpoints between invocations without running an agent.
 pub fn call_state() -> WasmCallState {

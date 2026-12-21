@@ -58,11 +58,12 @@ pub use self::{
         UsageDimension, UsageInterval, UsageKind, UsageLedger, UsageModel, UsageQuery, UsageTotal,
     },
     workspace_access::{
-        WorkspaceAccess, WorkspaceBinding, WorkspaceResolution, WorkspaceResolvers, WorkspaceSource,
+        BoundWorkspace, WorkspaceAccess, WorkspacePin, WorkspaceResolution, WorkspaceResolvers,
+        WorkspaceSource,
     },
     workspaces::{
-        CapturedOutput, RoleWorkspace, Workspace, WorkspaceCommand, WorkspaceContext,
-        WorkspaceExit, WorkspaceId, WorkspaceName, WorkspaceOutput, WorkspaceWrite, Workspaces,
-        WorkspacesErrorKind,
+        CapturedOutput, RoleWorkspace, Workspace, WorkspaceActor, WorkspaceCommand,
+        WorkspaceContext, WorkspaceExit, WorkspaceId, WorkspaceName, WorkspaceOutput,
+        WorkspaceTarget, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
     },
 };

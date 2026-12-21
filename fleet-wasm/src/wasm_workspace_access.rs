@@ -3,65 +3,96 @@ use crate::{
     bindings::{types, workspace_access},
 };
 use core::fmt;
-use fleet_core::{AgentId, Configured};
+use fleet_core::{AgentId, ToolCallId};
 use fleet_kit::{
-    CapturedOutput, WorkspaceAccess, WorkspaceBinding, WorkspaceContext, WorkspaceExit,
-    WorkspaceOutput, WorkspacesErrorKind,
+    BoundWorkspace, CapturedOutput, WorkspaceAccess, WorkspaceExit, WorkspaceOutput,
+    WorkspacesErrorKind,
 };
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
-use wasmtime::component::{Accessor, HasSelf};
+use wasmtime::component::{Access, Accessor, HasSelf, Resource};
 
-/// Role-driven workspace access available to WebAssembly tool calls.
+/// A workspace grant. The host activates it only at the matching entry point.
 #[derive(Clone)]
-pub struct WasmWorkspaceAccess {
-    factory: Arc<dyn Fn(AgentId) -> Arc<dyn AccessObject> + Send + Sync>,
-    access: Option<Arc<dyn AccessObject>>,
+pub struct WasmWorkspaceAccess(Grant);
+
+#[derive(Clone)]
+enum Grant {
+    Tools(Arc<dyn Fn(AgentId, ToolCallId, bool) -> Session + Send + Sync>),
+    Generation(Arc<dyn Opener>),
 }
 
-trait AccessObject: Send + Sync {
-    fn open(
-        &self,
-    ) -> BoxFuture<'_, Result<workspace_access::WorkspaceBinding, types::WorkspacesError>>;
-    fn read(
-        &self,
-        binding: workspace_access::WorkspaceBinding,
-        path: String,
-        limit: u64,
-    ) -> BoxFuture<'_, Result<Vec<u8>, types::WorkspacesError>>;
-    fn write(
-        &self,
-        binding: workspace_access::WorkspaceBinding,
-        file: types::WorkspaceWrite,
-    ) -> BoxFuture<'_, Result<(), types::WorkspacesError>>;
+#[derive(Clone)]
+pub struct Session {
+    live: Option<Arc<dyn Opener>>,
+    pinned: Option<Arc<dyn Opener>>,
+}
+
+pub struct Binding(Arc<dyn Operations>);
+
+type Result<T> = core::result::Result<T, types::WorkspacesError>;
+
+trait Opener: Send + Sync {
+    fn open(&self) -> BoxFuture<'_, Result<Binding>>;
+}
+
+trait Operations: Send + Sync {
+    fn read(&self, path: String, limit: u64) -> BoxFuture<'_, Result<Vec<u8>>>;
+    fn write(&self, file: types::WorkspaceWrite) -> BoxFuture<'_, Result<()>>;
     fn exec(
         &self,
-        binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>>;
-    fn cancel(
-        &self,
-        binding: workspace_access::WorkspaceBinding,
-        id: String,
-    ) -> BoxFuture<'_, Result<(), types::WorkspacesError>>;
+    ) -> BoxFuture<'_, Result<types::WorkspaceOutput>>;
+    fn cancel(&self, id: String) -> BoxFuture<'_, Result<()>>;
 }
 
 impl WasmWorkspaceAccess {
-    /// Supplies a factory for an acting agent's workspace access.
-    pub fn new<W: WorkspaceAccess + Send + Sync + 'static>(
-        factory: impl Fn(AgentId) -> W + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            factory: Arc::new(move |agent| Arc::new(factory(agent))),
-            access: None,
+    /// Supplies live and invocation-pinned agent access. The last argument permits creating a pin
+    /// during execution. Interruption receives only the existing pin.
+    pub fn tools<W, P>(
+        factory: impl Fn(AgentId, ToolCallId, bool) -> (W, P) + Send + Sync + 'static,
+    ) -> Self
+    where
+        W: WorkspaceAccess<Binding: Send + Sync + 'static> + Send + Sync + 'static,
+        P: WorkspaceAccess<Binding: Send + Sync + 'static> + Send + Sync + 'static,
+    {
+        Self(Grant::Tools(Arc::new(move |agent, call, executing| {
+            let (live, pinned) = factory(agent, call, executing);
+            Session {
+                live: executing.then(|| Arc::new(live) as Arc<dyn Opener>),
+                pinned: Some(Arc::new(pinned)),
+            }
+        })))
+    }
+
+    /// Grants one host-selected provider environment to model generation only.
+    pub fn generation<W>(workspace: W) -> Self
+    where
+        W: WorkspaceAccess<Binding: Send + Sync + 'static> + Send + Sync + 'static,
+    {
+        Self(Grant::Generation(Arc::new(workspace)))
+    }
+
+    pub(crate) fn for_call(
+        &self,
+        agent: AgentId,
+        call: ToolCallId,
+        executing: bool,
+    ) -> Option<Session> {
+        match &self.0 {
+            Grant::Tools(factory) => Some(factory(agent, call, executing)),
+            Grant::Generation(_) => None,
         }
     }
 
-    pub(crate) fn for_agent(&self, agent: AgentId) -> Self {
-        Self {
-            factory: self.factory.clone(),
-            access: Some((self.factory)(agent)),
+    pub(crate) fn for_generation(&self) -> Option<Session> {
+        match &self.0 {
+            Grant::Generation(access) => Some(Session {
+                live: Some(access.clone()),
+                pinned: None,
+            }),
+            Grant::Tools(_) => None,
         }
     }
 }
@@ -73,50 +104,27 @@ impl fmt::Debug for WasmWorkspaceAccess {
     }
 }
 
-impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
-    fn open(
-        &self,
-    ) -> BoxFuture<'_, Result<workspace_access::WorkspaceBinding, types::WorkspacesError>> {
+impl<W: WorkspaceAccess<Binding: Send + Sync + 'static> + Send + Sync> Opener for W {
+    fn open(&self) -> BoxFuture<'_, Result<Binding>> {
         Box::pin(async move {
             let binding = WorkspaceAccess::open(self)
                 .await
                 .map_err(|source| error(&source))?;
-            let id = u128::from(binding.context.id);
-            Ok(workspace_access::WorkspaceBinding {
-                context: types::WorkspaceContext {
-                    workspace: types::Configured {
-                        name: binding.context.workspace.name.into(),
-                        config: crate::convert::json(&binding.context.workspace.config),
-                    },
-                    agent_id: binding.context.agent_id.into(),
-                    id: types::WorkspaceId {
-                        high: u64::try_from(id >> 64).expect("high bits fit"),
-                        low: u64::try_from(id & u128::from(u64::MAX)).expect("low bits fit"),
-                    },
-                },
-                directory: binding.directory,
-            })
+            Ok(Binding(Arc::new(binding)))
         })
     }
+}
 
-    fn read(
-        &self,
-        binding: workspace_access::WorkspaceBinding,
-        path: String,
-        limit: u64,
-    ) -> BoxFuture<'_, Result<Vec<u8>, types::WorkspacesError>> {
+impl<W: BoundWorkspace + Send + Sync> Operations for W {
+    fn read(&self, path: String, limit: u64) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
-            WorkspaceAccess::read(self, &convert_binding(binding)?, &path, limit)
+            BoundWorkspace::read(self, &path, limit)
                 .await
                 .map_err(|source| error(&source))
         })
     }
 
-    fn write(
-        &self,
-        binding: workspace_access::WorkspaceBinding,
-        file: types::WorkspaceWrite,
-    ) -> BoxFuture<'_, Result<(), types::WorkspacesError>> {
+    fn write(&self, file: types::WorkspaceWrite) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let file = fleet_kit::WorkspaceWrite {
                 path: file.path,
@@ -124,7 +132,7 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
                 expected: file.expected,
                 create_parents: file.create_parents,
             };
-            WorkspaceAccess::write(self, &convert_binding(binding)?, &file)
+            BoundWorkspace::write(self, file)
                 .await
                 .map_err(|source| error(&source))
         })
@@ -132,10 +140,9 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
 
     fn exec(
         &self,
-        binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>> {
+    ) -> BoxFuture<'_, Result<types::WorkspaceOutput>> {
         Box::pin(async move {
             let command = fleet_kit::WorkspaceCommand {
                 id: command.id,
@@ -147,21 +154,16 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
                 timeout_ms: command.timeout_ms,
                 output_limit: command.output_limit,
             };
-            let output =
-                WorkspaceAccess::exec(self, &convert_binding(binding)?, is_retry, &command)
-                    .await
-                    .map_err(|source| error(&source))?;
-            Ok(convert_output(output))
+            BoundWorkspace::exec(self, is_retry, command)
+                .await
+                .map(convert_output)
+                .map_err(|source| error(&source))
         })
     }
 
-    fn cancel(
-        &self,
-        binding: workspace_access::WorkspaceBinding,
-        id: String,
-    ) -> BoxFuture<'_, Result<(), types::WorkspacesError>> {
+    fn cancel(&self, id: String) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            WorkspaceAccess::cancel(self, &convert_binding(binding)?, &id)
+            BoundWorkspace::cancel(self, &id)
                 .await
                 .map_err(|source| error(&source))
         })
@@ -169,53 +171,31 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
 }
 
 impl workspace_access::Host for WasmState {}
+impl workspace_access::HostWorkspaceBinding for WasmState {}
 
 impl workspace_access::HostWithStore<WasmState> for HasSelf<WasmState> {
     async fn open(
         store: &Accessor<WasmState, Self>,
-    ) -> Result<workspace_access::WorkspaceBinding, types::WorkspacesError> {
-        host(store)?.open().await
+    ) -> wasmtime::Result<Result<Resource<Binding>>> {
+        open(store, |session| session.live).await
     }
-    async fn read(
+
+    async fn open_pinned(
         store: &Accessor<WasmState, Self>,
-        binding: workspace_access::WorkspaceBinding,
-        path: String,
-        limit: u64,
-    ) -> Result<Vec<u8>, types::WorkspacesError> {
-        host(store)?.read(binding, path, limit).await
-    }
-    async fn write(
-        store: &Accessor<WasmState, Self>,
-        binding: workspace_access::WorkspaceBinding,
-        file: types::WorkspaceWrite,
-    ) -> Result<(), types::WorkspacesError> {
-        host(store)?.write(binding, file).await
-    }
-    async fn exec(
-        store: &Accessor<WasmState, Self>,
-        binding: workspace_access::WorkspaceBinding,
-        is_retry: bool,
-        command: types::WorkspaceCommand,
-    ) -> Result<types::WorkspaceOutput, types::WorkspacesError> {
-        host(store)?.exec(binding, is_retry, command).await
-    }
-    async fn cancel(
-        store: &Accessor<WasmState, Self>,
-        binding: workspace_access::WorkspaceBinding,
-        id: String,
-    ) -> Result<(), types::WorkspacesError> {
-        host(store)?.cancel(binding, id).await
+    ) -> wasmtime::Result<Result<Resource<Binding>>> {
+        open(store, |session| session.pinned).await
     }
 }
 
-fn host(
+async fn open(
     store: &Accessor<WasmState, HasSelf<WasmState>>,
-) -> Result<Arc<dyn AccessObject>, types::WorkspacesError> {
-    store.with(|mut access| {
+    select: impl FnOnce(Session) -> Option<Arc<dyn Opener>>,
+) -> wasmtime::Result<Result<Resource<Binding>>> {
+    let access = store.with(|mut access| {
         let state = access.get();
         state
             .workspace_access()
-            .and_then(|access| access.access)
+            .and_then(select)
             .ok_or_else(|| types::WorkspacesError {
                 kind: types::WorkspacesErrorKind::Other,
                 message: state.unavailable(
@@ -223,30 +203,68 @@ fn host(
                     "workspace access is not available in this operation",
                 ),
             })
-    })
+    });
+    let result = match access {
+        Ok(access) => access.open().await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(binding) => Ok(Ok(
+            store.with(|mut access| access.get().table().push(binding))?
+        )),
+        Err(error) => Ok(Err(error)),
+    }
 }
 
-fn convert_binding(
-    binding: workspace_access::WorkspaceBinding,
-) -> Result<WorkspaceBinding, types::WorkspacesError> {
-    Ok(WorkspaceBinding {
-        context: convert_context(binding.context)?,
-        directory: binding.directory,
-    })
+fn operations(
+    store: &Accessor<WasmState, HasSelf<WasmState>>,
+    resource: &Resource<Binding>,
+) -> wasmtime::Result<Arc<dyn Operations>> {
+    store.with(|mut access| Ok(access.get().table().get(resource)?.0.clone()))
 }
 
-fn convert_context(
-    context: types::WorkspaceContext,
-) -> Result<WorkspaceContext, types::WorkspacesError> {
-    Ok(WorkspaceContext {
-        workspace: Configured {
-            name: context.workspace.name.into(),
-            config: serde_json::from_str(&context.workspace.config)
-                .map_err(|source| json_error(&source))?,
-        },
-        agent_id: context.agent_id.into(),
-        id: ((u128::from(context.id.high) << 64) | u128::from(context.id.low)).into(),
-    })
+impl workspace_access::HostWorkspaceBindingWithStore<WasmState> for HasSelf<WasmState> {
+    async fn read(
+        store: &Accessor<WasmState, Self>,
+        binding: Resource<Binding>,
+        path: String,
+        limit: u64,
+    ) -> wasmtime::Result<Result<Vec<u8>>> {
+        Ok(operations(store, &binding)?.read(path, limit).await)
+    }
+
+    async fn write(
+        store: &Accessor<WasmState, Self>,
+        binding: Resource<Binding>,
+        file: types::WorkspaceWrite,
+    ) -> wasmtime::Result<Result<()>> {
+        Ok(operations(store, &binding)?.write(file).await)
+    }
+
+    async fn exec(
+        store: &Accessor<WasmState, Self>,
+        binding: Resource<Binding>,
+        is_retry: bool,
+        command: types::WorkspaceCommand,
+    ) -> wasmtime::Result<Result<types::WorkspaceOutput>> {
+        Ok(operations(store, &binding)?.exec(is_retry, command).await)
+    }
+
+    async fn cancel(
+        store: &Accessor<WasmState, Self>,
+        binding: Resource<Binding>,
+        id: String,
+    ) -> wasmtime::Result<Result<()>> {
+        Ok(operations(store, &binding)?.cancel(id).await)
+    }
+
+    fn drop(
+        mut store: Access<WasmState, Self>,
+        binding: Resource<Binding>,
+    ) -> wasmtime::Result<()> {
+        store.get().table().delete(binding)?;
+        Ok(())
+    }
 }
 
 fn convert_output(output: WorkspaceOutput) -> types::WorkspaceOutput {
@@ -263,13 +281,6 @@ fn convert_output(output: WorkspaceOutput) -> types::WorkspaceOutput {
         },
         stdout: captured(output.stdout),
         stderr: captured(output.stderr),
-    }
-}
-
-fn json_error(error: &serde_json::Error) -> types::WorkspacesError {
-    types::WorkspacesError {
-        kind: types::WorkspacesErrorKind::InvalidConfiguration,
-        message: error.to_string(),
     }
 }
 

@@ -426,16 +426,23 @@ interface types {
         low: u64,
     }
 
-    /// A workspace environment and its configuration.
-    ///
-    /// Retain the workspace and ID to reopen the environment or share it with another agent.
+    /// Disjoint namespaces, including on cancel and release.
+    variant workspace-target {
+        workspace(workspace-id),
+        private(workspace-id),
+    }
+
+    /// The acting principal, not the owner of a referenced workspace.
+    variant workspace-actor {
+        agent(agent-id),
+        provider(string),
+    }
+
+    /// Only the host constructs a backend request.
     record workspace-context {
-        /// The workspace name and config.
         workspace: configured,
-        /// The ID of the agent using the environment.
-        agent-id: agent-id,
-        /// The ID of the environment.
-        id: workspace-id,
+        target: workspace-target,
+        actor: workspace-actor,
     }
 
     /// A file to create or replace in a workspace.

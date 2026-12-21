@@ -84,11 +84,14 @@ fn build() -> PathBuf {
 /// Accepts task handles without providing access to other calls.
 struct Handles;
 
+type Cancellation = Arc<Mutex<Option<(WorkspaceContext, String)>>>;
+
 #[derive(Clone)]
 struct Providers {
     registry: WasmRegistry,
     reads: Arc<Mutex<Vec<(WorkspaceContext, String)>>>,
     writes: Arc<Mutex<Vec<(WorkspaceContext, WorkspaceWrite)>>>,
+    cancelled: Cancellation,
 }
 
 impl WorkspaceResolvers for Providers {
@@ -154,9 +157,10 @@ impl Workspaces for Providers {
     }
     fn cancel(
         &self,
-        _: &WorkspaceContext,
-        _: &str,
+        context: &WorkspaceContext,
+        id: &str,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        *self.cancelled.lock().unwrap() = Some((context.clone(), id.into()));
         ready(Ok(()))
     }
 
@@ -252,7 +256,7 @@ fn providers(
     store: &Store,
     reads: &Arc<Mutex<Vec<(WorkspaceContext, String)>>>,
     writes: &Arc<Mutex<Vec<(WorkspaceContext, WorkspaceWrite)>>>,
-) -> (WasmRegistry, WasmRegistry) {
+) -> (WasmRegistry, WasmRegistry, Cancellation) {
     let agent_store = store.clone();
     let role_store = store.clone();
     let blob_store = store.clone();
@@ -281,7 +285,9 @@ fn providers(
     let registry = WasmRegistry::new();
     registry.insert("renamed", provider.clone()).unwrap();
     registry.insert("alias", provider).unwrap();
+    let cancelled = Arc::default();
     let providers = Providers {
+        cancelled: Arc::clone(&cancelled),
         registry: registry.clone(),
         reads: reads.clone(),
         writes: writes.clone(),
@@ -295,14 +301,20 @@ fn providers(
             WasmCapabilities {
                 call_state: Some(common::call_state()),
                 tool_calls: Some(WasmToolCalls::new(|_, _| Handles)),
-                workspace_access: Some(WasmWorkspaceAccess::new(move |agent| {
-                    AgentWorkspaces::new(
-                        agent,
-                        workspace_store.agent_access(agent),
-                        workspace_store.clone(),
-                        providers.clone(),
-                    )
-                })),
+                workspace_access: Some(WasmWorkspaceAccess::tools(
+                    move |agent, call, executing| {
+                        let live = AgentWorkspaces::new(
+                            agent,
+                            workspace_store.agent_access(agent),
+                            workspace_store.clone(),
+                            providers.clone(),
+                        );
+                        let pin = workspace_store
+                            .tool_access_scope(agent, call)
+                            .workspace_pin(4096);
+                        (live.clone(), live.pinned(pin, executing))
+                    },
+                )),
                 blobs: Some(
                     WasmBlobs::new(store.clone())
                         .with_agents(move |id, _| blob_store.agent_blobs(id)),
@@ -314,7 +326,7 @@ fn providers(
     let tools_registry = WasmRegistry::new();
     tools_registry.insert("tools", tools).unwrap();
 
-    (registry, tools_registry)
+    (registry, tools_registry, cancelled)
 }
 
 async fn start(store: &Store) {
@@ -406,7 +418,37 @@ async fn tool_output(
 }
 
 #[test]
-fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
+fn legacy_bash_checkpoints_recover_logs_without_opening_a_workspace() {
+    let wasm = Wasm::new().unwrap();
+    let (_, tools) = components(&wasm);
+    let legacy = json!({
+        "binding": { "workspace": "dev:default", "config": "{}", "id": [0, 42], "directory": null },
+        "log": "/tmp/output.log",
+    });
+    let state = common::Checkpoint::default();
+    *state.0.lock().unwrap() = Some(serde_json::to_vec(&legacy).unwrap());
+    let capabilities = WasmCapabilities {
+        call_state: Some(fleet_wasm::WasmCallState::new(move |_, _| state.clone())),
+        ..WasmCapabilities::default()
+    };
+    let registry = WasmRegistry::new();
+    let provider = wasm
+        .provider(&tools, &JsonObject::new(), capabilities)
+        .unwrap();
+    registry.insert("tools", provider).unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let context = context(1.into(), "tools:bash", "drive");
+        let input = object(json!({ "command": "pwd" }));
+        let retry = tool_output(registry.execute(&context, true, &input)).await.unwrap();
+        let interrupted = registry.interrupt(&context, &input).await.unwrap();
+        assert_eq!(retry, interrupted);
+        assert!(interrupted.is_error);
+        assert_matches!(interrupted.content.as_slice(), [ContentBlock::Text(text)] if text.ends_with("Output: /tmp/output.log"));
+    });
+}
+
+#[test]
+fn bash_repeats_a_detach_and_cancels_in_the_original_workspace() {
     let wasm = Wasm::new().unwrap();
     let (agents, tools) = components(&wasm);
     tokio::runtime::Builder::new_current_thread()
@@ -416,7 +458,7 @@ fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
         .block_on(async {
             let store = Store::memory().unwrap();
             start(&store).await;
-            let (_, registry) = providers(
+            let (_, registry, cancelled) = providers(
                 &wasm,
                 &agents,
                 &tools,
@@ -432,7 +474,18 @@ fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
             };
 
             let first = first_event(false).await;
+            let mut parent = store.role(&"parent".into()).await.unwrap().unwrap();
+            parent.role.extensions.clear();
+            store
+                .put_role("remove-workspace", &parent.role, Some(parent.version))
+                .await
+                .unwrap();
             let retry = first_event(true).await;
+            registry.interrupt(&context, &input).await.unwrap();
+            let (workspace, id) = cancelled.lock().unwrap().take().unwrap();
+            assert_eq!(workspace.workspace.name.as_ref(), "native:default");
+            assert_eq!(workspace.workspace.config["cwd"], "/repo");
+            assert_eq!(id, "00000000000000000000000000000001:drive");
 
             assert!(matches!(first, ToolEvent::Detached(_)));
             assert_eq!(retry, first);
@@ -452,7 +505,7 @@ fn read_resolves_blob_uris_without_workspace_io() {
             start(&store).await;
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (_, tools) = providers(&wasm, &agents, &tools, &store, &reads, &writes);
+            let (_, tools, _) = providers(&wasm, &agents, &tools, &store, &reads, &writes);
             let context = context(1.into(), "tools:read", "read");
             let blobs = store.agent_blobs(1.into());
             for (media_type, bytes) in [("video/mp4", VIDEO), ("audio/wav", AUDIO), ("image/png", IMAGE)] {
@@ -506,13 +559,23 @@ fn parent_workspace_on_root_returns_tool_errors() {
                         role: configured("child"),
                         extensions: JsonObject::new(),
                     },
-                    None,
+                    Some(&Message {
+                        id: 2.into(),
+                        origin: MessageOrigin::Client,
+                        mode: MessageMode::Queue,
+                        content: vec![],
+                    }),
                 )
+                .await
+                .unwrap();
+            store.consume_messages(2.into(), None, true).await.unwrap();
+            store
+                .append_model_response(2.into(), 0.into(), true, &response(vec![call("tools:bash")]))
                 .await
                 .unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (_, tools) = providers(&wasm, &agents_component, &tools_component, &store, &reads, &writes);
+            let (_, tools, _) = providers(&wasm, &agents_component, &tools_component, &store, &reads, &writes);
 
             let (id, _) = store.agent_blobs(1.into()).put("video/mp4", VIDEO).await.unwrap();
             let context = context(2.into(), "tools:read", "video");
@@ -565,7 +628,7 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
             let store = Store::memory().unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (_, tools) = providers(
+            let (_, tools, _) = providers(
                 &wasm,
                 &agents_component,
                 &tools_component,
@@ -601,7 +664,7 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                 start(&store).await;
                 let reads = Arc::new(Mutex::new(Vec::new()));
                 let writes = Arc::new(Mutex::new(Vec::new()));
-                let (registry, tools_registry) = providers(
+                let (registry, tools_registry, _) = providers(
                     &wasm,
                     &agents_component,
                     &tools_component,
@@ -653,8 +716,11 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                 .unwrap();
                 assert_eq!(retry, output);
                 let (workspace, path) = reads.lock().unwrap().first().unwrap().clone();
-                assert_eq!(workspace.agent_id, child);
-                assert_eq!(workspace.id, 1.into());
+                assert_eq!(workspace.actor, fleet_kit::WorkspaceActor::Agent(child));
+                assert_eq!(
+                    workspace.target,
+                    fleet_kit::WorkspaceTarget::Workspace(1.into())
+                );
                 assert_eq!(
                     workspace.workspace.config,
                     object(json!({ "cwd": "/repo" }))
@@ -713,7 +779,7 @@ fn delegation_attaches_explicit_media_and_returns_text() {
                 let uri = fleet_kit::blob_uri(id);
                 let reads = Arc::new(Mutex::new(Vec::new()));
                 let writes = Arc::new(Mutex::new(Vec::new()));
-                let (registry, tools_registry) = providers(
+                let (registry, tools_registry, _) = providers(
                     &wasm,
                     &agents_component,
                     &tools_component,
@@ -763,7 +829,7 @@ fn delegation_attaches_explicit_media_and_returns_text() {
                         let output = tool_output(events).await.unwrap();
                         assert!(!output.is_error);
                         let (workspace, write) = writes.lock().unwrap().first().unwrap().clone();
-                        assert_eq!(workspace.agent_id, child);
+                        assert_eq!(workspace.actor, fleet_kit::WorkspaceActor::Agent(child));
                         assert_eq!(
                             write,
                             WorkspaceWrite {
@@ -812,7 +878,7 @@ fn delegation_rejects_unavailable_images() {
                 .unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (registry, _) = providers(
+            let (registry, _, _) = providers(
                 &wasm,
                 &agents_component,
                 &tools_component,
