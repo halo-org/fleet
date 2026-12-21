@@ -24,6 +24,7 @@ where
     B: Blobs + Sync,
     B::Error: Send + Sync,
 {
+    let persistent = request.reasoning.is_persistent();
     let prepared =
         super::video::resolve(&mut request, &models.blobs, models.media.as_deref()).await?;
     let mut retained_prompt = None;
@@ -48,7 +49,7 @@ where
                 scope,
             )
             .await?;
-        if !models.config.store
+        if request.instructions.is_none()
             && !context.system_prompt.is_empty()
             && response.output.iter().any(|item| {
                 item["role"] == "developer" && item.get("type").is_none_or(|kind| kind == "message")
@@ -69,6 +70,7 @@ where
     )?;
     let state = api::Compaction {
         version: 1,
+        persistent,
         retained_prompt,
         output: response.output,
     };

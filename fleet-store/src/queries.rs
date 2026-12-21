@@ -155,11 +155,8 @@ impl Queries for Store {
                                     crate::preview::Preview::Response(output) => {
                                         Preview::Response {
                                             input_cursor: state.input_cursor.into(),
-                                            output: output
-                                                .iter()
-                                                .map(|(index, content)| {
-                                                    (*index, content.clone().into())
-                                                })
+                                            output: (0..)
+                                                .zip(output.values().cloned().map(Into::into))
                                                 .collect(),
                                         }
                                     }

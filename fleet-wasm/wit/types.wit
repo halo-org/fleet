@@ -122,6 +122,8 @@ interface types {
         tool-call(tool-call),
         /// Provider tool call.
         provider-tool-call(model-provider-tool-call),
+        /// Provider data replayed in place, with no visible content or tool to run.
+        opaque(string),
     }
 
     /// Reasoning output from a model.

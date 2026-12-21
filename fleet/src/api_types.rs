@@ -1858,7 +1858,10 @@ impl From<ModelInput> for ApiModelInput {
             },
             ModelInput::Assistant(provenance, output) => Self::Assistant {
                 provenance: provenance.into(),
-                output: output.into_iter().map(Into::into).collect(),
+                output: output
+                    .into_iter()
+                    .filter_map(ApiModelOutput::visible)
+                    .collect(),
             },
             ModelInput::ToolCallDetached(result) => Self::ToolCallDetached(result.into()),
             ModelInput::ToolResult(result) => Self::ToolResult(result.into()),
@@ -1880,7 +1883,10 @@ impl From<ModelResponse> for ApiModelResponse {
         } = response;
 
         Self {
-            output: output.into_iter().map(Into::into).collect(),
+            output: output
+                .into_iter()
+                .filter_map(ApiModelOutput::visible)
+                .collect(),
             usage: usage.into(),
             provenance: provenance.into(),
             continuation_token,
@@ -1888,14 +1894,15 @@ impl From<ModelResponse> for ApiModelResponse {
     }
 }
 
-impl From<ModelOutput> for ApiModelOutput {
-    fn from(output: ModelOutput) -> Self {
-        match output {
+impl ApiModelOutput {
+    fn visible(output: ModelOutput) -> Option<Self> {
+        Some(match output {
             ModelOutput::Text(text) => Self::Text { text },
             ModelOutput::Reasoning(reasoning) => Self::Reasoning(reasoning.into()),
             ModelOutput::ToolCall(call) => Self::ToolCall(call.into()),
             ModelOutput::ProviderToolCall(call) => Self::ProviderToolCall(call.into()),
-        }
+            ModelOutput::Opaque(_) => return None,
+        })
     }
 }
 
@@ -2657,6 +2664,7 @@ mod tests {
             payload: EventPayload::ModelResponse(ModelResponse {
                 output: vec![
                     ModelOutput::Text("Hello".into()),
+                    ModelOutput::Opaque("private".into()),
                     ModelOutput::Reasoning(ModelReasoning {
                         content: None,
                         redacted_content: Some("opaque reasoning".into()),

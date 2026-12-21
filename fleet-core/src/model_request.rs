@@ -507,13 +507,16 @@ mod tests {
     }
 
     #[test]
-    fn prepare_preserves_provider_tool_calls() {
-        let output = vec![ModelOutput::ProviderToolCall(ModelProviderToolCall {
-            call_id: "search-1".into(),
-            name: "search".into(),
-            content: Some("Found results".into()),
-            payload: "opaque call".into(),
-        })];
+    fn prepare_preserves_provider_output_in_order() {
+        let output = vec![
+            ModelOutput::Opaque("first".into()),
+            ModelOutput::ProviderToolCall(ModelProviderToolCall {
+                call_id: "search-1".into(),
+                name: "search".into(),
+                content: Some("Found results".into()),
+                payload: "opaque call".into(),
+            }),
+        ];
         let event = Event {
             cursor: 1.into(),
             payload: EventPayload::ModelResponse(ModelResponse {
