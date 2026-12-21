@@ -14,6 +14,10 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{Map, Value};
 use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 
+#[cfg(feature = "probe")]
+#[path = "../../probes/process/sprites.rs"]
+mod probe;
+
 /// The connection holding the Sprites API key.
 pub const CONNECTION: &str = "sprites";
 pub const AUTHORITY: &str = "api.sprites.dev";

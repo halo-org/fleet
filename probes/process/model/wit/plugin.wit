@@ -1,0 +1,6 @@
+package fleet:probe-model;
+
+world plugin {
+    import fleet:probe/remote;
+    export fleet:providers/models@0.0.0;
+}

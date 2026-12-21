@@ -1,0 +1,16 @@
+[package]
+name = "probe-model"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+wit-bindgen = { workspace = true, features = ["async", "async-spawn", "macros", "realloc", "std"] }

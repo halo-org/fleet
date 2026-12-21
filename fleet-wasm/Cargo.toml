@@ -31,4 +31,6 @@ tokio = { workspace = true, features = ["signal"] }
 [dev-dependencies]
 fleet-store = { workspace = true, features = ["blobs", "roles", "subagents", "tool-calls"] }
 fleet-workspaces.workspace = true
-tokio = { workspace = true, features = ["rt", "test-util", "time"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+tokio = { workspace = true, features = ["net", "rt", "test-util", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

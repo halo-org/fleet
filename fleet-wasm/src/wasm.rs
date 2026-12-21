@@ -310,6 +310,10 @@ impl WasmComponent {
 }
 
 #[cfg(test)]
+#[path = "../../probes/process/host.rs"]
+mod probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

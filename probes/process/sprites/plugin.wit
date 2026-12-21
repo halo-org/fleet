@@ -1,0 +1,7 @@
+package fleet:probe-sprites;
+
+world plugin {
+    include fleet:plugin-sprites/plugin@0.0.0;
+    import fleet:probe/websocket;
+    export fleet:probe/backend;
+}
