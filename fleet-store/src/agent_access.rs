@@ -13,7 +13,7 @@ use fleet_kit::{
     TurnEndEvent,
 };
 use futures_util::future;
-use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+use redb::{ReadableDatabase as _, ReadableTable, ReadableTableMetadata as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
@@ -219,7 +219,7 @@ impl AgentAccess {
     }
 
     async fn mutate(&self, key: String, request: Request, id: u128) -> Result<(), StoreError> {
-        let owner = u128::from(self.agent);
+        let parent = u128::from(self.agent);
         let call = self
             .call
             .as_ref()
@@ -241,29 +241,26 @@ impl AgentAccess {
                     }
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     let mut scopes = transaction.open_table(SCOPES)?;
-                    if open_scope(&records, &scopes, owner, &call)?.is_none() {
+                    if open_scope(&records, &scopes, parent, &call)?.is_none() {
                         return Err(StoreError::ScopeClosed);
                     }
                     if let Request::SendMessage(..) = &request {
-                        let agent = records.agent(id)?;
-                        if crate::metadata::agent_parent(&agent.agent.extensions)
-                            != Some((owner, call.as_str()))
-                        {
-                            return Err(StoreError::AgentDenied);
-                        }
+                        check_child_send(&records, &scopes, parent, &call, id)?;
                     }
                     let (agent, wake, ancestors, caller) =
                         crate::store::apply_agent_request(&mut records, &request)?;
                     crate::agents::sync_agent(&mut records, &agent, crate::agents::now_millis())?;
-                    scopes.insert(
-                        id,
-                        serde_json::to_vec(&Scope {
-                            agent: owner,
-                            call,
-                            closing: false,
-                        })?
-                        .as_slice(),
-                    )?;
+                    if let Request::CreateAgent(..) = &request {
+                        scopes.insert(
+                            id,
+                            serde_json::to_vec(&Scope {
+                                agent: parent,
+                                call,
+                                closing: false,
+                            })?
+                            .as_slice(),
+                        )?;
+                    }
                     receipts.insert(key.as_str(), serde_json::to_vec(&request)?.as_slice())?;
                     (wake, ancestors, caller)
                 };
@@ -575,7 +572,7 @@ fn identity(key: &str, kind: u8) -> u128 {
     u128::from_be_bytes(*digest.first_chunk().expect("digest contains 16 bytes"))
 }
 
-fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+fn ancestor<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     ancestor: u128,
     mut agent: u128,
@@ -596,10 +593,40 @@ fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     }
 }
 
-/// Returns the driving call's state and the agents keeping its scope open, or none if closed.
-fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+fn check_child_send<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
-    scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
+    scopes: &impl ReadableTable<u128, &'static [u8]>,
+    caller: u128,
+    sender: &str,
+    child: u128,
+) -> Result<(), StoreError> {
+    let extensions = records.agent(child)?.agent.extensions;
+    let (parent, owner) =
+        crate::metadata::agent_parent(&extensions).ok_or(StoreError::AgentDenied)?;
+    if parent != caller {
+        return Err(StoreError::AgentDenied);
+    }
+    if sender != owner {
+        if extensions.get("scratch.inbox") != Some(&serde_json::Value::Bool(true)) {
+            return Err(StoreError::AgentDenied);
+        }
+        let driver = open_scope(records, scopes, parent, owner)?.ok_or(StoreError::ScopeClosed)?;
+        if !driver.is_async {
+            return Err(StoreError::AgentDenied);
+        }
+    }
+    let scope = scopes.get(child)?.ok_or(StoreError::ScopeClosed)?;
+    let scope: Scope = serde_json::from_slice(scope.value())?;
+    if scope.closing || scope.agent != parent || scope.call != owner {
+        return Err(StoreError::ScopeClosed);
+    }
+    Ok(())
+}
+
+/// Returns the driving call's state and the agents keeping its scope open, or none if closed.
+fn open_scope<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    scopes: &impl ReadableTable<u128, &'static [u8]>,
     mut agent: u128,
     call: &str,
 ) -> Result<Option<OpenScope>, StoreError> {

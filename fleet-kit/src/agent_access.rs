@@ -51,13 +51,15 @@ pub trait Agents {
         extensions: &JsonObject,
     ) -> impl Future<Output = Result<AgentId, Self::Error>> + Send;
 
-    /// Queues a message to the caller or an agent created by this call.
+    /// Queues a message to the caller or one of its children.
     ///
     /// A child's execution lasts until the driving call ends, not until a response or parent turn
     /// ends. A message to the caller comes from the driving call and does not clear a stall.
     /// If still pending when the call resolves, it is consumed immediately before the result.
     /// Attachments must name existing images.
     /// Another call's agent returns [`AccessDenied`](AgentsErrorKind::AccessDenied).
+    /// Scratch exception: an async owner can opt in to messages from other calls of the
+    /// same parent. Sending never changes ownership.
     fn send(
         &self,
         key: &str,

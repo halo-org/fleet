@@ -23,6 +23,9 @@ use fleet_store::{Store, StoreError, WorkspaceRelease};
 use futures_util::{FutureExt as _, StreamExt as _};
 use std::collections::BTreeMap;
 
+#[path = "agent_access/inbox.rs"]
+mod inbox;
+
 fn role() -> Configured<fleet_core::RoleName> {
     Configured {
         name: "assistant".into(),
@@ -69,6 +72,10 @@ fn result(id: &str) -> ToolResult {
 }
 
 async fn root(store: &Store) {
+    root_with(store, vec![call("drive"), call("other")]).await;
+}
+
+async fn root_with(store: &Store, calls: Vec<ModelOutput>) {
     let agent = Agent {
         id: 1.into(),
         role: role(),
@@ -85,13 +92,11 @@ async fn root(store: &Store) {
         .await
         .unwrap();
     store.consume_messages(agent.id, None, true).await.unwrap();
+    let ends_turn = !calls
+        .iter()
+        .any(|output| matches!(output, ModelOutput::ToolCall(call) if !call.is_async));
     store
-        .append_model_response(
-            agent.id,
-            0.into(),
-            true,
-            &response(vec![call("drive"), call("other")]),
-        )
+        .append_model_response(agent.id, 0.into(), ends_turn, &response(calls))
         .await
         .unwrap();
 }
