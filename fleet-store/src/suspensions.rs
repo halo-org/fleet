@@ -40,8 +40,8 @@ pub fn remove(
     agent: &mut AgentRecord,
     call: &mut ToolCallRecord,
 ) -> Result<(), StoreError> {
-    if let Some(suspension) = call.suspension.take()
-        && agent.suspended_tool_calls.remove(&call.call.id)
+    let waiting = agent.suspended_tool_calls.remove(&call.call.id);
+    if let Some(suspension) = call.suspension.take() && waiting
     {
         records.remove(&wake_key(suspension.until, agent.agent.id, &call.call.id))?;
     }
@@ -162,5 +162,20 @@ impl Store {
     /// `next_tool_call_wake`.
     pub fn tool_call_wake_changed(&self) -> impl Future<Output = ()> + Send + use<> {
         self.listeners().listen(Topic::ToolCallWakes)
+    }
+}
+
+impl Store {
+    /// Prototype only: park an already detached call, with no alarm record.
+    pub async fn hold(&self, owner: u128, id: String) -> Result<(), StoreError> {
+        self.worker().call(move |w| w.mutate(owner, |records, agent| {
+            let key = records::key(records::TOOL_CALL, owner, id.as_bytes());
+            let mut call = records.get::<ToolCallRecord>(&key)?.unwrap();
+            assert!(call.is_async() && call.resolved_at.is_none());
+            remove(records, agent, &mut call)?;
+            call.prepared = false;
+            agent.suspended_tool_calls.insert(id);
+            records.put(&key, &call)
+        })).await
     }
 }

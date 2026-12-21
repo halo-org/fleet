@@ -1265,3 +1265,72 @@ fn calls_can_attach_images_from_another_agent_by_id() {
         );
     });
 }
+
+async fn foreground(store: &Store) {
+    let agent = Agent {
+        id: 1.into(),
+        role: role(),
+        extensions: JsonObject::new(),
+    };
+    let message = Message {
+        id: 1.into(),
+        origin: MessageOrigin::Client,
+        mode: MessageMode::Queue,
+        content: vec![],
+    };
+    store
+        .create_agent("root", &agent, Some(&message))
+        .await
+        .unwrap();
+    store.consume_messages(agent.id, None, true).await.unwrap();
+    let ModelOutput::ToolCall(mut spawn) = call("drive") else { unreachable!() };
+    spawn.is_async = false;
+    store
+        .append_model_response(
+            agent.id,
+            0.into(),
+            false,
+            &response(vec![ModelOutput::ToolCall(spawn), call("other")]),
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn hold_a_detached_owner() {
+    let path = std::env::temp_dir().join(format!("fleet-hold-{}.redb", std::process::id()));
+    futures_executor::block_on(async {
+        let parent = 1.into();
+        let child = {
+            let store = Store::open(&path).unwrap();
+            foreground(&store).await;
+            let access = store.agent_access(parent).for_call("drive".into());
+            let child = access.create("child", &role(), &JsonObject::new()).await.unwrap();
+            store.suspend_tool_call(parent, &"other".into(), u64::MAX.into()).await.unwrap();
+            assert_eq!(store.next_tool_call_wake().await.unwrap(), Some(u64::MAX));
+            store.append_tool_result(parent, &result("other")).await.unwrap();
+            store.detach_tool_call(parent, &"drive".into(), &result("drive").output).await.unwrap();
+            store.hold(1, "drive".into()).await.unwrap();
+            answer(&store, parent, vec![ModelOutput::Text("done".into())]).await;
+            child
+        };
+        let store = Store::open(&path).unwrap();
+        store.wake_tool_calls(u64::MAX).await.unwrap();
+        assert_eq!(store.next_tool_call_wake().await.unwrap(), None);
+        assert!(store.agent_state(parent).await.unwrap().unwrap().suspended_tool_calls.contains(&"drive".into()));
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+        let access = store.agent_access(parent).for_call("drive".into());
+        for i in 0..3 {
+            let m = access.send(&i.to_string(), child, &[]).await.unwrap();
+            answer(&store, child, vec![ModelOutput::Text(i.to_string())]).await;
+            assert_eq!(access.wait_for_turn_end(child, m).await.unwrap().payload, TurnEnd::Completed);
+        }
+        assert_eq!(state(&summary(&store,parent,child).await), ChildState::Idle);
+        store.interrupt_tool_calls("close", parent, &["drive".into()]).await.unwrap();
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 0);
+        store.append_tool_result(parent, &result("drive")).await.unwrap();
+        assert!(store.agent_state(parent).await.unwrap().unwrap().suspended_tool_calls.is_empty());
+        assert_eq!(released(&store).await, [child]);
+    });
+    std::fs::remove_file(path).unwrap();
+}
