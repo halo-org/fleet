@@ -1,15 +1,13 @@
-"""One trusted supervisor per private workspace. Only `exchange` runs per generate."""
-
-import json
+# Appended to fake.py in the provider's single-file runner.
+import fcntl
 import secrets
 import signal
 import socket
 import subprocess
-import sys
 from contextlib import suppress
 from pathlib import Path
 
-SOCKET = 'harness.sock'
+SOCKET = 'run/sock'
 LIMIT = 64 * 1024
 MAX_CALLS = 2
 
@@ -40,8 +38,9 @@ class Loop:
     def __init__(self):
         self.process = None
         self.pending = None
-        self.last_resume = None
-        self.last_reply = None
+        self.last_resume = self.last_reply = None
+        self.previews = {}
+        self.cursor = None
 
     def stop(self):
         self.pending = None
@@ -71,12 +70,15 @@ class Loop:
 
     def start(self, context, history):
         self.stop()
-        self.last_resume = self.last_reply = None
+        self.last_resume = None
+        self.previews.clear()
+        self.cursor = None
         self.context = encode(context)
         self.calls = 0
         self.tools = {t['definition']['name']: t for t in context['tools']}
         self.process = subprocess.Popen(
-            [sys.executable, '-I', 'fake.py'], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [sys.executable, '-I', '-S', 'runner.py', 'child'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         self.send({'system': context['system'], 'history': history})
         self.request('initialize')
@@ -98,6 +100,11 @@ class Loop:
     def advance(self, tape):
         while True:
             message = self.receive()
+            if 'delta' in message:
+                if tape or len(self.previews) >= 4:
+                    raise Rejected('unexpected preview')
+                self.cursor = secrets.token_hex(16)
+                return {'type': 'preview', 'delta': message['delta'], 'next': self.cursor}
             if 'final' in message:
                 if tape:
                     raise Rejected('replay ended early')
@@ -121,6 +128,20 @@ class Loop:
             self.answer(result)
 
     def exchange(self, request):
+        if 'next' in request:
+            cursor = request['next']
+            if cursor in self.previews:
+                return self.previews[cursor]
+            if not self.cursor or self.cursor != cursor:
+                return {'type': 'expired'}
+            self.cursor = None
+            self.send({'continue': True})
+            reply = self.advance([])
+            if reply['type'] == 'call':
+                raise Rejected('text before a tool call is unsupported')
+            self.previews[cursor] = reply
+            return reply
+
         action = request['action']
         context = request['context']
         if 'history' in action:
@@ -135,6 +156,7 @@ class Loop:
                 self.process.poll() is not None):
             return {'type': 'expired'}
         self.pending = None
+        self.previews.clear()
         self.answer(action['result'])
         self.last_reply = self.advance([])
         self.last_resume = fingerprint
@@ -145,60 +167,99 @@ def deadline(*_):
     raise Rejected('harness step timed out')
 
 
-def serve():
-    signal.signal(signal.SIGALRM, deadline)
+def step(loop, request, oneshot=False):
+    try:
+        signal.alarm(2)
+        reply = loop.exchange(json.loads(request))
+        while oneshot and reply['type'] == 'preview':
+            reply = loop.exchange({'next': reply['next']})
+        if len(encode(reply)) > LIMIT:
+            raise Rejected('harness reply too large')
+        return encode(reply)
+    except Rejected as error:
+        reason = str(error)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        reason = 'broken harness protocol'
+    finally:
+        signal.alarm(0)
+    loop.stop()
+    loop.last_resume = loop.cursor = None
+    loop.previews.clear()
+    return encode({'type': 'rejected', 'reason': reason})
+
+
+def oneshot():
     loop = Loop()
-    with socket.socket(socket.AF_UNIX) as listener:
-        Path(SOCKET).unlink(missing_ok=True)
-        listener.bind(SOCKET)
-        listener.listen()
+    try:
+        sys.stdout.buffer.write(step(loop, sys.stdin.buffer.read(LIMIT + 1), oneshot=True))
+    finally:
+        loop.stop()
+
+
+def serve():
+    loop = Loop()
+    with socket.socket(fileno=int(sys.argv[2])) as listener:
         listener.settimeout(30)
-        print('ready', flush=True)
         try:
             while True:
                 try:
                     connection, _ = listener.accept()
                 except TimeoutError:
-                    loop.stop()
-                    continue
-                with connection:
+                    return
+                with connection, suppress(OSError):
                     connection.settimeout(4)
-                    try:
-                        request = connection.makefile('rb').read(LIMIT + 1)
-                        if not request:
-                            continue
-                        if request == b'shutdown':
-                            return
-                        signal.alarm(2)
-                        reply = loop.exchange(json.loads(request))
-                        if len(encode(reply)) > LIMIT:
-                            raise Rejected('harness reply too large')
-                    except Rejected as error:
-                        loop.stop()
-                        reply = {'type': 'rejected', 'reason': str(error)}
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                        loop.stop()
-                        reply = {'type': 'rejected', 'reason': 'broken harness protocol'}
-                    finally:
-                        signal.alarm(0)
-                    try:
-                        connection.sendall(encode(reply))
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass  # The caller may retry a consumed resume.
+                    with connection.makefile('rb') as stream:
+                        request = stream.read(LIMIT + 1)
+                    if not request:
+                        continue
+                    if request == b'shutdown':
+                        return
+                    if request == b'poweroff' and os.getpgrp() == os.getpid():
+                        os.killpg(os.getpid(), signal.SIGKILL)
+                    reply = step(loop, request)
+                    connection.sendall(reply)
         finally:
             loop.stop()
+            Path(SOCKET).unlink(missing_ok=True)
 
 
-def exchange():
+def launch():
+    with open('run/owner', 'a') as owner, socket.socket(socket.AF_UNIX) as listener:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        Path(SOCKET).unlink(missing_ok=True)
+        listener.bind(SOCKET)
+        listener.listen()
+        subprocess.Popen(
+            [sys.executable, '-I', '-S', 'runner.py', 'serve', str(listener.fileno())],
+            start_new_session=True, pass_fds=(listener.fileno(), owner.fileno()),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
+def relay():
+    request = sys.stdin.buffer.read(LIMIT + 1)
+    Path('run').mkdir(mode=0o700, exist_ok=True)
     with socket.socket(socket.AF_UNIX) as client:
-        client.connect(SOCKET)
-        client.sendall(sys.stdin.buffer.read(LIMIT + 1))
+        client.settimeout(4)
+        with open('run/launch', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                client.connect(SOCKET)
+            except (FileNotFoundError, ConnectionRefusedError):
+                if 'history' not in json.loads(request).get('action', {}):
+                    send({'type': 'expired'})
+                    return
+                launch()
+                client.connect(SOCKET)
+        client.sendall(request)
         client.shutdown(socket.SHUT_WR)
-        reply = client.makefile('rb').read(LIMIT + 1)
+        with client.makefile('rb') as stream:
+            reply = stream.read(LIMIT + 1)
         if not reply:
             sys.exit('supervisor closed without a reply')
         sys.stdout.buffer.write(reply)
 
 
 if __name__ == '__main__':
-    {'serve': serve, 'exchange': exchange}[sys.argv[1]]()
+    signal.signal(signal.SIGALRM, deadline)
+    {'serve': serve, 'relay': relay, 'child': child, 'oneshot': oneshot}[sys.argv[1]]()

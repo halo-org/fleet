@@ -1,68 +1,161 @@
-# A harness behind `Models` (scratch)
+# Bootstrapping a provider-owned harness (scratch)
 
-Can an external agent own the model loop while Fleet still owns its tools? **Yes for a cooperative, serial loop.** The useful boundary is the harness waiting for a tool answer, not an individual model inference. There are no changes to core, kit, WIT, the server or the parent Cargo workspace.
+**Keep the session, not the exec.** A native `Models` provider can start with an empty
+workspace home and use just `open`, `write` and `exec`. No preinstalled agent, setup
+script, service manager, public listener, reverse callback or always-open connection.
+An ordinary generation takes one open and one finite exec once installed. This is a
+local feasibility result, **not** a live Sprites or vendor CLI integration.
 
-Run on Unix with the repository's Rust toolchain and Python 3:
+This builds on [yield/resume](https://github.com/halo-org/fleet/tree/8736cded03d4943317a4ae298ab314d365a377b7/experiments/harness)
+and the [duplex probe](https://github.com/halo-org/fleet/tree/cce91f8b154170e8b1eedb2d09602955cb867729/probes/sprites-duplex).
+Only this nested experiment changes. No engine, kit, WIT, server or plugin changes.
+
+## Reproduce
+
+Linux, Rust, `/usr/bin/python3` with stdlib, Bash, GNU coreutils and util-linux.
+After fetching public build dependencies, run offline (omit `unshare -rn` if user
+namespaces aren't available):
 
 ```sh
 cd experiments/harness
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo fmt --check
+cargo fetch --locked
+unshare -rn cargo test --offline --locked --workspace
+unshare -rn cargo test --offline --locked --test loop resident_and_one_shot_costs -- --nocapture
+cargo fmt --all --check
+cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 ```
 
-This nested workspace resolves its own lockfile and uses default Clippy lints, not the parent's extra lint groups. Run the checks here, not at the repository root.
+[Tests](tests/loop.rs) use `fleet_core::run`, simulator storage with faults and
+suspensions disabled, a test `Tools` implementation with deterministic output,
+and real local processes. [Fake Sprite](tests/sprite/src/lib.rs) compiles the checked-in
+[Sprites exec module](../../fleet-plugin-sprites/src/exec.rs) by path. It substitutes
+the WIT record shape, intercepts the command query before URL encoding, runs the actual
+Bash wrapper with `exec::body` input and returns buffered multiplexed bytes to
+`exec::parse`. Bash gets only PATH and a fresh temp HOME in `/tmp`; the wrapper also
+uses `/tmp/fleet-exec-<id>` for command spools.
+[Fixture](tests/workspace/mod.rs) stands in for provisioning and atomic replacement;
+it observes counts, injects faults and cleans up. No HTTP, plugin instantiation, real VM,
+model endpoint or credentials. This tests local process survival past **wrapper** exit,
+not what a remote exec gateway does with descendants.
 
-The tests use `fleet_core::run`, the simulator store with faults and suspensions disabled, a deterministic Fleet tool and real local subprocesses. No external model, service, credentials, network transport or Claude installation. This tests a protocol shape, **not** compatibility with Claude Code or a production MCP transport.
+## Binding and launch
 
-## Where the loop lives
+1. The trusted host supplies [Binding](src/binding.rs) over `fleet_kit::Workspaces` for
+   **one dedicated provider environment per agent**, not the role's checkout. It fixes
+   name, configuration, ID and acting agent. Reject a different agent before opening.
+   Model lookup doesn't provision anything. The adapter gets no context selector, read,
+   cancel or release operation. `open` once per generation, reuse the grant through polls.
+2. [Provider](src/lib.rs) embeds [fake.py](fake.py) and [host.py](host.py) as a single
+   script. Every exec checks `.fleet/harness/<sha256>/runner.py` **inside** its launcher.
+   Missing or corrupt? Drain stdin, return a reserved pre-launch status and marker,
+   `write` the bytes with parent creation and run a fresh command once. Identical installs
+   replace atomically. A new package gets a different directory and socket. No local
+   installation cache needed, even when the adapter is reconstructed. A second miss
+   surfaces a retryable installation failure, not another local install. Fresh command IDs,
+   `is_retry=false`; no blind retry of an uncertain command.
+3. Resident mode runs a short Python relay. Under a launch lock it connects to `run/sock`
+   in the package directory (0700 directory, umask 077). Only a history start may spawn
+   a supervisor. On a missing/refused socket, take a lifetime lock before removing a
+   stale entry. Bind and listen before handing the socket and lock to a new session with
+   stdio on `/dev/null`. No inherited wrapper pipes to hold the command open. Exit after
+   30 s idle, including time waiting for a tool. A resume with no live runner expires.
+4. Supervisor launches the cooperative harness child on its own pipes for each new loop.
+   The child asks for tools via a small MCP-shaped JSON-RPC subset. The supervisor parks
+   it at a synchronous call, returns a random pending ID and ends the relay. The adapter
+   checks Fleet's offered tool names and emits `ResponseEnd(ToolCall, continuation)`.
+   Fleet persists, runs the tool and persists the result. The next generation's relay
+   answers that exact RPC; the **same child** may request another tool or finish. The
+   child exits on final text; only the supervisor stays warm between turns.
 
-```text
-Fleet runtime     Models adapter          private workspace           fake harness
-                  WorkspaceAccess::exec   relay -> supervisor        child process
-   generate  ------ start(history, system, tools) ------------------> bootstrap
-                                          <------------------------- initialize/list
-                                          -------------------------> visible tools
-                                          <------------------------- tools/call #3
-   persist   <----- ResponseEnd(ToolCall, continuation)               blocked
-   run tool
-   persist result
-   generate  ------ resume(continuation, ToolResult) ---------------> RPC answer #3
-                                          <------------------------- next call or final
-   persist   <----- ResponseEnd(ToolCall or Text)
-```
+## What persistence buys
 
-* `src/lib.rs` is an agent-bound `Models` implementation. It projects the visible synchronous catalog using Fleet's `ToolNames`, maps only offered names back to exact `ToolKey`s and returns a single `ResponseEnd` per yield. Fleet runs the role's tool through `Tools`, not through a second executor inside the adapter. Error outputs, text and structured content travel back as results. Transport failures are not tool answers.
-* `WorkspaceAccess::exec` writes stdin once and waits for exit. Keeping that command open is not a bidirectional channel. Instead each generation opens the binding and runs a **new** short-lived relay command. A preinstalled supervisor (`host.py serve`) on the workspace side owns the pipes across commands. There is no inbound connection to Fleet. `tests/workspace` supplies a local stand-in with a private temp directory and Unix socket, not an actual remote deployment. Command IDs identify relay executions, not logical resumes; retrying the same workspace command is not assumed safe.
-* `fake.py` decides when to finish, which tool to request and whether to call again based on the result. The supervisor answers a small MCP-shaped JSON-RPC subset over the child's pipes; bootstrap and final are private frames. This inverts normal server launch for the test. A real CLI could instead launch a stdio MCP shim connected to the supervisor, with separate CLI input/output. The existing Fleet MCP plugin consumes external tools, not the reverse. A real integration would need verified CLI lifecycle, noninteractive permissions, native tool restrictions, authentication and sandboxing. Never install this trusted supervisor in a checkout writable by untrusted programs.
+[Workspace exec](../../fleet-kit/src/workspaces.rs) takes one closed input and returns
+only on completion. The wrapper spools both streams and prints keepalives, not model
+deltas. A persistent **foreground exec** waiting for a tool answer cannot first yield
+its request. A persistent **background session** works with split, finite calls.
+Unlike separate FIFO write/read execs (at least two per request/reply), a relay can
+both submit and wait for one boundary in the same exec. No idle exec while Fleet works.
 
-## Failure experiment
+The comparison runs `twice` through two turns on the same home. Three generations per
+turn (call, call, final), two actual tool invocations. `OneShot` has no listener or
+continuations: spawn a fresh child per generation, replay completed calls from Fleet
+history and stop at the next boundary. **Measured** local debug runs, median of three
+isolated runs, time around `drive` including tools and store. Bytes are summed command
+stdin / stdout, not wire bytes. Counts and children are per turn.
 
-The supervisor mints the pending call's random Fleet ID, which doubles as the opaque continuation. It is a correlation handle, not authorization. Keeping the ID at the supervisor makes it stable across a lost resume response. In this fixture the child shares the supervisor's uid and directory. It is trusted: a malicious child could replace the relay or socket, forge IDs or bypass supervisor-side replay checks, deadlines and budgets. The adapter independently checks offered names, not supervisor authenticity. A real deployment needs a protected control channel and isolation from the child. RPC request IDs are private to the child. Resume requires matching provenance and exactly that call's result, the same agent binding, system prompt and tool catalog. A final answer has no token. Core may still find an older token on the next turn; a non-result delta declines it with `InvalidContinuation` so core supplies history.
+| Mode | Turn | open / write / exec | Harness starts | stdin / stdout bytes | ms |
+| --- | --- | --- | ---: | ---: | ---: |
+| Resident | empty | 3 / 1 / 4 | 1 | 1192 / 326 | 835 |
+| Resident | warm | 3 / 0 / 3 | 1 | 1648 / 318 | 680 |
+| OneShot | empty | 3 / 1 / 4 | 3 | 1902 / 326 | 986 |
+| OneShot | warm | 3 / 0 / 3 | 3 | 3768 / 318 | 955 |
 
-The restart test drops the runtime **after** the supervisor has answered the first RPC and received a second call, but **before** Fleet commits that second call. It takes a new partition on the same store and constructs a new adapter:
+* Empty includes a missed launch (resends the first input) and a separate 11,795-byte
+  package write, not counted in stdin. Both pay for Bash, digest verification and a
+  Python command per successful exec. Resident adds one detached supervisor per cold
+  session. It saves child startups, repeated history and 0+1+2 replayed tool requests
+  per turn here, **not** workspace calls. With N calls, naive reconstruction repeats
+  N(N+1)/2 prior requests. Real private inference or side effects could dominate or
+  make replay unsafe. This fake reports zero usage; no billing or remote latency claims.
+* For a warm generation with P preview frames: one open and 1+P execs. The `preview`
+  child waits for an acknowledgement after each delta, proving these arrive before
+  final text exists. The model stream emits TextStart, two TextDeltas, OutputEnd and
+  one authoritative ResponseEnd. Each opaque next cursor costs a fresh exec; batch
+  deltas, don't poll per token. Only text ending in a matching final answer is supported;
+  a preview followed by a tool request stops the child and fails the generation rather
+  than yielding the call. OneShot drains previews internally. Here the limit is
+  four previews, 64 KiB messages, 2 s per step and 5 s per command. A slow real inference
+  needs bounded waits or a pending state, not one indefinitely blocked exec.
+* Logical calls aren't API requests. [Sprites open](../../fleet-plugin-sprites/src/workspaces.rs)
+  reads a marker even warm; write stages then renames. With `api_beta`, those file
+  operations also use exec. Expect roughly six requests for a warm three-generation
+  turn without previews (three marker checks and three relays), before faults or auth
+  refresh. VM creation, marker setup, network, WASM and base64 overhead are not modeled.
+  [Plugin limits](../../fleet-plugin-sprites/README.md#limitations) include 32 concurrent
+  beta execs, 10 MiB input and 590 s wrapped command time. Background work doesn't
+  keep a Sprite awake.
 
-| State remaining | Observed outcome |
-| --- | --- |
-| Live supervisor | An identical resume gets the last cached reply, including the same second call ID. No second write to the child's stdin. |
-| New supervisor, no session | `InvalidContinuation` triggers core's normal history rebuild. A new fake starts from the prior transcript through the user prompt. For each trailing local call/result pair it must request the same tool key and arguments in order. The supervisor answers from the log instead of yielding that call. Only the uncommitted next call gets a fresh ID. |
-| Replayed request differs | Stop before returning an unrelated result or yielding a replacement call. Changing the system prompt exercises this case. The adapter reports `Other` with `Recovery::Never` (stall until intervention), not a completed turn. |
+## Failure probes
 
-Both restart paths preserve the event prefix and run the two Fleet tools once apiece. This is **not exactly-once generation**. There is no durable start key, fencing of competing workers, rollback of external side effects or general model determinism. The cache covers only the last resume. A real harness may need a durable checkpoint or a way to import a transcript without repeating model work. Repeating private actions during replay would be unsafe. A native session ID alone does not establish which pending RPCs survived.
+* **Lost response after remote progress.** Drop Fleet after the first RPC was answered
+  and a second call received, before committing that call. Recreate the adapter and
+  partition. Identical resume returns the same pending ID from the live supervisor's
+  last-resume cache. Dropping the preview stream after its first delta and reconnecting
+  also replays the same cursor. No new child or duplicate answer to the blocked RPC.
+* **Sleep / process loss.** The fixture kills the detached process group, retaining disk
+  and a stale socket. Also tested complete home replacement. The missing resume yields
+  `InvalidContinuation`; [core](../../fleet-core/src/model_request.rs) rebuilds input.
+  Only the fresh history start launches. A new child must match the trailing local
+  tool keys and arguments in order before receiving recorded results. In both cases the
+  committed prefix survives, the uncommitted second ID changes and each tool runs once.
+  Killing between previews likewise yields one tool effect and one committed final text.
+  Live previews are disposable, not a resumable client log.
+* **Divergence.** Foreign tokens, changed context, wrong call IDs or non-result deltas
+  can't resume. A replay mismatch stalls instead of passing an unrelated result or
+  inventing a turn end. Tests also cover hidden/async tools, broken pipes, bounds,
+  timeouts, steering and a subsequent turn. Two calls per loop isn't a spend limit:
+  steering can restart a loop in the same turn.
 
-Other tests exercise the tool error path and a subsequent turn, toolkit mapping, foreign provenance, allowlisting at both boundaries, oversized frames, replies and requests (64 KiB), broken pipes, a hung step (2 s), and a two-call ceiling. Exceeding the ceiling stalls without inventing a turn end. Three boundaries matter:
+## Boundary and gaps
 
-* **Loop, not turn.** Even a fresh host counts replayed calls. But a steer after a result starts a new loop with the earlier calls in its seed transcript instead of the replay suffix. The steering test runs **three** lookups in one Fleet turn under the two-call limit. `ModelInput::User` carries neither queue mode nor turn boundaries. This is not a spend control.
-* **Only adjacent pairs.** Switching to this provider on a foreign tool result, or inserting a tool-origin message between a local call and its result, leaves a transcript the fake cannot bootstrap. This stalls rather than sending the wrong answer to a blocked RPC. A real provider could support transcript import ending in a result, or a lossy summary. Earlier turns remain stored either way.
-* **Waiting for Fleet counts as idle.** A relay gets 5 s. The supervisor reaps the child after 30 s without connections, so even a healthy slow tool can force replay and possible divergence. Dropping a generation does not signal an interrupt to the child.
+Use the resident option when a harness must retain a blocked RPC. Prefer one-shot if
+it can safely import a transcript cheaply. Neither provides exactly-once generation,
+a durable start key, competing-worker fencing, acknowledged cancellation or general
+replay of nondeterministic/private actions. A dropped future doesn't stop remote work.
+One active loop per dedicated environment: locks protect launch, **not** ownership of
+the conversation. Another history start replaces the loop. Only adjacent local call /
+result pairs replay; intertwined messages, detached tools, native reasoning, compaction,
+attachments, asynchronous RPCs and vendor permissions aren't solved.
 
-## Compared with a dedicated harness port
+Zero setup means no manual runner infrastructure **given an authorized workspace**
+with the stated base tools. This is not a sandbox. Paths, IDs, file digests and socket
+permissions do not separate same-uid code. The child, runner and private home are trusted;
+never share them with untrusted tools or expose management credentials. The child PID log
+and shutdown/poweroff socket messages are fixture instrumentation, not provider operations.
 
-| Concern | Existing `Models` | Dedicated turn/session port |
-| --- | --- | --- |
-| Scheduling and log | Reuse reconciliation, tool preparation, interruption, storage conflicts, turn end and provider fallback. Every yield costs a response commit, tool result commit and another generation. | Could keep a live duplex session, but would still need to commit requests before effects and route results through the same scheduler. A direct callback into `Tools::execute` would bypass that contract. |
-| Lifecycle | No explicit run lease, attach, cancel acknowledgement or reason for a dropped stream. A continuation normally stands for a prefix, not a mutable blocked process. | Could identify a run and committed step, fence old owners, reattach, acknowledge results and explicitly stop a session. Needs matching store/recovery semantics; a new trait by itself buys none of those guarantees. |
-| Interaction | One synchronous call at a time. Steering restarts the loop and its budget. No parallel RPCs, detached results, unsolicited events or live progress in this adapter. | Could deliver steering and late results and distinguish progress, waiting, approval and finish while a turn remains open. Requires explicit ordering and interrupt semantics. |
-| History and accounting | Text and tool transcript only. No attachments, opaque reasoning/provider tools, native compaction or token accounting. Zero usage and a disabled default threshold are fake metadata. Foreign continuations are rejected; only this fake's adjacent call/result suffix can be replayed. | Could expose harness checkpoints, per-step usage and transcript import explicitly, but still cannot translate opaque private state or force deterministic replay. |
-
-**Recommendation:** keep a cooperative harness as a provider plus a process host outside core. First validate whether a real harness can isolate all effects behind Fleet tools and recover a blocked request. If Fleet needs durable ownership of an independently running turn, explicit cancellation or bidirectional input during generation, design a dedicated port around those semantics, not around a particular CLI or MCP wire format.
+For product use the host must grant a dedicated environment, manage its ID, lifecycle,
+credentials and cleanup (including old packages). Today's [tool host](../../fleet-wasm/src/wasm_tools.rs)
+binds role workspace access; [model host](../../fleet-wasm/src/wasm_models.rs) does not.
+A WASM provider would need a host-side grant, not arbitrary workspace selection or a
+new duplex contract in core. Validate descendant survival, idle behavior, filesystem
+permissions, real harness replay and credential isolation before relying on this path.

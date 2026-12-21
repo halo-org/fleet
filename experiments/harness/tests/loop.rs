@@ -13,11 +13,11 @@ use fleet_core::{
 use fleet_kit::{CapturedOutput, WorkspaceExit, WorkspaceOutput};
 use fleet_simulator::{AgentSnapshot, Scheduler, Simulator};
 use futures_util::{Stream, TryStreamExt as _, stream};
-use harness_experiment::{Error, Harness};
+use harness_experiment::{Error, Mode};
 use serde_json::json;
-use std::sync::Mutex;
+use std::{fs, os::unix::fs::PermissionsExt as _, sync::Mutex, time::Instant};
 use tokio::time::timeout;
-use workspace::Host;
+use workspace::{Fault, Host};
 
 fn configured<N: From<&'static str>>(name: &'static str) -> Configured<N> {
     Configured {
@@ -149,7 +149,7 @@ impl<'s> Run<'s> {
             &self.sim.error_handler,
             self.sim.store.partition(partition),
             &self.sim.roles,
-            Harness(host),
+            host.provider(),
             &self.lookup,
         );
         tokio::select! {
@@ -212,11 +212,11 @@ async fn error_result_reaches_harness_and_next_turn_sees_history() {
 
 #[tokio::test]
 async fn restart_after_remote_resume_with_or_without_live_session() {
-    for lose_workspace in [false, true] {
+    for loss in ["none", "sleep", "empty"] {
         let scheduler = Scheduler::new(0);
         let run = Run::new(&scheduler, "twice").await;
         let mut host = Host::new();
-        host.lose_second = true;
+        host.fault = Fault::LoseSecond;
         let interrupted = run.drive(&host).await;
         assert_matches!(
             interrupted.events.last().unwrap().payload,
@@ -224,8 +224,13 @@ async fn restart_after_remote_resume_with_or_without_live_session() {
         );
         let lost_reply = host.replies.lock().unwrap()[1].clone();
         assert_eq!(lost_reply["type"], "call");
-        if lose_workspace {
-            host = Host::new();
+        match loss {
+            "sleep" => {
+                host.stop(b"poweroff").unwrap();
+                assert!(host.socket().exists());
+            }
+            "empty" => host = Host::new(),
+            _ => {}
         }
         let resumed = run.drive(&host).await;
         assert_eq!(final_text(&resumed), "found found twice: fleet");
@@ -236,14 +241,187 @@ async fn restart_after_remote_resume_with_or_without_live_session() {
         );
         assert_eq!(resumed.events.len(), 7);
         let replies = host.replies.lock().unwrap();
-        if lose_workspace {
-            assert_eq!(replies[0]["type"], "expired");
-            assert_eq!(replies[1]["arguments"], lost_reply["arguments"]);
-            assert_ne!(replies[1]["id"], lost_reply["id"]);
-        } else {
+        if loss == "none" {
             assert_eq!(replies[2], lost_reply);
+            assert_eq!(host.children(), 1);
+        } else {
+            let offset = if loss == "sleep" { 2 } else { 0 };
+            assert_eq!(replies[offset]["type"], "expired");
+            assert_eq!(replies[offset + 1]["arguments"], lost_reply["arguments"]);
+            assert_ne!(replies[offset + 1]["id"], lost_reply["id"]);
+            assert_eq!(host.children(), if loss == "sleep" { 2 } else { 1 });
+            assert_eq!(host.counts.lock().unwrap().writes, 1);
         }
     }
+}
+
+#[tokio::test]
+async fn scoped_lazy_install_and_repair() {
+    let host = Host::new();
+    let provider = host.provider();
+    let mut ctx = context();
+    provider.get(&ctx.model.name).await.unwrap().unwrap();
+    ctx.agent_id = 2.into();
+    let error = generate(&host, &ctx, None, &[user("once")])
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "wrong workspace agent");
+    assert_eq!(host.counts.lock().unwrap().opens, 0);
+    assert!(host.empty());
+
+    generate(&host, &context(), None, &[user("once")])
+        .await
+        .unwrap();
+    assert_eq!(
+        host.socket()
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        host.socket().metadata().unwrap().permissions().mode() & 0o077,
+        0
+    );
+    let file = host.package().join("runner.py");
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, b"raise Exception('incomplete package')").unwrap();
+    generate(&host, &context(), None, &[user("once")])
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(host.counts.lock().unwrap().writes, 2);
+}
+
+#[tokio::test]
+async fn resident_and_one_shot_costs() {
+    for mode in [Mode::Resident, Mode::OneShot] {
+        let scheduler = Scheduler::new(0);
+        let run = Run::new(&scheduler, "twice").await;
+        let mut host = Host::new();
+        host.mode = mode;
+        for turn in 1..=2 {
+            if turn == 2 {
+                run.sim
+                    .store
+                    .send_message("next", run.agent.id, &message(2, "twice"))
+                    .await
+                    .unwrap();
+            }
+            let start = Instant::now();
+            let snapshot = run.drive(&host).await;
+            let elapsed = start.elapsed();
+            assert_eq!(final_text(&snapshot), "found found twice: fleet");
+            assert_eq!(run.lookup.0.lock().unwrap().len(), 2 * turn);
+            let counts = core::mem::take(&mut *host.counts.lock().unwrap());
+            let children = host.children();
+            println!("{mode:?} turn={turn} {elapsed:?} {counts:?} total_children={children}");
+            assert_eq!(counts.opens, 3);
+            assert_eq!(counts.writes, usize::from(turn == 1));
+            assert_eq!(counts.execs, 3 + counts.writes);
+            assert_eq!(
+                children,
+                if mode == Mode::Resident {
+                    turn
+                } else {
+                    3 * turn
+                }
+            );
+            assert_eq!(host.socket().exists(), mode == Mode::Resident);
+        }
+    }
+}
+
+#[tokio::test]
+async fn previews_arrive_before_final_and_reconnect_at_the_same_cursor() {
+    let host = Host::new();
+    let ctx = context();
+    let first = generate(&host, &ctx, None, &[user("preview")])
+        .await
+        .unwrap();
+    let token = ModelContinuation {
+        token: first.continuation_token.unwrap(),
+        provenance: first.provenance,
+    };
+    let input = [ModelInput::ToolResult(ToolResult {
+        call_id: token.token.clone().into(),
+        output: result("preview"),
+    })];
+    {
+        let provider = host.provider();
+        let mut stream = core::pin::pin!(provider.generate(&ctx, Some(&token), &input));
+        assert_eq!(
+            stream.try_next().await.unwrap(),
+            Some(ModelResponseChunk::TextStart(0))
+        );
+        assert_eq!(
+            stream.try_next().await.unwrap(),
+            Some(ModelResponseChunk::TextDelta(0, "found preview".into()))
+        );
+        assert_eq!(host.replies.lock().unwrap().len(), 2);
+    }
+    let chunks: Vec<_> = host
+        .provider()
+        .generate(&ctx, Some(&token), &input)
+        .try_collect()
+        .await
+        .unwrap();
+    let [
+        ModelResponseChunk::TextStart(0),
+        ModelResponseChunk::TextDelta(0, a),
+        ModelResponseChunk::TextDelta(0, b),
+        ModelResponseChunk::OutputEnd(0, output),
+        ModelResponseChunk::ResponseEnd(response),
+    ] = &chunks[..]
+    else {
+        panic!("{chunks:?}")
+    };
+    assert_eq!(format!("{a}{b}"), "found preview: fleet");
+    assert_eq!(output, &ModelOutput::Text("found preview: fleet".into()));
+    assert_eq!(response.output.as_slice(), core::slice::from_ref(output));
+    let replies = host.replies.lock().unwrap();
+    assert_eq!(replies[1], replies[2]);
+    assert_eq!(host.children(), 1);
+    let counts = host.counts.lock().unwrap();
+    assert_eq!((counts.opens, counts.execs, counts.writes), (3, 6, 1));
+}
+
+#[tokio::test]
+async fn one_shot_drains_previews_without_more_execs() {
+    let scheduler = Scheduler::new(0);
+    let run = Run::new(&scheduler, "preview").await;
+    let mut host = Host::new();
+    host.mode = Mode::OneShot;
+    let snapshot = run.drive(&host).await;
+    assert_eq!(final_text(&snapshot), "found preview: fleet");
+    assert_eq!(host.counts.lock().unwrap().execs, 3);
+    assert_eq!(host.replies.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn sleep_between_previews_rebuilds_from_committed_results() {
+    let scheduler = Scheduler::new(0);
+    let run = Run::new(&scheduler, "preview").await;
+    let mut host = Host::new();
+    host.fault = Fault::SleepAfterPreview;
+    let snapshot = run.drive(&host).await;
+    assert_eq!(final_text(&snapshot), "found preview: fleet");
+    assert_eq!(*run.lookup.0.lock().unwrap(), ["preview"]);
+    assert_eq!(snapshot.events.len(), 5);
+    assert_eq!(host.children(), 2);
+    let replies = host.replies.lock().unwrap();
+    let kinds: Vec<_> = replies
+        .iter()
+        .map(|r| r["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["call", "preview", "expired", "preview", "preview", "final"]
+    );
 }
 
 #[tokio::test]
@@ -251,7 +429,7 @@ async fn steering_restarts_the_loop_and_its_budget_not_the_turn() {
     let scheduler = Scheduler::new(0);
     let run = Run::new(&scheduler, "twice").await;
     let mut host = Host::new();
-    host.lose_second = true;
+    host.fault = Fault::LoseSecond;
     run.drive(&host).await;
     let steer = Message {
         mode: MessageMode::Steer,
@@ -339,7 +517,8 @@ async fn generate(
     token: Option<&ModelContinuation>,
     input: &[ModelInput],
 ) -> Result<ModelResponse, Error> {
-    let chunks: Vec<_> = Harness(host)
+    let chunks: Vec<_> = host
+        .provider()
         .generate(context, token, input)
         .try_collect()
         .await?;
@@ -369,6 +548,16 @@ async fn incompatible_continuations_and_divergent_replay_fail_closed() {
         output: result("once"),
     });
     let delta = core::slice::from_ref(&reply);
+    let wrong = ModelInput::ToolResult(ToolResult {
+        call_id: "unrelated".into(),
+        output: result("once"),
+    });
+    for input in [wrong, user("new turn")] {
+        let error = generate(&host, &context, Some(&continuation), &[input])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ModelsErrorKind::InvalidContinuation);
+    }
     continuation.provenance.model_id = "foreign".into();
     let error = generate(&host, &context, Some(&continuation), delta)
         .await
@@ -438,6 +627,7 @@ async fn bounded_protocol_and_synchronous_allowlist() {
     let mut context = context();
     for (prompt, reason) in [
         ("forbidden", "tool not offered"),
+        ("preface", "text before a tool call is unsupported"),
         ("oversize", "harness frame too large"),
         ("envelope", "harness reply too large"),
         (&"x".repeat(65536), "harness request exceeds 64 KiB"),

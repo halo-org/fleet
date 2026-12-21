@@ -1,23 +1,48 @@
 //! A harness as a Fleet model, backed by a workspace-local supervisor.
 
+mod binding;
+
+pub use binding::Binding;
 use core::fmt;
 use fleet_core::{
-    ContentBlock, Error as _, JsonObject, MessageOrigin, Model, ModelCompactionResponse,
-    ModelContext, ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance,
-    ModelResponse, ModelResponseChunk, ModelUsage, Models, ModelsErrorKind, Recovery, ToolCall,
-    ToolKey, ToolOutput,
+    ContentBlock, JsonObject, MessageOrigin, Model, ModelCompactionResponse, ModelContext,
+    ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance, ModelResponse,
+    ModelResponseChunk, ModelUsage, Models, ModelsErrorKind, Recovery, ToolCall, ToolKey,
+    ToolOutput,
 };
-use fleet_kit::{WorkspaceAccess, WorkspaceCommand, WorkspaceExit};
+use fleet_kit::{WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspaceWrite, Workspaces};
 use fleet_models::{ToolNameRules, ToolNames};
-use futures_util::{Stream, stream};
+use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 const MODEL: &str = "fake-loop";
 const LIMIT: u64 = 64 * 1024;
 
-/// Bound to one agent's dedicated harness workspace.
-pub struct Harness<W>(pub W);
+const RUNNER: &str = concat!(include_str!("../fake.py"), "\n", include_str!("../host.py"));
+const LAUNCH: &str = r#"set -eu
+umask 077
+command -v sha256sum >/dev/null
+if ! test -f "$1/runner.py" || ! printf '%s  %s\n' "$2" "$1/runner.py" | sha256sum --check --status; then
+    cat >/dev/null
+    echo install
+    exit 78
+fi
+cd -- "$1"
+exec python3 -I -S runner.py "$3"
+"#;
+
+pub struct Harness<W> {
+    pub workspace: Binding<W>,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Resident,
+    OneShot,
+}
 
 #[derive(Debug)]
 pub struct Error {
@@ -38,6 +63,10 @@ enum Reply {
     Final {
         text: String,
     },
+    Preview {
+        delta: String,
+        next: String,
+    },
     Expired,
     Rejected {
         reason: String,
@@ -46,7 +75,7 @@ enum Reply {
 
 impl<W> Models for Harness<W>
 where
-    W: WorkspaceAccess + Sync,
+    W: Workspaces + Sync,
     W::Error: Send + Sync,
 {
     type Error = Error;
@@ -66,13 +95,16 @@ where
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
     ) -> impl Stream<Item = Result<ModelResponseChunk, Error>> + Send {
-        stream::once(async move {
+        async_stream::try_stream! {
             let provenance = ModelProvenance {
                 provider_id: "scratch.harness.v1".into(),
                 model_id: MODEL.into(),
             };
             if context.model.name.as_ref() != MODEL || !context.model.config.is_empty() {
-                return Err(Error::reject("unsupported harness configuration"));
+                Err(Error::reject("unsupported harness configuration"))?;
+            }
+            if self.mode == Mode::OneShot && continuation.is_some() {
+                Err(Error::expired())?;
             }
             let action = action(continuation, input, &provenance)?;
             let mut tools = context.tools.iter().filter(|tool| !tool.is_async);
@@ -105,9 +137,27 @@ where
                 },
                 "action": action,
             });
-            let (block, continuation_token) = match self.exchange(context, request).await? {
-                Reply::Expired => return Err(Error::expired()),
-                Reply::Rejected { reason } => return Err(Error::reject(reason)),
+            let workspace = self.workspace.open(context.agent_id).await?;
+            let mut reply = workspace.exchange(self.mode, request).await?;
+            let mut prefix = String::new();
+            let mut previews = 0;
+            while let Reply::Preview { delta, next } = reply {
+                if previews == 0 {
+                    yield ModelResponseChunk::TextStart(0);
+                }
+                previews += 1;
+                if previews > 4 || prefix.len() + delta.len() > LIMIT as usize {
+                    Err(Error::reject("too much preview data"))?;
+                }
+                prefix.push_str(&delta);
+                yield ModelResponseChunk::TextDelta(0, delta);
+                reply = workspace.exchange(self.mode, json!({"next": next})).await?;
+            }
+            let (block, continuation_token) = match reply {
+                Reply::Preview { .. } => unreachable!(),
+                Reply::Expired if continuation.is_some() => Err(Error::expired())?,
+                Reply::Expired => Err(Error::lost("lost harness during generation"))?,
+                Reply::Rejected { reason } => Err(Error::reject(reason))?,
                 Reply::Final { text } => (ModelOutput::Text(text), None),
                 Reply::Call {
                     id,
@@ -123,10 +173,16 @@ where
                         is_async: false,
                         input: arguments,
                     };
-                    (ModelOutput::ToolCall(call), Some(id))
+                    (ModelOutput::ToolCall(call), (self.mode == Mode::Resident).then_some(id))
                 }
             };
-            Ok(ModelResponseChunk::ResponseEnd(ModelResponse {
+            if previews != 0 {
+                if !matches!(&block, ModelOutput::Text(text) if *text == prefix) {
+                    Err(Error::reject("preview and final text disagree"))?;
+                }
+                yield ModelResponseChunk::OutputEnd(0, block.clone());
+            }
+            yield ModelResponseChunk::ResponseEnd(ModelResponse {
                 output: vec![block],
                 continuation_token,
                 provenance,
@@ -137,8 +193,8 @@ where
                     cache_write: 0,
                     context: 0,
                 },
-            }))
-        })
+            });
+        }
     }
 
     async fn compact(
@@ -152,48 +208,64 @@ where
     }
 }
 
-impl<W> Harness<W>
+impl<W> binding::Open<'_, W>
 where
-    W: WorkspaceAccess + Sync,
+    W: Workspaces + Sync,
     W::Error: Send + Sync,
 {
-    async fn exchange(&self, context: &ModelContext, request: Value) -> Result<Reply, Error> {
+    async fn exchange(&self, mode: Mode, request: Value) -> Result<Reply, Error> {
         let stdin = serde_json::to_vec(&request).expect("JSON value");
         if stdin.len() as u64 > LIMIT {
             return Err(Error::reject("harness request exceeds 64 KiB"));
         }
-        let binding = self
-            .0
-            .open()
-            .await
-            .map_err(|e| Error::failure("opening harness workspace", e.recovery(), e))?;
-        if binding.context.agent_id != context.agent_id {
-            return Err(Error::reject("wrong workspace agent"));
-        }
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|e| Error::failure("command ID", Recovery::Unknown, e))?;
-        let nonce = u128::from_le_bytes(bytes);
-        let command = WorkspaceCommand {
-            id: format!("exchange-{nonce:x}"),
-            program: "python3".into(),
-            args: vec!["-I".into(), "host.py".into(), "exchange".into()],
+        let digest = format!("{:x}", Sha256::digest(RUNNER));
+        let directory = format!(".fleet/harness/{digest}");
+        let operation = match mode {
+            Mode::Resident => "relay",
+            Mode::OneShot => "oneshot",
+        };
+        let mut command = WorkspaceCommand {
+            id: command_id()?,
+            program: "bash".into(),
+            args: vec![
+                "-c".into(),
+                LAUNCH.into(),
+                "bash".into(),
+                directory.clone(),
+                digest,
+                operation.into(),
+            ],
             cwd: None,
             env: Default::default(),
             stdin,
             output_limit: LIMIT,
             timeout_ms: 5_000,
         };
-        let response = self
-            .0
-            .exec(&binding, false, &command)
-            .await
-            .map_err(|e| Error::failure("contacting harness supervisor", e.recovery(), e))?;
+        let needs_install = |output: &WorkspaceOutput| {
+            output.exit == WorkspaceExit::Code(78)
+                && output.stdout.head == b"install\n"
+                && output.stdout.omitted == 0
+        };
+        let mut response = self.exec(&command).await?;
+        if needs_install(&response) {
+            self.write(&WorkspaceWrite {
+                path: format!("{directory}/runner.py"),
+                content: RUNNER.as_bytes().to_vec(),
+                expected: None,
+                create_parents: true,
+            })
+            .await?;
+            command.id = command_id()?;
+            response = self.exec(&command).await?;
+            if needs_install(&response) {
+                return Err(Error::lost("runner missing or corrupt after installation"));
+            }
+        }
         if response.exit != WorkspaceExit::Code(0) {
-            return Err(Error {
-                recovery: Recovery::Unknown,
-                ..Error::reject(format!("harness exchange ended: {:?}", response.exit))
-            });
+            return Err(Error::lost(format!(
+                "harness exchange ended: {:?}",
+                response.exit
+            )));
         }
         if response.stdout.omitted != 0 {
             return Err(Error::reject("truncated harness reply"));
@@ -201,6 +273,12 @@ where
         serde_json::from_slice(&response.stdout.head)
             .map_err(|e| Error::failure("invalid harness reply", Recovery::Never, e))
     }
+}
+
+fn command_id() -> Result<String, Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| Error::failure("command ID", Recovery::Unknown, e))?;
+    Ok(format!("exchange-{:032x}", u128::from_le_bytes(bytes)))
 }
 
 fn key(tool: &ToolKey) -> Value {
@@ -284,6 +362,13 @@ fn history(input: &[ModelInput], provenance: &ModelProvenance) -> Result<Vec<Val
 }
 
 impl Error {
+    fn lost(message: impl Into<String>) -> Self {
+        Self {
+            recovery: Recovery::Unknown,
+            ..Self::reject(message)
+        }
+    }
+
     fn expired() -> Self {
         Self {
             kind: ModelsErrorKind::InvalidContinuation,

@@ -1,0 +1,15 @@
+[package]
+name = "sprite"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+base64 = "0.23.1"
+fleet-kit = { path = "../../../../fleet-kit" }
+sha2 = "0.10.9"
+tokio = { version = "1", features = ["process", "io-util"] }

@@ -18,6 +18,8 @@ def rpc(sequence, method, params):
 
 
 def run():
+    with open('children', 'a') as log:
+        print(os.getpid(), file=log)
     seed = json.loads(input())
     query = seed['history'][-1]['user'][0]['text']
     rpc(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {},
@@ -43,6 +45,10 @@ def run():
         send({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
               'params': {'name': name, 'arguments': {'query': query, 'system': seed['system']}}})
         time.sleep(60)
+    if query == 'preface':
+        send({'delta': 'Looking it up'})
+        assert json.loads(input()) == {'continue': True}
+    preview = query == 'preview'
     rounds = {'twice': 2, 'forever': 100}.get(query, 1)
     for turn in range(rounds):
         result = rpc(3 + turn, 'tools/call', {
@@ -51,9 +57,14 @@ def run():
         query = result['content'][0]['text']
         if result['isError']:
             return 'tool error: ' + query
-    return query + ': ' + result['structuredContent']['label']
+    suffix = ': ' + result['structuredContent']['label']
+    if preview:
+        for delta in [query, suffix]:
+            send({'delta': delta})
+            assert json.loads(input()) == {'continue': True}
+    return query + suffix
 
 
-if __name__ == '__main__':
+def child():
     send({'final': run()})
     sys.stdout.close()
