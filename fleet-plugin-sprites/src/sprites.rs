@@ -14,6 +14,9 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{Map, Value};
 use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 
+#[cfg(feature = "probe")]
+mod probe;
+
 /// The connection holding the Sprites API key.
 pub const CONNECTION: &str = "sprites";
 pub const AUTHORITY: &str = "api.sprites.dev";
@@ -470,6 +473,26 @@ async fn send_with(
     api_beta: Option<&str>,
     key: &str,
 ) -> Result<Response, WorkspacesError> {
+    let (mut writer, contents) = bindings::wit_stream::new();
+    let http = prepare(request, api_beta, key, contents)?;
+    let body = request.body.clone();
+    let ((), response) = future::join(
+        async move {
+            writer.write_all(body).await;
+            drop(writer);
+        },
+        client::send(http),
+    )
+    .await;
+    consume(response)
+}
+
+fn prepare(
+    request: &Request,
+    api_beta: Option<&str>,
+    key: &str,
+    contents: StreamReader<u8>,
+) -> Result<HttpRequest, WorkspacesError> {
     let mut headers = vec![(
         "authorization".to_owned(),
         format!("Bearer {key}").into_bytes(),
@@ -499,7 +522,6 @@ async fn send_with(
             format!("invalid Sprites request timeout: {error}"),
         )
     })?;
-    let (mut writer, contents) = bindings::wit_stream::new();
     let (_, trailers) = bindings::wit_future::new(|| Ok(None));
     let (http, _) = HttpRequest::new(headers, Some(contents), trailers, options);
     http.set_method(&request.method).expect("method is valid");
@@ -509,15 +531,12 @@ async fn send_with(
         .expect("authority is valid");
     http.set_path_with_query(Some(&request.path))
         .expect("path is encoded");
-    let body = request.body.clone();
-    let ((), response) = future::join(
-        async move {
-            writer.write_all(body).await;
-            drop(writer);
-        },
-        client::send(http),
-    )
-    .await;
+    Ok(http)
+}
+
+fn consume(
+    response: Result<bindings::wasi::http::types::Response, ErrorCode>,
+) -> Result<Response, WorkspacesError> {
     let response = response.map_err(|error| {
         crate::error(
             WorkspacesErrorKind::Other,
