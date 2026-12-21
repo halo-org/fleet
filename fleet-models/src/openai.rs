@@ -62,8 +62,8 @@ impl Default for OpenAiConfig {
 ///
 /// Model config accepts optional `effort` and `speed` strings. These select the
 /// reasoning effort and service tier. Missing or null values leave them unset.
-/// Reasoning summaries are always requested. On the API service, Astra accepts
-/// `persistent` instead of a fixed effort for a 24-hour reasoning window.
+/// Reasoning summaries are always requested. For Astra, `persistent` requests
+/// a 24-hour reasoning window instead of a fixed effort.
 /// The optional `tools` array accepts `web_search` tool definitions.
 /// Missing, null or empty `tools` disables web search. With [`Self::with_media`],
 /// Astra on the API service also receives `video_read` independently of this setting.
@@ -240,10 +240,10 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         let astra = model == "gpt-6.3-astra" || model.starts_with("gpt-6.3-astra-");
         let reasoning = api::Reasoning::new(config.effort);
         let persistent = reasoning.is_persistent();
-        if persistent && !(astra && matches!(self.service, Service::Api)) {
+        if persistent && !astra {
             return Err(OpenAiError::new(
                 ModelsErrorKind::Other,
-                "persistent reasoning requires GPT-6.3 Astra on the OpenAI API service",
+                "persistent reasoning requires GPT-6.3 Astra",
             )
             .with_recovery(Recovery::Never));
         }

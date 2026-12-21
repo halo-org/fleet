@@ -103,6 +103,17 @@ where
                 let detail = match event {
                     api::Event::Error { detail, error } => error.unwrap_or(detail),
                     api::Event::Failed { response } => response.error.unwrap_or_default(),
+                    api::Event::Incomplete { response }
+                        if response.incomplete_details.as_ref().is_some_and(|detail| {
+                            detail.reason == "reasoning_deadline_exceeded"
+                        }) =>
+                    {
+                        return Err(OpenAiError::new(
+                            ModelsErrorKind::Other,
+                            "persistent reasoning deadline exceeded",
+                        )
+                        .with_recovery(Recovery::Never));
+                    }
                     event => return Ok(event),
                 };
                 let recovery = detail

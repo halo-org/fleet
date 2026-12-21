@@ -176,11 +176,14 @@ fn persistent_checkpoints_require_persistent_replay() {
 
 #[test]
 fn only_explicit_deadline_errors_stall_the_agent() {
-    let http = TestHttp::new([
+    let expired = || {
         sse(&[json!({
             "type": "response.incomplete",
             "response": { "incomplete_details": { "reason": "reasoning_deadline_exceeded" } },
-        })]),
+        })])
+    };
+    let http = TestHttp::new([
+        expired(),
         json_response(
             StatusCode::BAD_REQUEST,
             &json!({
@@ -204,6 +207,11 @@ fn only_explicit_deadline_errors_stall_the_agent() {
         .unwrap_err();
         assert_eq!(error.recovery(), expected);
     }
+
+    let provider = codex(TestHttp::new([expired()]));
+    let error =
+        futures_executor::block_on(provider.compact(&astra(), None, &[], None)).unwrap_err();
+    assert_eq!(error.recovery(), Recovery::Never);
 }
 
 #[test]
@@ -236,13 +244,53 @@ fn only_replays_timing_from_the_same_provider() {
 }
 
 #[test]
-fn rejects_persistent_outside_astra_on_the_api_service() {
-    let mut other = astra();
-    other.model.name = "other".into();
-    for (provider, context) in [
-        (codex(TestHttp::default()), astra()),
-        (models(TestHttp::default()), other),
-    ] {
+fn codex_requests_persistent_reasoning_for_compaction_and_generation() {
+    let checkpoint = json!({ "type": "compaction", "encrypted_content": "saved" });
+    let http = TestHttp::new([
+        response(core::slice::from_ref(&checkpoint), false),
+        response(&[message("Done.", Some("final_answer"))], false),
+    ]);
+    let provider = codex(http.clone());
+    let context = astra();
+    let input = [ModelInput::Assistant(
+        provider.provenance(&context),
+        vec![ModelOutput::Opaque(deadline().to_string())],
+    )];
+
+    futures_executor::block_on(async {
+        let compacted = provider
+            .compact(&context, None, &input, None)
+            .await
+            .unwrap();
+        provider
+            .generate(&context, None, &compacted.input)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    });
+
+    let requests = http.requests();
+    let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
+    let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
+    assert_eq!(
+        compact["input"],
+        json!([deadline(), { "type": "compaction_trigger" }])
+    );
+    assert_eq!(generate["input"], json!([checkpoint]));
+    for request in [compact, generate] {
+        assert_eq!(
+            request["reasoning"]["experimental"]["persistent"]["deadline"],
+            "24h"
+        );
+        assert_eq!(request["tools"][1], json!({ "type": "clock" }));
+    }
+}
+
+#[test]
+fn rejects_persistent_on_other_models() {
+    let mut context = astra();
+    context.model.name = "other".into();
+    for provider in [models(TestHttp::default()), codex(TestHttp::default())] {
         let error = futures_executor::block_on(
             provider
                 .generate(&context, None, &[])
