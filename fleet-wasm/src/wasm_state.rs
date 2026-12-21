@@ -19,6 +19,8 @@ pub struct WasmEnvironment {
     pub config: Arc<str>,
     pub filesystem: WasiFilesystemCtx,
     pub origins: WasmOrigins,
+    #[cfg(all(test, unix))]
+    pub websocket_port: Option<u16>,
     pub process: Arc<WasmProcessAccess>,
     pub credentials: Option<WasmCredentials>,
     pub agents: Option<WasmAgents>,
@@ -45,6 +47,8 @@ pub struct WasmState {
     wasi: WasiCtx,
     http: WasiHttpCtx,
     origins: WasmOrigins,
+    #[cfg(all(test, unix))]
+    websocket_port: Option<u16>,
     process: Arc<WasmProcessAccess>,
     granted: Arc<[WasmCapability]>,
     table: ResourceTable,
@@ -56,6 +60,8 @@ impl WasmState {
             config,
             filesystem,
             origins,
+            #[cfg(all(test, unix))]
+            websocket_port,
             process,
             credentials,
             agents,
@@ -83,6 +89,8 @@ impl WasmState {
             limits: StoreLimits::default(),
             wasi,
             http: WasiHttpCtx::new(),
+            #[cfg(all(test, unix))]
+            websocket_port,
             origins,
             process,
             granted,
@@ -199,6 +207,11 @@ impl WasmState {
     pub fn unavailable(&self, capability: WasmCapability, message: &str) -> String {
         self.require(capability)
             .map_or_else(|denial| denial, |()| message.into())
+    }
+
+    #[cfg(all(test, unix))]
+    pub const fn websocket_port(&self) -> Option<u16> {
+        self.websocket_port
     }
 
     pub const fn table(&mut self) -> &mut ResourceTable {

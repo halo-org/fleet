@@ -313,6 +313,10 @@ impl WasmComponent {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
+mod sprites;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

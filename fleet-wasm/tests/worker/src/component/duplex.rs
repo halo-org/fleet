@@ -43,36 +43,62 @@ async fn challenge(child: &Child) -> Result<Vec<u8>, String> {
     Ok(nonce)
 }
 
-async fn sleeper(name: &str) -> Result<Child, String> {
+async fn shell(name: &str, script: String) -> Result<Child, String> {
     let binding = workspace_access::open()
         .await
         .map_err(|error| error.message)?;
     let command = WorkspaceCommand {
         id: name.into(),
         program: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            format!("(sleep 2; touch {name}) & printf ready; wait"),
-        ],
+        args: vec!["-c".into(), script],
         env: Vec::new(),
         cwd: None,
     };
-    let child = workspace_access::spawn(binding, false, command)
+    workspace_access::spawn(binding, false, command)
         .await
-        .map_err(|error| error.message)?;
+        .map_err(|error| error.message)
+}
+
+async fn early_exit() -> Result<(), String> {
+    let child = shell("early", "head -c 1 >/dev/null; exit 9".into()).await?;
+    let (write, event) = future::join(child.send(Some(vec![1; SIZE])), child.next()).await;
+    if write.is_ok() || !matches!(event?, ProcessEvent::Exit(WorkspaceExit::Code(9))) {
+        return Err("expected exit 9 during an incomplete write".into());
+    }
+    Ok(())
+}
+
+async fn sleeper(name: &str) -> Result<Child, String> {
+    let child = shell(
+        name,
+        format!("(sleep 2; touch {name}) & printf ready; wait"),
+    )
+    .await?;
     if !matches!(child.next().await?, ProcessEvent::Stdout(data) if data == b"ready") {
         return Err("child not ready".into());
     }
     Ok(child)
 }
 
-async fn cancel_blocked_send() -> Result<(), String> {
-    let child = sleeper("delivered").await?;
-    let pending = Box::pin(child.send(Some(vec![1; SIZE])));
+async fn abandon_blocked_io() -> Result<(), String> {
+    let child = shell(
+        "delivered",
+        "head -c 1 >/dev/null; (sleep 2; touch delivered) & printf ready; wait".into(),
+    )
+    .await?;
+    let send = Box::pin(child.send(Some(vec![1; SIZE])));
+    let future::Either::Right((ready, send)) = future::select(send, Box::pin(child.next())).await
+    else {
+        return Err("send completed before the child read a prefix".into());
+    };
+    if !matches!(ready?, ProcessEvent::Stdout(data) if data == b"ready") {
+        return Err("child did not acknowledge prefix".into());
+    }
+    let pending = Box::pin(future::select(send, Box::pin(child.next())));
     let timer = Box::pin(super::monotonic_clock::wait_for(50_000_000));
     match future::select(pending, timer).await {
-        future::Either::Left(_) => return Err("send completed with no pipe reader".into()),
-        future::Either::Right(((), send)) => drop(send),
+        future::Either::Left(_) => return Err("I/O completed on a stalled child".into()),
+        future::Either::Right(((), io)) => drop(io),
     }
     drop(child);
     Ok(())
@@ -94,14 +120,18 @@ pub async fn run(incoming: Listener) -> Result<(), String> {
         .await
         .map_err(|error| error.message)?;
     let (first, request_one) = request(&incoming).await?;
+    child.send(Some(Vec::new())).await?;
     child.send(Some(request_one)).await?;
-    let ((), nonce) = future::try_join(child.send(Some(vec![0; SIZE])), challenge(&child)).await?;
+    let (nonce, ()) = future::try_join(challenge(&child), child.send(Some(vec![0; SIZE]))).await?;
     answer(first, b"challenge".to_vec()).await?;
 
     let (second, request_two) = request(&incoming).await?;
     child.send(Some(nonce)).await?;
     child.send(Some(request_two)).await?;
     child.send(None).await?;
+    if child.send(None).await.is_ok() || child.send(Some(vec![1])).await.is_ok() {
+        return Err("stdin reopened".into());
+    }
     let mut reply = Vec::new();
     loop {
         match child.next().await? {
@@ -111,7 +141,8 @@ pub async fn run(incoming: Listener) -> Result<(), String> {
         }
     }
     drop(child);
-    cancel_blocked_send().await?;
+    early_exit().await?;
+    abandon_blocked_io().await?;
     let live = sleeper("orphan").await?;
     answer(second, reply).await?;
     incoming.closed().await;

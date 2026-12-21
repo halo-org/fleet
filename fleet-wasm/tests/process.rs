@@ -210,9 +210,20 @@ async fn interactive(registry: &WasmRegistry, context: &WorkspaceContext) {
     );
     assert!(child.send(Some(vec![1])).await.is_err());
 
+    // Keep stdin open outside the group until the writer goes away. The leader
+    // exits only after the send has started and the new session exists.
+    let script = r#"
+import os, subprocess, sys
+os.read(0, 1)
+wait = "import select; p = select.poll(); p.register(0, 0); p.poll(10000)"
+subprocess.Popen([sys.executable, "-I", "-c", wait], start_new_session=True,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(9)
+"#;
     let early = WorkspaceCommand {
         id: "early".into(),
-        args: vec!["-c".into(), "exit 9".into()],
+        program: "/usr/bin/python3".into(),
+        args: vec!["-I".into(), "-c".into(), script.into()],
         ..cmd
     };
     let child = registry.spawn(context, false, &early).await.unwrap();

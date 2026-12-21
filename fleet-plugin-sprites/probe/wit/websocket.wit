@@ -1,0 +1,15 @@
+package fleet:probe;
+
+/// A WebSocket on a host-bound loopback origin. Drop disconnects.
+interface websocket {
+    variant message { text(string), binary(list<u8>) }
+    resource socket {
+        send: async func(data: message) -> result<_, string>;
+        receive: async func() -> result<message, string>;
+    }
+    connect: async func(path: string, headers: list<tuple<string, string>>) -> result<socket, string>;
+}
+
+world transport {
+    import websocket;
+}

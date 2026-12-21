@@ -277,14 +277,17 @@ impl Guest for Sprites {
         replace(&sprite, &path, file.content, file.create_parents).await
     }
 
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "no live transport in this prototype"
+    #[cfg_attr(
+        not(feature = "probe"),
+        expect(
+            clippy::unused_async_trait_impl,
+            reason = "no transport without the probe"
+        )
     )]
     async fn spawn(
-        _: WorkspaceContext,
+        context: WorkspaceContext,
         is_retry: bool,
-        _: bindings::fleet::providers::types::WorkspaceCommand,
+        command: bindings::fleet::providers::types::WorkspaceCommand,
     ) -> Result<children::Child, WorkspacesError> {
         if is_retry {
             return Err(crate::error(
@@ -292,10 +295,35 @@ impl Guest for Sprites {
                 "the command may already have run",
             ));
         }
-        Err(crate::error(WorkspacesErrorKind::Other, UNSUPPORTED))
+        #[cfg(feature = "probe")]
+        {
+            let (config, sprite) = load(&context)?;
+            if !config.env.is_empty()
+                || !command.env.is_empty()
+                || command.cwd.is_some()
+                || config.repos.is_some()
+            {
+                return Err(crate::error(
+                    WorkspacesErrorKind::InvalidConfiguration,
+                    "the WebSocket probe requires the default directory and environment",
+                ));
+            }
+            sprite.spawn(command).await
+        }
+        #[cfg(not(feature = "probe"))]
+        {
+            drop((context, command));
+            Err(crate::error(WorkspacesErrorKind::Other, UNSUPPORTED))
+        }
     }
 
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
+        if cfg!(feature = "probe") {
+            return Err(crate::error(
+                WorkspacesErrorKind::Other,
+                "WebSocket commands cannot be cancelled by ID in this probe",
+            ));
+        }
         let (_, sprite, _) = parse(&context)?;
         let args = vec![
             "-c".into(),
@@ -313,14 +341,18 @@ impl Guest for Sprites {
     }
 }
 
-const UNSUPPORTED: &str = "Sprites live process transport is not implemented in this prototype";
+#[cfg(not(feature = "probe"))]
+const UNSUPPORTED: &str = "Sprites live process transport requires the loopback probe";
 
+#[cfg(not(feature = "probe"))]
 impl children::Guest for Sprites {
     type Child = Unsupported;
 }
 
+#[cfg(not(feature = "probe"))]
 pub struct Unsupported;
 
+#[cfg(not(feature = "probe"))]
 #[expect(
     clippy::unused_async_trait_impl,
     reason = "no live transport in this prototype"

@@ -20,6 +20,9 @@ pub struct WasmCapabilities {
     pub workers: bool,
     /// Origins that outgoing HTTP requests may use.
     pub http: Vec<WasmOrigin>,
+    /// Loopback port of the WebSocket test peer.
+    #[cfg(all(test, unix))]
+    pub websocket_port: Option<u16>,
     /// Directories available to the provider.
     pub filesystem: Vec<WasmMount>,
     /// Programs that can run with host permissions outside the WASI sandbox.

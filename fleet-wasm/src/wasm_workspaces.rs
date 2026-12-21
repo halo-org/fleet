@@ -246,8 +246,15 @@ impl WasmWorkspaces {
                     };
                     let read = async {
                         while let Some(reply) = reads.recv().await {
-                            let result = process.call_next(accessor, child).await;
-                            if !respond(reply, result.map(|r| r.map(Into::into))) {
+                            let result = process
+                                .call_next(accessor, child)
+                                .await
+                                .map(|r| r.map(Into::into));
+                            let terminal = !matches!(
+                                result,
+                                Ok(Ok(ProcessEvent::Stdout(_) | ProcessEvent::Stderr(_)))
+                            );
+                            if !respond(reply, result) || terminal {
                                 break;
                             }
                         }

@@ -1,13 +1,13 @@
+#[path = "session.rs"]
+mod session;
+
+use self::session::{Fixed, object, steps};
 use super::{common, module};
 use core::{pin::pin, time::Duration};
 use fleet_core::{
-    Configured, ConfiguredTool, ContentBlock, JsonObject, PromptContext, PromptOutput,
-    Prompts as _, ToolContext, ToolEvent, Tools as _,
+    Configured, ConfiguredTool, ContentBlock, JsonObject, ToolContext, ToolEvent, Tools as _,
 };
-use fleet_kit::{
-    WorkspaceAccess, WorkspaceBinding, WorkspaceCommand, WorkspaceContext, WorkspaceProcess,
-    WorkspaceWrite, Workspaces as _,
-};
+use fleet_kit::{WorkspaceBinding, WorkspaceContext, Workspaces as _};
 use fleet_wasm::{
     Wasm, WasmCapabilities, WasmError, WasmMount, WasmProcessAccess, WasmRegistry,
     WasmWorkspaceAccess,
@@ -21,61 +21,7 @@ use tokio::{
     time::timeout,
 };
 
-#[derive(Clone)]
-struct Fixed {
-    registry: WasmRegistry,
-    binding: WorkspaceBinding,
-}
-
-impl WorkspaceAccess for Fixed {
-    type Error = WasmError;
-
-    async fn open(&self) -> Result<WorkspaceBinding, Self::Error> {
-        self.registry.open(&self.binding.context).await?;
-        Ok(self.binding.clone())
-    }
-    async fn read(
-        &self,
-        binding: &WorkspaceBinding,
-        path: &str,
-        limit: u64,
-    ) -> Result<Vec<u8>, Self::Error> {
-        assert_eq!(binding, &self.binding);
-        self.registry.read(&self.binding.context, path, limit).await
-    }
-    async fn write(
-        &self,
-        binding: &WorkspaceBinding,
-        file: &WorkspaceWrite,
-    ) -> Result<(), Self::Error> {
-        assert_eq!(binding, &self.binding);
-        self.registry.write(&self.binding.context, file).await
-    }
-    async fn spawn(
-        &self,
-        binding: &WorkspaceBinding,
-        retry: bool,
-        command: &WorkspaceCommand,
-    ) -> Result<Box<dyn WorkspaceProcess>, Self::Error> {
-        assert_eq!(binding, &self.binding);
-        self.registry
-            .spawn(&self.binding.context, retry, command)
-            .await
-    }
-    async fn cancel(&self, binding: &WorkspaceBinding, id: &str) -> Result<(), Self::Error> {
-        assert_eq!(binding, &self.binding);
-        self.registry.cancel(&self.binding.context, id).await
-    }
-}
-
-fn object(value: Value) -> JsonObject {
-    let Value::Object(object) = value else {
-        panic!("expected an object")
-    };
-    object
-}
-
-fn providers(path: &Path) -> WasmRegistry {
+async fn providers(path: &Path) -> WasmRegistry {
     let wasm = Wasm::new().unwrap();
     let workspaces = WasmRegistry::new();
     let mount = |dir: &Path, guest: &str| WasmMount {
@@ -112,6 +58,7 @@ fn providers(path: &Path) -> WasmRegistry {
             directory: None,
         },
     };
+    fixed.registry.open(&fixed.binding.context).await.unwrap();
     let registry = WasmRegistry::new();
     let worker = wasm
         .provider(
@@ -164,28 +111,6 @@ async fn peer(listener: UnixListener) {
     socket.write_all(b"verified").await.unwrap();
 }
 
-async fn steps(registry: &WasmRegistry) {
-    let context = PromptContext {
-        prompt: Configured {
-            name: "worker:session".into(),
-            config: object(json!({"duplex": true})),
-        },
-        agent_id: 1.into(),
-    };
-    for (step, expected) in [(1, "challenge"), (2, "verified")] {
-        let response = registry
-            .render(&context, &object(json!({"step": step})))
-            .await
-            .unwrap();
-        assert_eq!(
-            response.output,
-            [PromptOutput::Assistant(vec![ContentBlock::Text(
-                expected.into()
-            )])]
-        );
-    }
-}
-
 async fn bash(registry: &WasmRegistry, id: &str, input: Value) -> String {
     let context = ToolContext {
         tool: ConfiguredTool::Tool(Configured {
@@ -214,12 +139,12 @@ fn two_prompt_stores_one_worker_and_one_workspace_child() {
     drop(fs::remove_dir_all(&directory));
     fs::create_dir_all(directory.join("state")).unwrap();
     fs::write(directory.join("relay.py"), include_bytes!("relay.py")).unwrap();
-    let registry = providers(&directory);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
+            let registry = providers(&directory).await;
             let capture = json!({ "command": "printf 0123456789; printf ABCD >&2; exit 4" });
             let output = bash(&registry, "capture", capture).await;
             assert_eq!(
