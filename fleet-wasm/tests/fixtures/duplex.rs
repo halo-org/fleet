@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+#[path = "pressure.rs"]
+mod pressure;
+
 use super::{common, module};
 use core::{pin::pin, time::Duration};
 use fleet_core::{
@@ -75,7 +79,7 @@ fn object(value: Value) -> JsonObject {
     object
 }
 
-fn providers(path: &Path) -> WasmRegistry {
+fn providers(path: &Path) -> (WasmRegistry, Fixed) {
     let wasm = Wasm::new().unwrap();
     let workspaces = WasmRegistry::new();
     let mount = |dir: &Path, guest: &str| WasmMount {
@@ -125,6 +129,7 @@ fn providers(path: &Path) -> WasmRegistry {
         )
         .unwrap();
     registry.insert("worker", worker).unwrap();
+    let access = fixed.clone();
     let tools = wasm
         .provider(
             &wasm.compile(&module("fleet_plugin_tools")).unwrap(),
@@ -132,7 +137,7 @@ fn providers(path: &Path) -> WasmRegistry {
             WasmCapabilities {
                 workspace_access: Some(WasmWorkspaceAccess::new(move |id| {
                     assert_eq!(id, 9.into());
-                    fixed.clone()
+                    access.clone()
                 })),
                 call_state: Some(common::call_state()),
                 ..WasmCapabilities::default()
@@ -140,7 +145,7 @@ fn providers(path: &Path) -> WasmRegistry {
         )
         .unwrap();
     registry.insert("tools", tools).unwrap();
-    registry
+    (registry, fixed)
 }
 
 async fn peer(listener: UnixListener) {
@@ -208,13 +213,19 @@ async fn bash(registry: &WasmRegistry, id: &str, input: Value) -> String {
     text.clone()
 }
 
+#[cfg(target_os = "linux")]
+fn process_path(dir: &Path, name: &str) -> std::path::PathBuf {
+    let id = fs::read_to_string(dir.join(name)).unwrap();
+    Path::new("/proc").join(id.trim().parse::<u32>().unwrap().to_string())
+}
+
 #[test]
 fn two_prompt_stores_one_worker_and_one_workspace_child() {
     let directory = std::env::temp_dir().join(format!("fleet-duplex-{}", std::process::id()));
     drop(fs::remove_dir_all(&directory));
     fs::create_dir_all(directory.join("state")).unwrap();
     fs::write(directory.join("relay.py"), include_bytes!("relay.py")).unwrap();
-    let registry = providers(&directory);
+    let (registry, _) = providers(&directory);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -240,11 +251,25 @@ fn two_prompt_stores_one_worker_and_one_workspace_child() {
             )
             .await
             .unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                let cancelled = process_path(&directory, "delivered.pid");
+                timeout(Duration::from_secs(1), async {
+                    while cancelled.try_exists().unwrap() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(process_path(&directory, "orphan.pid").exists());
+            }
             registry.shutdown().await;
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert!(!directory.join("leaked").exists());
             assert!(!directory.join("delivered").exists());
             assert!(!directory.join("orphan").exists());
+            #[cfg(target_os = "linux")]
+            assert!(!process_path(&directory, "orphan.pid").try_exists().unwrap());
         });
     fs::remove_dir_all(directory).unwrap();
 }

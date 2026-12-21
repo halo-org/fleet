@@ -52,7 +52,7 @@ async fn sleeper(name: &str) -> Result<Child, String> {
         program: "/bin/sh".into(),
         args: vec![
             "-c".into(),
-            format!("(sleep 2; touch {name}) & printf ready; wait"),
+            format!("echo $$ > {name}.pid; (sleep 2; touch {name}) & printf ready; wait"),
         ],
         env: Vec::new(),
         cwd: None,
@@ -66,13 +66,24 @@ async fn sleeper(name: &str) -> Result<Child, String> {
     Ok(child)
 }
 
-async fn cancel_blocked_send() -> Result<(), String> {
+async fn cancel_blocked_io() -> Result<(), String> {
     let child = sleeper("delivered").await?;
-    let pending = Box::pin(child.send(Some(vec![1; SIZE])));
+    let pending = future::select(
+        Box::pin(child.send(Some(vec![1; SIZE]))),
+        Box::pin(child.next()),
+    );
     let timer = Box::pin(super::monotonic_clock::wait_for(50_000_000));
     match future::select(pending, timer).await {
-        future::Either::Left(_) => return Err("send completed with no pipe reader".into()),
-        future::Either::Right(((), send)) => drop(send),
+        future::Either::Left((result, _)) => match result {
+            future::Either::Left((sent, _)) => {
+                sent?;
+                return Err("send completed with no pipe reader".into());
+            }
+            future::Either::Right((event, _)) => {
+                return Err(format!("unexpected event on idle child: {:?}", event?));
+            }
+        },
+        future::Either::Right(((), io)) => drop(io),
     }
     drop(child);
     Ok(())
@@ -111,7 +122,7 @@ pub async fn run(incoming: Listener) -> Result<(), String> {
         }
     }
     drop(child);
-    cancel_blocked_send().await?;
+    cancel_blocked_io().await?;
     let live = sleeper("orphan").await?;
     answer(second, reply).await?;
     incoming.closed().await;

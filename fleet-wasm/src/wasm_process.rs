@@ -252,9 +252,11 @@ fn pipe(
     event: fn(Vec<u8>) -> ProcessEvent,
 ) -> impl futures_util::Stream<Item = Result<ProcessEvent, String>> {
     stream::try_unfold(reader, move |mut reader| async move {
-        let mut data = vec![0; 16 * 1024];
-        let count = reader.read(&mut data).await.map_err(|e| e.to_string())?;
-        data.truncate(count);
+        let mut data = Vec::with_capacity(64 * 1024);
+        let count = reader
+            .read_buf(&mut data)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok((count != 0).then(|| (event(data), reader)))
     })
 }
