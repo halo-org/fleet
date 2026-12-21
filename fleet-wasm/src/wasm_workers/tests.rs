@@ -9,7 +9,10 @@ use std::{
     sync::OnceLock,
 };
 
-fn run(future: impl Future<Output = ()>) {
+#[cfg(target_os = "linux")]
+mod login;
+
+fn run<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -17,8 +20,8 @@ fn run(future: impl Future<Output = ()>) {
         .block_on(async {
             tokio::time::timeout(Duration::from_secs(15), future)
                 .await
-                .unwrap();
-        });
+                .unwrap()
+        })
 }
 
 /// Loads the worker from `FLEET_TEST_WASM`, or builds it if that is unset.
@@ -104,6 +107,17 @@ async fn render(provider: &WasmRegistry, context: PromptContext, text: &str) -> 
 }
 
 #[cfg(target_os = "linux")]
+async fn wait_for_exit(pid: u32) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn reconnect_to_worker_owned_child() {
     async fn call(registry: &WasmRegistry, name: &str, text: &str) -> String {
@@ -124,16 +138,6 @@ fn reconnect_to_worker_owned_child() {
             .unwrap();
         assert!(Path::new(&format!("/proc/{pid}")).exists());
         pid
-    }
-
-    async fn reaped(pid: u32) {
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while Path::new(&format!("/proc/{pid}")).exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 
     let wasm = Wasm::new().unwrap();
@@ -165,15 +169,15 @@ fn reconnect_to_worker_owned_child() {
         assert_eq!(wrong, "no session");
         let result = call(&registry, "session", &reply).await;
         assert_eq!(result, format!("accepted:{pid}\n"));
-        reaped(pid).await;
+        wait_for_exit(pid).await;
 
         let abandoned = start(&registry, "abandoned").await;
-        reaped(abandoned).await;
+        wait_for_exit(abandoned).await;
 
         let old = start(&registry, "reload").await;
         let replaced = registry.insert("test", load()).unwrap().unwrap();
         replaced.shutdown().await;
-        reaped(old).await;
+        wait_for_exit(old).await;
         let stale = call(&registry, "reload", &format!("reply:{old}")).await;
         assert_eq!(stale, "no session");
         registry.shutdown().await;

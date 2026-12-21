@@ -1,0 +1,48 @@
+package fleet:probe;
+
+/// One native sign-in at a time per configured provider.
+interface login {
+    record reply {
+        id: string,
+        code: string,
+    }
+
+    variant action {
+        status,
+        start,
+        /// Attempt ID and one bounded reply, only when requested.
+        answer(reply),
+        /// Attempt ID. Request cancellation, then poll until terminal.
+        cancel(string),
+    }
+
+    record prompt {
+        url: string,
+        needs-code: bool,
+    }
+
+    variant phase {
+        /// Still running. Poll without requesting new input.
+        pending,
+        challenge(prompt),
+        complete,
+        failed,
+        cancelled,
+        expired,
+    }
+
+    record attempt {
+        id: string,
+        state: phase,
+    }
+
+    enum rejection { busy, stale, invalid, unavailable }
+
+    /// Only status is safe to retry. None means no current attempt.
+    /// If a known attempt disappeared, its outcome is unknown. Verify before restarting.
+    update: async func(request: action) -> result<option<attempt>, rejection>;
+}
+
+world login-provider {
+    export login;
+}

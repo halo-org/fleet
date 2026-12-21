@@ -16,6 +16,8 @@ test = false
 doctest = false
 
 [dependencies]
+futures-channel = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 wit-bindgen = { workspace = true, features = ["async", "async-spawn", "macros", "realloc", "std"] }

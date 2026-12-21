@@ -3,6 +3,7 @@
 This fixture exports an ordinary prompt provider and a private worker from the
 same component. Fresh prompt calls exchange bytes with a persistent echo worker.
 It also exercises startup failure and shutdown of a CPU-bound worker.
+See [native sign-in](LOGIN.md) for the separate login export and offline tests.
 
 `cargo test --offline --locked -p fleet-wasm --lib reconnect_to_worker_owned_child`
 uses Linux `/proc` and grants only `/bin/sh -c` with the exact `challenge.sh` script.

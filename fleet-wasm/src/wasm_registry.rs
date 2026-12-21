@@ -24,6 +24,10 @@ use std::{
 };
 use wasmtime::component::{Component, InstancePre, Linker};
 
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub mod login;
+
 /// Named WebAssembly providers that can change while in use.
 ///
 /// Names use `namespace:item`. Only the first colon separates the namespace. Clones share

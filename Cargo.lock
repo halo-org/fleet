@@ -819,6 +819,7 @@ dependencies = [
  "http",
  "rustix",
  "serde_json",
+ "tempfile",
  "tokio",
  "wasmtime",
  "wasmtime-wasi",
@@ -830,7 +831,9 @@ dependencies = [
 name = "fleet-wasm-test-worker"
 version = "0.0.0"
 dependencies = [
+ "futures-channel",
  "futures-util",
+ "serde",
  "serde_json",
  "wit-bindgen",
 ]

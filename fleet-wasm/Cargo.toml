@@ -31,4 +31,5 @@ tokio = { workspace = true, features = ["signal"] }
 [dev-dependencies]
 fleet-store = { workspace = true, features = ["blobs", "roles", "subagents", "tool-calls"] }
 fleet-workspaces.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util", "time"] }
