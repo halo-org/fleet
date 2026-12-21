@@ -2,6 +2,35 @@
 
 No, for this experiment. These are **offline transport probes**, not a working Fleet plugin. `probe.py` invokes the current Sprites plugin's actual buffered Bash command wrapper locally in a temporary home. It simulates the provider's open/write with an empty directory and three copied files, not a cloud account, isolation boundary, new Fleet API or permission grant.
 
+## How far can Claude Code be constrained?
+
+**Fleet-only tool surface: yes on this build through a loopback gateway. Raw, single-request model transport: no.** Signed-in first-party behavior is untested. [controls.mjs](controls.mjs) is the proposed SDK configuration, separate from the earlier bootstrap. [controls.py](controls.py) checks actual Messages requests, SDK events, local effects and counterexamples. Tested `@anthropic-ai/claude-agent-sdk` 0.3.353 with its unmodified Linux x64 Claude Code 2.1.353, Node 26.10.0. Use the `npm ci` below, then run `./controls.sh` (not the sign-in probe). It uses `env -i`, `unshare -rn --pid --fork`, loopback only, disposable homes, fresh processes and synthetic SSE. No login, real credentials, live inference or billing.
+
+**Auth path.** No API key or token environment variables. Each disposable Linux `CLAUDE_CONFIG_DIR` has an artificial unexpired `.credentials.json`. Every inference carried the expected dummy bearer and the file stayed byte-identical across launches. Adding `--bare` produced “Not logged in” and zero requests. This tests credential lookup, not real account acceptance, policy, refresh, keychains, subscription eligibility or first-party routing. Keep account state in a private provider environment, not an agent workspace or a copy of a user's profile.
+
+**Exact controls.** The test prints the SDK's actual argv. For the one-tool case, in addition to stream framing, model and initialization flags:
+
+```text
+--safe-mode --restricted --disable-slash-commands --no-chrome
+--tools= --setting-sources= --strict-mcp-config
+--permission-mode=dontAsk --permission-prompts=none --max-turns=1
+--allowedTools=mcp__fleet__propose0
+--disallowedTools=<SDK BUILTIN_TOOL_NAMES plus Task, comma-separated>
+```
+
+- `verbatimPrompts:true`, custom `systemPrompt` with `snapshot:false`, no fallback model, `promptSuggestions:false`. Only in-process Fleet MCP stubs; no tools with effects. `tools:[]` removes built-ins. The supplemental deny list isn't exhaustive. `PostToolBatch` still fires despite `disableAllHooks` and returns `continue:false`. Check declared tools at init and compare original calls with **all** receipts and batch IDs before exporting proposals. Neither `allowedTools` nor stopping after execution enforces isolation.
+- `settingsDelivery:"initialize"`. See `settings` in the driver for the exact booleans, including `disableAllHooks`, `disableBundledSkills`, `disableClaudeAiConnectors`, memory, compaction, sync, workflow and model-switch settings. Explicitly set six observed `cc-plugin-…@builtin` IDs to false. This list is version-specific. Pass no external plugins, servers or agent definitions.
+- Clean PATH, HOME, TMPDIR, `CLAUDE_CONFIG_DIR`, loopback `ANTHROPIC_BASE_URL` (fixture only), `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `ENABLE_TOOL_SEARCH=false`, `CLAUDE_CODE_MAX_RETRIES=0`. This is a tested combination, not proof every switch is necessary or every account feature is disabled. The CLI's `--help` explicitly preserves managed policy in safe mode. Network isolation, not telemetry flags, kept the tests offline.
+
+**Observed limits and controls:**
+
+- **Settings and extensions.** With discovery enabled, user/project/local and installed-plugin hooks plus global and project MCP commands wrote six markers. Instructions, rules, memory, `@file`, command, agent and skill fixtures were visible. Tight: no markers, stray header or instruction text; only Fleet MCP; no plugins, skills or slash commands listed. Explicit SDK plugin still listed if passed. Safe mode alone retained Bash and built-ins.
+- **Input.** Empty settings sources with verbatim input still loaded `MEMORY.md` in the baseline. Without verbatim input even the tight profile read `@example.txt` despite `tools:[]`. Tight: file mention, `/clear`, `/compact`, `/model opus`, custom command and `!` text sent literally. Custom system still preceded by billing marker and SDK identity. User context still included cwd, OS, guidance, model and date.
+- **Tools.** All 40 long-description Fleet schemas eager on wire, vs `ToolSearch` + placeholder with search explicitly enabled. No native declarations. `Explore`, `general-purpose`, `Plan` still listed even with `agents:{}`. Background control explicitly refused. 15 fabricated native/unknown calls mixed with one valid proposal yielded 15 tool errors, no task events, subagent, marker, edit or extra request. Rejected whole batch despite SDK success. Also rejected wrong type and dropped field. Explicitly enabling Bash wrote the marker before batch stop.
+- **Switch and state.** Fork at last assistant UUID: Sonnet 4.6 → Haiku 4.5 with changed prompt, both calls and committed results, no private receipts. Old model reminder remained; CLI appended the new one **inside the last string tool result**. Not byte-faithful. Disabling persistence removed project transcript but not global config. Broken `.claude.json` prevented startup.
+- **Auto-compaction.** Five launches, `--autocompact 100000`, synthetic prior usage 110k: baseline compact boundary and three requests on final launch (including summary work), tight one request with original history. At 205k tight failed locally with prompt too long. Fleet needs its own context strategy.
+- **Turn cap.** With batch stop, two proposals in one request despite `num_turns > 1`. Without stop, cap 1 errored **after** stub invocation; cap 2 sent receipt back. Zero retries stopped a simulated HTTP 500 retry. Even at cap 1 and zero retries, a single synthetic `max_tokens` or `refusal` led to **a second request** to the same model. The fixture then returned `end_turn`. Do not treat this as a hard request or cost bound.
+
 ## Private model bootstrap (scratch)
 
 From `probes/step`, Linux x64 glibc, Node 26 + npm 11, Python 3.14, Bash, GNU coreutils, `flock`, `ip`, unprivileged user, network and PID namespaces:

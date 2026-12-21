@@ -23,7 +23,7 @@ class Model(BaseHTTPRequestHandler):
         tools = [("mcp__fleet__test", {})] * [2, 1, 0, 0][n]
         self.respond(j, n, tools)
 
-    def respond(self, j, n, tools):
+    def respond(self, j, n, tools, *, input_tokens=40, stop_reason=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -42,7 +42,7 @@ class Model(BaseHTTPRequestHandler):
                 "id": f"msg_{n}",
                 "content": [],
                 "stop_reason": None,
-                "usage": {"input_tokens": 40, "output_tokens": 1},
+                "usage": {"input_tokens": input_tokens, "output_tokens": 1},
             },
         )
         for index in range(len(tools) or 1):
@@ -64,7 +64,7 @@ class Model(BaseHTTPRequestHandler):
         send(
             "message_delta",
             delta={
-                "stop_reason": "tool_use" if tools else "end_turn",
+                "stop_reason": stop_reason or ("tool_use" if tools else "end_turn"),
                 "stop_sequence": None,
             },
             usage={"output_tokens": 35},
