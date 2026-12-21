@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "claude-cold-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+fleet-core = { path = "../../fleet-core" }
+fleet-simulator = { path = "../../fleet-simulator" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = "1"

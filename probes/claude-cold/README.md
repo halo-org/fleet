@@ -2,21 +2,22 @@
 
 **Use Fleet history, not the tip of a native session, as the authority.** The most robust path here is a fresh `query` with a portable transcript and the current prompt. A fork at a verified clean turn plus a portable suffix also worked. Forking _inside_ a tool batch can preserve native roles, but needs much stronger preconditions.
 
-Scratch only. From the repo root, on Linux x64 with Node 26.10.0 and npm 11:
+**Start with [the Fleet integration results](RESULTS.md)** for provider switching, supported import, session loss and compaction. The crash experiments below predate that work. Scratch only. Linux x64 with user namespaces, iproute2, Node 26.10.0, npm 11 and Rust 1.98.1:
 
 ```sh
-d=$(mktemp -d)
-cp probes/claude-cold/*.mjs "$d/"
-cd "$d"
-npm install --ignore-scripts @anthropic-ai/claude-agent-sdk@0.3.353 zod@4.6.7
-timeout 90 node probe.mjs --trace
+cd probes/claude-cold
+npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-agent-sdk@0.3.353 zod@4.6.7
+cargo test --locked --no-run
+sh isolated.sh probe.mjs
+sh isolated.sh import.mjs
+cargo test --locked --offline
 ```
 
-Omit `--trace` for counts only. Repeat in a new directory with `0.3.330` for the other build. npm needs registry access. The probe uses a dummy key, a fresh home/config/cwd, empty settings sources, only one SDK MCP tool, nonessential traffic disabled and a loopback Messages SSE server. No account, Fleet server, paid inference or system Claude install. This is not a network sandbox.
+Repeat with `0.3.354` in place of `0.3.353`. Dependency installation needs registry access. Every SDK process, including the Rust test's worker, runs through `isolated.sh`: empty environment except fresh HOME/TMPDIR and PATH, `unshare -rn`, only loopback up, temporary cwd and Claude config, dummy key, empty settings sources, no built-ins, at most one SDK MCP tool, nonessential traffic disabled and a loopback Messages SSE server. No real account, inference, cloud or system Claude install. This is network isolation, not filesystem isolation. Add `--trace` after either `.mjs` filename for raw system prompts and messages. The deprecation warning in `import.mjs` is expected.
 
-## What ran
+## Crash experiments
 
-Same 39 query cases passed with SDK/CLI **0.3.353 / 2.1.353** and **0.3.330 / 2.1.330**. Each `query` starts a real bundled CLI. The fake scripts the model's replies, not the CLI, MCP, native storage or recovery. The server captures the actual request **before** sending each reply. We compare role/block order, IDs, inputs, receipts and prompt, ignoring cache controls and reminders in the first message or tool results and normalizing text results. `--trace` includes the raw system and messages. We also count model requests, assistant blocks and MCP invocations, including before the current prompt could reach the model.
+The 39 query cases passed with SDK/CLI **0.3.353 / 2.1.353** and **0.3.354 / 2.1.354**. The original fixture at `10436bf` also reported passing on 0.3.330. Each `query` starts a real bundled CLI. The fake scripts the model's replies, not the CLI, MCP, native storage or recovery. The server captures the actual request **before** sending each reply. We compare role/block order, IDs, inputs, receipts and prompt, ignoring cache controls and reminders in the first message or tool results and normalizing text results. `--trace` includes the raw system and messages. We also count model requests, assistant blocks and MCP invocations, including before the current prompt could reach the model.
 
 Following the gate probe in `6026c72`, the host waits for `message_stop`, not all the callbacks. The host appends local receipts for the validated batch; callbacks only wait or return fixture answers (distinct item names here, not a production correlation scheme). With a reply withheld we wait for the native entry to be readable via `getSessionMessages`, then SIGKILL the CLI or call `Query.interrupt()`. In the two-call run both effects exist, but Claude only got A. A separate projection of that native state treats B as pending async instead. We also let a real MCP acknowledgement and an assistant answer persist, then record the final effect after the turn. We test both a committed detach/answer and an async-only Fleet turn for which that native tail is stale.
 

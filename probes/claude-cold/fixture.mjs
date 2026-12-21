@@ -5,11 +5,13 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import { networkInterfaces } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 
+assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "use isolated.sh");
 const trace = process.argv.includes("--trace");
-const root = fs.mkdtempSync("/tmp/fleet-cold-");
+const root = fs.mkdtempSync(process.env.HOME + "/fleet-cold-");
 process.chdir(root);
 process.env = {
   PATH: process.env.PATH,
@@ -91,17 +93,32 @@ async function waitForWrite(session, uuid) {
   assert.fail("native checkpoint not visible");
 }
 
-export async function run(
+export const user = (content) => ({
+  type: "user",
+  message: { role: "user", content },
+  parent_tool_use_id: null,
+  client_composed: true,
+});
+
+export const tooLong = Symbol("overflow");
+export const manual = {
+  settingsDelivery: "initialize",
+  settings: {
+    autoCompactEnabled: false,
+    precomputeCompactionEnabled: false,
+    idleCompaction: false,
+  },
+};
+
+export async function exchange(
   label,
-  content,
+  inputs,
   options,
   {
     replies = [[text("DONE")]],
     answers = {},
     block,
     interrupt = false,
-    rejected,
-    composed = true,
     onBatch,
   } = {},
 ) {
@@ -113,7 +130,7 @@ export async function run(
     let data = "";
     for await (const b of req) data += b;
     const j = JSON.parse(data);
-    if (!j.stream || !j.messages) {
+    if (req.headers["x-api-key"] !== "dummy" || !j.stream || !j.messages) {
       unexpected.push([req.url, Object.keys(j)]);
       res.writeHead(400);
       res.end();
@@ -126,7 +143,21 @@ export async function run(
         requests.length,
         JSON.stringify({ system: j.system, messages: j.messages }),
       );
-    stream(res, j.model, replies[requests.length - 1] ?? [text("EXTRA")]);
+    const reply = replies[requests.length - 1];
+    if (reply === tooLong) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: "prompt is too long: 250000 tokens > 200000 maximum",
+          },
+        }),
+      );
+      return;
+    }
+    stream(res, j.model, reply ?? [text("EXTRA")]);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -162,12 +193,7 @@ export async function run(
   });
   const q = query({
     prompt: (async function* () {
-      yield {
-        type: "user",
-        message: { role: "user", content },
-        parent_tool_use_id: null,
-        client_composed: composed || undefined,
-      };
+      yield* inputs;
     })(),
     options: {
       model: "claude-sonnet-4-6",
@@ -207,9 +233,35 @@ export async function run(
     server.close();
   }
   await stop;
-  if (failure && !stop && !rejected) throw failure;
+  assert.deepEqual(unexpected, [], label);
   const init = events.find((m) => m.subtype === "init");
-  const result = events.find((m) => m.type === "result");
+  const result = events.findLast((m) => m.type === "result");
+  return {
+    requests,
+    calls,
+    events,
+    result,
+    failure,
+    stop,
+    child,
+    session: init?.session_id,
+    version: init?.claude_code_version,
+  };
+}
+
+export async function run(label, content, options, script = {}) {
+  const {
+    block,
+    interrupt,
+    composed = true,
+    replies = [[text("DONE")]],
+    rejected,
+  } = script;
+  const input = user(content);
+  if (!composed) delete input.client_composed;
+  const trial = await exchange(label, [input], options, script);
+  const { requests, calls, events, failure, stop, child, result } = trial;
+  if (failure && !stop && !rejected) throw failure;
   if (block) {
     assert(stop);
     if (interrupt) {
@@ -220,8 +272,10 @@ export async function run(
       assert.match(failure.message, /SIGKILL/);
     }
   } else if (rejected) assert.match(failure.message, rejected);
-  else assert.equal(result.subtype, "success");
-  assert.deepEqual(unexpected, [], label);
+  else {
+    assert.equal(result.subtype, "success");
+    assert(!result.is_error);
+  }
   assert.equal(requests.length, rejected ? 0 : replies.length, label);
   for (const req of requests) {
     assert.deepEqual(
@@ -244,10 +298,5 @@ export async function run(
   console.log(
     `${label}: requests=${requests.length} MCP=${calls.length} ${failure?.message ?? result?.subtype}`,
   );
-  return {
-    requests,
-    session: init?.session_id,
-    version: init?.claude_code_version,
-    events,
-  };
+  return trial;
 }
