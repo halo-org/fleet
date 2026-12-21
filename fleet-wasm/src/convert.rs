@@ -7,8 +7,8 @@ use fleet_core::{
     ToolContext, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{
-    CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
-    WorkspaceOutput, WorkspaceWrite,
+    ProcessEvent, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
+    WorkspaceWrite,
 };
 
 pub fn json(object: &JsonObject) -> String {
@@ -631,33 +631,34 @@ impl From<&WorkspaceCommand> for types::WorkspaceCommand {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             cwd: value.cwd.clone(),
-            stdin: value.stdin.clone(),
-            timeout_ms: value.timeout_ms,
-            output_limit: value.output_limit,
         }
     }
 }
 
-impl From<types::WorkspaceOutput> for WorkspaceOutput {
-    fn from(value: types::WorkspaceOutput) -> Self {
-        Self {
-            exit: match value.exit {
+impl From<types::ProcessEvent> for ProcessEvent {
+    fn from(value: types::ProcessEvent) -> Self {
+        match value {
+            types::ProcessEvent::Stdout(data) => Self::Stdout(data),
+            types::ProcessEvent::Stderr(data) => Self::Stderr(data),
+            types::ProcessEvent::Exit(exit) => Self::Exit(match exit {
                 types::WorkspaceExit::Code(code) => WorkspaceExit::Code(code),
                 types::WorkspaceExit::Terminated => WorkspaceExit::Terminated,
                 types::WorkspaceExit::TimedOut => WorkspaceExit::TimedOut,
-            },
-            stdout: value.stdout.into(),
-            stderr: value.stderr.into(),
+            }),
         }
     }
 }
 
-impl From<types::CapturedOutput> for CapturedOutput {
-    fn from(value: types::CapturedOutput) -> Self {
-        Self {
-            head: value.head,
-            omitted: value.omitted,
-            tail: value.tail,
+impl From<ProcessEvent> for types::ProcessEvent {
+    fn from(value: ProcessEvent) -> Self {
+        match value {
+            ProcessEvent::Stdout(data) => Self::Stdout(data),
+            ProcessEvent::Stderr(data) => Self::Stderr(data),
+            ProcessEvent::Exit(exit) => Self::Exit(match exit {
+                WorkspaceExit::Code(code) => types::WorkspaceExit::Code(code),
+                WorkspaceExit::Terminated => types::WorkspaceExit::Terminated,
+                WorkspaceExit::TimedOut => types::WorkspaceExit::TimedOut,
+            }),
         }
     }
 }

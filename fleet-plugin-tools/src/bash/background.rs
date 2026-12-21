@@ -1,3 +1,4 @@
+use super::capture::{CapturedOutput, Output, Run};
 use crate::{
     Error, Events, Recovery, ToolEvent, ToolOutput, ToolsError, WorkspaceBinding,
     WorkspacesErrorKind,
@@ -5,7 +6,7 @@ use crate::{
         fleet::providers::tool_calls::{self, ToolCallsErrorKind},
         wasi::clocks::monotonic_clock,
     },
-    types::{CapturedOutput, WorkspaceCommand, WorkspaceExit, WorkspaceOutput},
+    types::{WorkspaceCommand, WorkspaceExit},
     workspace_access,
 };
 use core::pin::pin;
@@ -79,17 +80,17 @@ impl Task {
     pub async fn execute(
         &self,
         workspace: WorkspaceBinding,
-        mut command: WorkspaceCommand,
+        mut run: Run,
         is_retry: bool,
         resumed: bool,
         writer: &mut Events,
     ) -> Result<ToolOutput, Error> {
-        let limit = command.output_limit;
-        let shell = command.program.clone();
-        let id = format!("bash-output:{}", command.id);
+        let limit = run.output_limit;
+        let shell = run.command.program.clone();
+        let id = format!("bash-output:{}", run.command.id);
         let path = format!("{}/output.log", self.directory);
-        command.output_limit = limit.max(1);
-        let run = pin!(workspace_access::exec(workspace.clone(), is_retry, command));
+        run.output_limit = limit.max(1);
+        let run = pin!(run.capture(workspace.clone(), is_retry));
         let timer = pin!(async {
             if self.delay_ms != 0 {
                 monotonic_clock::wait_for(self.delay_ms.saturating_mul(1_000_000)).await;
@@ -115,7 +116,7 @@ impl Task {
             return Ok(super::render(&result, None));
         }
         let collect = self.collect(id, shell, limit, detached);
-        let output = workspace_access::exec(workspace, is_retry, collect).await;
+        let output = collect.capture(workspace, is_retry).await;
         result.stdout = match output {
             Ok(output) => capture(output, limit),
             Err(error) => Err(error.message),
@@ -143,23 +144,24 @@ impl Task {
         ))
     }
 
-    fn collect(&self, id: String, shell: String, limit: u64, keep: bool) -> WorkspaceCommand {
-        WorkspaceCommand {
-            id,
-            program: shell.clone(),
-            args: vec![
-                "-c".into(),
-                COLLECT.into(),
-                shell,
-                self.directory.clone(),
-                limit.to_string(),
-                limit.div_ceil(2).to_string(),
-                limit.div_euclid(2).to_string(),
-                if keep { "keep" } else { "remove" }.into(),
-            ],
-            cwd: None,
-            env: Vec::new(),
-            stdin: Vec::new(),
+    fn collect(&self, id: String, shell: String, limit: u64, keep: bool) -> Run {
+        Run {
+            command: WorkspaceCommand {
+                id,
+                program: shell.clone(),
+                args: vec![
+                    "-c".into(),
+                    COLLECT.into(),
+                    shell,
+                    self.directory.clone(),
+                    limit.to_string(),
+                    limit.div_ceil(2).to_string(),
+                    limit.div_euclid(2).to_string(),
+                    if keep { "keep" } else { "remove" }.into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+            },
             timeout_ms: 30_000,
             output_limit: limit.max(32),
         }
@@ -188,7 +190,7 @@ async fn read_pid(workspace: &WorkspaceBinding, path: &str) -> Option<u32> {
     }
 }
 
-fn capture(output: WorkspaceOutput, limit: u64) -> Result<CapturedOutput, String> {
+fn capture(output: Output, limit: u64) -> Result<CapturedOutput, String> {
     let mut status = String::new();
     if !matches!(output.exit, WorkspaceExit::Code(0)) {
         super::push_output(&mut status, &output.stderr);

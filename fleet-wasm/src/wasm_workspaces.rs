@@ -2,7 +2,14 @@ use crate::{
     WasmEnvironment, WasmError, WasmState, WasmWorkers,
     bindings::{types, workspaces::WorkspaceProviderPre},
 };
-use fleet_kit::{Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceOutput, WorkspaceWrite};
+use fleet_kit::{
+    ProcessEvent, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceProcess, WorkspaceWrite,
+};
+use futures_util::future::{self, BoxFuture};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use wasmtime::{Store, component::InstancePre};
 
 /// A WebAssembly workspace provider.
@@ -190,24 +197,27 @@ impl WasmWorkspaces {
             .map_err(WasmError::from_workspace)
     }
 
-    pub(crate) async fn exec(
+    pub(crate) async fn spawn(
         &self,
         name: &str,
         context: &WorkspaceContext,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WasmError> {
+    ) -> Result<Box<dyn WorkspaceProcess>, WasmError> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+            WasmError::provider(format!("process runtime is unavailable: {error}"))
+        })?;
         let mut store = self.store();
         let instance = self
             .instance
             .instantiate_async(&mut store)
             .await
             .map_err(WasmError::runtime)?;
-        let output = store
+        let child = store
             .run_concurrent(async |accessor| {
                 instance
                     .fleet_providers_workspaces()
-                    .call_exec(
+                    .call_spawn(
                         accessor,
                         types::WorkspaceContext::new(name, context),
                         is_retry,
@@ -220,6 +230,76 @@ impl WasmWorkspaces {
             .map_err(WasmError::runtime)?
             .map_err(WasmError::from_workspace)?;
 
-        Ok(output.into())
+        let (send, mut writes) = mpsc::channel::<(Option<Vec<u8>>, Reply<()>)>(1);
+        let (next, mut reads) = mpsc::channel::<Reply<ProcessEvent>>(1);
+        let task = runtime.spawn(async move {
+            store
+                .run_concurrent(async |accessor| {
+                    let process = instance.fleet_providers_children().child();
+                    let write = async {
+                        while let Some((data, reply)) = writes.recv().await {
+                            let result = process.call_send(accessor, child, data).await;
+                            if !respond(reply, result) {
+                                break;
+                            }
+                        }
+                    };
+                    let read = async {
+                        while let Some(reply) = reads.recv().await {
+                            let result = process.call_next(accessor, child).await;
+                            if !respond(reply, result.map(|r| r.map(Into::into))) {
+                                break;
+                            }
+                        }
+                    };
+                    drop(future::select(Box::pin(write), Box::pin(read)).await);
+                })
+                .await
+        });
+        Ok(Box::new(Child { task, send, next }))
+    }
+}
+
+type Reply<T> = oneshot::Sender<Result<T, String>>;
+
+struct Child {
+    task: JoinHandle<wasmtime::Result<()>>,
+    send: mpsc::Sender<(Option<Vec<u8>>, Reply<()>)>,
+    next: mpsc::Sender<Reply<ProcessEvent>>,
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl WorkspaceProcess for Child {
+    fn send(&self, data: Option<Vec<u8>>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let (reply, result) = oneshot::channel();
+            self.send
+                .try_send((data, reply))
+                .map_err(|e| e.to_string())?;
+            result.await.map_err(|_| "lost process during send")?
+        })
+    }
+
+    fn next(&self) -> BoxFuture<'_, Result<ProcessEvent, String>> {
+        Box::pin(async move {
+            let (reply, result) = oneshot::channel();
+            self.next.try_send(reply).map_err(|e| e.to_string())?;
+            result.await.map_err(|_| "lost process during read")?
+        })
+    }
+}
+
+fn respond<T>(reply: Reply<T>, result: wasmtime::Result<Result<T, String>>) -> bool {
+    match result {
+        Ok(result) => reply.send(result).is_ok(),
+        Err(error) => {
+            drop(reply.send(Err(format!("child trapped: {error:#}"))));
+            false
+        }
     }
 }

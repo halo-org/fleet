@@ -5821,9 +5821,11 @@ fn worker_imports() -> Value {
         "fleet:providers/agents@0.0.0",
         "fleet:providers/blobs@0.0.0",
         "fleet:providers/call-state@0.0.0",
+        "fleet:providers/children@0.0.0",
         "fleet:providers/configuration@0.0.0",
         "fleet:providers/tool-access@0.0.0",
         "fleet:providers/workers@0.0.0",
+        "fleet:providers/workspace-access@0.0.0",
         "wasi:clocks/monotonic-clock@0.3.0",
     ])
 }

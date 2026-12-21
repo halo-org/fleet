@@ -1,18 +1,16 @@
 use crate::{
     WasmCapability, WasmState,
     bindings::{types, workspace_access},
+    wasm_process::WasmChild,
 };
 use core::fmt;
 use fleet_core::{AgentId, Configured};
-use fleet_kit::{
-    CapturedOutput, WorkspaceAccess, WorkspaceBinding, WorkspaceContext, WorkspaceExit,
-    WorkspaceOutput, WorkspacesErrorKind,
-};
+use fleet_kit::{WorkspaceAccess, WorkspaceBinding, WorkspaceContext, WorkspacesErrorKind};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
-use wasmtime::component::{Accessor, HasSelf};
+use wasmtime::component::{Accessor, HasSelf, Resource};
 
-/// Role-driven workspace access available to WebAssembly tool calls.
+/// Workspace access for one provider or for individual tool calls.
 #[derive(Clone)]
 pub struct WasmWorkspaceAccess {
     factory: Arc<dyn Fn(AgentId) -> Arc<dyn AccessObject> + Send + Sync>,
@@ -34,12 +32,12 @@ trait AccessObject: Send + Sync {
         binding: workspace_access::WorkspaceBinding,
         file: types::WorkspaceWrite,
     ) -> BoxFuture<'_, Result<(), types::WorkspacesError>>;
-    fn exec(
+    fn spawn(
         &self,
         binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>>;
+    ) -> BoxFuture<'_, Result<WasmChild, types::WorkspacesError>>;
     fn cancel(
         &self,
         binding: workspace_access::WorkspaceBinding,
@@ -55,6 +53,16 @@ impl WasmWorkspaceAccess {
         Self {
             factory: Arc::new(move |agent| Arc::new(factory(agent))),
             access: None,
+        }
+    }
+
+    /// Grants the same access to every instance, including private workers.
+    /// The implementation must validate bindings against the provider's grant.
+    pub fn fixed<W: WorkspaceAccess + Send + Sync + 'static>(access: W) -> Self {
+        let access = Arc::new(access);
+        Self {
+            access: Some(access.clone()),
+            factory: Arc::new(move |_| access.clone()),
         }
     }
 
@@ -130,12 +138,12 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
         })
     }
 
-    fn exec(
+    fn spawn(
         &self,
         binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> BoxFuture<'_, Result<types::WorkspaceOutput, types::WorkspacesError>> {
+    ) -> BoxFuture<'_, Result<WasmChild, types::WorkspacesError>> {
         Box::pin(async move {
             let command = fleet_kit::WorkspaceCommand {
                 id: command.id,
@@ -143,15 +151,11 @@ impl<W: WorkspaceAccess + Send + Sync> AccessObject for W {
                 args: command.args,
                 env: command.env.into_iter().collect(),
                 cwd: command.cwd,
-                stdin: command.stdin,
-                timeout_ms: command.timeout_ms,
-                output_limit: command.output_limit,
             };
-            let output =
-                WorkspaceAccess::exec(self, &convert_binding(binding)?, is_retry, &command)
-                    .await
-                    .map_err(|source| error(&source))?;
-            Ok(convert_output(output))
+            WorkspaceAccess::spawn(self, &convert_binding(binding)?, is_retry, &command)
+                .await
+                .map(Arc::from)
+                .map_err(|source| error(&source))
         })
     }
 
@@ -191,13 +195,19 @@ impl workspace_access::HostWithStore<WasmState> for HasSelf<WasmState> {
     ) -> Result<(), types::WorkspacesError> {
         host(store)?.write(binding, file).await
     }
-    async fn exec(
+    async fn spawn(
         store: &Accessor<WasmState, Self>,
         binding: workspace_access::WorkspaceBinding,
         is_retry: bool,
         command: types::WorkspaceCommand,
-    ) -> Result<types::WorkspaceOutput, types::WorkspacesError> {
-        host(store)?.exec(binding, is_retry, command).await
+    ) -> Result<Resource<WasmChild>, types::WorkspacesError> {
+        let child = host(store)?.spawn(binding, is_retry, command).await?;
+        store
+            .with(|mut a| a.get().table().push(child))
+            .map_err(|error| types::WorkspacesError {
+                kind: types::WorkspacesErrorKind::Other,
+                message: error.to_string(),
+            })
     }
     async fn cancel(
         store: &Accessor<WasmState, Self>,
@@ -247,23 +257,6 @@ fn convert_context(
         agent_id: context.agent_id.into(),
         id: ((u128::from(context.id.high) << 64) | u128::from(context.id.low)).into(),
     })
-}
-
-fn convert_output(output: WorkspaceOutput) -> types::WorkspaceOutput {
-    let captured = |output: CapturedOutput| types::CapturedOutput {
-        head: output.head,
-        omitted: output.omitted,
-        tail: output.tail,
-    };
-    types::WorkspaceOutput {
-        exit: match output.exit {
-            WorkspaceExit::Code(code) => types::WorkspaceExit::Code(code),
-            WorkspaceExit::Terminated => types::WorkspaceExit::Terminated,
-            WorkspaceExit::TimedOut => types::WorkspaceExit::TimedOut,
-        },
-        stdout: captured(output.stdout),
-        stderr: captured(output.stderr),
-    }
 }
 
 fn json_error(error: &serde_json::Error) -> types::WorkspacesError {

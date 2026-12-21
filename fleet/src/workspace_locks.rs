@@ -1,6 +1,6 @@
 use fleet_core::{AgentId, Configured};
 use fleet_kit::{
-    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceOutput,
+    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceProcess,
     WorkspaceResolution, WorkspaceResolvers, WorkspaceWrite, Workspaces,
 };
 use std::{
@@ -197,14 +197,14 @@ impl<W: Workspaces + Sync> Workspaces for LockingWorkspaces<W> {
         self.workspaces.write(context, file).await
     }
 
-    async fn exec(
+    async fn spawn(
         &self,
         context: &WorkspaceContext,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, W::Error> {
+    ) -> Result<Box<dyn WorkspaceProcess>, W::Error> {
         self.use_environment(context).await;
-        self.workspaces.exec(context, is_retry, command).await
+        self.workspaces.spawn(context, is_retry, command).await
     }
 
     async fn cancel(&self, context: &WorkspaceContext, id: &str) -> Result<(), W::Error> {

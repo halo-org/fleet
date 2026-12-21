@@ -1,7 +1,10 @@
 use crate::{
     Config, Sprite, Sprites, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
     WorkspaceOutput, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
-    bindings::{self, exports::fleet::providers::workspaces::Guest},
+    bindings::{
+        self,
+        exports::fleet::providers::{children, workspaces::Guest},
+    },
     config::{Credential, HOME, ProviderConfig, Variable},
 };
 use std::collections::BTreeMap;
@@ -274,21 +277,22 @@ impl Guest for Sprites {
         replace(&sprite, &path, file.content, file.create_parents).await
     }
 
-    async fn exec(
-        context: WorkspaceContext,
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "no live transport in this prototype"
+    )]
+    async fn spawn(
+        _: WorkspaceContext,
         is_retry: bool,
-        mut command: WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspacesError> {
+        _: bindings::fleet::providers::types::WorkspaceCommand,
+    ) -> Result<children::Child, WorkspacesError> {
         if is_retry {
             return Err(crate::error(
                 WorkspacesErrorKind::UnsafeToRetry,
                 "the command may already have run",
             ));
         }
-        let (config, sprite) = load(&context)?;
-        let env = env(&config).await?;
-        command.id = execution(&context, &command.id);
-        run(&sprite, &config.directory(&context.id), &env, command).await
+        Err(crate::error(WorkspacesErrorKind::Other, UNSUPPORTED))
     }
 
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
@@ -306,6 +310,27 @@ impl Guest for Sprites {
             }) => Ok(()),
             result => result,
         }
+    }
+}
+
+const UNSUPPORTED: &str = "Sprites live process transport is not implemented in this prototype";
+
+impl children::Guest for Sprites {
+    type Child = Unsupported;
+}
+
+pub struct Unsupported;
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "no live transport in this prototype"
+)]
+impl children::GuestChild for Unsupported {
+    async fn send(&self, _: Option<Vec<u8>>) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    async fn next(&self) -> Result<children::ProcessEvent, String> {
+        Err(UNSUPPORTED.into())
     }
 }
 

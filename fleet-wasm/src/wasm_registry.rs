@@ -14,7 +14,7 @@ use fleet_core::{
     ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools,
 };
 use fleet_kit::{
-    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceOutput,
+    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceName, WorkspaceProcess,
     WorkspaceResolution, WorkspaceResolvers, WorkspaceWrite, Workspaces,
 };
 use futures_util::{Stream, StreamExt as _, future::Either, stream};
@@ -766,16 +766,16 @@ impl Workspaces for WasmRegistry {
         }
     }
 
-    async fn exec(
+    async fn spawn(
         &self,
         context: &WorkspaceContext,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, Self::Error> {
+    ) -> Result<Box<dyn WorkspaceProcess>, Self::Error> {
         if let Some((_, name, provider)) = self.provider(context.workspace.name.as_ref())
             && let Some(workspaces) = &provider.workspaces
         {
-            workspaces.exec(name, context, is_retry, command).await
+            workspaces.spawn(name, context, is_retry, command).await
         } else {
             Err(WasmError::workspace_not_found(&context.workspace.name))
         }

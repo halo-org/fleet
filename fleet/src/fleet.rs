@@ -1331,12 +1331,13 @@ mod tests {
             future::ready(Err(Unavailable))
         }
 
-        fn exec(
+        fn spawn(
             &self,
             _: &fleet_kit::WorkspaceContext,
             _: bool,
             _: &fleet_kit::WorkspaceCommand,
-        ) -> impl Future<Output = Result<fleet_kit::WorkspaceOutput, Unavailable>> + Send {
+        ) -> impl Future<Output = Result<Box<dyn fleet_kit::WorkspaceProcess>, Unavailable>> + Send
+        {
             future::ready(Err(Unavailable))
         }
     }

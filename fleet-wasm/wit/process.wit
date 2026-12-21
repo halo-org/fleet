@@ -1,7 +1,26 @@
-/// Runs programs on the host.
-///
-/// Programs use host paths and permissions, independently of WASI filesystem mounts.
+/// A live program with piped standard streams.
+interface children {
+    use types.{process-event};
+
+    /// Dropping the handle requests termination. It cannot undo effects.
+    /// Allow one outstanding call per direction. After cancelling either call
+    /// discard the child. Providers must tolerate Store loss without destructors.
+    resource child {
+        /// Writes one chunk, or closes stdin for none. Empty bytes are not EOF.
+        /// Success means transport acceptance, not application acknowledgement.
+        /// A failed or cancelled send may have delivered a prefix. Do not replay it.
+        send: async func(data: option<list<u8>>) -> result<_, string>;
+
+        /// Reads either pipe. Exit is terminal and follows all output.
+        /// Read concurrently with sends. A read error ends observation.
+        next: async func() -> result<process-event, string>;
+    }
+}
+
+/// Runs programs on the host independently of WASI filesystem mounts.
 interface process {
+    use children.{child};
+
     /// A program to run.
     record command {
         /// The executable name or host path.
@@ -16,61 +35,11 @@ interface process {
         env: list<tuple<string, option<string>>>,
     }
 
-    /// How a program ended.
-    variant exit-status {
-        /// The platform exit code.
-        code(s32),
-        /// The program ended without an exit code.
-        terminated,
-    }
-
-    /// Output bytes and the result of reading them.
-    record output {
-        /// Bytes read from the pipe.
-        data: stream<u8>,
-        /// Resolves after the stream closes, reporting any read error.
-        %result: future<result<_, string>>,
-    }
-
-    /// A child process owned by the guest.
-    ///
-    /// Dropping this resource requests termination. For spawn this affects only the
-    /// child. For spawn-group it also affects processes remaining in its group.
-    resource child {
-        /// Writes standard input and closes it when the stream ends.
-        ///
-        /// May be called once, before waiting. Await completion while reading output.
-        write-stdin: func(data: stream<u8>) -> result<future<result<_, string>>, string>;
-
-        /// Takes the standard output stream. May be called once.
-        stdout: func() -> result<output, string>;
-
-        /// Takes the standard error stream. May be called once.
-        stderr: func() -> result<output, string>;
-
-        /// Waits for the child to exit. Repeated calls return the same result.
-        /// For spawn-group, requests termination of remaining group members before returning.
-        ///
-        /// Closes standard input if write-stdin has not been called.
-        /// Read output concurrently to prevent full pipes from blocking the child.
-        wait: async func() -> result<exit-status, string>;
-
-        /// Requests forced termination of the child and its owned group, if any.
-        ///
-        /// Wait for completion separately. Repeated calls are safe.
-        kill: func() -> result<_, string>;
-    }
-
-    /// Starts a program with piped standard input, output and error.
+    /// Owns only the child. Descendants may keep pipes open.
     spawn: func(command: command) -> result<child, string>;
 
-    /// Starts a program in an owned process group with piped standard streams.
-    ///
-    /// Kill, resource drop and wait after child exit request termination of remaining group members.
-    /// Cleanup does not depend on the guest running, including during forced worker shutdown.
-    /// The leader is not reaped until the group is signaled, preventing group ID reuse during cleanup.
-    /// Descendants must stay in the group. This is not containment for daemonizing programs
-    /// or a security boundary. Supported on Linux and macOS; other platforms return an error.
+    /// Owns a process group. Drop or observed leader exit kills remaining members
+    /// before reaping the leader. Linux and macOS only. Not containment.
     spawn-group: func(command: command) -> result<child, string>;
 }
 

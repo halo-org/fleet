@@ -1115,7 +1115,9 @@ Failures are retried with backoff, separately for each agent. A release whose ro
 or workspace config is rejected as invalid, for example because the role was
 deleted, is logged and dropped.
 
-Dropping a workspace `exec` does not guarantee the command stops. On cancellation,
+A workspace `spawn` returns a live child. Use `send` to write or close stdin and
+`next` to drain stdout and stderr through exit. Dropping a child requests termination
+but does not guarantee the command stops. On cancellation,
 tools can call `workspace-access.cancel` with the original binding and command ID.
 The provider requests termination. Repeated requests and absent commands are safe.
 Workspace providers must implement `cancel` alongside `release`. Rebuild workspace

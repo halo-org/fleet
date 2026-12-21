@@ -30,7 +30,7 @@ pub struct WasmCapabilities {
     pub roles: Option<WasmRoles>,
     /// Skills available to tool calls.
     pub skills: Option<WasmSkills>,
-    /// Role-driven workspaces available to tool calls.
+    /// Role-driven workspace access for tools or fixed access for this provider.
     pub workspace_access: Option<WasmWorkspaceAccess>,
     /// Agents available within tool calls and workspace resolution.
     pub agents: Option<WasmAgents>,
@@ -592,9 +592,6 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
             cwd: None,
-            stdin: Vec::new(),
-            timeout_ms: 1000,
-            output_limit: 1,
         };
         run(async |accessor| {
             for error in [
@@ -615,7 +612,7 @@ mod tests {
                     file,
                 )
                 .await,
-                <Host as workspace_access::HostWithStore<WasmState>>::exec(
+                <Host as workspace_access::HostWithStore<WasmState>>::spawn(
                     accessor,
                     binding(),
                     false,

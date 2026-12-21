@@ -1,10 +1,10 @@
 use crate::{
     Sandbox, WorkspacesError, WorkspacesErrorKind,
     bindings::{
-        exports::fleet::providers::workspaces::Guest,
+        exports::fleet::providers::{children, workspaces::Guest},
         fleet::providers::types::{
-            CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
-            WorkspaceOutput, WorkspaceWrite,
+            ProcessEvent, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
+            WorkspaceWrite,
         },
     },
     files::{self, Reply, Request},
@@ -85,13 +85,14 @@ impl Guest for Sandbox {
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn exec(
+    async fn spawn(
         context: WorkspaceContext,
         _is_retry: bool,
         command: WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspacesError> {
+    ) -> Result<children::Child, WorkspacesError> {
         workspace(&context)?;
-        Ok(simulate(&command))
+        let script = command.args.last().unwrap_or(&command.program);
+        Ok(children::Child::new(Simulation::new(script)))
     }
 
     #[expect(
@@ -100,6 +101,41 @@ impl Guest for Sandbox {
     )]
     async fn cancel(_: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
         Ok(())
+    }
+}
+
+impl children::Guest for Sandbox {
+    type Child = Simulation;
+}
+
+pub struct Simulation(core::cell::Cell<Option<ProcessEvent>>);
+
+impl Simulation {
+    fn new(script: &str) -> Self {
+        let event = script
+            .strip_prefix("exit ")
+            .and_then(|code| code.trim().parse().ok())
+            .map_or_else(
+                || ProcessEvent::Stdout(format!("Simulated: {script}\n").into_bytes()),
+                |code| ProcessEvent::Exit(WorkspaceExit::Code(code)),
+            );
+        Self(core::cell::Cell::new(Some(event)))
+    }
+}
+
+impl children::GuestChild for Simulation {
+    fn send(&self, data: Option<Vec<u8>>) -> impl Future<Output = Result<(), String>> {
+        core::future::ready(match data {
+            Some(_) => Err("simulated command has no stdin".into()),
+            None => Ok(()),
+        })
+    }
+
+    fn next(&self) -> impl Future<Output = Result<ProcessEvent, String>> {
+        core::future::ready(Ok(self
+            .0
+            .take()
+            .unwrap_or(ProcessEvent::Exit(WorkspaceExit::Code(0)))))
     }
 }
 
@@ -133,48 +169,6 @@ fn resolve(path: &str) -> String {
     format!("/{}", segments.join("/"))
 }
 
-/// Reports a command without running it. `exit N` exits with that code.
-fn simulate(command: &WorkspaceCommand) -> WorkspaceOutput {
-    let script = command.args.last().unwrap_or(&command.program);
-    let (exit, stdout) = script
-        .strip_prefix("exit ")
-        .and_then(|code| code.trim().parse().ok())
-        .map_or_else(
-            || {
-                (
-                    WorkspaceExit::Code(0),
-                    format!("Simulated: {script}\n").into_bytes(),
-                )
-            },
-            |code| (WorkspaceExit::Code(code), Vec::new()),
-        );
-    WorkspaceOutput {
-        exit,
-        stdout: captured(stdout, command.output_limit),
-        stderr: captured(Vec::new(), command.output_limit),
-    }
-}
-
-/// Keeps the first and last halves of the limit from longer output.
-fn captured(mut head: Vec<u8>, limit: u64) -> CapturedOutput {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    if head.len() <= limit {
-        return CapturedOutput {
-            head,
-            omitted: 0,
-            tail: Vec::new(),
-        };
-    }
-    let tail = head.split_off(head.len().saturating_sub(limit.div_euclid(2)));
-    let omitted = head.len().saturating_sub(limit.div_ceil(2));
-    head.truncate(limit.div_ceil(2));
-    CapturedOutput {
-        head,
-        omitted: u64::try_from(omitted).unwrap_or(u64::MAX),
-        tail,
-    }
-}
-
 fn error(kind: WorkspacesErrorKind, message: impl Into<String>) -> WorkspacesError {
     WorkspacesError {
         kind,
@@ -193,19 +187,6 @@ fn unexpected(reply: &Reply) -> WorkspacesError {
 mod tests {
     use super::*;
 
-    fn command(script: &str) -> WorkspaceCommand {
-        WorkspaceCommand {
-            id: "1".into(),
-            program: "bash".into(),
-            args: vec!["-c".into(), script.into()],
-            env: Vec::new(),
-            cwd: None,
-            stdin: Vec::new(),
-            timeout_ms: 1000,
-            output_limit: 1000,
-        }
-    }
-
     #[test]
     fn paths_resolve_in_the_workspace_directory() {
         assert_eq!(resolve("notes.txt"), "/workspace/notes.txt");
@@ -215,25 +196,10 @@ mod tests {
     }
 
     #[test]
-    fn long_output_keeps_its_head_and_tail() {
-        let mut long = command("abcdefghijklmnop");
-        long.output_limit = 8;
-
-        let output = simulate(&long).stdout;
-
-        assert_eq!(output.head, b"Simu");
-        assert_eq!(output.omitted, 20);
-        assert_eq!(output.tail, b"nop\n");
-    }
-
-    #[test]
     fn commands_are_reported_without_running() {
-        let ran = simulate(&command("ls -la"));
-        let failed = simulate(&command("exit 3"));
-
-        assert!(matches!(ran.exit, WorkspaceExit::Code(0)));
-        assert_eq!(ran.stdout.head, b"Simulated: ls -la\n");
-        assert!(matches!(failed.exit, WorkspaceExit::Code(3)));
-        assert_eq!(failed.stdout.head, b"");
+        let output = Simulation::new("ls").0.take().unwrap();
+        assert!(matches!(output, ProcessEvent::Stdout(bytes) if bytes == b"Simulated: ls\n"));
+        let exit = Simulation::new("exit 3").0.take().unwrap();
+        assert!(matches!(exit, ProcessEvent::Exit(WorkspaceExit::Code(3))));
     }
 }

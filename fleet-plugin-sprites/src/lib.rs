@@ -9,12 +9,38 @@ mod workspaces;
 
 pub(crate) use self::{
     bindings::fleet::providers::types::{
-        CapturedOutput, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit, WorkspaceId,
-        WorkspaceOutput, WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
+        Workspace, WorkspaceContext, WorkspaceExit, WorkspaceId, WorkspaceWrite, WorkspacesError,
+        WorkspacesErrorKind,
     },
     config::Config,
     sprites::Sprite,
 };
+
+// Private buffered protocol for provisioning and file transfers.
+struct WorkspaceCommand {
+    id: String,
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+    stdin: Vec<u8>,
+    timeout_ms: u64,
+    output_limit: u64,
+}
+
+#[derive(Debug)]
+struct WorkspaceOutput {
+    exit: WorkspaceExit,
+    stdout: CapturedOutput,
+    stderr: CapturedOutput,
+}
+
+#[derive(Debug)]
+struct CapturedOutput {
+    head: Vec<u8>,
+    omitted: u64,
+    tail: Vec<u8>,
+}
 
 /// Workspaces and authentication for Sprites.
 struct Sprites;

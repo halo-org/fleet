@@ -1,4 +1,7 @@
 mod background;
+mod capture;
+
+use self::capture::{CapturedOutput, Output, Run};
 
 use crate::{
     Config, Error, Events, Recovery, Tool, ToolContext, ToolOutput, ToolsError, WorkspaceBinding,
@@ -179,13 +182,14 @@ pub async fn execute(
             input.command,
         ],
     };
-    let command = types::WorkspaceCommand {
-        id,
-        program: shell.into(),
-        args,
-        env: Vec::new(),
-        cwd: input.cwd,
-        stdin: Vec::new(),
+    let command = Run {
+        command: types::WorkspaceCommand {
+            id,
+            program: shell.into(),
+            args,
+            env: Vec::new(),
+            cwd: input.cwd,
+        },
         timeout_ms: timeout,
         output_limit: config.output_limit.unwrap_or(65_536),
     };
@@ -203,7 +207,8 @@ pub async fn execute(
         task.execute(workspace, command, is_retry, resumed, writer)
             .await
     } else {
-        workspace_access::exec(workspace, is_retry, command)
+        command
+            .capture(workspace, is_retry)
             .await
             .map(|output| render(&output, None))
             .map_err(Error::Workspace)
@@ -222,7 +227,7 @@ pub async fn execute(
     }
 }
 
-fn render(result: &types::WorkspaceOutput, log: Option<&str>) -> ToolOutput {
+fn render(result: &Output, log: Option<&str>) -> ToolOutput {
     let mut text = String::new();
     push_output(&mut text, &result.stdout);
     push_output(&mut text, &result.stderr);
@@ -248,7 +253,7 @@ fn push_exit(text: &mut String, exit: types::WorkspaceExit) {
     }
 }
 
-fn push_output(text: &mut String, output: &types::CapturedOutput) {
+fn push_output(text: &mut String, output: &CapturedOutput) {
     if output.omitted == 0 {
         text.push_str(&String::from_utf8_lossy(&output.head));
         return;
@@ -294,14 +299,14 @@ mod tests {
 
     #[test]
     fn render_marks_omitted_output_and_reports_failure() {
-        let result = types::WorkspaceOutput {
+        let result = Output {
             exit: types::WorkspaceExit::Code(1),
-            stdout: types::CapturedOutput {
+            stdout: CapturedOutput {
                 head: "start é".as_bytes()[..7].to_vec(),
                 omitted: 1024,
                 tail: "é end\n".as_bytes()[1..].to_vec(),
             },
-            stderr: types::CapturedOutput {
+            stderr: CapturedOutput {
                 head: b"err".to_vec(),
                 omitted: 0,
                 tail: Vec::new(),

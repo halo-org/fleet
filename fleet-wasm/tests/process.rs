@@ -7,8 +7,12 @@
     reason = "the registry remains available through execution"
 )]
 
+mod common;
+#[path = "fixtures/duplex.rs"]
+mod duplex;
+
 use fleet_core::{Configured, JsonObject};
-use fleet_kit::{WorkspaceCommand, WorkspaceContext, WorkspaceExit, Workspaces as _};
+use fleet_kit::{ProcessEvent, WorkspaceCommand, WorkspaceContext, WorkspaceExit, Workspaces as _};
 use fleet_wasm::{Wasm, WasmCapabilities, WasmCommand, WasmMount, WasmProcessAccess, WasmRegistry};
 use serde_json::json;
 use std::{
@@ -18,10 +22,10 @@ use std::{
     process::Command,
 };
 
-/// Loads the host plugin from `FLEET_TEST_WASM`, or builds it if that is unset.
-fn module() -> Vec<u8> {
+/// Loads a plugin from `FLEET_TEST_WASM`, or builds the fixtures if unset.
+fn module(name: &str) -> Vec<u8> {
     let directory = std::env::var_os("FLEET_TEST_WASM").map_or_else(build, PathBuf::from);
-    fs::read(directory.join("fleet_plugin_host.wasm")).unwrap()
+    fs::read(directory.join(format!("{name}.wasm"))).unwrap()
 }
 
 fn build() -> PathBuf {
@@ -35,6 +39,10 @@ fn build() -> PathBuf {
             "--locked",
             "-p",
             "fleet-plugin-host",
+            "-p",
+            "fleet-wasm-test-worker",
+            "-p",
+            "fleet-plugin-tools",
             "--target",
             "wasm32-unknown-unknown",
             "--config",
@@ -52,12 +60,22 @@ fn build() -> PathBuf {
     target.join("wasm32-unknown-unknown/debug")
 }
 
+fn command(name: &str) -> WorkspaceCommand {
+    WorkspaceCommand {
+        id: name.into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo {name} >> ran")],
+        env: BTreeMap::new(),
+        cwd: None,
+    }
+}
+
 #[test]
 fn commands_require_the_process_grant() {
     let directory = std::env::temp_dir().join(format!("fleet-process-{}", std::process::id()));
     drop(fs::remove_dir_all(&directory));
     let wasm = Wasm::new().unwrap();
-    let component = wasm.compile(&module()).unwrap();
+    let component = wasm.compile(&module("fleet_plugin_host")).unwrap();
     let registry = WasmRegistry::new();
     let listed = WasmCommand {
         program: "/bin/sh".into(),
@@ -102,16 +120,6 @@ fn commands_require_the_process_grant() {
         agent_id: 1.into(),
         id: 1.into(),
     };
-    let command = |name: &str| WorkspaceCommand {
-        id: name.into(),
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), format!("echo {name} >> ran")],
-        env: BTreeMap::new(),
-        cwd: None,
-        stdin: Vec::new(),
-        timeout_ms: 5000,
-        output_limit: 1024,
-    };
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -122,31 +130,94 @@ fn commands_require_the_process_grant() {
                 registry.open(&context(name)).await.unwrap();
             }
             let error = registry
-                .exec(&context("denied"), false, &command("denied"))
+                .spawn(&context("denied"), false, &command("denied"))
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert_eq!(error.to_string(), "this provider was not granted process");
             let output = registry
-                .exec(&context("granted"), false, &command("granted"))
+                .spawn(&context("granted"), false, &command("granted"))
                 .await
                 .unwrap();
-            assert_eq!(output.exit, WorkspaceExit::Code(0));
+            assert_eq!(
+                output.next().await.unwrap(),
+                ProcessEvent::Exit(WorkspaceExit::Code(0))
+            );
             let error = registry
-                .exec(&context("listed"), false, &command("unlisted"))
+                .spawn(&context("listed"), false, &command("unlisted"))
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert_eq!(
                 error.to_string(),
                 "this provider was not granted the command /bin/sh"
             );
             let output = registry
-                .exec(&context("listed"), false, &command("listed"))
+                .spawn(&context("listed"), false, &command("listed"))
                 .await
                 .unwrap();
-            assert_eq!(output.exit, WorkspaceExit::Code(0));
+            assert_eq!(
+                output.next().await.unwrap(),
+                ProcessEvent::Exit(WorkspaceExit::Code(0))
+            );
+            tokio::time::timeout(
+                core::time::Duration::from_secs(5),
+                interactive(&registry, &context("granted")),
+            )
+            .await
+            .unwrap();
         });
 
     let ran = fs::read_to_string(directory.join("ran")).unwrap();
     fs::remove_dir_all(&directory).unwrap();
     assert_eq!(ran, "granted\nlisted\n");
+}
+
+async fn interactive(registry: &WasmRegistry, context: &WorkspaceContext) {
+    let script = "read name; echo hello-$name; read reply || exit 8; echo $reply; cat; exit 7";
+    let mut cmd = command("fixed");
+    cmd.args = vec!["-c".into(), script.into()];
+    let fixed = registry.spawn(context, false, &cmd).await.unwrap();
+    fixed.send(Some(b"world\n".to_vec())).await.unwrap();
+    fixed.send(None).await.unwrap();
+    assert_eq!(
+        fixed.next().await.unwrap(),
+        ProcessEvent::Stdout(b"hello-world\n".to_vec())
+    );
+    assert_eq!(
+        fixed.next().await.unwrap(),
+        ProcessEvent::Exit(WorkspaceExit::Code(8))
+    );
+    drop(fixed);
+
+    cmd.id = "interactive".into();
+    let child = registry.spawn(context, false, &cmd).await.unwrap();
+    child.send(Some(Vec::new())).await.unwrap();
+    child.send(Some(b"world\n".to_vec())).await.unwrap();
+    assert_eq!(
+        child.next().await.unwrap(),
+        ProcessEvent::Stdout(b"hello-world\n".to_vec())
+    );
+    child.send(Some(b"bye\n".to_vec())).await.unwrap();
+    child.send(None).await.unwrap();
+    assert_eq!(
+        child.next().await.unwrap(),
+        ProcessEvent::Stdout(b"bye\n".to_vec())
+    );
+    assert_eq!(
+        child.next().await.unwrap(),
+        ProcessEvent::Exit(WorkspaceExit::Code(7))
+    );
+    assert!(child.send(Some(vec![1])).await.is_err());
+
+    let early = WorkspaceCommand {
+        id: "early".into(),
+        args: vec!["-c".into(), "exit 9".into()],
+        ..cmd
+    };
+    let child = registry.spawn(context, false, &early).await.unwrap();
+    let (written, status) =
+        futures_util::future::join(child.send(Some(vec![0; 512 * 1024])), child.next()).await;
+    assert!(written.is_err());
+    assert_eq!(status.unwrap(), ProcessEvent::Exit(WorkspaceExit::Code(9)));
 }

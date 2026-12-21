@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod component {
+    mod duplex;
     #[expect(
         clippy::same_length_and_capacity,
         clippy::collection_is_never_read,
@@ -503,6 +504,9 @@ mod component {
 
     impl worker::Guest for Component {
         async fn run(initialization: Vec<u8>, incoming: Listener) -> Result<(), String> {
+            if initialization == b"{\"duplex\":true}" {
+                return duplex::run(incoming).await;
+            }
             if initialization == b"{\"fail\":true}" {
                 return Err("fixture startup failure".into());
             }
