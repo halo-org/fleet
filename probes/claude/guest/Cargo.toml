@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "claude-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+serde_json = "1"
+wit-bindgen = { version = "0.63.0", default-features = false, features = ["async", "async-spawn", "macros", "realloc", "std"] }

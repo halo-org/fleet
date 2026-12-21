@@ -104,6 +104,9 @@
 //! ```
 
 mod bindings;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../probes/claude/fixture.rs"]
+mod claude_probe;
 mod convert;
 mod wasm;
 mod wasm_agents;
