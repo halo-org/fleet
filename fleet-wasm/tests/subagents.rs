@@ -84,8 +84,11 @@ fn build() -> PathBuf {
 /// Accepts task handles without providing access to other calls.
 struct Handles;
 
+type Cancellations = Arc<Mutex<Vec<(WorkspaceContext, String)>>>;
+
 #[derive(Clone)]
 struct Providers {
+    cancellations: Cancellations,
     registry: WasmRegistry,
     reads: Arc<Mutex<Vec<(WorkspaceContext, String)>>>,
     writes: Arc<Mutex<Vec<(WorkspaceContext, WorkspaceWrite)>>>,
@@ -154,9 +157,13 @@ impl Workspaces for Providers {
     }
     fn cancel(
         &self,
-        _: &WorkspaceContext,
-        _: &str,
+        context: &WorkspaceContext,
+        id: &str,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.cancellations
+            .lock()
+            .unwrap()
+            .push((context.clone(), id.into()));
         ready(Ok(()))
     }
 
@@ -252,7 +259,7 @@ fn providers(
     store: &Store,
     reads: &Arc<Mutex<Vec<(WorkspaceContext, String)>>>,
     writes: &Arc<Mutex<Vec<(WorkspaceContext, WorkspaceWrite)>>>,
-) -> (WasmRegistry, WasmRegistry) {
+) -> (WasmRegistry, WasmRegistry, Cancellations) {
     let agent_store = store.clone();
     let role_store = store.clone();
     let blob_store = store.clone();
@@ -281,7 +288,9 @@ fn providers(
     let registry = WasmRegistry::new();
     registry.insert("renamed", provider.clone()).unwrap();
     registry.insert("alias", provider).unwrap();
+    let cancellations = Cancellations::default();
     let providers = Providers {
+        cancellations: cancellations.clone(),
         registry: registry.clone(),
         reads: reads.clone(),
         writes: writes.clone(),
@@ -314,7 +323,7 @@ fn providers(
     let tools_registry = WasmRegistry::new();
     tools_registry.insert("tools", tools).unwrap();
 
-    (registry, tools_registry)
+    (registry, tools_registry, cancellations)
 }
 
 async fn start(store: &Store) {
@@ -416,7 +425,7 @@ fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
         .block_on(async {
             let store = Store::memory().unwrap();
             start(&store).await;
-            let (_, registry) = providers(
+            let (_, registry, cancellations) = providers(
                 &wasm,
                 &agents,
                 &tools,
@@ -432,7 +441,23 @@ fn bash_repeats_a_detach_if_the_host_did_not_record_it() {
             };
 
             let first = first_event(false).await;
+            let mut role = store.role(&"parent".into()).await.unwrap().unwrap();
+            role.role.extensions.clear();
+            store
+                .put_role("edit", &role.role, Some(role.version))
+                .await
+                .unwrap();
             let retry = first_event(true).await;
+            let interrupted = registry.interrupt(&context, &input).await.unwrap();
+
+            assert!(interrupted.is_error);
+            let calls = cancellations.lock().unwrap().clone();
+            let [(target, id)] = calls.as_slice() else {
+                panic!("expected one cancellation");
+            };
+            assert_eq!(target.workspace.name.as_ref(), "native:default");
+            assert_eq!(target.workspace.config["cwd"], "/repo");
+            assert_eq!(id, "00000000000000000000000000000001:drive");
 
             assert!(matches!(first, ToolEvent::Detached(_)));
             assert_eq!(retry, first);
@@ -452,7 +477,7 @@ fn read_resolves_blob_uris_without_workspace_io() {
             start(&store).await;
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (_, tools) = providers(&wasm, &agents, &tools, &store, &reads, &writes);
+            let (_, tools, _) = providers(&wasm, &agents, &tools, &store, &reads, &writes);
             let context = context(1.into(), "tools:read", "read");
             let blobs = store.agent_blobs(1.into());
             for (media_type, bytes) in [("video/mp4", VIDEO), ("audio/wav", AUDIO), ("image/png", IMAGE)] {
@@ -512,7 +537,7 @@ fn parent_workspace_on_root_returns_tool_errors() {
                 .unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (_, tools) = providers(&wasm, &agents_component, &tools_component, &store, &reads, &writes);
+            let (_, tools, _) = providers(&wasm, &agents_component, &tools_component, &store, &reads, &writes);
 
             let (id, _) = store.agent_blobs(1.into()).put("video/mp4", VIDEO).await.unwrap();
             let context = context(2.into(), "tools:read", "video");
@@ -565,7 +590,7 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
             let store = Store::memory().unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (_, tools) = providers(
+            let (_, tools, _) = providers(
                 &wasm,
                 &agents_component,
                 &tools_component,
@@ -601,7 +626,7 @@ fn delegation_retries_and_parent_resolution_ignore_provider_names() {
                 start(&store).await;
                 let reads = Arc::new(Mutex::new(Vec::new()));
                 let writes = Arc::new(Mutex::new(Vec::new()));
-                let (registry, tools_registry) = providers(
+                let (registry, tools_registry, _) = providers(
                     &wasm,
                     &agents_component,
                     &tools_component,
@@ -713,7 +738,7 @@ fn delegation_attaches_explicit_media_and_returns_text() {
                 let uri = fleet_kit::blob_uri(id);
                 let reads = Arc::new(Mutex::new(Vec::new()));
                 let writes = Arc::new(Mutex::new(Vec::new()));
-                let (registry, tools_registry) = providers(
+                let (registry, tools_registry, _) = providers(
                     &wasm,
                     &agents_component,
                     &tools_component,
@@ -812,7 +837,7 @@ fn delegation_rejects_unavailable_images() {
                 .unwrap();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
-            let (registry, _) = providers(
+            let (registry, _, _) = providers(
                 &wasm,
                 &agents_component,
                 &tools_component,
