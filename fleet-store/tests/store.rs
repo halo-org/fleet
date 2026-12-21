@@ -81,6 +81,7 @@ fn open_preserves_records_and_idempotency() {
             redacted_content: Some("opaque".into()),
             attestation: Some("signature".into()),
         }),
+        ModelOutput::Opaque("replay data".into()),
         ModelOutput::ProviderToolCall(ModelProviderToolCall {
             call_id: "search-1".into(),
             name: "search".into(),

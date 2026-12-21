@@ -1,9 +1,10 @@
 use super::{Service, api};
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
-    ContentBlock, ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelsErrorKind,
-    ToolResult,
+    ContentBlock, ModelContinuation, ModelInput, ModelOutput, ModelProvenance,
+    ModelProviderToolCall, ModelsErrorKind, ToolResult,
 };
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -14,15 +15,26 @@ pub enum Recordings {
     AudioAndVideo,
 }
 
+#[derive(Clone, Copy)]
+pub struct Format {
+    pub service: Service,
+    pub recordings: Recordings,
+    pub persistent: bool,
+}
+
 pub fn encode(
-    service: Service,
-    recordings: Recordings,
+    format: Format,
     mut prompt: Option<&str>,
     continuation: Option<&ModelContinuation>,
     input: &[ModelInput],
     provenance: &ModelProvenance,
     names: &ToolNames,
 ) -> Result<Vec<Value>, OpenAiError> {
+    let Format {
+        service,
+        recordings,
+        persistent,
+    } = format;
     let mut items = Vec::new();
     let mut detached = BTreeSet::new();
     let mut pending = BTreeSet::new();
@@ -33,7 +45,7 @@ pub fn encode(
         match input {
             ModelInput::User(_, content) => items.push(encode_user(content, recordings)),
             ModelInput::Assistant(source, output) => {
-                let output = encode_output(output, source == provenance, names)?;
+                let output = encode_output(output, source == provenance, persistent, names)?;
                 track_calls(&mut pending, &output);
                 items.extend(output);
             }
@@ -57,7 +69,11 @@ pub fn encode(
                     let state = (source == provenance)
                         .then(|| serde_json::from_str::<api::Compaction>(redacted).ok())
                         .flatten()
-                        .filter(|state| state.version == 1 && !state.output.is_empty())
+                        .filter(|state| {
+                            state.version == 1
+                                && !state.output.is_empty()
+                                && (!state.persistent || persistent)
+                        })
                         .ok_or_else(|| {
                             OpenAiError::new(
                                 ModelsErrorKind::InvalidCompaction,
@@ -263,6 +279,7 @@ fn encode_content(content: &[ContentBlock], recordings: Recordings) -> Vec<Value
 fn encode_output(
     output: &[ModelOutput],
     compatible: bool,
+    persistent: bool,
     names: &ToolNames,
 ) -> Result<Vec<Value>, OpenAiError> {
     let mut items = Vec::new();
@@ -270,10 +287,13 @@ fn encode_output(
         .iter()
         .any(|output| matches!(output, ModelOutput::ToolCall(_)));
 
+    let last = output
+        .iter()
+        .rposition(|item| !matches!(item, ModelOutput::Opaque(_)));
     for (index, item) in output.iter().enumerate() {
         match item {
             ModelOutput::Text(text) => {
-                let phase = if !has_tool_call && index.saturating_add(1) == output.len() {
+                let phase = if !has_tool_call && Some(index) == last {
                     "final_answer"
                 } else {
                     "commentary"
@@ -328,35 +348,59 @@ fn encode_output(
                 }
                 items.push(item.into());
             }
-            ModelOutput::ProviderToolCall(call) if compatible => {
-                let item: Value = serde_json::from_str(&call.payload).map_err(|error| {
-                    OpenAiError::source("failed to decode provider tool call", error)
+            ModelOutput::Opaque(data) if compatible && persistent => {
+                let item: Value = serde_json::from_str(data).map_err(|error| {
+                    OpenAiError::source("failed to decode OpenAI timing item", error)
                 })?;
-                if call.name.as_ref() == "video_read"
-                    && (super::video::is_call(&item) || super::video::is_output(&item))
-                    && item.get("id").and_then(Value::as_str) == Some(call.call_id.as_ref())
-                {
-                    items.push(item);
-                    continue;
-                }
-                if call.name.as_ref() != "web_search"
-                    || item.get("type").and_then(Value::as_str) != Some("web_search_call")
-                    || item.get("id").and_then(Value::as_str) != Some(call.call_id.as_ref())
-                    || !matches!(
-                        item.get("status").and_then(Value::as_str),
-                        Some("completed" | "failed")
-                    )
-                {
+                if !matches!(
+                    api::Output::deserialize(&item),
+                    Ok(api::Output::Timing { .. })
+                ) {
                     return Err(OpenAiError::new(
                         ModelsErrorKind::Other,
-                        "invalid provider tool call",
+                        "invalid OpenAI timing item",
                     ));
                 }
                 items.push(item);
             }
-            ModelOutput::Reasoning(_) | ModelOutput::ProviderToolCall(_) => {}
+            ModelOutput::ProviderToolCall(call)
+                if compatible && (persistent || call.name.as_ref() != "clock") =>
+            {
+                items.push(provider_call(call)?);
+            }
+            ModelOutput::Reasoning(_)
+            | ModelOutput::ProviderToolCall(_)
+            | ModelOutput::Opaque(_) => {}
         }
     }
 
     Ok(items)
+}
+
+fn provider_call(call: &ModelProviderToolCall) -> Result<Value, OpenAiError> {
+    let item: Value = serde_json::from_str(&call.payload)
+        .map_err(|error| OpenAiError::source("failed to decode provider tool call", error))?;
+    let field = |key: &str| item.get(key).and_then(Value::as_str);
+    let id = Some(call.call_id.as_ref());
+    let valid = match call.name.as_ref() {
+        "clock" => {
+            field("type") == Some("clock_call") && field("id").is_some() && field("call_id") == id
+        }
+        "video_read" => {
+            field("id") == id && (super::video::is_call(&item) || super::video::is_output(&item))
+        }
+        "web_search" => {
+            field("id") == id
+                && field("type") == Some("web_search_call")
+                && matches!(field("status"), Some("completed" | "failed"))
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(OpenAiError::new(
+            ModelsErrorKind::Other,
+            "invalid provider tool call",
+        ));
+    }
+    Ok(item)
 }

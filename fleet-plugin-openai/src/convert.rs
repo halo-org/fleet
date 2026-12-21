@@ -292,6 +292,7 @@ impl TryFrom<types::ModelOutput> for ModelOutput {
                     payload: call.payload,
                 })
             }
+            types::ModelOutput::Opaque(data) => Self::Opaque(data),
         })
     }
 }
@@ -310,6 +311,7 @@ impl From<ModelOutput> for types::ModelOutput {
                     payload: call.payload,
                 })
             }
+            ModelOutput::Opaque(data) => Self::Opaque(data),
         }
     }
 }

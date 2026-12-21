@@ -78,6 +78,7 @@ pub enum ModelOutput {
     Reasoning(ModelReasoning),
     ToolCall(ToolCall),
     ProviderToolCall(ModelProviderToolCall),
+    Opaque(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +494,7 @@ impl From<fleet_core::ModelOutput> for ModelOutput {
             fleet_core::ModelOutput::ProviderToolCall(value_0) => {
                 Self::ProviderToolCall(value_0.into())
             }
+            fleet_core::ModelOutput::Opaque(data) => Self::Opaque(data),
         }
     }
 }
@@ -504,6 +506,7 @@ impl From<ModelOutput> for fleet_core::ModelOutput {
             ModelOutput::Reasoning(value_0) => Self::Reasoning(value_0.into()),
             ModelOutput::ToolCall(value_0) => Self::ToolCall(value_0.into()),
             ModelOutput::ProviderToolCall(value_0) => Self::ProviderToolCall(value_0.into()),
+            ModelOutput::Opaque(data) => Self::Opaque(data),
         }
     }
 }

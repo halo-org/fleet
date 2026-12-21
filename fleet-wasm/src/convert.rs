@@ -197,6 +197,7 @@ impl From<&ModelOutput> for types::ModelOutput {
             ModelOutput::Reasoning(reasoning) => Self::Reasoning(reasoning.into()),
             ModelOutput::ToolCall(call) => Self::ToolCall(call.into()),
             ModelOutput::ProviderToolCall(call) => Self::ProviderToolCall(call.into()),
+            ModelOutput::Opaque(data) => Self::Opaque(data.clone()),
         }
     }
 }
@@ -210,6 +211,7 @@ impl TryFrom<types::ModelOutput> for ModelOutput {
             types::ModelOutput::Reasoning(reasoning) => Self::Reasoning(reasoning.into()),
             types::ModelOutput::ToolCall(call) => Self::ToolCall(call.try_into()?),
             types::ModelOutput::ProviderToolCall(call) => Self::ProviderToolCall(call.into()),
+            types::ModelOutput::Opaque(data) => Self::Opaque(data),
         })
     }
 }

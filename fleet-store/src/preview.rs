@@ -109,9 +109,17 @@ impl PreviewState {
                 value.push_str(text);
                 return !text.is_empty();
             }
-            ModelResponseChunk::OutputEnd(index, value) => (*index, value.into()),
+            ModelResponseChunk::OutputEnd(index, value) => {
+                let Some(content) = PreviewContent::visible(value) else {
+                    return output.remove(index).is_some() || replaced;
+                };
+                (*index, content)
+            }
             ModelResponseChunk::ResponseEnd(response) => {
-                let replacement = (0..).zip(response.output.iter().map(Into::into)).collect();
+                let replacement = (0..)
+                    .zip(&response.output)
+                    .filter_map(|(index, block)| Some((index, PreviewContent::visible(block)?)))
+                    .collect();
                 if *output == replacement {
                     return replaced;
                 }
@@ -127,9 +135,9 @@ impl PreviewState {
     }
 }
 
-impl From<&ModelOutput> for PreviewContent {
-    fn from(output: &ModelOutput) -> Self {
-        match output {
+impl PreviewContent {
+    fn visible(output: &ModelOutput) -> Option<Self> {
+        Some(match output {
             ModelOutput::Text(text) => Self::Text(text.clone()),
             ModelOutput::Reasoning(reasoning) => {
                 Self::Reasoning(reasoning.content.clone().unwrap_or_default())
@@ -144,6 +152,7 @@ impl From<&ModelOutput> for PreviewContent {
                 name: call.name.clone(),
                 content: call.content.clone().unwrap_or_default(),
             },
-        }
+            ModelOutput::Opaque(_) => return None,
+        })
     }
 }

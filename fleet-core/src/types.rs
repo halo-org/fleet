@@ -258,6 +258,8 @@ pub enum ModelOutput {
     ToolCall(ToolCall),
     /// Provider tool call.
     ProviderToolCall(ModelProviderToolCall),
+    /// Provider data replayed in place, with no visible content or tool to run.
+    Opaque(String),
 }
 
 /// Reasoning output from a model.

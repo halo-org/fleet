@@ -5,7 +5,7 @@ use super::{
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
     ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
-    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, ToolCall,
+    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, Recovery, ToolCall,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -22,7 +22,9 @@ enum Start {
     Text(Citations),
     Reasoning,
     ToolCall(String, String),
-    ProviderToolCall(String),
+    WebSearch(String),
+    Clock(String, String),
+    Timing(String),
     Video(String),
 }
 
@@ -86,7 +88,7 @@ impl<'a> Decoder<'a> {
             api::Event::OutputAdded { output_index, item } => {
                 let item = api::Output::deserialize(item)
                     .map_err(|error| OpenAiError::source("failed to decode model output", error))?;
-                self.start(output_index, item)?
+                return self.start(output_index, item);
             }
             api::Event::TextDelta {
                 output_index,
@@ -125,7 +127,7 @@ impl<'a> Decoder<'a> {
                 ModelResponseChunk::ToolInputDelta(index, delta)
             }
             api::Event::OutputDone { output_index, item } => {
-                self.finish_output(output_index, item, media).await?
+                return self.finish_output(output_index, item, media).await;
             }
             api::Event::Completed { response } => return self.finish(response, false),
             api::Event::Incomplete { response } => return self.finish(response, true),
@@ -179,11 +181,7 @@ impl<'a> Decoder<'a> {
             .ok_or_else(|| protocol("model output block has not started"))
     }
 
-    fn start(
-        &mut self,
-        output_index: u32,
-        item: api::Output,
-    ) -> Result<ModelResponseChunk, OpenAiError> {
+    fn start(&mut self, output_index: u32, item: api::Output) -> Result<Step, OpenAiError> {
         let index = self.index(output_index)?;
         if index as usize != self.started.len() {
             return Err(protocol("model output blocks are out of order"));
@@ -205,6 +203,18 @@ impl<'a> Decoder<'a> {
                 );
                 (Start::ToolCall(call_id, name), chunk)
             }
+            api::Output::Timing { id } => {
+                self.started.push(Start::Timing(id));
+                return Ok(Step::Skip);
+            }
+            api::Output::ClockCall { id, call_id } => {
+                let chunk = ModelResponseChunk::ProviderToolCallStart(
+                    index,
+                    call_id.clone().into(),
+                    "clock".into(),
+                );
+                (Start::Clock(id, call_id), chunk)
+            }
             api::Output::Video { id } => {
                 let chunk = ModelResponseChunk::ProviderToolCallStart(
                     index,
@@ -219,11 +229,11 @@ impl<'a> Decoder<'a> {
                     id.clone().into(),
                     "web_search".into(),
                 );
-                (Start::ProviderToolCall(id), chunk)
+                (Start::WebSearch(id), chunk)
             }
         };
         self.started.push(start);
-        Ok(chunk)
+        Ok(Step::Chunk(chunk))
     }
 
     async fn finish_output(
@@ -231,7 +241,7 @@ impl<'a> Decoder<'a> {
         output_index: u32,
         mut item: Value,
         media: Option<&dyn super::video::Processor>,
-    ) -> Result<ModelResponseChunk, OpenAiError> {
+    ) -> Result<Step, OpenAiError> {
         let mut result = None;
         let index = self.index(output_index)?;
         let output = api::Output::deserialize(&item)
@@ -275,31 +285,12 @@ impl<'a> Decoder<'a> {
                     status,
                 },
             ) if *id == call_id && *tool == name => {
-                if status
-                    .as_deref()
-                    .is_some_and(|status| status != "completed")
-                {
-                    return Err(protocol("model response contains an unfinished tool call"));
-                }
                 self.has_tool_call = true;
-                let key = self.names.key(&name);
-                ModelOutput::ToolCall(ToolCall {
-                    id: call_id.into(),
-                    is_async: self
-                        .tools
-                        .iter()
-                        .find(|tool| tool.key == key)
-                        .is_some_and(|tool| tool.is_async),
-                    tool: key,
-                    input: serde_json::from_str(&arguments).map_err(|error| {
-                        OpenAiError::source("failed to decode tool input", error)
-                    })?,
-                })
+                self.tool_call(call_id, &name, &arguments, status.as_deref())?
             }
-            (
-                Start::ProviderToolCall(start_id),
-                api::Output::WebSearchCall { id, status, action },
-            ) if *start_id == id => {
+            (Start::WebSearch(start_id), api::Output::WebSearchCall { id, status, action })
+                if *start_id == id =>
+            {
                 let content = match status.as_str() {
                     "completed" => action.as_ref().and_then(web_search_content),
                     "failed" => Some("Web search failed.".into()),
@@ -316,6 +307,19 @@ impl<'a> Decoder<'a> {
                     payload: item.to_string(),
                 })
             }
+            (Start::Timing(start), api::Output::Timing { id }) if *start == id => {
+                ModelOutput::Opaque(item.to_string())
+            }
+            (Start::Clock(start, call), api::Output::ClockCall { id, call_id })
+                if *start == id && *call == call_id =>
+            {
+                ModelOutput::ProviderToolCall(ModelProviderToolCall {
+                    call_id: call_id.into(),
+                    name: "clock".into(),
+                    content: None,
+                    payload: item.to_string(),
+                })
+            }
             (Start::Video(start), api::Output::Video { id }) if *start == id => {
                 let (call, output) = self.videos.record(id, &mut item, media).await?;
                 self.has_video = true;
@@ -326,22 +330,56 @@ impl<'a> Decoder<'a> {
         };
 
         self.raw_output.insert(index, (item, result));
-        self.output.insert(index, output.clone());
-        Ok(ModelResponseChunk::OutputEnd(index, output))
+        let step = if matches!(output, ModelOutput::Opaque(_)) {
+            Step::Skip
+        } else {
+            Step::Chunk(ModelResponseChunk::OutputEnd(index, output.clone()))
+        };
+        self.output.insert(index, output);
+        Ok(step)
+    }
+
+    fn tool_call(
+        &self,
+        id: String,
+        name: &str,
+        arguments: &str,
+        status: Option<&str>,
+    ) -> Result<ModelOutput, OpenAiError> {
+        if status.is_some_and(|status| status != "completed") {
+            return Err(protocol("model response contains an unfinished tool call"));
+        }
+        let key = self.names.key(name);
+        Ok(ModelOutput::ToolCall(ToolCall {
+            id: id.into(),
+            is_async: self
+                .tools
+                .iter()
+                .find(|tool| tool.key == key)
+                .is_some_and(|tool| tool.is_async),
+            tool: key,
+            input: serde_json::from_str(arguments)
+                .map_err(|error| OpenAiError::source("failed to decode tool input", error))?,
+        }))
     }
 
     fn finish(&mut self, response: api::Response, incomplete: bool) -> Result<Step, OpenAiError> {
-        if response.error.is_some() || self.output.len() != self.started.len() {
-            return Err(protocol("model response did not finish all output blocks"));
-        }
-        if incomplete
-            && response
+        if incomplete {
+            match response
                 .incomplete_details
                 .as_ref()
                 .map(|detail| detail.reason.as_str())
-                != Some("max_output_tokens")
-        {
-            return Err(protocol("model response stopped before completion"));
+            {
+                Some("max_output_tokens") => {}
+                Some("reasoning_deadline_exceeded") => {
+                    return Err(protocol("persistent reasoning deadline exceeded")
+                        .with_recovery(Recovery::Never));
+                }
+                _ => return Err(protocol("model response stopped before completion")),
+            }
+        }
+        if response.error.is_some() || self.output.len() != self.started.len() {
+            return Err(protocol("model response did not finish all output blocks"));
         }
 
         let usage: ModelUsage = response

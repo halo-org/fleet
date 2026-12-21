@@ -14,7 +14,7 @@ use self::{
 use crate::{Credentials, Http, OpenAiError, ToolNameRules, ToolNames};
 use fleet_core::{
     Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName,
-    ModelProvenance, ModelResponseChunk, Models, ModelsErrorKind, Timestamp,
+    ModelProvenance, ModelResponseChunk, Models, ModelsErrorKind, Recovery, Timestamp,
 };
 use fleet_kit::{Blobs, NoBlobs};
 use futures_util::{Stream, StreamExt as _, future::Either, stream};
@@ -40,7 +40,7 @@ pub struct OpenAiConfig {
     /// The models available through this provider.
     pub models: Vec<Model>,
     /// Whether to store responses and return continuation tokens.
-    /// Native video requests use stateless replay to keep source attachments in scope.
+    /// Native video and persistent reasoning requests use stateless replay.
     ///
     /// Stored responses retain input messages across turns. In this mode the role
     /// prompt uses request-scoped instructions so edits replace the previous prompt.
@@ -62,7 +62,8 @@ impl Default for OpenAiConfig {
 ///
 /// Model config accepts optional `effort` and `speed` strings. These select the
 /// reasoning effort and service tier. Missing or null values leave them unset.
-/// Reasoning summaries are always requested.
+/// Reasoning summaries are always requested. On the API service, Astra accepts
+/// `persistent` instead of a fixed effort for a 24-hour reasoning window.
 /// The optional `tools` array accepts `web_search` tool definitions.
 /// Missing, null or empty `tools` disables web search. With [`Self::with_media`],
 /// Astra on the API service also receives `video_read` independently of this setting.
@@ -209,10 +210,11 @@ impl<H, C, B> OpenAiModels<H, C, B> {
         &self,
         context: &ModelContext,
         continuation: Option<&ModelContinuation>,
+        store: bool,
     ) -> Result<Option<String>, OpenAiError> {
         continuation
             .map(|continuation| {
-                if !self.config.store
+                if !store
                     || continuation.provenance != self.provenance(context)
                     || continuation.token.is_empty()
                 {
@@ -234,11 +236,23 @@ impl<H, C, B> OpenAiModels<H, C, B> {
     ) -> Result<(api::Request, ToolNames), OpenAiError> {
         let config = api::Config::deserialize(&context.model.config)
             .map_err(|error| OpenAiError::source("invalid OpenAI model config", error))?;
-        let previous_response_id = self.continuation(context, continuation)?;
+        let model = context.model.name.as_ref();
+        let astra = model == "gpt-6.3-astra" || model.starts_with("gpt-6.3-astra-");
+        let reasoning = api::Reasoning::new(config.effort);
+        let persistent = reasoning.is_persistent();
+        if persistent && !(astra && matches!(self.service, Service::Api)) {
+            return Err(OpenAiError::new(
+                ModelsErrorKind::Other,
+                "persistent reasoning requires GPT-6.3 Astra on the OpenAI API service",
+            )
+            .with_recovery(Recovery::Never));
+        }
+        let store = self.config.store && !persistent;
+        let previous_response_id = self.continuation(context, continuation, store)?;
         let names = ToolNames::new(FUNCTION_NAMES, context.tools.iter().map(|tool| &tool.key))
             .map_err(|error| OpenAiError::rejected("conflicting tool names", error))?;
         let prompt = (!context.system_prompt.is_empty()).then_some(context.system_prompt.as_str());
-        let (developer, instructions) = if self.config.store {
+        let (developer, instructions) = if store {
             (None, prompt.map(str::to_owned))
         } else {
             (prompt, None)
@@ -247,8 +261,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             Service::Api => None,
             Service::Codex => Some(context.agent_id.to_string()),
         };
-        let model = context.model.name.as_ref();
-        let recordings = if model == "gpt-6.3-astra" || model.starts_with("gpt-6.3-astra-") {
+        let recordings = if astra {
             match self.service {
                 Service::Api if self.media.is_some() => input::Recordings::AudioAndVideo,
                 Service::Api | Service::Codex => input::Recordings::Audio,
@@ -257,8 +270,11 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             input::Recordings::ByReference
         };
         let input = input::encode(
-            self.service,
-            recordings,
+            input::Format {
+                service: self.service,
+                recordings,
+                persistent,
+            },
             developer,
             continuation,
             input,
@@ -285,6 +301,9 @@ impl<H, C, B> OpenAiModels<H, C, B> {
                 execution: "client",
             });
         }
+        if persistent {
+            tools.push(api::Tool::Clock { r#type: "clock" });
+        }
 
         let request = api::Request {
             model: context.model.name.to_string(),
@@ -292,13 +311,10 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             prompt_cache_key,
             input,
             tools,
-            reasoning: api::Reasoning {
-                effort: config.effort,
-                summary: "auto",
-            },
+            reasoning,
             service_tier: config.speed,
             previous_response_id,
-            store: self.config.store,
+            store,
             stream: true,
             include: ["reasoning.encrypted_content"],
         };
@@ -343,7 +359,7 @@ where
                 &context.tools,
                 names,
                 self.provenance(context),
-                self.config.store,
+                request.store,
             ),
             events: None,
             video_rounds: 0,
@@ -436,6 +452,7 @@ impl ResponseStream<'_> {
 #[cfg(test)]
 mod tests {
     mod media;
+    mod persistent;
     use super::{OpenAiConfig, OpenAiModels};
     use crate::{ApiKey, Credentials, Http};
     use bytes::Bytes;

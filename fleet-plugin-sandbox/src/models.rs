@@ -321,6 +321,7 @@ fn size(output: &[ModelOutput]) -> usize {
             ModelOutput::Reasoning(reasoning) => reasoning.content.as_ref().map_or(0, String::len),
             ModelOutput::ToolCall(call) => call.input.len(),
             ModelOutput::ProviderToolCall(call) => call.payload.len(),
+            ModelOutput::Opaque(data) => data.len(),
         })
         .fold(0, usize::saturating_add)
 }

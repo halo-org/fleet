@@ -161,6 +161,33 @@ workspace without credits and a plan that does not include the model stall the a
 until it is resumed. Fix the account first. Other failures, including limits without
 a time, are retried with backoff.
 
+## Persistent reasoning
+
+For GPT-6.3 Astra on the OpenAI API service, select persistent reasoning instead
+of a fixed effort:
+
+```json
+{
+  "model": {
+    "name": "openai:gpt-6.3-astra",
+    "config": { "effort": "persistent" }
+  }
+}
+```
+
+OpenAI gives the model a 24-hour window, not a minimum runtime. Waiting for
+Fleet tools counts against the deadline. Fleet adds OpenAI's hosted clock and
+replays timing items in order. Returning tool results, steering the agent and
+compacting context do not request more time. A new user turn after a final
+answer starts another window. Fleet does not automatically renew deadlines.
+
+An explicit `reasoning_deadline_exceeded` stalls the agent without ending the
+turn. To continue, switch to a fixed effort or another model and resume. Fleet
+omits the timing items and rebuilds incompatible checkpoints from available
+history. Resuming alone does not request an extension. Other rejections, including
+unclassified HTTP 400 errors, follow the usual retry policy. This option is not
+available on the Codex service.
+
 ## History and compaction
 
 Both services stream over HTTP with `store: false`. Fleet sends a nonempty role

@@ -137,6 +137,48 @@ fn wait_for_turn_end_ignores_pending_messages_and_async_tools() {
 }
 
 #[test]
+fn preview_indexes_match_visible_response_blocks() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let response = response(vec![
+        ModelOutput::Opaque("private".into()),
+        ModelOutput::Text("Done".into()),
+    ]);
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        let chunks = [
+            ModelResponseChunk::TextStart(1),
+            ModelResponseChunk::TextDelta(1, "Done".into()),
+            ModelResponseChunk::ResponseEnd(response),
+        ];
+        for (sequence, chunk) in (0..).zip(&chunks) {
+            store
+                .publish_model_response_chunk(agent.id, 0.into(), sequence, chunk)
+                .await
+                .unwrap();
+            let preview = pin!(store.previews(agent.id))
+                .try_next()
+                .await
+                .unwrap()
+                .unwrap();
+            let text = if sequence == 0 { "" } else { "Done" };
+            assert_eq!(
+                preview,
+                Some(Preview::Response {
+                    input_cursor: 0.into(),
+                    output: [(0, fleet_kit::PreviewContent::Text(text.into()))].into(),
+                })
+            );
+        }
+    });
+}
+
+#[test]
 fn compaction_notifications_are_transient_and_superseded() {
     let store = Store::memory().unwrap();
     let agent = agent();

@@ -32,10 +32,37 @@ pub struct Request {
 }
 
 #[derive(Serialize)]
-pub struct Reasoning {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    pub summary: &'static str,
+#[serde(untagged)]
+pub enum Reasoning {
+    Fixed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        summary: &'static str,
+    },
+    Persistent {
+        experimental: Value,
+        summary: &'static str,
+    },
+}
+
+impl Reasoning {
+    pub fn new(effort: Option<String>) -> Self {
+        if effort.as_deref() == Some("persistent") {
+            Self::Persistent {
+                experimental: serde_json::json!({ "persistent": { "deadline": "24h" } }),
+                summary: "auto",
+            }
+        } else {
+            Self::Fixed {
+                effort,
+                summary: "auto",
+            }
+        }
+    }
+
+    pub const fn is_persistent(&self) -> bool {
+        matches!(self, Self::Persistent { .. })
+    }
 }
 
 #[derive(Serialize)]
@@ -43,6 +70,9 @@ pub struct Reasoning {
 pub enum Tool {
     Function(FunctionTool),
     Provider(ProviderTool),
+    Clock {
+        r#type: &'static str,
+    },
     VideoRead {
         r#type: &'static str,
         execution: &'static str,
@@ -95,6 +125,8 @@ pub struct CompactResponse {
 #[serde(deny_unknown_fields)]
 pub struct Compaction {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub persistent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_prompt: Option<String>,
     pub output: Vec<Value>,
@@ -121,7 +153,21 @@ pub enum Output {
         status: Option<String>,
     },
     #[serde(rename = "video_read_call", alias = "video_metadata_call")]
-    Video { id: String },
+    Video {
+        id: String,
+    },
+    ClockCall {
+        id: String,
+        call_id: String,
+    },
+    #[serde(
+        rename = "reasoning_deadline",
+        alias = "current_time_reminder",
+        alias = "clock_call_output"
+    )]
+    Timing {
+        id: String,
+    },
     WebSearchCall {
         id: String,
         status: String,
@@ -230,7 +276,7 @@ impl ApiError {
         }
     }
 
-    /// Returns how retrying relates to a billing or usage limit error.
+    /// Returns how retrying relates to a provider limit.
     ///
     /// `status` is `None` for errors in a response stream, and `limit_reached` is the
     /// `x-codex-rate-limit-reached-type` header. Errors without a specific recovery
@@ -244,6 +290,7 @@ impl ApiError {
         let r#type = self.r#type.as_ref().and_then(Value::as_str);
         let named = |name| self.code.as_deref() == Some(name) || r#type == Some(name);
         if [
+            "reasoning_deadline_exceeded",
             "insufficient_quota",
             "credit_balance_exhausted",
             "billing_hard_limit_reached",

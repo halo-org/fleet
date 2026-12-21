@@ -617,6 +617,7 @@ fn chunk_response(
                         .map(|text| ModelResponseChunk::ToolInputDelta(index, text)),
                 );
             }
+            ModelOutput::Opaque(_) => continue,
             ModelOutput::ProviderToolCall(call) => {
                 chunks.push(ModelResponseChunk::ProviderToolCallStart(
                     index,
@@ -1139,6 +1140,7 @@ mod tests {
                     ModelOutput::Reasoning(_) => 'R',
                     ModelOutput::ToolCall(_) => 'C',
                     ModelOutput::ProviderToolCall(_) => 'P',
+                    ModelOutput::Opaque(_) => 'O',
                 })
                 .collect::<String>();
 
