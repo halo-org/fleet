@@ -112,10 +112,7 @@ async fn run(
 ) -> Result<ToolOutput, Error> {
     let config = Config::load(context).map_err(Error::Tools)?;
     match context.tool.name.as_str() {
-        "bash" => {
-            let workspace = open_workspace().await?;
-            bash::execute(context, is_retry, &config, workspace, input, writer).await
-        }
+        "bash" => bash::execute(context, is_retry, &config, input, writer).await,
         "read" => files::read(&config, input).await,
         "write" => files::write(open_workspace().await?, is_retry, input).await,
         "edit" => files::edit(&config, open_workspace().await?, is_retry, input).await,

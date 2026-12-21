@@ -148,10 +148,20 @@ pub async fn execute(
     context: &ToolContext,
     is_retry: bool,
     config: &Config,
-    workspace: WorkspaceBinding,
     input: &str,
     writer: &mut Events,
 ) -> Result<ToolOutput, Error> {
+    let previous = if is_retry {
+        saved().await.map_err(Error::Tools)?
+    } else {
+        None
+    };
+    let resumed = previous.as_ref().is_some_and(|state| state.log.is_some());
+    let needs_checkpoint = previous.is_none();
+    let workspace = match previous.and_then(|state| state.binding) {
+        Some(binding) => binding.open(context),
+        None => crate::open_workspace().await?,
+    };
     let input: Input = serde_json::from_str(input)?;
     if let Some(cwd) = &input.cwd {
         crate::files::validate_path(cwd)?;
@@ -189,16 +199,9 @@ pub async fn execute(
         timeout_ms: timeout,
         output_limit: config.output_limit.unwrap_or(65_536),
     };
-    let (workspace, resumed) =
-        if is_retry && let Some(saved) = saved().await.map_err(Error::Tools)? {
-            let workspace = saved
-                .binding
-                .map_or(workspace, |binding| binding.open(context));
-            (workspace, saved.log.is_some())
-        } else {
-            checkpoint(&workspace, None).await?;
-            (workspace, false)
-        };
+    if needs_checkpoint {
+        checkpoint(&workspace, None).await?;
+    }
     let result = if let Some(task) = task {
         task.execute(workspace, command, is_retry, resumed, writer)
             .await
