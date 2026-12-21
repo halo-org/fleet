@@ -11,12 +11,6 @@ from pathlib import Path
 from threading import Thread
 
 here = Path(__file__).resolve().parent
-wrapper = (
-    (here / "../../fleet-plugin-sprites/src/exec.rs")
-    .read_text()
-    .split('const SCRIPT: &str = r#"')[1]
-    .split('"#;')[0]
-)
 requests = []
 
 
@@ -26,6 +20,10 @@ class Model(BaseHTTPRequestHandler):
         assert self.headers["x-api-key"] == "dummy" and j["stream"]
         n = len(requests)
         requests.append(j)
+        tools = [("mcp__fleet__test", {})] * [2, 1, 0, 0][n]
+        self.respond(j, n, tools)
+
+    def respond(self, j, n, tools):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -47,29 +45,26 @@ class Model(BaseHTTPRequestHandler):
                 "usage": {"input_tokens": 40, "output_tokens": 1},
             },
         )
-        for index in range(2 if n == 0 else 1):
-            block = (
-                {
+        for index in range(len(tools) or 1):
+            if tools:
+                name, args = tools[index]
+                block = {
                     "type": "tool_use",
-                    "name": "mcp__fleet__test",
+                    "name": name,
                     "input": {},
                     "id": f"toolu_{n}_{index}",
                 }
-                if n < 2
-                else {"type": "text", "text": ""}
-            )
-            delta = (
-                {"type": "input_json_delta", "partial_json": "{}"}
-                if n < 2
-                else {"type": "text_delta", "text": "DONE"}
-            )
+                delta = {"type": "input_json_delta", "partial_json": json.dumps(args)}
+            else:
+                block = {"type": "text", "text": ""}
+                delta = {"type": "text_delta", "text": "DONE"}
             send("content_block_start", index=index, content_block=block)
             send("content_block_delta", index=index, delta=delta)
             send("content_block_stop", index=index)
         send(
             "message_delta",
             delta={
-                "stop_reason": "tool_use" if n < 2 else "end_turn",
+                "stop_reason": "tool_use" if tools else "end_turn",
                 "stop_sequence": None,
             },
             usage={"output_tokens": 35},
@@ -77,7 +72,13 @@ class Model(BaseHTTPRequestHandler):
         send("message_stop")
 
 
-def execute(home, argv, data=b""):
+def execute(home, argv, data=b"", timeout=30):
+    wrapper = (
+        (here / "../../fleet-plugin-sprites/src/exec.rs")
+        .read_text()
+        .split('const SCRIPT: &str = r#"')[1]
+        .split('"#;')[0]
+    )
     env = {
         "PATH": str(
             Path(
@@ -89,7 +90,7 @@ def execute(home, argv, data=b""):
         + ":/usr/bin:/bin",
         "HOME": str(home),
     }
-    fields = ["30", "1048576", str(home), "0", str(len(argv)), *argv, ""]
+    fields = [str(timeout), "1048576", str(home), "0", str(len(argv)), *argv, ""]
     start = time.monotonic()
     result = subprocess.run(
         ["bash", "-c", wrapper],
@@ -97,7 +98,7 @@ def execute(home, argv, data=b""):
         cwd=home,
         env=env,
         capture_output=True,
-        timeout=35,
+        timeout=timeout + 5,
         check=True,
     )
     status, size, head, tail, _, err, _ = result.stdout.splitlines()[-7:]
@@ -124,15 +125,18 @@ def run(home, origin):
             "--no-audit",
             "--no-fund",
         ],
+        timeout=120,
     )
     prev = None
     content = [{"type": "text", "text": "FIRST"}]
     expected = []
     for n in range(4):
         body = {"origin": origin, "content": content, "previous": prev}
-        reply = json.loads(
-            execute(home, ["node", "step.mjs"], json.dumps(body).encode())
-        )
+        with tempfile.TemporaryDirectory() as empty:
+            argv = ["env", f"HOME={empty}", f"CLAUDE_CONFIG_DIR={home}/.claude"]
+            reply = json.loads(
+                execute(home, [*argv, "node", "step.mjs"], json.dumps(body).encode())
+            )
         assert len(requests) == n + 1
         assert not prev or prev["session"] != reply["session"]
         messages = requests[-1]["messages"]

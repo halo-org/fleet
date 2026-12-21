@@ -47,7 +47,9 @@ const q = query({
           forkSession: true,
         }
       : { sessionId: randomUUID() }),
+    maxTurns: 1,
     tools: [],
+    permissionMode: "dontAsk",
     settingSources: [],
     strictMcpConfig: true,
     allowedTools: [name],
@@ -58,9 +60,12 @@ const q = query({
     env: {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
-      CLAUDE_CONFIG_DIR: process.env.HOME + "/.claude",
+      TMPDIR: process.env.HOME,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
       ANTHROPIC_BASE_URL: origin,
-      ANTHROPIC_API_KEY: "dummy",
+      ANTHROPIC_API_KEY: process.env.PROBE_ACCOUNT
+        ? readFileSync(process.env.PROBE_ACCOUNT + "/dummy", "utf8")
+        : "dummy",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     },
   },
@@ -69,8 +74,11 @@ let session, cursor, answer;
 for await (const m of q) {
   if (m.type === "assistant") {
     cursor = m.uuid;
-    for (const b of m.message.content)
-      if (b.type === "tool_use") calls.push(b.id);
+    for (const b of m.message.content) {
+      if (b.type !== "tool_use") continue;
+      assert.equal(b.name, name, "unexpected tool");
+      calls.push(b.id);
+    }
   }
   if (m.type === "result") {
     assert(!m.is_error);
