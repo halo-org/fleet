@@ -1,5 +1,8 @@
 # Can agy yield a Fleet model response?
 
+For Fleet as the UI around a complete native task, see
+[Mid-turn steering, transcript acknowledgment and crashes](STEERING.md).
+
 For `--resume`, native checkpoints and a scratch Rust `Models` implementation,
 see [History recovery and compaction](HISTORY.md).
 
@@ -37,8 +40,9 @@ rm -rf "$d"
 ```
 
 `run.sh` also checks the extracted binary. It clears the environment, masks
-`/home`, `/root`, `/run` and `/tmp`, and requires a network namespace with only
-loopback. Each case gets a new home and empty workspace. Auto-update is disabled
+`/home`, `/root`, `/run`, `/opt`, `/var/tmp`, `/dev/shm` and `/tmp`, mounts the
+lab read-only and requires a network namespace with only loopback. Each case
+gets a new home, TMPDIR and empty workspace. Auto-update is disabled
 because the updater can outlive the process group and race home cleanup.
 agy sees a dummy key and a local Gemini SSE server. The MCP server has no
 effects. This is not full filesystem confinement. No login, Fleet server, live

@@ -6,8 +6,13 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[[bin]]
+name = "inbox"
+required-features = ["fleet-store"]
+
 [dependencies]
 fleet-core = { path = "../../fleet-core" }
+fleet-store = { path = "../../fleet-store", optional = true }
 futures-executor = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"

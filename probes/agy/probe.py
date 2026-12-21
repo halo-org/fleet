@@ -106,8 +106,11 @@ class Client:
                 "-p",
                 "",
             ]
+            if resume:
+                args.extend(["--resume", resume])
             if structured:
                 args.extend(["--json-schema", json.dumps(SCHEMA)])
+        (self.home / "tmp").mkdir(exist_ok=True)
         self.proc = await asyncio.create_subprocess_exec(
             ROOT / "antigravity",
             *args,
@@ -117,6 +120,7 @@ class Client:
             env={
                 "PATH": "/usr/bin:/bin",
                 "HOME": str(self.home),
+                "TMPDIR": str(self.home / "tmp"),
                 "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
                 "GEMINI_API_KEY": "offline_dummy",
                 "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:39192",
