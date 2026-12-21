@@ -244,26 +244,52 @@ impl AgentAccess {
                     if open_scope(&records, &scopes, owner, &call)?.is_none() {
                         return Err(StoreError::ScopeClosed);
                     }
-                    if let Request::SendMessage(..) = &request {
+                    if let Request::SendMessage(_, message) = &request {
                         let agent = records.agent(id)?;
-                        if crate::metadata::agent_parent(&agent.agent.extensions)
-                            != Some((owner, call.as_str()))
-                        {
+                        let extensions = &agent.agent.extensions;
+                        let Some((parent, driver)) = crate::metadata::agent_parent(extensions)
+                        else {
                             return Err(StoreError::AgentDenied);
+                        };
+                        if parent != owner {
+                            return Err(StoreError::AgentDenied);
+                        }
+                        if driver != call {
+                            if !extensions
+                                .get("scratch.parent_text")
+                                .is_some_and(|value| value == true)
+                                || !matches!(
+                                    message.content.as_slice(),
+                                    [data::ContentBlock::Text(_)]
+                                )
+                            {
+                                return Err(StoreError::AgentDenied);
+                            }
+                            let scope = scopes.get(id)?.ok_or(StoreError::ScopeClosed)?;
+                            let scope: Scope = serde_json::from_slice(scope.value())?;
+                            if scope.closing
+                                || scope.agent != parent
+                                || scope.call != driver
+                                || open_scope(&records, &scopes, parent, driver)?.is_none()
+                            {
+                                return Err(StoreError::ScopeClosed);
+                            }
                         }
                     }
                     let (agent, wake, ancestors, caller) =
                         crate::store::apply_agent_request(&mut records, &request)?;
                     crate::agents::sync_agent(&mut records, &agent, crate::agents::now_millis())?;
-                    scopes.insert(
-                        id,
-                        serde_json::to_vec(&Scope {
-                            agent: owner,
-                            call,
-                            closing: false,
-                        })?
-                        .as_slice(),
-                    )?;
+                    if matches!(request, Request::CreateAgent(..)) {
+                        scopes.insert(
+                            id,
+                            serde_json::to_vec(&Scope {
+                                agent: owner,
+                                call,
+                                closing: false,
+                            })?
+                            .as_slice(),
+                        )?;
+                    }
                     receipts.insert(key.as_str(), serde_json::to_vec(&request)?.as_slice())?;
                     (wake, ancestors, caller)
                 };

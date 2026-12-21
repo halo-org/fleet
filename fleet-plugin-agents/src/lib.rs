@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod probe;
 mod workspaces;
 
 pub(crate) use self::{
@@ -70,9 +71,10 @@ impl Guest for Agents {
                 true,
             ),
         ];
+        let default = toolkit("default", &tools);
         Ok(ToolList {
-            toolkits: vec![toolkit("default", &tools)],
-            tools,
+            toolkits: vec![default],
+            tools: tools.into_iter().chain(probe::tools()).collect(),
             max_age: MaxAge::UntilReplaced,
         })
     }
@@ -83,6 +85,12 @@ impl Guest for Agents {
         _is_retry: bool,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        if matches!(
+            context.tool.name.as_str(),
+            "spawn" | "scoped_spawn" | "message"
+        ) {
+            return probe::execute(context, input);
+        }
         output_stream(async move {
             if !matches!(
                 context.tool.name.as_str(),
@@ -220,6 +228,10 @@ async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutp
     let end = agents::wait_for_turn_end(agent, message)
         .await
         .map_err(|error| agents_error("failed to wait for agent", &error))?;
+    turn_output(agent, end).await
+}
+
+async fn turn_output(agent: AgentId, end: agents::TurnEndEvent) -> Result<ToolOutput, Error> {
     let text = match end.payload {
         TurnEnd::Completed => {
             let events = agents::events(

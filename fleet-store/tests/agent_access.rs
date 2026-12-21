@@ -798,7 +798,10 @@ fn only_the_creating_call_can_send() {
             .await
             .unwrap();
         let message = first.send("start", child, &[]).await.unwrap();
-        let error = second.send("start", child, &[]).await.unwrap_err();
+        let error = second
+            .send("start", child, &[ContentBlock::Text("Private".into())])
+            .await
+            .unwrap_err();
         assert_matches!(error, StoreError::AgentDenied);
 
         answer(&store, child, vec![ModelOutput::Text("Done".into())]).await;
@@ -814,6 +817,128 @@ fn only_the_creating_call_can_send() {
         let error = second.send("late", child, &[]).await.unwrap_err();
         assert_matches!(error, StoreError::AgentDenied);
     });
+}
+
+#[test]
+fn publication_does_not_reach_a_grandparent() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let access = store.agent_access(1.into()).for_call("drive".into());
+        let child = access
+            .create("child", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        access.send("start", child, &[]).await.unwrap();
+        answer(&store, child, vec![call("nested")]).await;
+        let mut extensions = JsonObject::new();
+        extensions.insert("scratch.parent_text".into(), true.into());
+        let grandchild = store
+            .agent_access(child)
+            .for_call("nested".into())
+            .create("grandchild", &role(), &extensions)
+            .await
+            .unwrap();
+
+        let error = access
+            .send("cross", grandchild, &[ContentBlock::Text("Hello".into())])
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::AgentDenied);
+    });
+}
+
+#[test]
+fn published_child_does_not_change_owners_on_send() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let spawn = store.agent_access(1.into()).for_call("drive".into());
+        let message = store.agent_access(1.into()).for_call("other".into());
+        let mut extensions = JsonObject::new();
+        extensions.insert("scratch.parent_text".into(), true.into());
+        let child = spawn.create("child", &role(), &extensions).await.unwrap();
+        let text = [ContentBlock::Text("Hello".into())];
+        let first = message.send("a", child, &text).await.unwrap();
+        let second = message.send("b", child, &text).await.unwrap();
+        let error = message.send("a", child, &[]).await.unwrap_err();
+        assert_matches!(error, StoreError::IdempotencyConflict);
+        let error = message.send("c", child, &[]).await.unwrap_err();
+        assert_matches!(error, StoreError::AgentDenied);
+
+        store
+            .append_tool_result(1.into(), &result("other"))
+            .await
+            .unwrap();
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+        assert_eq!(
+            pending(&store, child).await,
+            [
+                (first, MessageOrigin::Client),
+                (second, MessageOrigin::Client)
+            ]
+        );
+        answer(&store, child, vec![ModelOutput::Text("First".into())]).await;
+        let end = message.wait_for_turn_end(child, first).await.unwrap();
+        assert_eq!(end.payload, TurnEnd::Completed);
+        assert_eq!(
+            pending(&store, child).await,
+            [(second, MessageOrigin::Client)]
+        );
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 0);
+        let error = message.wait_for_turn_end(child, second).await.unwrap_err();
+        assert_matches!(error, StoreError::MessageNotFound);
+    });
+}
+
+#[test]
+fn owner_cancellation_fences_new_sends_but_not_replay() {
+    let path = std::env::temp_dir().join(format!("fleet-child-probe-{}.redb", std::process::id()));
+    futures_executor::block_on(async {
+        let text = [ContentBlock::Text("Hello".into())];
+        let child = {
+            let store = Store::open(&path).unwrap();
+            root(&store).await;
+            let spawn = store.agent_access(1.into()).for_call("drive".into());
+            let mut extensions = JsonObject::new();
+            extensions.insert("scratch.parent_text".into(), true.into());
+            let child = spawn.create("child", &role(), &extensions).await.unwrap();
+            store
+                .suspend_tool_call(1.into(), &"drive".into(), u64::MAX.into())
+                .await
+                .unwrap();
+            child
+        };
+        let queued = {
+            let store = Store::open(&path).unwrap();
+            let state = store.agent_state(1.into()).await.unwrap().unwrap();
+            assert!(state.suspended_tool_calls.contains(&"drive".into()));
+            assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+            let message = store.agent_access(1.into()).for_call("other".into());
+            let queued = message.send("a", child, &text).await.unwrap();
+            store
+                .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
+                .await
+                .unwrap();
+            queued
+        };
+        let store = Store::open(&path).unwrap();
+        let message = store.agent_access(1.into()).for_call("other".into());
+        let error = message.send("b", child, &text).await.unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
+        let repeated = message.send("a", child, &text).await.unwrap();
+        assert_eq!(repeated, queued);
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 0);
+        let error = message.wait_for_turn_end(child, queued).await.unwrap_err();
+        assert_matches!(error, StoreError::MessageNotFound);
+        let error = message.send("b", child, &text).await.unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
+    });
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

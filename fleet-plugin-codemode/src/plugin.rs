@@ -53,6 +53,8 @@ struct Input {
     code: String,
     task: Option<String>,
     background_after_ms: Option<u32>,
+    #[serde(default)]
+    park: bool,
 }
 
 impl tools::Guest for CodeMode {
@@ -74,7 +76,11 @@ impl tools::Guest for CodeMode {
                         "type": "string",
                         "minLength": 1,
                         "description": "A name for waiting on or cancelling this task, unique among \
-                                        running tasks. Supply only with background_after_ms.",
+                                        running tasks. Supply with background_after_ms or park.",
+                    },
+                    "park": {
+                        "type": "boolean",
+                        "description": "Direct calls only. Detach with the script result on success and hold the scope until cancelled. Requires task instead of a background timer.",
                     },
                     "background_after_ms": {
                         "type": "integer",
@@ -112,8 +118,20 @@ impl tools::Guest for CodeMode {
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
         let (mut writer, reader) = bindings::wit_stream::new();
         drop(wit_bindgen::spawn_local(async move {
-            let output = execute(context.agent_id, is_retry, &input, &mut writer).await;
-            drop(writer.write_one(output.map(ToolEvent::Output)).await);
+            let event = match serde_json::from_str::<Input>(&input) {
+                Ok(input) => {
+                    let park = input.park;
+                    match execute(context.agent_id, is_retry, input, &mut writer).await {
+                        Ok(output) if park && !output.is_error => {
+                            drop(writer.write_one(Ok(ToolEvent::Detached(output))).await);
+                            Ok(ToolEvent::Suspended(u64::MAX))
+                        }
+                        result => result.map(ToolEvent::Output),
+                    }
+                }
+                Err(error) => Ok(ToolEvent::Output(error_output(error.to_string()))),
+            };
+            drop(writer.write_one(event).await);
         }));
         reader
     }
@@ -131,21 +149,18 @@ impl tools::Guest for CodeMode {
 async fn execute(
     agent: AgentId,
     is_retry: bool,
-    input: &str,
+    input: Input,
     writer: &mut wit_bindgen::StreamWriter<Result<ToolEvent, ToolsError>>,
 ) -> Result<ToolOutput, ToolsError> {
-    let input = match serde_json::from_str::<Input>(input) {
-        Ok(input) => input,
-        Err(error) => return Ok(error_output(error.to_string())),
-    };
     let mut replay = if is_retry {
         Replay::load().await?
     } else {
         Replay::default()
     };
-    let (task, delay) = match (input.task, input.background_after_ms) {
-        (None, None) => return crate::script::run(&input.code, agent, replay).await,
-        (Some(task), Some(delay)) if !task.trim().is_empty() => (task, delay),
+    let task = match (input.task, input.background_after_ms, input.park) {
+        (None, None, false) => return crate::script::run(&input.code, agent, replay).await,
+        (Some(task), Some(_), false) | (Some(task), None, true) if !task.trim().is_empty() => task,
+        (_, _, true) => return Ok(error_output("Park requires a task and no timer.".into())),
         _ => {
             return Ok(error_output(
                 "Supply a nonblank task and background_after_ms together, or omit both.".into(),
@@ -166,6 +181,9 @@ async fn execute(
             }),
         };
     }
+    let Some(delay) = input.background_after_ms else {
+        return crate::script::run(&input.code, agent, replay).await;
+    };
     let deadline = match replay.detach_at(delay).await {
         Ok(deadline) => deadline,
         Err(error) => return Ok(error_output(error.stopped()?.into())),
