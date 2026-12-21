@@ -41,7 +41,13 @@ SCHEMA = {
 }
 
 
-def setup(home, structured):
+def setup(home, structured, prompt=None):
+    if prompt is None:
+        prompt = (
+            "Return text and proposed calls via finish. Do not execute them."
+            if structured
+            else "Answer using probe test."
+        )
     config = home / ".gemini/config"
     (config / "agents").mkdir(parents=True)
     (config / "agents/limited.md").write_text(f"""---
@@ -50,7 +56,7 @@ description: Restricted agent
 excludeDefaultComponents: true
 tools: {"[finish]" if structured else "[]"}
 ---
-{"Return text and proposed calls via finish. Do not execute them." if structured else "Answer using probe test."}
+{prompt}
 """)
     if not structured:
         probe = {
@@ -370,4 +376,5 @@ async def main():
         print("PASS", test, flush=True)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

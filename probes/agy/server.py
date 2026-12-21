@@ -58,28 +58,34 @@ class Fixture:
         return [[call(label, i)] for i, label in enumerate(labels, 1)]
 
     async def model(self, reader, writer):
-        head = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
-        headers = dict(line.lower().split(": ", 1) for line in head[1:] if line)
-        request = json.loads(await reader.readexactly(int(headers["content-length"])))
+        path, request = await self.read_request(reader)
         tools = [
             f["name"]
             for t in request.get("tools", [])
             for f in t["functionDeclarations"]
         ]
-        self.trace("model.in", [head[0], tools, request.get("contents")])
+        self.trace("model.in", [path, tools, request.get("contents")])
         if tools:
             self.requests.append(request)
+        await self.respond(writer, self.frames(tools))
+
+    async def read_request(self, reader):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+        headers = dict(line.lower().split(": ", 1) for line in head[1:] if line)
+        request = json.loads(await reader.readexactly(int(headers["content-length"])))
+        return head[0], request
+
+    async def respond(self, writer, frames, tokens=10):
         writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
-        frames = self.frames(tools)
         for i, parts in enumerate(frames):
             candidate = {"content": {"role": "model", "parts": parts}}
             body = {"candidates": [candidate]}
             if i == len(frames) - 1:
                 candidate["finishReason"] = "STOP"
                 body["usageMetadata"] = {
-                    "promptTokenCount": 10,
+                    "promptTokenCount": tokens,
                     "candidatesTokenCount": 3,
-                    "totalTokenCount": 13,
+                    "totalTokenCount": tokens + 3,
                 }
             self.trace("model.out", candidate)
             writer.write(b"data: " + packet(body) + b"\n")

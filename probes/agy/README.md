@@ -1,5 +1,8 @@
 # Can agy yield a Fleet model response?
 
+For `--resume`, native checkpoints and a scratch Rust `Models` implementation,
+see [History recovery and compaction](HISTORY.md).
+
 **Not reliably at a native MCP batch boundary.** In agy 1.6.1 the first call can
 block both the execution **and the announcement** of the others. For `Models`
 I'd use a restricted headless process and make one structured final answer the
