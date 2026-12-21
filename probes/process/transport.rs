@@ -1,6 +1,10 @@
 //! Test linker only. One concurrent reader and writer per socket.
 
 use crate::{WasmOrigin, WasmState};
+
+tokio::task_local! {
+    pub(super) static WRITE_BLOCKED: Arc<tokio::sync::Notify>;
+}
 use core::time::Duration;
 use futures_util::{
     SinkExt as _, StreamExt as _,
@@ -77,8 +81,7 @@ impl websocket::HostWithStore<WasmState> for HasSelf<WasmState> {
         store: &Accessor<WasmState, Self>,
         url: String,
         headers: Vec<(String, String)>,
-        inspect: String,
-    ) -> wasmtime::Result<Result<(Resource<Socket>, Option<String>), String>> {
+    ) -> wasmtime::Result<Result<Resource<Socket>, String>> {
         let request = store.with(|mut a| request(a.get().websocket().as_ref(), &url, headers));
         let request = match request {
             Ok(request) => request,
@@ -89,7 +92,7 @@ impl websocket::HostWithStore<WasmState> for HasSelf<WasmState> {
             .max_frame_size(Some(LIMIT))
             .max_write_buffer_size(2 * LIMIT);
         let dial = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
-        let (stream, response) = match timeout(Duration::from_secs(3), dial).await {
+        let (stream, _) = match timeout(Duration::from_secs(3), dial).await {
             Ok(Ok(pair)) => pair,
             Ok(Err(Error::Http(r))) => {
                 return Ok(Err(format!("upgrade HTTP {}", r.status().as_u16())));
@@ -97,18 +100,13 @@ impl websocket::HostWithStore<WasmState> for HasSelf<WasmState> {
             Ok(Err(_)) => return Ok(Err("WebSocket handshake failed".into())),
             Err(_) => return Ok(Err("WebSocket handshake timed out".into())),
         };
-        let header = response
-            .headers()
-            .get(inspect)
-            .and_then(|h| h.to_str().ok())
-            .map(str::to_owned);
         let (write, read) = stream.split();
         let socket = Socket {
             write: Arc::new(Mutex::new(write)),
             read: Arc::new(Mutex::new(read)),
         };
         let resource = store.with(|mut a| a.get().table().push(socket))?;
-        Ok(Ok((resource, header)))
+        Ok(Ok(resource))
     }
 }
 
@@ -129,10 +127,20 @@ impl websocket::HostSocketWithStore<WasmState> for HasSelf<WasmState> {
         let Ok(mut write) = write.try_lock() else {
             return Ok(Err("concurrent send".into()));
         };
-        Ok(write
-            .send(message)
-            .await
-            .map_err(|_| "WebSocket write failed".into()))
+        let bulk = message.len() == 1 + 32 * 1024;
+        let mut send = tokio::task::unconstrained(write.send(message));
+        Ok(core::future::poll_fn(|cx| {
+            let result = core::pin::Pin::new(&mut send).poll(cx);
+            if bulk
+                && result.is_pending()
+                && let Ok(notify) = WRITE_BLOCKED.try_with(Arc::clone)
+            {
+                notify.notify_one();
+            }
+            result
+        })
+        .await
+        .map_err(|_| "WebSocket write failed".into()))
     }
 
     async fn receive(

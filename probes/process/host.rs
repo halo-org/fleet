@@ -1,5 +1,6 @@
 //! Test-only routing, adapted from explore/provider-process.
 
+mod commands;
 mod fixture;
 mod transport;
 
@@ -12,9 +13,13 @@ use core::{
     time::Duration,
 };
 use fleet_core::{Configured, JsonObject, ModelContext, ModelResponseChunk as Chunk};
-use fleet_kit::{Credential, Credentials};
+use fleet_kit::{Credential, Credentials, WorkspaceExit};
 use futures_channel::{mpsc, oneshot};
-use futures_util::{FutureExt as _, Sink as _, StreamExt as _, stream::BoxStream};
+use futures_util::{
+    FutureExt as _, Sink as _, StreamExt as _,
+    future::{self, Either},
+    stream::BoxStream,
+};
 use std::{fs, time::Instant};
 use tokio::{net::TcpListener, time::timeout};
 use wasmtime::{
@@ -35,7 +40,11 @@ use bindings::{
 const REQUEST_HEADERS: &[&str] = &["authorization", "sprites-api-version"];
 
 type Item = Result<Event, String>;
-type Outcome = Result<u8, String>;
+type Outcome = Result<WorkspaceExit, String>;
+
+tokio::task_local! {
+    static OUTPUT_BLOCKED: std::sync::Arc<tokio::sync::Notify>;
+}
 
 struct Sender<T> {
     queue: mpsc::Sender<T>,
@@ -55,7 +64,8 @@ impl Transfer for Input {
 impl Transfer for Item {
     fn outcome(&self) -> Option<Outcome> {
         match self {
-            Ok(Event::Exit(code)) => Some(Ok(*code)),
+            Ok(Event::Exit(code)) => Some(Ok(WorkspaceExit::Code(i32::from(*code)))),
+            Ok(Event::TimedOut) => Some(Ok(WorkspaceExit::TimedOut)),
             Err(message) => Some(Err(message.clone())),
             _ => None,
         }
@@ -80,7 +90,14 @@ impl<T: Transfer + wasmtime::component::Lift + Send + Sync + 'static> StreamCons
             }
             Poll::Ready(_) => (),
             Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                if self.terminal.is_some()
+                    && let Ok(notify) = OUTPUT_BLOCKED.try_with(Clone::clone)
+                {
+                    notify.notify_one();
+                }
+                return Poll::Pending;
+            }
         }
         let mut next = None;
         source.read(store, &mut next)?;
@@ -96,10 +113,10 @@ impl<T: Transfer + wasmtime::component::Lift + Send + Sync + 'static> StreamCons
 
 struct Receiver<T> {
     queue: BoxStream<'static, T>,
-    _lifetime: Option<oneshot::Sender<()>>,
+    completion: Option<oneshot::Sender<Outcome>>,
 }
 
-impl<T: wasmtime::component::Lower + Send + Sync + 'static> StreamProducer<WasmState>
+impl<T: Transfer + wasmtime::component::Lower + Send + Sync + 'static> StreamProducer<WasmState>
     for Receiver<T>
 {
     type Item = T;
@@ -117,6 +134,11 @@ impl<T: wasmtime::component::Lower + Send + Sync + 'static> StreamProducer<WasmS
         }
         match self.queue.poll_next_unpin(cx) {
             Poll::Ready(Some(item)) => {
+                if let Some(outcome) = item.outcome()
+                    && let Some(done) = self.completion.take()
+                {
+                    drop(done.send(outcome));
+                }
                 dest.set_buffer(Some(item));
                 Poll::Ready(Ok(StreamResult::Completed))
             }
@@ -162,21 +184,12 @@ impl Route {
                     let route = self.clone();
                     let reports = reports.clone();
                     tokio::spawn(async move {
-                        let stdin = Receiver {
-                            queue: rx.take_until(dropped).boxed(),
-                            _lifetime: None,
-                        };
-                        let run = route.execute(cmd, stdin, output);
-                        let result = match timeout(Duration::from_secs(6), run).await {
-                            Ok(Ok(result)) => result,
-                            Ok(Err(e)) => Err(format!("backend trap: {e:#}")),
-                            Err(_) => Err("backend deadline".into()),
-                        };
+                        let result = route.drive(cmd, rx.boxed(), output, dropped).await;
                         reports.unbounded_send(result).unwrap();
                     });
                     let reader = Receiver {
                         queue: events.boxed(),
-                        _lifetime: Some(guard),
+                        completion: Some(guard),
                     };
                     Ok((StreamReader::new(store, reader)?,))
                 },
@@ -189,6 +202,56 @@ impl Route {
         )
         .unwrap();
         (models, results)
+    }
+
+    async fn drive(
+        self,
+        cmd: Command,
+        queue: BoxStream<'static, Input>,
+        output: mpsc::Sender<Item>,
+        dropped: oneshot::Receiver<Outcome>,
+    ) -> Outcome {
+        let id = cmd.id.clone();
+        let stdin = Receiver {
+            queue,
+            completion: None,
+        };
+        let reason = {
+            let run = self.clone().execute(cmd, stdin, output).boxed();
+            match timeout(Duration::from_secs(6), future::select(dropped, run)).await {
+                Ok(Either::Left((Ok(result), _)) | Either::Right((Ok(result), _))) => {
+                    return result;
+                }
+                Ok(Either::Right((Err(e), _))) => format!("backend trap: {e:#}"),
+                Ok(Either::Left((Err(_), _))) => "caller dropped".into(),
+                Err(_) => "backend deadline".into(),
+            }
+        };
+        match self.cancel(id).await {
+            Ok(()) => Err(format!("{reason}; cancellation acknowledged")),
+            Err(error) => Err(format!("{reason}; cleanup unconfirmed: {error}")),
+        }
+    }
+
+    async fn cancel(self, id: String) -> Result<(), String> {
+        let cleanup = async {
+            let mut state = WasmState::new(self.environment, None);
+            *state.websocket() = self.grant;
+            let mut store = state.into_store(self.backend.engine());
+            let instance = self.backend.instantiate_async(&mut store).await?;
+            store
+                .run_concurrent(async |accessor| {
+                    instance
+                        .fleet_probe_backend()
+                        .call_cancel(accessor, self.target, id)
+                        .await
+                })
+                .await?
+        };
+        timeout(Duration::from_secs(5), cleanup)
+            .await
+            .map_err(|_| "cancel deadline".to_owned())?
+            .map_err(|e| format!("cancel trap: {e:#}"))?
     }
 
     async fn execute(
@@ -253,7 +316,8 @@ fn websocket_process() {
     let mut linker = Wasm::linker(&wasm.engine).unwrap();
     transport::websocket::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).unwrap();
     let backend = ProviderPre::new(linker.instantiate_pre(&sprites).unwrap()).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
@@ -263,10 +327,21 @@ fn websocket_process() {
                 "duplex",
                 "bash",
                 "early",
-                "kill",
+                "status",
+                "timeout",
+                "live",
+                "blocked",
+                "orphan",
+                "launcher-lost",
+                "deadline",
+                "late",
+                "truncated",
                 "drop",
                 "after-eof",
-                "unsupported",
+                "resume",
+                "wrong",
+                "expired",
+                "cancel-denied",
                 "bad",
                 "lost",
                 "unauthorized",
@@ -275,11 +350,11 @@ fn websocket_process() {
                 "redirect",
                 "tty",
             ] {
-                if mode == "unsupported" && version.is_some() {
+                if matches!(mode, "wrong" | "expired") && version.is_none() {
                     continue;
                 }
                 let case = run(&wasm, &model, &backend, version, mode);
-                timeout(Duration::from_secs(9), case).await.unwrap();
+                timeout(Duration::from_secs(13), case).await.unwrap();
             }
         }
     });
@@ -295,6 +370,7 @@ async fn run(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let origin: WasmOrigin = format!("http://{address}").parse().unwrap();
+    let server = fixture::Server::new(&listener, version);
     let route = Route {
         backend: backend.clone(),
         environment: WasmEnvironment {
@@ -305,50 +381,68 @@ async fn run(
         grant: (mode != "denied").then_some(origin),
         target: serde_json::json!({
             "origin": format!("ws://{address}"),
-            "workspace": r#"{"sprite":"fixture"}"#,
+            "workspace": r#"{"sprite":"fixture","env":{"TOKEN":"old","WORKSPACE":"fixture"}}"#,
+            "workspace_id": server.workspace(),
+            "directory": "../probes",
             "version": version,
         })
         .to_string(),
     };
-    let (models, mut reports) = route.models(wasm, model);
     let started = Instant::now();
-    let client = async {
-        let result = generate(models, mode).await;
-        (result, reports.next().await.unwrap())
-    };
-    let server = fixture::serve(&listener, version, mode);
-    let ((result, outcome), ()) = futures_util::future::join(client, server).await;
+    eprint!("{} {mode}: ", version.unwrap_or("legacy"));
+    if matches!(
+        mode,
+        "live" | "blocked" | "orphan" | "launcher-lost" | "deadline" | "cancel-denied"
+    ) {
+        server.independent(route, mode).await;
+    } else {
+        let (models, mut reports) = route.clone().models(wasm, model);
+        let client = async {
+            let result = generate(models, mode).await;
+            let outcome = reports.next().await.unwrap();
+            (result, outcome)
+        };
+        let ((result, outcome), ()) = future::join(client, server.serve(&route, mode)).await;
+        check(mode, version, result, outcome);
+    }
     assert!(listener.accept().now_or_never().is_none());
-    let status = outcome
-        .as_ref()
-        .map_or_else(Clone::clone, |code| format!("exit {code}"));
-    eprintln!(
-        "{} {mode} +{}ms: {status}",
-        version.unwrap_or("legacy"),
-        started.elapsed().as_millis()
-    );
+    server.cleanup();
+    eprintln!("+{}ms", started.elapsed().as_millis());
+}
+
+fn check(mode: &str, version: Option<&str>, result: Result<String, String>, outcome: Outcome) {
     match mode {
         "duplex" | "bash" => {
             assert!(result.unwrap().ends_with("done\n"));
-            assert_eq!(outcome.unwrap(), 0);
+            assert_eq!(outcome.unwrap(), WorkspaceExit::Code(0));
         }
-        "early" => {
-            assert!(result.unwrap_err().contains("peer exited 9"));
-            assert_eq!(outcome.unwrap(), 9);
+        "resume" if version.is_some() => {
+            assert_eq!(result.unwrap(), "résumé done\n");
+            assert_eq!(outcome.unwrap(), WorkspaceExit::Code(0));
+        }
+        "early" | "status" => {
+            let code = if mode == "early" { 9 } else { 124 };
+            assert!(result.unwrap_err().contains(&format!("peer exited {code}")));
+            assert_eq!(outcome.unwrap(), WorkspaceExit::Code(code));
+        }
+        "timeout" => {
+            assert!(result.unwrap_err().contains("peer timed out"));
+            assert_eq!(outcome.unwrap(), WorkspaceExit::TimedOut);
         }
         "drop" | "after-eof" => {
-            assert_eq!(result.unwrap(), "running\n");
-            assert_eq!(outcome.unwrap(), 137);
-        }
-        "kill" => {
-            assert!(result.unwrap_err().contains("peer exited 137"));
-            assert_eq!(outcome.unwrap(), 137);
+            assert!(result.unwrap().ends_with('\n'));
+            assert_eq!(
+                outcome.unwrap_err(),
+                "caller dropped; cancellation acknowledged"
+            );
         }
         _ => {
             let expected = match mode {
-                "unsupported" => "no WebSocket signal",
+                "late" | "truncated" => "launcher failed",
+                "wrong" => "wrong exec session",
+                "expired" => "upgrade HTTP 404",
                 "bad" => "invalid exec message",
-                "lost" => "WebSocket closed 1012",
+                "lost" | "resume" => "WebSocket closed 1012",
                 "unauthorized" => "upgrade HTTP 401",
                 "denied" => "WebSocket origin denied",
                 "no-key" => "not granted credentials",
@@ -356,8 +450,10 @@ async fn run(
                 "tty" => "expected non-TTY",
                 _ => unreachable!(),
             };
-            assert!(result.unwrap_err().contains(expected));
-            assert!(outcome.unwrap_err().contains(expected));
+            let message = result.unwrap_err();
+            let backend = outcome.unwrap_err();
+            assert!(message.contains(expected), "caller: {message}");
+            assert!(backend.contains(expected), "backend: {backend}");
         }
     }
 }

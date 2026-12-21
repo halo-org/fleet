@@ -8,9 +8,8 @@ interface websocket {
         receive: async func() -> result<message, string>;
     }
 
-    /// Only granted origins and header names. Read one response header for negotiation.
-    connect: async func(url: string, headers: list<tuple<string, string>>, inspect: string)
-        -> result<tuple<socket, option<string>>, string>;
+    /// Only granted origins and header names.
+    connect: async func(url: string, headers: list<tuple<string, string>>) -> result<socket, string>;
 }
 
 world transport {
@@ -18,12 +17,19 @@ world transport {
 }
 
 interface wire {
-    record command { program: string, args: list<string> }
-    variant input { data(list<u8>), eof, kill }
-    variant event { stdout(list<u8>), stderr(list<u8>), exit(u8) }
+    record command {
+        id: string,
+        program: string,
+        args: list<string>,
+        env: list<tuple<string, string>>,
+        cwd: option<string>,
+        timeout-ms: u64,
+    }
+    variant input { data(list<u8>), eof }
+    variant event { stdout(list<u8>), stderr(list<u8>), exit(u8), timed-out }
 }
 
-/// Keep the input writer until exit, even after eof. Losing it requests termination.
+/// Only an explicit EOF closes stdin. Dropping output requests cancellation.
 interface remote {
     use wire.{command, input, event};
     run: func(cmd: command, stdin: stream<input>) -> stream<result<event, string>>;
@@ -33,6 +39,7 @@ interface backend {
     use wire.{command, input, event};
     run: async func(target: string, cmd: command, stdin: stream<input>)
         -> stream<result<event, string>>;
+    cancel: async func(target: string, id: string) -> result<_, string>;
 }
 
 world provider {

@@ -66,27 +66,8 @@ impl Guest for Model {
     }
 }
 
-fn command(mode: &str) -> Command {
-    if mode == "bash" {
-        Command {
-            program: "bash".into(),
-            args: [
-                "-c",
-                r#"exec 2>&1; exec "$0" "$@""#,
-                "bash",
-                "-c",
-                "read -r x && exit 8; echo 'done' >&2",
-            ]
-            .map(str::to_owned)
-            .into(),
-        }
-    } else {
-        Command {
-            program: "python3".into(),
-            args: vec!["-I".into(), "-S".into(), "peer.py".into(), mode.into()],
-        }
-    }
-}
+#[path = "../../commands.rs"]
+mod commands;
 
 async fn run(
     mode: &str,
@@ -94,22 +75,22 @@ async fn run(
     out: &mut StreamWriter<Result<Chunk, ModelsError>>,
 ) -> Result<(), String> {
     let (mut stdin, reader) = bindings::wit_stream::new();
-    let mut events = remote::run(&command(mode), reader);
-    if mode == "bash" {
-        stdin.write_one(Input::Eof).await;
-    } else {
+    let mut events = remote::run(&commands::command(mode), reader);
+    if mode != "bash" {
         stdin.write_one(Input::Data(prompt)).await;
-        if mode == "after-eof" {
-            stdin.write_one(Input::Eof).await;
-        }
+    }
+    if !matches!(mode, "duplex" | "early" | "drop" | "lost") {
+        stdin.write_one(Input::Eof).await;
     }
 
     out.write_one(Ok(Chunk::TextStart(0))).await;
     let mut text = String::new();
     let mut line = Vec::new();
-    let mut diagnostic = (0..=u8::MAX)
-        .cycle()
-        .take(if mode == "bash" { 0 } else { 1024 * 1024 });
+    let mut diagnostic = (0..=u8::MAX).cycle().take(match mode {
+        "duplex" => 1024 * 1024,
+        "resume" => 256,
+        _ => 0,
+    });
     loop {
         match events.next().await.ok_or("no exit")?? {
             Event::Stderr(bytes) => {
@@ -126,21 +107,13 @@ async fn run(
                         return Err("long line".into());
                     }
                     if b == b'\n' {
-                        if text.is_empty() {
-                            match mode {
-                                "duplex" => {
-                                    let mut reply = line.clone();
-                                    reply.extend((0..=u8::MAX).cycle().take(96 * 1024));
-                                    if stdin.write_one(Input::Data(reply)).await.is_some() {
-                                        return Err("reply rejected".into());
-                                    }
-                                    stdin.write_one(Input::Eof).await;
-                                }
-                                "kill" | "unsupported" => {
-                                    stdin.write_one(Input::Kill).await;
-                                }
-                                _ => (),
+                        if text.is_empty() && mode == "duplex" {
+                            let mut reply = line.clone();
+                            reply.extend((0..=u8::MAX).cycle().take(96 * 1024));
+                            if stdin.write_one(Input::Data(reply)).await.is_some() {
+                                return Err("reply rejected".into());
                             }
+                            stdin.write_one(Input::Eof).await;
                         }
                         let delta = String::from_utf8(core::mem::take(&mut line))
                             .map_err(|_| "not UTF-8")?;
@@ -149,6 +122,7 @@ async fn run(
                     }
                 }
             }
+            Event::TimedOut => return Err("peer timed out".into()),
             Event::Exit(0) => break,
             Event::Exit(code) => return Err(format!("peer exited {code}")),
         }

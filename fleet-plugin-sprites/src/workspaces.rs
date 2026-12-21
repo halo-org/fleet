@@ -287,7 +287,7 @@ impl Guest for Sprites {
         }
         let (config, sprite) = load(&context)?;
         let env = env(&config).await?;
-        command.id = execution(&context, &command.id);
+        command.id = execution(&context.id, &command.id);
         run(&sprite, &config.directory(&context.id), &env, command).await
     }
 
@@ -297,7 +297,7 @@ impl Guest for Sprites {
             "-c".into(),
             crate::exec::CANCEL.into(),
             "bash".into(),
-            execution(&context, &id),
+            execution(&context.id, &id),
         ];
         match provision(&sprite, &[], "cancel command", args).await {
             Err(WorkspacesError {
@@ -309,9 +309,9 @@ impl Guest for Sprites {
     }
 }
 
-fn execution(context: &WorkspaceContext, id: &str) -> String {
+pub fn execution(workspace: &crate::WorkspaceId, id: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{}-{:x}", crate::hex(&context.id), Sha256::digest(id))
+    format!("{}-{:x}", crate::hex(workspace), Sha256::digest(id))
 }
 
 fn load(context: &WorkspaceContext) -> Result<(Config, Sprite), WorkspacesError> {
@@ -336,7 +336,7 @@ fn parse(context: &WorkspaceContext) -> Result<(Config, Sprite, ProviderConfig),
 }
 
 /// Returns the configured environment with the current credentials of connections.
-async fn env(config: &Config) -> Result<Vec<(String, String)>, WorkspacesError> {
+pub async fn env(config: &Config) -> Result<Vec<(String, String)>, WorkspacesError> {
     let mut credentials = BTreeMap::<&String, String>::new();
     let mut env = Vec::new();
     for (name, variable) in &config.env {
