@@ -1,8 +1,8 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use fleet_core::{AgentId, Configured};
 
 use crate::{
-    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceOutput,
+    Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceProcess,
     WorkspaceWrite, WorkspacesErrorKind,
 };
 
@@ -83,13 +83,13 @@ pub trait WorkspaceAccess {
         file: &WorkspaceWrite,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Executes through the bound view. See [`crate::Workspaces::exec`].
-    fn exec(
+    /// Executes through the bound view. See [`crate::Workspaces::spawn`].
+    fn spawn(
         &self,
         binding: &WorkspaceBinding,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Box<dyn WorkspaceProcess>, Self::Error>> + Send;
 
     /// Cancels a command in the bound environment. See [`crate::Workspaces::cancel`].
     fn cancel(

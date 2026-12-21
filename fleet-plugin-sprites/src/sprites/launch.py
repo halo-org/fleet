@@ -1,0 +1,186 @@
+"""One Sprites HTTP exec owns the process. Other execs deliver stdin."""
+
+from contextlib import nullcontext, suppress
+import base64
+import collections
+import fcntl
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+
+def receive(server, stdin):
+    with suppress(OSError), stdin:
+        while not stdin.closed:
+            conn, _ = server.accept()
+            with conn, suppress(OSError):
+                kind = conn.recv(1)
+                if kind == b'e':
+                    stdin.close()
+                elif kind == b'd':
+                    while data := conn.recv(32768):
+                        stdin.write(data)
+                    stdin.flush()
+                else:
+                    continue
+                conn.sendall(b'1')
+
+
+class Pipe:
+    def __init__(self, channel, limit):
+        self.channel = channel
+        self.head = None if limit < 0 else limit - limit // 2
+        self.keep = max(0, limit // 2)
+        self.count = 0
+        self.tail = bytearray()
+
+    def record(self, data):
+        return self.channel + base64.b64encode(data) + b'\n'
+
+    def capture(self, data, pending):
+        if self.head is None:
+            pending.append(self.record(data))
+            return
+        n = min(self.head, len(data))
+        if n:
+            pending.append(self.record(data[:n]))
+            self.head -= n
+        self.count += len(data) - n
+        self.tail.extend(data[n:])
+        if len(self.tail) > max(65536, 2 * self.keep):
+            del self.tail[:len(self.tail) - self.keep]
+
+    def finish(self):
+        if self.count > self.keep:
+            yield self.channel + b'-%d\n' % (self.count - self.keep)
+        tail = self.tail[max(0, len(self.tail) - self.keep):]
+        for i in range(0, len(tail), 32768):
+            yield self.record(tail[i:i + 32768])
+
+
+def supervise(child, deadline, stop, pipes, pending, bounded):
+    opened = list(pipes)
+    os.set_blocking(1, False)
+    heartbeat = time.monotonic() + 10
+    while child.poll() is None:
+        now = time.monotonic()
+        if now >= deadline or os.path.lexists(stop):
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            if now >= deadline:
+                return 256
+            break
+        if now >= heartbeat and not pending:
+            pending.append(b'.\n')
+        ready, writable, _ = select.select(opened if bounded or not pending else [],
+                                           [1] if pending else [], [], min(.05, deadline - now))
+        if writable:
+            line = pending[0]
+            written = os.write(1, line)
+            if written == len(line):
+                pending.popleft()
+            else:
+                pending[0] = line[written:]
+            heartbeat = now + 10
+        for pipe in ready:
+            data = os.read(pipe.fileno(), 32768)
+            if data:
+                pipes[pipe].capture(data, pending)
+            else:
+                opened.remove(pipe)
+                pipe.close()
+    return child.returncode
+
+
+def launch():
+    timeout, mode, cwd, count, *args, key, stdin = sys.stdin.buffer.read().split(b'\0')
+    if stdin not in (b'closed', b'piped') or not re.fullmatch(b'[0-9a-f]{32}-[0-9a-f]{64}', key):
+        raise ValueError
+    n = int(count)
+    env = os.environb.copy()
+    env[b'PWD'] = cwd
+    env.update(pair.split(b'=', 1) for pair in args[:n])
+    argv = args[n + 1:]
+    if not argv or len(argv) != int(args[n]):
+        raise ValueError
+    limit = int(mode) - 1
+    active = b'/tmp/fleet-exec-' + key
+    stop = active + b'.stop'
+    os.mkdir(active, 0o700)
+    os.chdir(active)
+    lock = os.open('.', os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(stop):
+            raise InterruptedError('command cancelled before launch')
+        with socket.socket(socket.AF_UNIX) if stdin == b'piped' else nullcontext() as server:
+            reader, writer = os.pipe()
+            if server is None:
+                os.close(writer)
+            else:
+                server.bind('input')
+                server.listen(1)
+            deadline = time.monotonic() + float(timeout)
+            child = subprocess.Popen(['env', '--', *argv], cwd=cwd, env=env,
+                                     start_new_session=True, stdin=reader,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                os.close(reader)
+                if server is not None:
+                    sender = os.fdopen(writer, 'wb')
+                    threading.Thread(target=receive, args=(server, sender), daemon=True).start()
+                pending = collections.deque([b'ready\n'])
+                pipes = {child.stdout: Pipe(b'1 ', limit), child.stderr: Pipe(b'2 ', limit)}
+                code = supervise(child, deadline, stop, pipes, pending, limit >= 0)
+            finally:
+                if child.returncode is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+    finally:
+        if os.path.exists('input'):
+            os.unlink('input')
+        os.rmdir(active)
+        os.close(lock)
+
+    # Snapshot queued bytes. Descendants can keep the pipes open indefinitely.
+    os.set_blocking(1, True)
+    for pipe, stream in pipes.items():
+        if not pipe.closed:
+            size, = struct.unpack('i', fcntl.ioctl(pipe, termios.FIONREAD, bytes(4)))
+            while size:
+                data = os.read(pipe.fileno(), min(size, 32768))
+                if not data:
+                    raise EOFError
+                stream.capture(data, pending)
+                size -= len(data)
+            pipe.close()
+    for line in pending:
+        sys.stdout.buffer.write(line)
+    for stream in pipes.values():
+        for line in stream.finish():
+            sys.stdout.buffer.write(line)
+    sys.stdout.buffer.write(b'exit %d\n' % (128 - code if code < 0 else code))
+    sys.stdout.buffer.flush()
+
+
+pid = os.fork()
+if pid:
+    _, status = os.waitpid(pid, 0)
+    sys.exit(0 if status == 0 else 1)
+os.setsid()
+try:
+    launch()
+except Exception as error:
+    with suppress(OSError):
+        reason = str(error) if isinstance(error, OSError) else type(error).__name__
+        os.write(1, b'error ' + reason.encode('utf-8', 'replace') + b'\n')
+    os._exit(1)
+os._exit(0)

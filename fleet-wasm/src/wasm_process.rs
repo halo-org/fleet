@@ -1,33 +1,29 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::wasm_process_group::ProcessGroup;
-use crate::{WasmCapability, WasmState, bindings::process};
-use bytes::BytesMut;
+use crate::{
+    WasmCapability, WasmState,
+    bindings::{children, process, types},
+};
 use core::{
     cfg_select,
-    pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
-use futures_channel::oneshot;
-use futures_util::{
-    FutureExt as _,
-    future::{BoxFuture, Shared, poll_fn},
-};
+use fleet_kit::{OutputChannel, ProcessEvent, WorkspaceExit, WorkspaceProcess};
+use futures_util::future::{self, BoxFuture, poll_fn};
 use std::{
+    collections::VecDeque,
     io,
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite as _, ReadBuf},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     process::{Child, ChildStdin, Command},
+    sync::{Mutex, Semaphore, mpsc, watch},
+    task::JoinHandle,
 };
-use wasmtime::{
-    StoreContextMut,
-    component::{
-        Access, Accessor, Destination, FutureReader, HasSelf, Resource, Source, StreamConsumer,
-        StreamProducer, StreamReader, StreamResult,
-    },
-};
+use wasmtime::component::{Access, Accessor, HasSelf, Resource};
 
 // === Access ===
 
@@ -100,11 +96,6 @@ impl WasmCommand {
 
 // === Processes ===
 
-pub struct WasmProcess {
-    child: Arc<Mutex<Process>>,
-    exit: Shared<BoxFuture<'static, Result<process::ExitStatus, String>>>,
-}
-
 enum Process {
     Child(Child),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -135,18 +126,22 @@ impl Process {
             Self::Group(group) => group.poll_wait(cx),
         }
     }
-}
 
-impl WasmProcess {
-    fn spawn(command: process::Command) -> io::Result<Self> {
-        Ok(Self::new(Process::Child(Self::command(command).spawn()?)))
+    fn spawn(command: process::Command) -> io::Result<WasmChild> {
+        let (timeout, limit) = (command.timeout_ms, command.output_limit);
+        Ok(Local::start(
+            Self::Child(Self::command(command)?.spawn()?),
+            timeout,
+            limit,
+        ))
     }
 
-    fn spawn_group(command: process::Command) -> io::Result<Self> {
+    fn spawn_group(command: process::Command) -> io::Result<WasmChild> {
         cfg_select! {
             any(target_os = "linux", target_os = "macos") => {
-                let group = ProcessGroup::spawn(Self::command(command))?;
-                Ok(Self::new(Process::Group(group)))
+                let (timeout, limit) = (command.timeout_ms, command.output_limit);
+                let group = ProcessGroup::spawn(Self::command(command)?)?;
+                Ok(Local::start(Self::Group(group), timeout, limit))
             }
             _ => {
                 drop(command);
@@ -155,11 +150,18 @@ impl WasmProcess {
         }
     }
 
-    fn command(command: process::Command) -> Command {
+    fn command(command: process::Command) -> io::Result<Command> {
+        let stdin = if command.pipe_stdin {
+            Stdio::piped()
+        } else {
+            let (reader, writer) = io::pipe()?;
+            drop(writer);
+            reader.into()
+        };
         let mut builder = Command::new(command.program);
         builder
             .args(command.args)
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -176,44 +178,189 @@ impl WasmProcess {
             };
         }
 
-        builder
-    }
-
-    fn new(child: Process) -> Self {
-        let child = Arc::new(Mutex::new(child));
-        let waiting_child = child.clone();
-        let exit = poll_fn(move |cx| {
-            waiting_child
-                .lock()
-                .expect("process lock is not poisoned")
-                .poll_wait(cx)
-        })
-        .map(|result| {
-            result
-                .map(|status| {
-                    status
-                        .code()
-                        .map_or(process::ExitStatus::Terminated, process::ExitStatus::Code)
-                })
-                .map_err(|error| error.to_string())
-        })
-        .boxed()
-        .shared();
-
-        Self { child, exit }
-    }
-
-    fn kill(&self) -> io::Result<()> {
-        self.child
-            .lock()
-            .expect("process lock is not poisoned")
-            .kill()
+        Ok(builder)
     }
 }
 
-impl Drop for WasmProcess {
+// === Children ===
+
+pub type WasmChild = Arc<dyn WorkspaceProcess>;
+
+struct Local {
+    task: JoinHandle<()>,
+    input: Mutex<Option<ChildStdin>>,
+    running: watch::Sender<()>,
+    output: Mutex<mpsc::Receiver<Result<ProcessEvent, String>>>,
+}
+
+impl Local {
+    fn start(mut process: Process, timeout: Option<u64>, limit: Option<u64>) -> WasmChild {
+        let child = process.child();
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (running, alive) = watch::channel(());
+        // Even one-byte previews must fit while a bounded caller is idle.
+        let capacity = limit.map_or(1, |limit| {
+            usize::try_from(limit)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+                .min(Semaphore::MAX_PERMITS)
+        });
+        let (events, output) = mpsc::channel(capacity);
+        let deadline = timeout.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
+        let task = tokio::spawn(async move {
+            let mut out = Pipe::new(OutputChannel::Stdout, limit, &events);
+            let mut err = Pipe::new(OutputChannel::Stderr, limit, &events);
+            let run = async {
+                let (status, (), ()) = future::try_join3(
+                    poll_fn(|cx| process.poll_wait(cx)),
+                    out.read(stdout),
+                    err.read(stderr),
+                )
+                .await?;
+                Ok(status
+                    .code()
+                    .map_or(WorkspaceExit::Terminated, WorkspaceExit::Code))
+            };
+            let exit = match deadline {
+                Some(timer) => tokio::select! {
+                    result = run => result,
+                    () = timer => process.kill().map(|()| WorkspaceExit::TimedOut),
+                },
+                None => run.await,
+            };
+            drop(process);
+            drop(alive);
+            out.finish().await;
+            err.finish().await;
+            drop(
+                events
+                    .send(
+                        exit.map(ProcessEvent::Exit)
+                            .map_err(|error| error.to_string()),
+                    )
+                    .await,
+            );
+        });
+        Arc::new(Self {
+            task,
+            input: Mutex::new(input),
+            running,
+            output: Mutex::new(output),
+        })
+    }
+}
+
+impl Drop for Local {
     fn drop(&mut self) {
-        drop(self.kill());
+        self.task.abort();
+    }
+}
+
+impl WorkspaceProcess for Local {
+    fn send(&self, data: Option<Vec<u8>>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let mut input = self.input.try_lock().map_err(|_| "concurrent send")?;
+            if let Some(bytes) = data {
+                let stdin = input.as_mut().ok_or("stdin closed")?;
+                tokio::select! {
+                    biased;
+                    () = self.running.closed() => Err("process ended".into()),
+                    result = stdin.write_all(&bytes) => result.map_err(|e| e.to_string()),
+                }
+            } else {
+                drop(input.take().ok_or("stdin closed")?);
+                Ok(())
+            }
+        })
+    }
+
+    fn next(&self) -> BoxFuture<'_, Result<ProcessEvent, String>> {
+        Box::pin(async move {
+            let mut output = self.output.try_lock().map_err(|_| "concurrent read")?;
+            output.recv().await.ok_or("process ended")?
+        })
+    }
+}
+
+struct Pipe<'a> {
+    channel: OutputChannel,
+    events: &'a mpsc::Sender<Result<ProcessEvent, String>>,
+    head: u64,
+    keep: usize,
+    omitted: u64,
+    tail: VecDeque<u8>,
+}
+
+impl<'a> Pipe<'a> {
+    fn new(
+        channel: OutputChannel,
+        limit: Option<u64>,
+        events: &'a mpsc::Sender<Result<ProcessEvent, String>>,
+    ) -> Self {
+        Self {
+            channel,
+            events,
+            head: limit.map_or(u64::MAX, |limit| limit.div_ceil(2)),
+            keep: usize::try_from(limit.unwrap_or(0).div_euclid(2)).unwrap_or(usize::MAX),
+            omitted: 0,
+            tail: VecDeque::new(),
+        }
+    }
+
+    const fn event(&self, bytes: Vec<u8>) -> ProcessEvent {
+        match self.channel {
+            OutputChannel::Stdout => ProcessEvent::Stdout(bytes),
+            OutputChannel::Stderr => ProcessEvent::Stderr(bytes),
+        }
+    }
+
+    async fn read(&mut self, mut pipe: impl AsyncRead + Unpin) -> io::Result<()> {
+        let mut buffer = Vec::with_capacity(64 * 1024);
+        while pipe.read_buf(&mut buffer).await? != 0 {
+            let count = usize::try_from(self.head)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            let (head, tail) = buffer.split_at(count);
+            if !head.is_empty() {
+                self.head = self
+                    .head
+                    .saturating_sub(u64::try_from(count).expect("count fits"));
+                if self
+                    .events
+                    .send(Ok(self.event(head.to_vec())))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            self.tail.extend(tail);
+            let excess = self.tail.len().saturating_sub(self.keep);
+            self.tail.drain(..excess);
+            self.omitted = self
+                .omitted
+                .saturating_add(u64::try_from(excess).unwrap_or(u64::MAX));
+            buffer.clear();
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) {
+        if self.omitted > 0 {
+            drop(
+                self.events
+                    .send(Ok(ProcessEvent::Omitted(self.channel, self.omitted)))
+                    .await,
+            );
+        }
+        while !self.tail.is_empty() {
+            let bytes = self.tail.drain(..self.tail.len().min(64 * 1024)).collect();
+            if self.events.send(Ok(self.event(bytes))).await.is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -221,17 +368,45 @@ impl Drop for WasmProcess {
 
 impl process::Host for WasmState {}
 
-impl process::HostChild for WasmState {}
+impl children::Host for WasmState {}
+impl children::HostChild for WasmState {}
+
+impl children::HostChildWithStore<WasmState> for HasSelf<WasmState> {
+    async fn send(
+        store: &Accessor<WasmState, Self>,
+        resource: Resource<WasmChild>,
+        data: Option<Vec<u8>>,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let child = store.with(|mut a| a.get().table().get(&resource).cloned())?;
+        Ok(child.send(data).await)
+    }
+
+    async fn next(
+        store: &Accessor<WasmState, Self>,
+        resource: Resource<WasmChild>,
+    ) -> wasmtime::Result<Result<types::ProcessEvent, String>> {
+        let child = store.with(|mut a| a.get().table().get(&resource).cloned())?;
+        Ok(child.next().await.map(Into::into))
+    }
+
+    fn drop(
+        mut store: Access<WasmState, Self>,
+        resource: Resource<WasmChild>,
+    ) -> wasmtime::Result<()> {
+        store.get().table().delete(resource)?;
+        Ok(())
+    }
+}
 
 impl process::HostWithStore<WasmState> for HasSelf<WasmState> {
     fn spawn(
         mut store: Access<WasmState, Self>,
         command: process::Command,
-    ) -> wasmtime::Result<Result<Resource<WasmProcess>, String>> {
+    ) -> wasmtime::Result<Result<Resource<WasmChild>, String>> {
         if let Err(error) = store.get().require_command(&command) {
             return Ok(Err(error));
         }
-        match WasmProcess::spawn(command) {
+        match Process::spawn(command) {
             Ok(process) => Ok(Ok(store.get().table().push(process)?)),
             Err(error) => Ok(Err(error.to_string())),
         }
@@ -240,222 +415,13 @@ impl process::HostWithStore<WasmState> for HasSelf<WasmState> {
     fn spawn_group(
         mut store: Access<WasmState, Self>,
         command: process::Command,
-    ) -> wasmtime::Result<Result<Resource<WasmProcess>, String>> {
+    ) -> wasmtime::Result<Result<Resource<WasmChild>, String>> {
         if let Err(error) = store.get().require_command(&command) {
             return Ok(Err(error));
         }
-        match WasmProcess::spawn_group(command) {
+        match Process::spawn_group(command) {
             Ok(process) => Ok(Ok(store.get().table().push(process)?)),
             Err(error) => Ok(Err(error.to_string())),
-        }
-    }
-}
-
-impl process::HostChildWithStore<WasmState> for HasSelf<WasmState> {
-    fn write_stdin(
-        mut store: Access<WasmState, Self>,
-        resource: Resource<WasmProcess>,
-        mut data: StreamReader<u8>,
-    ) -> wasmtime::Result<Result<FutureReader<Result<(), String>>, String>> {
-        let stdin = store
-            .get()
-            .table()
-            .get(&resource)?
-            .child
-            .lock()
-            .expect("process lock is not poisoned")
-            .child()
-            .stdin
-            .take();
-        let Some(stdin) = stdin else {
-            data.close(&mut store)?;
-            return Ok(Err("standard input has already been taken or closed".into()));
-        };
-        let (error, result) = oneshot::channel();
-        data.pipe(
-            &mut store,
-            ProcessInput {
-                stdin,
-                error: Some(error),
-            },
-        )?;
-        let result = FutureReader::new(&mut store, async {
-            wasmtime::error::Ok(result.await.map_or(Ok(()), Err))
-        })?;
-        Ok(Ok(result))
-    }
-
-    fn stdout(
-        mut store: Access<WasmState, Self>,
-        resource: Resource<WasmProcess>,
-    ) -> wasmtime::Result<Result<process::Output, String>> {
-        let stdout = store
-            .get()
-            .table()
-            .get(&resource)?
-            .child
-            .lock()
-            .expect("process lock is not poisoned")
-            .child()
-            .stdout
-            .take();
-        let Some(stdout) = stdout else {
-            return Ok(Err("standard output has already been taken".into()));
-        };
-        output(store, stdout).map(Ok)
-    }
-
-    fn stderr(
-        mut store: Access<WasmState, Self>,
-        resource: Resource<WasmProcess>,
-    ) -> wasmtime::Result<Result<process::Output, String>> {
-        let stderr = store
-            .get()
-            .table()
-            .get(&resource)?
-            .child
-            .lock()
-            .expect("process lock is not poisoned")
-            .child()
-            .stderr
-            .take();
-        let Some(stderr) = stderr else {
-            return Ok(Err("standard error has already been taken".into()));
-        };
-        output(store, stderr).map(Ok)
-    }
-
-    async fn wait(
-        store: &Accessor<WasmState, Self>,
-        resource: Resource<WasmProcess>,
-    ) -> wasmtime::Result<Result<process::ExitStatus, String>> {
-        let exit = store.with(|mut access| {
-            Ok::<_, wasmtime::Error>(access.get().table().get(&resource)?.exit.clone())
-        })?;
-        Ok(exit.await)
-    }
-
-    fn kill(
-        mut store: Access<WasmState, Self>,
-        resource: Resource<WasmProcess>,
-    ) -> wasmtime::Result<Result<(), String>> {
-        Ok(store
-            .get()
-            .table()
-            .get(&resource)?
-            .kill()
-            .map_err(|error| error.to_string()))
-    }
-
-    fn drop(
-        mut store: Access<WasmState, Self>,
-        resource: Resource<WasmProcess>,
-    ) -> wasmtime::Result<()> {
-        store.get().table().delete(resource)?;
-        Ok(())
-    }
-}
-
-// === Streams ===
-
-struct ProcessInput {
-    stdin: ChildStdin,
-    error: Option<oneshot::Sender<String>>,
-}
-
-struct ProcessOutput<R> {
-    reader: R,
-    error: Option<oneshot::Sender<String>>,
-}
-
-fn output(
-    mut store: Access<WasmState, HasSelf<WasmState>>,
-    reader: impl AsyncRead + Unpin + Send + 'static,
-) -> wasmtime::Result<process::Output> {
-    let (error, result) = oneshot::channel();
-    let data = StreamReader::new(
-        &mut store,
-        ProcessOutput {
-            reader,
-            error: Some(error),
-        },
-    )?;
-    let result = FutureReader::new(&mut store, async {
-        wasmtime::error::Ok(result.await.map_or(Ok(()), Err))
-    })?;
-    Ok(process::Output { data, result })
-}
-
-impl StreamConsumer<WasmState> for ProcessInput {
-    type Item = u8;
-
-    fn poll_consume(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        store: StoreContextMut<WasmState>,
-        source: Source<Self::Item>,
-        finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        let this = self.get_mut();
-        let mut source = source.as_direct(store);
-        let bytes = source.remaining();
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
-        let error = match Pin::new(&mut this.stdin).poll_write(cx, bytes) {
-            Poll::Ready(Ok(0)) => io::Error::from(io::ErrorKind::WriteZero),
-            Poll::Ready(Ok(count)) => {
-                source.mark_read(count);
-                return Poll::Ready(Ok(StreamResult::Completed));
-            }
-            Poll::Ready(Err(error)) => error,
-            Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
-            Poll::Pending => return Poll::Pending,
-        };
-        if let Some(sender) = this.error.take() {
-            drop(sender.send(error.to_string()));
-        }
-        Poll::Ready(Ok(StreamResult::Dropped))
-    }
-}
-
-impl<R> StreamProducer<WasmState> for ProcessOutput<R>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    type Item = u8;
-    type Buffer = BytesMut;
-
-    fn poll_produce<'a>(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut store: StoreContextMut<'a, WasmState>,
-        destination: Destination<'a, Self::Item, Self::Buffer>,
-        finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        if destination.remaining(&mut store) == Some(0) {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
-        let this = self.get_mut();
-        let mut destination = destination.as_direct(store, 16 * 1024);
-        let mut buffer = ReadBuf::new(destination.remaining());
-        match Pin::new(&mut this.reader).poll_read(cx, &mut buffer) {
-            Poll::Ready(Ok(())) if buffer.filled().is_empty() => {
-                Poll::Ready(Ok(StreamResult::Dropped))
-            }
-            Poll::Ready(Ok(())) => {
-                let count = buffer.filled().len();
-                destination.mark_written(count);
-                Poll::Ready(Ok(StreamResult::Completed))
-            }
-            Poll::Ready(Err(error)) => {
-                if let Some(sender) = this.error.take() {
-                    drop(sender.send(error.to_string()));
-                }
-                Poll::Ready(Ok(StreamResult::Dropped))
-            }
-            Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -464,16 +430,17 @@ where
 mod tests {
     use super::*;
     use crate::{WasmCapabilities, WasmEnvironment};
-    use core::{assert_matches, time::Duration};
-    use futures_util::future::{join, join4};
+    use core::assert_matches;
     use std::fs;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     fn command(script: &str) -> process::Command {
         process::Command {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             cwd: None,
+            pipe_stdin: false,
+            timeout_ms: None,
+            output_limit: None,
             inherit_env: true,
             env: Vec::new(),
         }
@@ -515,13 +482,16 @@ mod tests {
                     let spawned = accessor.with(|access| spawn(access, command.clone()));
                     results.push(match spawned.expect("spawning does not trap") {
                         Ok(child) => {
-                            let exit = <HasSelf<WasmState> as process::HostChildWithStore<
+                            let exit = <HasSelf<WasmState> as children::HostChildWithStore<
                                 WasmState,
-                            >>::wait(accessor, child)
+                            >>::next(accessor, child)
                             .await
                             .expect("waiting does not trap")
                             .expect("process exits");
-                            assert_matches!(exit, process::ExitStatus::Code(0));
+                            assert_matches!(
+                                exit,
+                                types::ProcessEvent::Exit(types::WorkspaceExit::Code(0))
+                            );
                             Ok(())
                         }
                         Err(error) => Err(error),
@@ -622,43 +592,18 @@ mod tests {
     }
 
     #[test]
-    fn spawn_streams_input_and_output() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn waiting_for_a_process_group_cleans_up_after_its_leader_exits() {
         run(async {
-            let process = WasmProcess::spawn(command("cat; printf error >&2; exit 7")).unwrap();
-            let (mut stdin, mut stdout, mut stderr) = {
-                let mut process = process.child.lock().unwrap();
-                let child = process.child();
-                (
-                    child.stdin.take().unwrap(),
-                    child.stdout.take().unwrap(),
-                    child.stderr.take().unwrap(),
-                )
-            };
-            let input = vec![42; 128 * 1024];
-            let mut output = Vec::new();
-            let mut error = Vec::new();
-
-            let (written, read_output, read_error, (exit_a, exit_b)) = join4(
-                async {
-                    let result = stdin.write_all(&input).await;
-                    drop(stdin);
-                    result
-                },
-                stdout.read_to_end(&mut output),
-                stderr.read_to_end(&mut error),
-                join(process.exit.clone(), process.exit.clone()),
-            )
-            .await;
-            written.unwrap();
-            read_output.unwrap();
-            read_error.unwrap();
-            let exit_a = exit_a.unwrap();
-            let exit_b = exit_b.unwrap();
-
-            assert_eq!(output, input);
-            assert_eq!(error, b"error");
-            assert!(matches!(exit_a, process::ExitStatus::Code(7)));
-            assert!(matches!(exit_b, process::ExitStatus::Code(7)));
+            let child = Process::spawn_group(command("sleep 60 & printf ready; exit 7")).unwrap();
+            assert_eq!(
+                child.next().await.unwrap(),
+                ProcessEvent::Stdout(b"ready".to_vec())
+            );
+            assert_eq!(
+                child.next().await.unwrap(),
+                ProcessEvent::Exit(WorkspaceExit::Code(7))
+            );
         });
     }
 
@@ -666,57 +611,18 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn dropping_a_process_group_terminates_descendants() {
         run(async {
-            let process =
-                WasmProcess::spawn_group(command("sleep 60 & printf ready; wait")).unwrap();
-            let mut stdout = process.child.lock().unwrap().child().stdout.take().unwrap();
-            let exit = process.exit.clone();
-            let mut ready = [0; 5];
-            stdout.read_exact(&mut ready).await.unwrap();
-
-            drop(process);
-            let exit = exit.await.unwrap();
-            let mut remaining = Vec::new();
-            stdout.read_to_end(&mut remaining).await.unwrap();
-
-            assert!(matches!(exit, process::ExitStatus::Terminated));
-            assert_eq!(remaining, b"");
-        });
-    }
-
-    #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn waiting_for_a_process_group_cleans_up_after_its_leader_exits() {
-        run(async {
-            let process =
-                WasmProcess::spawn_group(command("sleep 60 & printf ready; exit 7")).unwrap();
-            let mut stdout = process.child.lock().unwrap().child().stdout.take().unwrap();
-            let mut output = Vec::new();
-
-            let (exit, read) = join(process.exit.clone(), stdout.read_to_end(&mut output)).await;
-            let exit = exit.unwrap();
-            read.unwrap();
-            process.kill().unwrap();
-            drop(process);
-
-            assert!(matches!(exit, process::ExitStatus::Code(7)));
-            assert_eq!(output, b"ready");
-        });
-    }
-
-    #[test]
-    fn drop_terminates_child() {
-        run(async {
-            let process = WasmProcess::spawn(command("read value")).unwrap();
-            let stdin = process.child.lock().unwrap().child().stdin.take().unwrap();
-            let mut exit = core::pin::pin!(process.exit.clone());
-
-            assert!(exit.as_mut().now_or_never().is_none());
-
-            drop(process);
-            let exit = exit.await.unwrap();
-
-            assert!(matches!(exit, process::ExitStatus::Terminated));
-            drop(stdin);
+            let path = std::env::temp_dir().join(format!("fleet-group-{}", std::process::id()));
+            let mut cmd = command(r#"(sleep 0.2; touch "$1") & printf ready; wait"#);
+            cmd.args
+                .extend(["sh".into(), path.to_str().unwrap().into()]);
+            let child = Process::spawn_group(cmd).unwrap();
+            assert_eq!(
+                child.next().await.unwrap(),
+                ProcessEvent::Stdout(b"ready".to_vec())
+            );
+            drop(child);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!path.exists());
         });
     }
 }

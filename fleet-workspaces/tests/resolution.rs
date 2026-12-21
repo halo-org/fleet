@@ -9,7 +9,7 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentParent, Extension as _, RoleStore as _, Workspace, WorkspaceAccess as _, WorkspaceCommand,
-    WorkspaceContext, WorkspaceName, WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers,
+    WorkspaceContext, WorkspaceName, WorkspaceProcess, WorkspaceResolution, WorkspaceResolvers,
     WorkspaceSource, WorkspaceWrite, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::Store;
@@ -115,21 +115,32 @@ impl Workspaces for Providers {
         ready(Ok(()))
     }
 
-    fn exec(
+    fn spawn(
         &self,
         context: &WorkspaceContext,
         _: bool,
         command: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<Box<dyn WorkspaceProcess>, Self::Error>> + Send {
         self.0
             .lock()
             .unwrap()
             .push((context.clone(), command.cwd.clone().unwrap_or_default()));
-        ready(Ok(WorkspaceOutput {
-            exit: fleet_kit::WorkspaceExit::Code(0),
-            stdout: fleet_kit::CapturedOutput::default(),
-            stderr: fleet_kit::CapturedOutput::default(),
-        }))
+        ready(Ok(Box::new(self.clone()) as Box<dyn WorkspaceProcess>))
+    }
+}
+
+impl WorkspaceProcess for Providers {
+    fn send(
+        &self,
+        _: Option<Vec<u8>>,
+    ) -> core::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        unreachable!()
+    }
+    fn next(
+        &self,
+    ) -> core::pin::Pin<Box<dyn Future<Output = Result<fleet_kit::ProcessEvent, String>> + Send + '_>>
+    {
+        unreachable!()
     }
 }
 
@@ -277,13 +288,13 @@ fn references_load_each_roles_parameters_and_compose_views() {
             args: vec![],
             env: BTreeMap::new(),
             cwd: None,
-            stdin: vec![],
+            pipe_stdin: false,
             timeout_ms: 1000,
-            output_limit: 1000,
+            output_limit: None,
         };
-        access.exec(&second, false, &command).await.unwrap();
+        access.spawn(&second, false, &command).await.unwrap();
         command.cwd = Some("../src".into());
-        access.exec(&second, false, &command).await.unwrap();
+        access.spawn(&second, false, &command).await.unwrap();
 
         assert_eq!(second.directory.as_deref(), Some("new/tests"));
         let paths: Vec<_> = providers

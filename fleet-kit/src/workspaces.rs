@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, string::String, sync::Arc, vec::Vec};
-use core::fmt;
+use core::{fmt, pin::Pin};
 use fleet_core::{AgentId, Configured, JsonObject};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
@@ -82,38 +82,53 @@ pub struct WorkspaceCommand {
     pub env: BTreeMap<String, String>,
     /// The working directory, or `None` for the workspace directory.
     pub cwd: Option<String>,
-    /// The bytes sent to standard input before closing it.
-    pub stdin: Vec<u8>,
-    /// The maximum execution time in milliseconds.
+    /// Whether to keep stdin open for writes. Otherwise the child starts at EOF.
+    pub pipe_stdin: bool,
+    /// Maximum execution time from launch in milliseconds, independent of reads.
     pub timeout_ms: u64,
-    /// The maximum bytes to retain from each output stream.
+    /// Maximum bytes to retain per output pipe, or `None` for lossless output.
     ///
-    /// Longer streams retain their first and last halves of the limit.
-    pub output_limit: u64,
+    /// Keep the first ceil(limit/2) and last floor(limit/2) bytes, in order.
+    pub output_limit: Option<u64>,
 }
 
-/// The result of running a workspace command.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WorkspaceOutput {
-    /// How the program ended.
-    pub exit: WorkspaceExit,
-    /// The captured standard output.
-    pub stdout: CapturedOutput,
-    /// The captured standard error.
-    pub stderr: CapturedOutput,
-}
-
-/// Output captured from a stream.
+/// A live command. Drop releases local resources. Use [`Workspaces::cancel`] for remote cleanup.
 ///
-/// The stream consists of `head`, then `omitted` bytes, then `tail`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct CapturedOutput {
-    /// The first bytes of the stream.
-    pub head: Vec<u8>,
-    /// The number of bytes left out between the head and tail.
-    pub omitted: u64,
-    /// The last bytes of the stream. This is empty when no bytes were omitted.
-    pub tail: Vec<u8>,
+/// Run at most one operation per direction at once. Drain output while sending.
+/// After cancelling either operation discard the child. Effects may have occurred.
+pub trait WorkspaceProcess: Send + Sync {
+    /// Writes a chunk or closes stdin for `None`. Writes to closed stdin fail.
+    /// Success is not a peer acknowledgement.
+    fn send(
+        &self,
+        data: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+
+    /// Reads from either pipe. Exit follows all output and releases any blocked send.
+    /// A read error ends observation. A send error need not prevent reading.
+    fn next(&self) -> Pin<Box<dyn Future<Output = Result<ProcessEvent, String>> + Send + '_>>;
+}
+
+/// A child's output pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputChannel {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// Output or final status of a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessEvent {
+    /// Bytes from standard output.
+    Stdout(Vec<u8>),
+    /// Bytes from standard error.
+    Stderr(Vec<u8>),
+    /// A positive gap between retained bytes, at most once per pipe.
+    Omitted(OutputChannel, u64),
+    /// No more output follows.
+    Exit(WorkspaceExit),
 }
 
 /// How a workspace command ended.
@@ -207,23 +222,23 @@ pub trait Workspaces {
         file: &WorkspaceWrite,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Runs a command to completion in an open workspace.
+    /// Starts a command in an open workspace.
     ///
     /// `is_retry` indicates that this execution may have been attempted before. An earlier attempt
     /// may still be running or may have completed. Reuse the command ID when retrying.
+    /// Report timeout and nonzero exit through [`ProcessEvent::Exit`], not as errors.
     /// Cancelling the call does not guarantee that the program stops.
-    /// Timeouts and nonzero exit codes are returned as command outcomes.
     ///
     /// # Errors
     ///
     /// Returns [`UnsafeToRetry`](WorkspacesErrorKind::UnsafeToRetry) if a retry could repeat effects.
     /// Returns other errors when the provider cannot execute or observe the command.
-    fn exec(
+    fn spawn(
         &self,
         context: &WorkspaceContext,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Box<dyn WorkspaceProcess>, Self::Error>> + Send;
 
     /// Requests termination of the command after dropping its execution.
     ///
@@ -309,13 +324,13 @@ macro_rules! impl_workspaces_for_pointer {
                 (**self).write(context, file)
             }
 
-            fn exec(
+            fn spawn(
                 &self,
                 context: &WorkspaceContext,
                 is_retry: bool,
                 command: &WorkspaceCommand,
-            ) -> impl Future<Output = Result<WorkspaceOutput, Self::Error>> + Send {
-                (**self).exec(context, is_retry, command)
+            ) -> impl Future<Output = Result<Box<dyn WorkspaceProcess>, Self::Error>> + Send {
+                (**self).spawn(context, is_retry, command)
             }
 
             fn cancel(

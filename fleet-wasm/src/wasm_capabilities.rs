@@ -592,9 +592,9 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
             cwd: None,
-            stdin: Vec::new(),
+            pipe_stdin: false,
             timeout_ms: 1000,
-            output_limit: 1,
+            output_limit: Some(1),
         };
         run(async |accessor| {
             for error in [
@@ -615,7 +615,7 @@ mod tests {
                     file,
                 )
                 .await,
-                <Host as workspace_access::HostWithStore<WasmState>>::exec(
+                <Host as workspace_access::HostWithStore<WasmState>>::spawn(
                     accessor,
                     binding(),
                     false,

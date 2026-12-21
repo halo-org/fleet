@@ -27,7 +27,10 @@ pub struct WasmOrigin {
 }
 
 #[derive(Clone, Default)]
-pub struct WasmOrigins(Arc<[WasmOrigin]>);
+pub struct WasmOrigins(
+    Arc<[WasmOrigin]>,
+    #[cfg(test)] Option<fn(Request<WasiBody>) -> SendRequest>,
+);
 
 type SendRequest = Box<
     dyn Future<
@@ -90,8 +93,17 @@ impl FromStr for WasmOrigin {
 }
 
 impl WasmOrigins {
+    #[cfg(test)]
+    pub fn mock(&mut self, handler: fn(Request<WasiBody>) -> SendRequest) {
+        self.1 = Some(handler);
+    }
+
     pub fn new(origins: Vec<WasmOrigin>) -> Self {
-        Self(origins.into())
+        Self(
+            origins.into(),
+            #[cfg(test)]
+            None,
+        )
     }
 }
 
@@ -103,6 +115,10 @@ impl WasiHttpHooks for WasmOrigins {
         fut: Box<dyn Future<Output = Result<(), Error>> + Send>,
     ) -> SendRequest {
         if self.0.iter().any(|origin| origin.allows(request.uri())) {
+            #[cfg(test)]
+            if let Some(mock) = self.1 {
+                return mock(request);
+            }
             wasmtime_wasi_http::default_hooks().send_request(request, options, fut)
         } else {
             Box::new(async { Err(Error::HttpRequestDenied) })

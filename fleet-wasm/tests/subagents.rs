@@ -14,7 +14,7 @@ use fleet_core::{
 use fleet_kit::{
     AgentCollection as _, AgentsFilter, AgentsQuery, Blobs as _, ChildFilter, Queries as _,
     Revision, RoleStore as _, ToolCalls, ToolCallsState, Workspace, WorkspaceCommand,
-    WorkspaceContext, WorkspaceName, WorkspaceOutput, WorkspaceResolution, WorkspaceResolvers,
+    WorkspaceContext, WorkspaceName, WorkspaceProcess, WorkspaceResolution, WorkspaceResolvers,
     WorkspaceWrite, Workspaces,
 };
 use fleet_store::Store;
@@ -167,20 +167,27 @@ impl Workspaces for Providers {
         ready(Ok(()))
     }
 
-    async fn exec(
+    async fn spawn(
         &self,
         _: &WorkspaceContext,
         is_retry: bool,
         _: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, Self::Error> {
+    ) -> Result<Box<dyn WorkspaceProcess>, Self::Error> {
         if !is_retry {
             return core::future::pending().await;
         }
-        Ok(WorkspaceOutput {
-            exit: fleet_kit::WorkspaceExit::Terminated,
-            stdout: fleet_kit::CapturedOutput::default(),
-            stderr: fleet_kit::CapturedOutput::default(),
-        })
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl WorkspaceProcess for Providers {
+    fn send(&self, _: Option<Vec<u8>>) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(ready(Ok(())))
+    }
+    fn next(&self) -> futures_util::future::BoxFuture<'_, Result<fleet_kit::ProcessEvent, String>> {
+        Box::pin(ready(Ok(fleet_kit::ProcessEvent::Exit(
+            fleet_kit::WorkspaceExit::Terminated,
+        ))))
     }
 }
 

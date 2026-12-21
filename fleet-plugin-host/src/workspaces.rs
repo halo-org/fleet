@@ -1,7 +1,7 @@
 use crate::{
-    Config, Directory, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceOutput,
-    WorkspaceWrite, WorkspacesError, WorkspacesErrorKind,
-    bindings::exports::fleet::providers::workspaces::Guest,
+    Config, Directory, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceWrite,
+    WorkspacesError, WorkspacesErrorKind,
+    bindings::exports::fleet::providers::{children::Child, workspaces::Guest},
 };
 
 pub struct Host;
@@ -103,11 +103,11 @@ impl Guest for Host {
         Ok(())
     }
 
-    async fn exec(
+    async fn spawn(
         context: WorkspaceContext,
         is_retry: bool,
         command: WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspacesError> {
+    ) -> Result<Child, WorkspacesError> {
         if is_retry {
             return Err(crate::error(
                 WorkspacesErrorKind::UnsafeToRetry,
@@ -116,12 +116,12 @@ impl Guest for Host {
         }
         let config = load(&context).await?;
         let cwd = config.path(command.cwd.as_deref().unwrap_or(""))?;
-        crate::process::run(cwd, command).await
+        crate::process::spawn(cwd, command)
     }
 
     #[expect(
         clippy::unused_async_trait_impl,
-        reason = "dropping exec already drops the child process"
+        reason = "dropping the instance already drops the child"
     )]
     async fn cancel(_: WorkspaceContext, _: String) -> Result<(), WorkspacesError> {
         Ok(())

@@ -1252,12 +1252,34 @@ fn run_bash(test: impl AsyncFnOnce(&Fleet, &Path)) {
 
 #[cfg(unix)]
 #[test]
+fn bash_merges_output_before_applying_the_limit() {
+    run_bash(async |fleet, _| {
+        let script = json!({
+            "steps": [
+                { "tool_calls": [{ "tool": "bash", "input": {
+                    "command": "cat; printf ab; printf cdef >&2; printf gh; exit 7",
+                    "timeout_ms": 5000,
+                } }] },
+                { "text": "Done." },
+            ],
+        });
+        start(fleet, "runner", &script).await;
+        let history = events(fleet, "1").await;
+        assert_eq!(
+            history[2]["output"]["content"][0]["text"],
+            "abc\n[Omitted 3 bytes of tool output]\ngh\n[exit status 7]\n"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn bash_logs_output_while_running_in_the_background() {
     run_bash(async |fleet, directory| {
         let script = json!({
             "steps": [
                 { "tool_calls": [{ "tool": "bash", "input": {
-                    "command": "printf fast", "background_after_ms": 10000,
+                    "command": "cat; printf fast", "background_after_ms": 10000, "timeout_ms": 5000,
                 } }] },
                 { "tool_calls": [{ "tool": "bash", "input": {
                     "command": "printf start; printf error >&2; echo $$ > started; while [ ! -f release ]; do sleep 0.05; done; printf end; exit 7",

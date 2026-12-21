@@ -1,3 +1,4 @@
+use super::capture::{self, Capture, Output};
 use crate::{
     Error, Events, Recovery, ToolEvent, ToolOutput, ToolsError, WorkspaceBinding,
     WorkspacesErrorKind,
@@ -5,7 +6,7 @@ use crate::{
         fleet::providers::tool_calls::{self, ToolCallsErrorKind},
         wasi::clocks::monotonic_clock,
     },
-    types::{CapturedOutput, WorkspaceCommand, WorkspaceExit, WorkspaceOutput},
+    types::{WorkspaceCommand, WorkspaceExit},
     workspace_access,
 };
 use core::pin::pin;
@@ -84,12 +85,12 @@ impl Task {
         resumed: bool,
         writer: &mut Events,
     ) -> Result<ToolOutput, Error> {
-        let limit = command.output_limit;
+        let limit = command.output_limit.expect("Bash limits output");
         let shell = command.program.clone();
         let id = format!("bash-output:{}", command.id);
         let path = format!("{}/output.log", self.directory);
-        command.output_limit = limit.max(1);
-        let run = pin!(workspace_access::exec(workspace.clone(), is_retry, command));
+        command.output_limit = Some(limit.max(1));
+        let run = pin!(capture::run(workspace.clone(), is_retry, command));
         let timer = pin!(async {
             if self.delay_ms != 0 {
                 monotonic_clock::wait_for(self.delay_ms.saturating_mul(1_000_000)).await;
@@ -115,7 +116,7 @@ impl Task {
             return Ok(super::render(&result, None));
         }
         let collect = self.collect(id, shell, limit, detached);
-        let output = workspace_access::exec(workspace, is_retry, collect).await;
+        let output = capture::run(workspace, is_retry, collect).await;
         result.stdout = match output {
             Ok(output) => capture(output, limit),
             Err(error) => Err(error.message),
@@ -159,9 +160,9 @@ impl Task {
             ],
             cwd: None,
             env: Vec::new(),
-            stdin: Vec::new(),
+            pipe_stdin: false,
             timeout_ms: 30_000,
-            output_limit: limit.max(32),
+            output_limit: Some(limit.max(32)),
         }
     }
 }
@@ -188,7 +189,7 @@ async fn read_pid(workspace: &WorkspaceBinding, path: &str) -> Option<u32> {
     }
 }
 
-fn capture(output: WorkspaceOutput, limit: u64) -> Result<CapturedOutput, String> {
+fn capture(output: Output, limit: u64) -> Result<Capture, String> {
     let mut status = String::new();
     if !matches!(output.exit, WorkspaceExit::Code(0)) {
         super::push_output(&mut status, &output.stderr);

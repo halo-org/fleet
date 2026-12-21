@@ -4,7 +4,7 @@ use core::{error::Error, fmt};
 use fleet_core::{Agent, AgentId, Configured, RoleInstance, RoleName, Roles};
 use fleet_kit::{
     Agents, Extension as _, RoleWorkspace, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand,
-    WorkspaceContext, WorkspaceOutput, WorkspaceResolvers, WorkspaceSource, WorkspaceWrite,
+    WorkspaceContext, WorkspaceProcess, WorkspaceResolvers, WorkspaceSource, WorkspaceWrite,
     Workspaces, WorkspacesErrorKind,
 };
 use std::collections::BTreeSet;
@@ -226,12 +226,12 @@ where
             .map_err(|source| provider_error("could not write workspace file", source))
     }
 
-    async fn exec(
+    async fn spawn(
         &self,
         binding: &WorkspaceBinding,
         is_retry: bool,
         command: &WorkspaceCommand,
-    ) -> Result<WorkspaceOutput, WorkspaceError> {
+    ) -> Result<Box<dyn WorkspaceProcess>, WorkspaceError> {
         self.check(binding)?;
         let cwd = command.cwd.as_ref().map_or_else(
             || binding.directory.clone(),
@@ -242,7 +242,7 @@ where
             ..command.clone()
         };
         self.workspaces
-            .exec(&binding.context, is_retry, &command)
+            .spawn(&binding.context, is_retry, &command)
             .await
             .map_err(|source| provider_error("could not execute workspace command", source))
     }
