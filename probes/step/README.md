@@ -1,3 +1,21 @@
+# Dynamic Fleet schemas through Claude Code
+
+From `probes/step` on Linux x64 with Node 26, Rust 1.98, iproute2 and user namespaces:
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+rustup target add wasm32-unknown-unknown
+bash schemas.sh
+```
+
+The Rust example lists eight real tools from the tools, agents and tasks components with `WasmRegistry::tool_list` and no capabilities. The script runs the SDK and its unmodified bundled CLI inside a fresh user/network namespace with only loopback, cleared environment, temporary home and working directory, dummy key and a fake streaming Messages endpoint. Only the catalog is real on the Fleet side. The role aliases and model proposals are fixtures. MCP returns inert receipts, never calls Fleet execution.
+
+**Use `McpServer.server`**. This gives the low-level MCP `Server` handlers while passing a real `McpServer` instance to the Agent SDK. Register the tools capability and handle `tools/list` and `tools/call` directly. No JSON Schema to Zod conversion. On SDK 0.3.353 and MCP SDK 1.32.3 the wire descriptions and parsed input schemas matched exactly, including nested edits, closed objects, integer bounds, arrays and enums. This does not validate arguments or establish live API acceptance.
+
+**Keep an explicit alias map per catalog.** The CLI added `mcp__fleet__` to Messages and SDK assistant calls and stripped it for MCP calls. Four unsafe raw controls produced only one wire entry: `raw.name` and `raw:name` collapsed to `raw_name`, and neither 121-character name appeared. Budget 64 characters including the prefix here; hash the complete structured key, not the sanitized stem. Reject residual duplicates. The probe checks six collision-prone aliases, including a standalone `file__edit` and toolkit `file`’s `edit`, through assistant blocks, MCP arguments and IDs, async mapping and the next HTTP request.
+
+**Prefer `tools: []` for Fleet-only steps.** With 256 extra aliases (270 total), all schemas appeared even with `ENABLE_TOOL_SEARCH=true` (~183 KB initial request). Allowing `ToolSearch` with that flag instead sent names in a reminder, search and a placeholder, no Fleet schemas (~16 KB). An actual `select:` search loaded one exact schema with `defer_loading` and a tool reference before the selected call. Marking every entry `_meta["anthropic/alwaysLoad"] = true` restored all 270 inline. Search adds a CLI-local tool round trip that a Fleet proposal boundary must distinguish. These are pinned CLI observations, not service limits, token costs or session refresh guarantees.
+
 # Does a provider environment require a public service?
 
 No, for this experiment. These are **offline transport probes**, not a working Fleet plugin. `probe.py` invokes the current Sprites plugin's actual buffered Bash command wrapper locally in a temporary home. It simulates the provider's open/write with an empty directory and three copied files, not a cloud account, isolation boundary, new Fleet API or permission grant.
