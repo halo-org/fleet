@@ -619,6 +619,77 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
         });
 }
 
+/// Hold the store and child fixed and vary only the number of live, waiting executions.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "local RSS probe"]
+fn live_owner_cost() {
+    fn rss() -> u64 {
+        std::fs::read_to_string("/proc/self/smaps_rollup")
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("Rss:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let wasm = Wasm::new().unwrap();
+    let (agents, tools) = components(&wasm);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = Store::memory().unwrap();
+            start(&store).await;
+            let (registry, _, _) = providers(
+                &wasm,
+                &agents,
+                &tools,
+                &store,
+                &Arc::default(),
+                &Arc::default(),
+            );
+            let mut attempts = Vec::new();
+            for n in [1, 32, 128] {
+                while attempts.len() < n {
+                    let registry = registry.clone();
+                    attempts.push(tokio::spawn(async move {
+                        let ctx = context(1.into(), "renamed:oneshot_agent_async", "drive");
+                        let input = object(json!({ "role": "child", "prompt": "Wait" }));
+                        tool_output(registry.execute(&ctx, true, &input))
+                            .await
+                            .unwrap()
+                    }));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(attempts.iter().all(|attempt| !attempt.is_finished()));
+                eprintln!("{n} waiting: {} KiB", rss());
+            }
+            let child = queued_child(&store).await;
+            store.consume_messages(child, None, true).await.unwrap();
+            store
+                .append_model_response(
+                    child,
+                    0.into(),
+                    true,
+                    &response(vec![ModelOutput::Text("done".into())]),
+                )
+                .await
+                .unwrap();
+            for attempt in attempts {
+                assert_eq!(
+                    attempt.await.unwrap().content,
+                    [ContentBlock::Text("done".into())]
+                );
+            }
+            eprintln!("released: {} KiB", rss());
+        });
+}
+
 #[test]
 fn delegation_retries_and_parent_resolution_ignore_provider_names() {
     let wasm = Wasm::new().unwrap();

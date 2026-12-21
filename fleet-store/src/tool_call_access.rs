@@ -106,19 +106,8 @@ impl ToolCallAccess {
                 if record.task_handles.contains(&task_handle) {
                     return Ok(());
                 }
-                let pending = records::key(records::PENDING_TOOL, agent_id, &[]);
-                let key = records::key(records::TOOL_CALL, agent_id, call.as_bytes());
                 worker.mutate(agent_id, |records, _| {
-                    for id in records.prefix::<String>(&pending)? {
-                        let other = tool_call(records, agent_id, &id?)?
-                            .ok_or(StoreError::UnsupportedFormat)?;
-                        if other.task_handles.contains(&task_handle) {
-                            return Err(StoreError::TaskHandleInUse);
-                        }
-                    }
-                    let mut record = record;
-                    record.task_handles.insert(task_handle);
-                    records.put(&key, &record)
+                    bind(records, agent_id, record, task_handle)
                 })
             })
             .await
@@ -133,6 +122,37 @@ impl ToolCallAccess {
                     .detaching(self.agent.into(), self.call.clone())
             });
         }
+    }
+
+    /// Looks for a pending task without reading resolved history. A miss needs normal state
+    /// resolution to distinguish completed, unknown and not yet bound handles.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::ScopeClosed`] once access closes.
+    #[cfg(feature = "subagents")]
+    pub async fn pending_task(&self, task: &str) -> Result<Option<TaskStatus>, StoreError> {
+        let agent = u128::from(self.agent);
+        let call = self.call.to_string();
+        let task = task.to_owned();
+        self.store
+            .worker()
+            .call(move |worker| {
+                let tx = worker.database.begin_read()?;
+                let records = Records(tx.open_table(records::RECORDS)?);
+                let driver = driving_call(&records, &records.agent(agent)?, &call)?;
+                for id in
+                    records.prefix::<String>(&records::key(records::PENDING_TOOL, agent, &[]))?
+                {
+                    let target =
+                        tool_call(&records, agent, &id?)?.ok_or(StoreError::UnsupportedFormat)?;
+                    if target.created_at <= driver.created_at && target.task_handles.contains(&task)
+                    {
+                        return Ok(Some(TaskStatus::Pending(target.call.id.into())));
+                    }
+                }
+                Ok(None)
+            })
+            .await
     }
 
     /// Returns the other unresolved calls in the driving call's context that have bound no task
@@ -312,6 +332,25 @@ impl ToolCallAccess {
             })
             .await
     }
+}
+
+/// Binds a fresh handle. The caller advances the parent revision in the same transaction.
+pub fn bind(
+    records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
+    agent: u128,
+    mut record: ToolCallRecord,
+    handle: String,
+) -> Result<(), StoreError> {
+    let pending = records::key(records::PENDING_TOOL, agent, &[]);
+    for id in records.prefix::<String>(&pending)? {
+        let other = tool_call(records, agent, &id?)?.ok_or(StoreError::UnsupportedFormat)?;
+        if other.task_handles.contains(&handle) {
+            return Err(StoreError::TaskHandleInUse);
+        }
+    }
+    let key = records::key(records::TOOL_CALL, agent, record.call.id.as_bytes());
+    record.task_handles.insert(handle);
+    records.put(&key, &record)
 }
 
 /// Reads the state.

@@ -753,6 +753,36 @@ mod tests {
                     Ok(text("opened"))
                 }
                 "script:nested" => Ok(self.nested(context, input).boxed().await),
+                "script:message" => {
+                    let store = self.store.get().unwrap();
+                    let agent = context.agent_id;
+                    let scope = self
+                        .calls
+                        .get()
+                        .unwrap()
+                        .scope(agent, context.call_id.clone());
+                    assert_eq!(scope.call, "code".into());
+                    assert!(!scope.keys.is_empty());
+                    let task = input["task"].as_str().unwrap();
+                    let status = store
+                        .tool_call_access(agent, scope.call.clone())
+                        .pending_task(task)
+                        .await
+                        .unwrap();
+                    let access = store
+                        .agent_access(agent)
+                        .for_call(scope.call)
+                        .nested(scope.keys);
+                    let body = [ContentBlock::Text(input["text"].as_str().unwrap().into())];
+                    let id = access
+                        .send_task("message", task, status.as_ref(), &body)
+                        .await
+                        .unwrap();
+                    if executions == 1 {
+                        return Err(Failed(ToolsErrorKind::Other));
+                    }
+                    Ok(text(&u128::from(id).to_string()))
+                }
                 _ => Ok(text(input["text"].as_str().unwrap_or(name))),
             }
         }
@@ -943,6 +973,133 @@ mod tests {
             .build()
             .unwrap()
             .block_on(test());
+    }
+
+    fn code_mode(access: PluginToolAccess<Script>) -> fleet_wasm::WasmRegistry {
+        use fleet_wasm::{Wasm, WasmCallState, WasmCapabilities, WasmRegistry, WasmToolAccess};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("FLEET_TEST_WASM").unwrap());
+        let wasm = Wasm::new().unwrap();
+        let module = std::fs::read(dir.join("fleet_plugin_codemode.wasm")).unwrap();
+        let component = wasm.compile(&module).unwrap();
+        let nested = move |agent, call| {
+            PluginToolAccess::new(access.store.clone(), agent, call, access.calls.clone())
+        };
+        let provider = wasm
+            .provider(
+                &component,
+                &JsonObject::new(),
+                WasmCapabilities {
+                    tool_access: Some(WasmToolAccess::new(nested.clone())),
+                    call_state: Some(WasmCallState::new(nested)),
+                    ..WasmCapabilities::default()
+                },
+            )
+            .unwrap();
+        let registry = WasmRegistry::new();
+        registry.insert("code", provider).unwrap();
+        registry
+    }
+
+    #[test]
+    #[ignore = "requires FLEET_TEST_WASM containing fleet_plugin_codemode.wasm"]
+    fn code_mode_retries_after_the_nested_send_commits() {
+        use fleet_kit::{MessageRecord, Queries as _};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let script = Arc::default();
+                let (store, access) = access(&script, 1 << 20).await;
+                let parent = 1.into();
+                let mut role = store.role(&"assistant".into()).await.unwrap().unwrap();
+                role.role.tools.insert(
+                    "message".into(),
+                    RoleTool {
+                        tool: configured("script:message"),
+                        is_hidden: true,
+                    },
+                );
+                store
+                    .put_role("message", &role.role, Some(role.version))
+                    .await
+                    .unwrap();
+                let child = store
+                    .agent_access(parent)
+                    .for_call("drive".into())
+                    .spawn_task(
+                        "helper",
+                        &configured("assistant"),
+                        &JsonObject::new(),
+                        &[ContentBlock::Text("start".into())],
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .suspend_tool_call(parent, &"drive".into(), u64::MAX.into())
+                    .await
+                    .unwrap();
+                let code = "const a = await tools.message({task:'helper',text:'one'});\n\
+                        const b = await tools.message({task:'helper',text:'two'}); return a !== b;";
+                let input = JsonObject::from_iter([("code".into(), code.into())]);
+                let response = ModelResponse {
+                    output: vec![ModelOutput::ToolCall(ToolCall {
+                        id: "code".into(),
+                        tool: ToolKey::Tool("execute".into()),
+                        is_async: false,
+                        input: input.clone(),
+                    })],
+                    usage: ModelUsage {
+                        input: 1,
+                        output: 1,
+                        cache_read: 0,
+                        cache_write: 0,
+                        context: 2,
+                    },
+                    provenance: ModelProvenance {
+                        provider_id: "test".into(),
+                        model_id: "test".into(),
+                    },
+                    continuation_token: None,
+                };
+                store
+                    .append_model_response(parent, 1.into(), false, &response)
+                    .await
+                    .unwrap();
+                let registry = code_mode(access);
+                let context = ToolContext {
+                    tool: ConfiguredTool::Tool(configured("code:execute")),
+                    agent_id: parent,
+                    call_id: "code".into(),
+                    role_extensions: JsonObject::new(),
+                };
+                let attempt = async |retry| {
+                    let mut events = pin!(registry.execute(&context, retry, &input));
+                    events.next().await.unwrap()
+                };
+                attempt(false).await.unwrap_err();
+                let event = attempt(true).await.unwrap();
+                assert_eq!(event, ToolEvent::Output(text("true")));
+                assert_eq!(script.executions().len(), 3);
+                let result = ToolResult {
+                    call_id: context.call_id,
+                    output: text("true"),
+                };
+                store.append_tool_result(parent, &result).await.unwrap();
+                assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+                let pending = store.messages(child, None).await.unwrap().value;
+                let contents = pending
+                    .into_iter()
+                    .map(|record| {
+                        let MessageRecord::Pending { message, .. } = record else {
+                            panic!("expected pending")
+                        };
+                        message.content
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(contents, ["start", "one", "two"].map(|s| text(s).content));
+            });
     }
 
     #[test]

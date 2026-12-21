@@ -34,6 +34,16 @@ struct Scope {
     closing: bool,
 }
 
+#[cfg(feature = "tool-calls")]
+mod tasks;
+
+enum ChildRequest {
+    Create(data::Agent),
+    #[cfg(feature = "tool-calls")]
+    Spawn(data::Agent, data::Message, String),
+    Send(u128, data::Message),
+}
+
 /// A change the driving call makes to the messages it sends the caller.
 enum OwnMessage {
     Send(data::Message),
@@ -218,8 +228,20 @@ impl AgentAccess {
             .await
     }
 
-    async fn mutate(&self, key: String, request: Request, id: u128) -> Result<(), StoreError> {
+    async fn mutate(&self, key: String, child: ChildRequest) -> Result<(), StoreError> {
         let owner = u128::from(self.agent);
+        let (id, request, task): (_, _, Option<String>) = match child {
+            ChildRequest::Create(agent) => (agent.id, Request::CreateAgent(agent, None), None),
+            #[cfg(feature = "tool-calls")]
+            ChildRequest::Spawn(agent, message, task) => (
+                agent.id,
+                Request::CreateAgent(agent, Some(message)),
+                Some(task),
+            ),
+            ChildRequest::Send(id, message) => (id, Request::SendMessage(id, message), None),
+        };
+        #[cfg(not(feature = "tool-calls"))]
+        let _ = task;
         let call = self
             .call
             .as_ref()
@@ -243,6 +265,17 @@ impl AgentAccess {
                     let mut scopes = transaction.open_table(SCOPES)?;
                     if open_scope(&records, &scopes, owner, &call)?.is_none() {
                         return Err(StoreError::ScopeClosed);
+                    }
+                    #[cfg(feature = "tool-calls")]
+                    if let Some(task) = task {
+                        let key = records::key(records::TOOL_CALL, owner, call.as_bytes());
+                        let driver = records
+                            .get::<ToolCallRecord>(&key)?
+                            .ok_or(StoreError::ScopeClosed)?;
+                        if !driver.is_async() || !driver.task_handles.is_empty() {
+                            return Err(StoreError::AgentDenied);
+                        }
+                        crate::tool_call_access::bind(&mut records, owner, driver, task)?;
                     }
                     if let Request::SendMessage(..) = &request {
                         let agent = records.agent(id)?;
@@ -415,8 +448,7 @@ impl Agents for AgentAccess {
             role: role.clone(),
             extensions,
         };
-        self.mutate(key, Request::CreateAgent(agent.into(), None), id)
-            .await?;
+        self.mutate(key, ChildRequest::Create(agent.into())).await?;
         Ok(id.into())
     }
 
@@ -443,12 +475,8 @@ impl Agents for AgentAccess {
             self.mutate_own(key, OwnMessage::Send(message.into()))
                 .await?;
         } else {
-            self.mutate(
-                key,
-                Request::SendMessage(agent.into(), message.into()),
-                agent.into(),
-            )
-            .await?;
+            self.mutate(key, ChildRequest::Send(agent.into(), message.into()))
+                .await?;
         }
         Ok(id.into())
     }
