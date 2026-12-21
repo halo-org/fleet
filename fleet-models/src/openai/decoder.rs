@@ -5,7 +5,7 @@ use super::{
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
     ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
-    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, Recovery, ToolCall,
+    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, ToolCall,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -364,19 +364,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn finish(&mut self, response: api::Response, incomplete: bool) -> Result<Step, OpenAiError> {
-        if incomplete {
-            match response
+        if incomplete
+            && response
                 .incomplete_details
                 .as_ref()
-                .map(|detail| detail.reason.as_str())
-            {
-                Some("max_output_tokens") => {}
-                Some("reasoning_deadline_exceeded") => {
-                    return Err(protocol("persistent reasoning deadline exceeded")
-                        .with_recovery(Recovery::Never));
-                }
-                _ => return Err(protocol("model response stopped before completion")),
-            }
+                .is_none_or(|detail| detail.reason != "max_output_tokens")
+        {
+            return Err(protocol("model response stopped before completion"));
         }
         if response.error.is_some() || self.output.len() != self.started.len() {
             return Err(protocol("model response did not finish all output blocks"));
