@@ -69,8 +69,10 @@ Absolute paths and `..` are supported within the granted filesystem mounts.
 WASI resolves file paths and rejects symlinks with absolute targets.
 Commands run with the host process's permissions. The plugin runs whatever
 commands agents request, so it needs `"process": true` rather than a list of commands.
-File writes replace the destination atomically. Commands enforce the requested
-timeout and retain the start and end of each stream within the output limit
-while draining the rest. Retried commands return `UnsafeToRetry` because an earlier attempt may
-have taken effect. Cancellation and timeouts terminate the direct child, not
-its descendants.
+File writes replace the destination atomically. Commands use the child-only host
+spawn. The timeout runs even while the caller is idle. Without a limit, output
+can back up if not drained. With a limit the host drains both pipes, keeping the
+start and end of each and counting skipped bytes. See [workspace commands](../fleet/README.md#workspace-commands).
+Retried commands return `UnsafeToRetry` because an earlier attempt may have taken
+effect. Drop and timeouts target only the direct child. Descendants can outlive
+it and hold pipes open. There is no persistent host process lookup by command ID.

@@ -464,14 +464,25 @@ interface types {
         env: list<tuple<string, string>>,
         /// The working directory, or none for the workspace directory.
         cwd: option<string>,
-        /// The bytes sent to standard input before closing it.
-        stdin: list<u8>,
-        /// The maximum execution time in milliseconds.
+        /// Whether to keep stdin open for writes. Otherwise the child starts at EOF.
+        pipe-stdin: bool,
+        /// Execution deadline in milliseconds from launch, independent of reads.
         timeout-ms: u64,
-        /// The maximum bytes to retain from each output stream.
-        ///
-        /// Longer streams retain their first and last halves of the limit.
-        output-limit: u64,
+        /// Maximum bytes per pipe, or none for lossless output.
+        /// Retain the first ceil(limit/2) and last floor(limit/2) bytes.
+        output-limit: option<u64>,
+    }
+
+    /// A child's output pipe.
+    enum output-channel { stdout, stderr }
+
+    /// Bytes from either pipe or the terminal status after both pipes drain.
+    variant process-event {
+        stdout(list<u8>),
+        stderr(list<u8>),
+        /// A positive gap between retained bytes, at most once per pipe.
+        omitted(tuple<output-channel, u64>),
+        exit(workspace-exit),
     }
 
     /// How a workspace command ended.
@@ -480,30 +491,8 @@ interface types {
         code(s32),
         /// The program was terminated without an exit code.
         terminated,
-        /// The program exceeded its time limit and was terminated.
+        /// The provider's execution deadline expired.
         timed-out,
-    }
-
-    /// The result of running a workspace command.
-    record workspace-output {
-        /// How the program ended.
-        exit: workspace-exit,
-        /// The captured standard output.
-        stdout: captured-output,
-        /// The captured standard error.
-        stderr: captured-output,
-    }
-
-    /// Output captured from a stream.
-    ///
-    /// The stream consists of head, then omitted bytes, then tail.
-    record captured-output {
-        /// The first bytes of the stream.
-        head: list<u8>,
-        /// The number of bytes left out between the head and tail.
-        omitted: u64,
-        /// The last bytes of the stream. This is empty when no bytes were omitted.
-        tail: list<u8>,
     }
 
     /// The kind of error returned by a workspace provider.

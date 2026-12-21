@@ -510,8 +510,8 @@ unpinned code, undoes the pin.
 
 Providers with process access can use `process.spawn-group` for SDKs or helpers
 that launch descendants. On Linux and macOS, resource drop and forced worker
-shutdown terminate processes remaining in that group. Waiting for the leader
-also terminates remaining group members before returning. Other platforms return
+shutdown terminate processes remaining in that group. Observing the leader's
+exit also terminates remaining group members before reaping it. Other platforms return
 an error rather than falling back to child-only cleanup. Descendants must not
 daemonize or leave the group. Existing `process.spawn` remains child-only.
 
@@ -1115,11 +1115,62 @@ Failures are retried with backoff, separately for each agent. A release whose ro
 or workspace config is rejected as invalid, for example because the role was
 deleted, is logged and dropped.
 
-Dropping a workspace `exec` does not guarantee the command stops. On cancellation,
-tools can call `workspace-access.cancel` with the original binding and command ID.
-The provider requests termination. Repeated requests and absent commands are safe.
-Workspace providers must implement `cancel` alongside `release`. Rebuild workspace
-providers and tools against the updated WIT files before upgrading Fleet.
+### Workspace commands
+
+Call `workspace-access.open` once for an operation. Keep the resolved binding for
+file access, `spawn` and `cancel`, including across retries. Its directory supplies
+the default working directory and the base for relative paths. This is still a
+concrete record, not an unforgeable handle. Grant workspace access only to trusted
+plugins. Bash checkpoints the binding before dispatch so that a later interruption
+can target the original environment even if the role has changed. An opaque handle
+local to a component instance would not survive a restart. Replacing the record
+requires a durable way to restore a trusted binding. Old log-only checkpoints
+still identify a log but cannot identify an environment to cancel.
+
+Use a unique command ID within the environment. Retry with the same ID and the
+retry flag, never as a new invocation. A provider can return `unsafe-to-retry`
+if an earlier attempt may have taken effect. Dropping a child releases local
+resources but does not guarantee that a remote command stops. Request termination
+with the original binding and ID. Repeated cancellation and absent commands are safe.
+
+Both workspace and direct host spawns return a `children.child`. Workspace access
+does not grant direct host process access. Set `pipe-stdin` to `false` to start
+with stdin at EOF, as the Bash tool does. Set it to `true` to write with
+`send(some(bytes))` and close stdin with `send(none)`. An empty chunk is not EOF.
+Writes to closed stdin fail. Drain `next` concurrently with writes. Allow at
+most one call outstanding per direction. A failed send may
+have delivered a prefix. Keep reading for the outcome rather than replaying the
+write. A read error ends observation. After abandoning an operation discard the
+child. Terminal `exit` follows output and releases blocked sends. Timeouts run
+from launch, even when not reading. Nonzero exits and timeouts are outcomes, not
+provider errors.
+
+Without `output-limit`, stdout and stderr are byte streams with backpressure.
+With a limit, the provider drains each pipe and returns at most that many bytes
+per pipe: the first half (rounded up) and the last half (rounded down). A positive
+`omitted(channel, count)` separates them if bytes were skipped. Zero requests
+counts only. Order within a pipe is preserved. Chunk boundaries and ordering
+between pipes are not guaranteed.
+
+### Upgrading the child interfaces
+
+The previous buffered workspace `exec` and separate process pipe interfaces are
+not ABI compatible. Drain running commands before upgrading. Rebuild the server
+and plugins together from the same revision:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo plugins --locked
+cargo build --release --locked -p fleet
+```
+
+Replace local Wasm files for Host, Sandbox, Sprites, Tools and Skills and rebuild
+custom workspace providers and importers of `process` or `workspace-access`.
+Update remote pins and run `fleet lock` for bundled plugins. For installed plugins,
+[upgrade each component](#upgrading-plugins) against the new server before resuming
+work. Check plugin and provider status. No database migration or additional grants
+are needed. Check the [Sprites runtime requirements](../fleet-plugin-sprites#commands)
+before switching.
 
 ## Subagents
 

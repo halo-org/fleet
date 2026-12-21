@@ -1,4 +1,5 @@
 mod background;
+mod capture;
 
 use crate::{
     Config, Error, Events, Recovery, Tool, ToolContext, ToolOutput, ToolsError, WorkspaceBinding,
@@ -195,9 +196,9 @@ pub async fn execute(
         args,
         env: Vec::new(),
         cwd: input.cwd,
-        stdin: Vec::new(),
+        pipe_stdin: false,
         timeout_ms: timeout,
-        output_limit: config.output_limit.unwrap_or(65_536),
+        output_limit: Some(config.output_limit.unwrap_or(65_536)),
     };
     if needs_checkpoint {
         checkpoint(&workspace, None).await?;
@@ -206,7 +207,7 @@ pub async fn execute(
         task.execute(workspace, command, is_retry, resumed, writer)
             .await
     } else {
-        workspace_access::exec(workspace, is_retry, command)
+        capture::run(workspace, is_retry, command)
             .await
             .map(|output| render(&output, None))
             .map_err(Error::Workspace)
@@ -225,7 +226,7 @@ pub async fn execute(
     }
 }
 
-fn render(result: &types::WorkspaceOutput, log: Option<&str>) -> ToolOutput {
+fn render(result: &capture::Output, log: Option<&str>) -> ToolOutput {
     let mut text = String::new();
     push_output(&mut text, &result.stdout);
     push_output(&mut text, &result.stderr);
@@ -251,7 +252,7 @@ fn push_exit(text: &mut String, exit: types::WorkspaceExit) {
     }
 }
 
-fn push_output(text: &mut String, output: &types::CapturedOutput) {
+fn push_output(text: &mut String, output: &capture::Capture) {
     if output.omitted == 0 {
         text.push_str(&String::from_utf8_lossy(&output.head));
         return;
@@ -297,14 +298,14 @@ mod tests {
 
     #[test]
     fn render_marks_omitted_output_and_reports_failure() {
-        let result = types::WorkspaceOutput {
+        let result = capture::Output {
             exit: types::WorkspaceExit::Code(1),
-            stdout: types::CapturedOutput {
+            stdout: capture::Capture {
                 head: "start é".as_bytes()[..7].to_vec(),
                 omitted: 1024,
                 tail: "é end\n".as_bytes()[1..].to_vec(),
             },
-            stderr: types::CapturedOutput {
+            stderr: capture::Capture {
                 head: b"err".to_vec(),
                 omitted: 0,
                 tail: Vec::new(),

@@ -163,14 +163,36 @@ to read or rename files, and its write endpoint makes files and directories owne
 files and created parent directories get that user's ownership and default permissions. A read
 stops on the sprite one byte past its limit.
 
-Commands run through a bash wrapper that reads the command and its environment
-from standard input, so values are not part of request URLs or process arguments.
-Output is spooled to files on the sprite, and the start and end of each stream
-within the output limit are returned when the command ends. Timeouts and explicit cancellation
-signal the command's process group. The wrapper listens on a private pipe for its command ID.
-Cancellation leaves an empty stop directory under `/tmp` so a request still in transit cannot
-start the program later. Closing the HTTP connection alone does not cancel a command.
-Processes that leave the group can survive. Exits caused by signals are reported as codes above 128.
+## Commands
+
+[Workspace commands](../fleet/README.md#workspace-commands) require Bash and
+Python 3.8 or newer on the Linux sprite. One HTTP exec runs a supervisor that
+reads the launch script, command and environment from stdin, not the URL. It
+streams tagged output and the final status back in the response. Bounded output
+keeps the head and tail on the sprite, counting the omitted bytes instead of
+shipping or spooling them. Unbounded output applies backpressure. The deadline
+runs on the sprite even if Fleet stops reading. On leader exit the supervisor
+collects bytes already queued in the pipes, not later output from descendants.
+The final records wait for the reader, subject to service and HTTP timeouts.
+Losing the stream or a missing final status is an error, not success.
+
+With `pipe-stdin` set to `false`, the supervisor closes the write end of the
+stdin pipe before starting the program. Bash uses this mode. The command needs
+only its launch exec and can finish even if the entire response is buffered.
+
+With `pipe-stdin` set to `true`, each write uses another HTTP exec per MiB or
+fraction thereof, plus one for explicit EOF. It connects to a private Unix
+socket on the sprite and waits for the supervisor to accept the input. Sending
+requires a spare concurrent exec slot and incremental forwarding of the launch
+response. Neither mode needs a streaming request body, WebSockets or new Fleet
+grants. There is no terminal or reattachment. The offline component test runs
+these scripts locally. It does not verify live flushing or session limits.
+
+Timeouts and explicit cancellation signal the command's process group. Cancellation
+leaves an empty stop directory under `/tmp` so a request still in transit cannot
+start the program later. It also supports the old wrapper's cancellation pipe.
+Closing the HTTP connection alone is not a cancellation protocol. Processes that
+leave the group can survive. Exits caused by signals are reported as codes above 128.
 
 ## Limitations
 
@@ -186,10 +208,11 @@ Processes that leave the group can survive. Exits caused by signals are reported
 - A changed setup runs while other workspaces may be using the sprite. Workspaces
   sharing a sprite with different setups run them in turn as they open.
 - Retried commands return `unsafe-to-retry` because Sprites exec is not idempotent.
-- Spooled output is not capped on the sprite's disk.
+- Provisioning and file helpers still spool output on the sprite. That output and
+  Bash background logs are not capped on disk.
 - Keys are visible to the plugin, and keys passed through `env` are visible to
   every command in the workspace. HTTP is limited to `api.sprites.dev`.
-- Bash's read-only variables such as `UID` cannot be set.
+- Bash's read-only variables such as `UID` cannot be set during provisioning.
 - Sprites 1 returns 404 for both a missing file and a missing sprite, so a missing
   file costs an extra request.
 - With `api_beta`, reads, writes and renames use exec sessions, of which Sprites 2
@@ -199,6 +222,7 @@ Processes that leave the group can survive. Exits caused by signals are reported
 - With `api_beta`, Sprites limits each exec to 10 minutes, so a command, including each setup
   and repository step, times out after at most 9 minutes 50 seconds. The 10 seconds left let
   the wrapper report the timeout with the command's output. If Sprites ends a command before the
-  wrapper reports it, the command is reported as timed out without output. Longer work must run in the background and be polled.
+  wrapper reports it, an `exec_timeout` diagnostic reports a timeout. Output may
+  be incomplete. Longer work must run in the background and be polled.
   Background processes do not keep a sprite awake.
 - Only API keys are supported.

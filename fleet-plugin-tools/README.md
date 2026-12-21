@@ -5,8 +5,9 @@ The plugin needs blob access to return and write attachments. It does not need p
 or HTTP access. Its [toolkit](../fleet/README.md#toolkits) `default` has every tool,
 each aliased by its name.
 
-- `bash` runs a command in a new Bash process and returns its combined stdout and
-  stderr. Long output keeps its start and end around a note of the omitted bytes.
+- `bash` runs a command in a new Bash process with stdin at EOF and returns its
+  combined stdout and stderr. Long output keeps its start and end around a note
+  of the omitted bytes.
 - `read` reads a UTF-8 file within the configured size limit. PNG, JPEG, GIF and
   WebP images up to 10 MiB and MP3, WAV, M4A and MP4 files up to 40 MiB are detected
   by their contents and returned as attachments, subject to workspace limits.

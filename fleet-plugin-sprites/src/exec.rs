@@ -1,12 +1,40 @@
-use crate::{
-    CapturedOutput, WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspacesError,
-    WorkspacesErrorKind,
-};
+use crate::{WorkspaceExit, WorkspacesError, WorkspacesErrorKind};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+/// A fixed-input command for provisioning and file operations.
+pub struct Command {
+    pub id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub stdin: Vec<u8>,
+    pub timeout_ms: u64,
+    pub output_limit: u64,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub exit: WorkspaceExit,
+    pub stdout: CapturedOutput,
+    pub stderr: CapturedOutput,
+}
+
+#[derive(Debug)]
+pub struct CapturedOutput {
+    pub head: Vec<u8>,
+    pub omitted: u64,
+    pub tail: Vec<u8>,
+}
 
 /// Fences a late start and waits for the timeout watchdog to signal the command's group.
 pub const CANCEL: &str = r#"d=/tmp/fleet-exec-$1
 mkdir -m 700 -- "$d.stop" 2>/dev/null || [ -d "$d.stop" ] || exit 1
+if [ -d "$d" ]; then
+    exec 8<"$d" || { [ ! -d "$d" ]; exit; }
+    flock -w 5 8 || { echo 'command did not acknowledge cancellation' >&2; exit 1; }
+    if [ -S "$d/input" ]; then rm -f -- "$d/input" || exit 1; fi
+    if [ ! -p "$d/stop" ]; then rmdir -- "$d" 2>/dev/null || [ ! -d "$d" ] || exit 1; fi
+fi
 if [ -p "$d/stop" ]; then
     exec 9<>"$d/stop" || { [ ! -p "$d/stop" ]; exit; }
     printf '\n' >&9 || exit 1
@@ -21,7 +49,7 @@ fi"#;
 /// Prints keepalive lines while the command runs so idle connections stay open.
 /// The wrapper and watchdog hold the pipe lock. A leftover pipe without owners cannot stall
 /// cancellation. Install exit traps after spawning helpers so they cannot inherit cleanup.
-const SCRIPT: &str = r#"set -m
+pub const SCRIPT: &str = r#"set -m
 IFS= read -r -d '' t; IFS= read -r -d '' l; IFS= read -r -d '' c
 IFS= read -r -d '' n; e=(); for ((i=0;i<n;i++)); do IFS= read -r -d '' v; e+=("$v"); done
 IFS= read -r -d '' n; a=(); for ((i=0;i<n;i++)); do IFS= read -r -d '' v; a+=("$v"); done
@@ -57,17 +85,19 @@ tail -c +$((z-r+1)) -- "$f" | head -c "$r" | base64 -w0; echo
 done
 "#;
 
-pub fn query() -> String {
-    crate::sprites::query(&[
+pub fn query(interpreter: &[&str]) -> String {
+    let mut args = vec![
         ("cmd", "bash"),
         ("cmd", "-c"),
-        ("cmd", SCRIPT),
+        ("cmd", r#"IFS= read -r -d '' script && exec "$@" "$script""#),
         ("cmd", "bash"),
-        ("stdin", "true"),
-    ])
+    ];
+    args.extend(interpreter.iter().map(|arg| ("cmd", *arg)));
+    args.push(("stdin", "true"));
+    crate::sprites::query(&args)
 }
 
-pub fn body(command: WorkspaceCommand, cwd: &str) -> Result<Vec<u8>, WorkspacesError> {
+pub fn body(command: Command, cwd: &str) -> Result<Vec<u8>, WorkspacesError> {
     if command.program.contains('=') {
         return Err(crate::error(
             WorkspacesErrorKind::Other,
@@ -134,7 +164,7 @@ pub fn valid_name(name: &str) -> bool {
 /// Parses the wrapper's output.
 ///
 /// Reports a command as timed out without output when Sprites ends its exec first.
-pub fn parse(response: &[u8]) -> Result<WorkspaceOutput, WorkspacesError> {
+pub fn parse(response: &[u8]) -> Result<Output, WorkspacesError> {
     let (stdout, stderr) = demultiplex(response);
     if let Some(output) = output(&stdout) {
         return Ok(output);
@@ -145,7 +175,7 @@ pub fn parse(response: &[u8]) -> Result<WorkspaceOutput, WorkspacesError> {
             omitted: 0,
             tail: Vec::new(),
         };
-        return Ok(WorkspaceOutput {
+        return Ok(Output {
             exit: WorkspaceExit::TimedOut,
             stdout: empty(),
             stderr: empty(),
@@ -179,7 +209,7 @@ fn demultiplex(response: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (stdout, stderr)
 }
 
-fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
+fn output(stdout: &[u8]) -> Option<Output> {
     let stdout = str::from_utf8(stdout).ok()?;
     let mut lines = stdout.split('\n').skip_while(|line| *line == ".");
     let exit = match lines.next()? {
@@ -197,7 +227,7 @@ fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
             tail,
         })
     };
-    Some(WorkspaceOutput {
+    Some(Output {
         exit,
         stdout: captured()?,
         stderr: captured()?,
@@ -206,7 +236,7 @@ fn output(stdout: &[u8]) -> Option<WorkspaceOutput> {
 
 /// Runs a command through the wrapper with local bash and returns its output as Sprites would.
 #[cfg(test)]
-pub fn local(command: WorkspaceCommand, cwd: &str) -> Vec<u8> {
+pub fn local(command: Command, cwd: &str) -> Vec<u8> {
     use std::{
         io::Write as _,
         process::{Command, Stdio},
@@ -228,25 +258,16 @@ pub fn local(command: WorkspaceCommand, cwd: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn command() -> WorkspaceCommand {
-        WorkspaceCommand {
+    fn command() -> Command {
+        Command {
             id: "1".into(),
             program: "printf".into(),
             args: vec!["%s\n".into(), "a b".into()],
             env: vec![("NAME".into(), "a=b".into())],
-            cwd: None,
             stdin: b"input".to_vec(),
             timeout_ms: 1500,
             output_limit: 100,
         }
-    }
-
-    #[test]
-    fn query_passes_script_as_an_argument() {
-        let query = query();
-
-        assert!(query.starts_with("cmd=bash&cmd=-c&cmd=set%20-m%0AIFS%3D%20read"));
-        assert!(query.ends_with("&cmd=bash&stdin=true"));
     }
 
     #[test]
@@ -292,18 +313,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cancelling_after_the_sprite_lost_its_processes_clears_the_pipe() {
-        use std::{fs, process::Command};
+        use std::{fs, process::Command as Program};
 
         let id = format!("stale-{}", std::process::id());
         let directory = format!("/tmp/fleet-exec-{id}");
         fs::create_dir(&directory).unwrap();
-        let pipe = Command::new("mkfifo")
+        let pipe = Program::new("mkfifo")
             .arg(format!("{directory}/stop"))
             .status()
             .unwrap();
         assert!(pipe.success());
 
-        let status = Command::new("bash")
+        let status = Program::new("bash")
             .args(["-c", CANCEL, "bash", &id])
             .status()
             .unwrap();
@@ -315,14 +336,38 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cancelling_after_the_sprite_lost_its_processes_clears_the_directory() {
+        use std::{fs, os::unix::net::UnixListener, process::Command as Program};
+
+        for mode in ["closed", "piped"] {
+            let id = format!("{mode}-{}", std::process::id());
+            let directory = format!("/tmp/fleet-exec-{id}");
+            fs::create_dir(&directory).unwrap();
+            if mode == "piped" {
+                drop(UnixListener::bind(format!("{directory}/input")).unwrap());
+            }
+            for _ in 0..2 {
+                let status = Program::new("bash")
+                    .args(["-c", CANCEL, "bash", &id])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            assert!(!fs::exists(&directory).unwrap());
+            fs::remove_dir(format!("{directory}.stop")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn cancelling_stops_the_group_and_fences_late_starts() {
         use core::time::Duration;
-        use std::{fs, process::Command, thread};
+        use std::{fs, process::Command as Program, thread};
 
         let id = format!("test-{}", std::process::id());
         let directory = format!("/tmp/fleet-exec-{id}-test");
         fs::create_dir(&directory).unwrap();
-        let run = || WorkspaceCommand {
+        let run = || Command {
             id: id.clone(),
             program: "bash".into(),
             args: vec![
@@ -333,7 +378,7 @@ mod tests {
             ..command()
         };
         let cancel = || {
-            let status = Command::new("bash")
+            let status = Program::new("bash")
                 .args(["-c", CANCEL, "bash", &id])
                 .status()
                 .unwrap();

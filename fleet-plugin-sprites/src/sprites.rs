@@ -1,6 +1,9 @@
+mod child;
+
 use crate::{
-    WorkspaceCommand, WorkspaceExit, WorkspaceOutput, WorkspacesError, WorkspacesErrorKind,
-    bindings, config::HOME,
+    WorkspaceExit, WorkspacesError, WorkspacesErrorKind, bindings,
+    config::HOME,
+    exec::{Command, Output},
 };
 use bindings::{
     fleet::providers::credentials,
@@ -177,11 +180,7 @@ impl Sprite {
     }
 
     /// Runs a command through the wrapper and returns its multiplexed output.
-    pub async fn exec(
-        &self,
-        command: WorkspaceCommand,
-        cwd: &str,
-    ) -> Result<Vec<u8>, WorkspacesError> {
+    pub async fn exec(&self, command: Command, cwd: &str) -> Result<Vec<u8>, WorkspacesError> {
         self.send_exec(&self.exec_request(command, cwd)?).await
     }
 
@@ -189,35 +188,46 @@ impl Sprite {
     ///
     /// Sprites 2 ends an exec after its `timeout_ms`, so this lowers the command's timeout to
     /// leave the wrapper time to report it.
-    fn exec_request(
-        &self,
-        mut command: WorkspaceCommand,
-        cwd: &str,
-    ) -> Result<Request, WorkspacesError> {
+    fn exec_request(&self, mut command: Command, cwd: &str) -> Result<Request, WorkspacesError> {
+        command.timeout_ms = self.timeout(command.timeout_ms);
+        let timeout = command.timeout_ms;
+        let body = crate::exec::body(command, cwd)?;
+        Ok(self.script(&["bash", "-c"], crate::exec::SCRIPT, &body, timeout))
+    }
+
+    fn timeout(&self, timeout_ms: u64) -> u64 {
+        if self.api_beta.is_some() {
+            timeout_ms.min(EXEC_TIMEOUT_MS.saturating_sub(REPORT_MS))
+        } else {
+            timeout_ms
+        }
+    }
+
+    fn script(&self, interpreter: &[&str], script: &str, input: &[u8], timeout_ms: u64) -> Request {
         let parameter = if self.api_beta.is_some() {
-            command.timeout_ms = command
-                .timeout_ms
-                .min(EXEC_TIMEOUT_MS.saturating_sub(REPORT_MS));
             format!(
                 "&timeout_ms={}",
-                command.timeout_ms.saturating_add(REPORT_MS)
+                timeout_ms.saturating_add(REPORT_MS).min(EXEC_TIMEOUT_MS)
             )
         } else {
             String::new()
         };
-        let path = format!("{}/exec?{}{parameter}", self.path(), crate::exec::query());
+        let path = format!(
+            "{}/exec?{}{parameter}",
+            self.path(),
+            crate::exec::query(interpreter)
+        );
         let timeouts = Timeouts {
-            first_byte: command
-                .timeout_ms
+            first_byte: timeout_ms
                 .saturating_mul(1_000_000)
                 .saturating_add(60 * SECOND),
             between_bytes: 60 * SECOND,
         };
-        let body = crate::exec::body(command, cwd)?;
+        let body = [script.as_bytes(), &[0], input].concat();
         let mut request =
             Request::new(Method::Post, path).with_body("application/octet-stream", body);
         request.timeouts = Some(timeouts);
-        Ok(request)
+        request
     }
 
     async fn send_exec(&self, request: &Request) -> Result<Vec<u8>, WorkspacesError> {
@@ -234,7 +244,7 @@ impl Sprite {
         &self,
         operation: &str,
         path: &str,
-        mut command: WorkspaceCommand,
+        mut command: Command,
     ) -> Result<Vec<u8>, WorkspacesError> {
         let stdin = core::mem::take(&mut command.stdin);
         let mut request = self.exec_request(command, HOME)?;
@@ -254,7 +264,7 @@ impl Sprite {
         &self,
         operation: &str,
         path: &str,
-        output: WorkspaceOutput,
+        output: Output,
     ) -> Result<Vec<u8>, WorkspacesError> {
         let stderr = String::from_utf8_lossy(&output.stderr.head);
         let stderr = stderr.trim();
@@ -380,13 +390,12 @@ impl Response {
 /// Returns a file command reporting errors in the C locale.
 ///
 /// Output is not limited, because the commands bound it.
-fn command(program: &str, args: &[&str]) -> WorkspaceCommand {
-    WorkspaceCommand {
+fn command(program: &str, args: &[&str]) -> Command {
+    Command {
         id: String::new(),
         program: program.into(),
         args: args.iter().map(|&arg| arg.to_owned()).collect(),
         env: vec![("LC_ALL".into(), "C".into())],
-        cwd: None,
         stdin: Vec::new(),
         timeout_ms: FILE_TIMEOUT_MS,
         output_limit: u64::MAX,
@@ -394,26 +403,26 @@ fn command(program: &str, args: &[&str]) -> WorkspaceCommand {
 }
 
 /// Returns a command reading a file up to one byte past the limit.
-fn read_command(path: &str, limit: u64) -> WorkspaceCommand {
+fn read_command(path: &str, limit: u64) -> Command {
     let count = limit.saturating_add(1).min(i64::MAX.unsigned_abs());
     command("head", &["-c", &count.to_string(), "--", path])
 }
 
 /// Returns a command writing content to a file, creating missing parents if asked.
-fn write_command(path: &str, content: Vec<u8>, create_parents: bool) -> WorkspaceCommand {
+fn write_command(path: &str, content: Vec<u8>, create_parents: bool) -> Command {
     let script = if create_parents {
         r#"mkdir -p -- "${1%/*}/" && cat >"$1""#
     } else {
         r#"cat >"$1""#
     };
-    WorkspaceCommand {
+    Command {
         stdin: content,
         ..command("bash", &["-c", script, "bash", path])
     }
 }
 
 /// Returns a command renaming a file over its destination.
-fn rename_command(source: &str, dest: &str) -> WorkspaceCommand {
+fn rename_command(source: &str, dest: &str) -> Command {
     command("mv", &["-fT", "--", source, dest])
 }
 
@@ -587,7 +596,7 @@ fn other(message: String) -> WorkspacesError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CapturedOutput;
+    use crate::exec::CapturedOutput;
     use core::time::Duration;
     use futures_util::FutureExt as _;
 
@@ -654,16 +663,23 @@ mod tests {
     #[test]
     fn exec_requests_keep_sprites_1_timeouts() {
         let sprite = Sprite::new("dev".into(), None);
-        let command = WorkspaceCommand {
+        let command = Command {
             timeout_ms: 1_800_000,
             ..command("true", &[])
         };
 
         let request = sprite.exec_request(command, HOME).unwrap();
 
-        let query = crate::exec::query();
+        let query = crate::exec::query(&["bash", "-c"]);
         assert_eq!(request.path, format!("/v1/sprites/dev/exec?{query}"));
-        assert!(request.body.starts_with(b"1800.000\0"));
+        assert!(
+            request
+                .body
+                .splitn(2, |byte| *byte == 0)
+                .nth(1)
+                .unwrap()
+                .starts_with(b"1800.000\0")
+        );
         assert_eq!(request.timeouts.unwrap().first_byte, 1860 * SECOND);
     }
 
@@ -678,19 +694,27 @@ mod tests {
         ];
 
         for (timeout_ms, parameter, timeout, first_byte_ms) in cases {
-            let command = WorkspaceCommand {
+            let command = Command {
                 timeout_ms,
                 ..command("true", &[])
             };
 
             let request = sprite.exec_request(command, HOME).unwrap();
 
-            let query = crate::exec::query();
+            let query = crate::exec::query(&["bash", "-c"]);
             assert_eq!(
                 request.path,
                 format!("/v1/sprites/dev/exec?{query}{parameter}"),
             );
-            assert!(request.body.starts_with(timeout), "{timeout_ms}");
+            assert!(
+                request
+                    .body
+                    .splitn(2, |byte| *byte == 0)
+                    .nth(1)
+                    .unwrap()
+                    .starts_with(timeout),
+                "{timeout_ms}"
+            );
             assert_eq!(
                 Duration::from_nanos(request.timeouts.unwrap().first_byte),
                 Duration::from_millis(first_byte_ms),
@@ -699,7 +723,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn run(command: WorkspaceCommand) -> Result<Vec<u8>, WorkspacesError> {
+    fn run(command: Command) -> Result<Vec<u8>, WorkspacesError> {
         let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
         let response = crate::exec::local(command, "/");
 
@@ -814,7 +838,7 @@ mod tests {
     #[test]
     fn output_reports_other_failures() {
         let sprite = Sprite::new("dev".into(), Some("2026-12-01".into()));
-        let output = |exit, stdout: &[u8], omitted, stderr: &[u8]| WorkspaceOutput {
+        let output = |exit, stdout: &[u8], omitted, stderr: &[u8]| Output {
             exit,
             stdout: CapturedOutput {
                 head: stdout.to_vec(),

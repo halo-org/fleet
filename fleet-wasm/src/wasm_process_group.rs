@@ -44,7 +44,6 @@ impl ProcessGroup {
     }
 
     pub fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<ExitStatus>> {
-        drop(self.child.stdin.take());
         while let Some(group) = self.group {
             match process::waitid(
                 WaitId::Pid(group),

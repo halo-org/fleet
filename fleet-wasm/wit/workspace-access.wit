@@ -24,8 +24,9 @@ interface workspace-resolvers {
 
 /// Workspace access scoped to an acting agent.
 interface workspace-access {
+    use children.{child};
     use types.{
-        workspace-context, workspace-write, workspace-command, workspace-output, workspaces-error,
+        workspace-context, workspace-write, workspace-command, workspaces-error,
     };
 
     /// An opened environment and its relative directory view.
@@ -48,10 +49,10 @@ interface workspace-access {
 
     /// Executes through the view. The view supplies the default or relative working directory.
     /// Cancellation and retry follow the workspaces contract.
-    exec: async func(binding: workspace-binding, is-retry: bool, command: workspace-command)
-        -> result<workspace-output, workspaces-error>;
+    spawn: async func(binding: workspace-binding, is-retry: bool, command: workspace-command)
+        -> result<child, workspaces-error>;
 
-    /// Requests termination after dropping exec. Use the original binding and command ID.
+    /// Requests termination after losing the child. Use the original binding and command ID.
     /// Repeated requests and requests for an absent command succeed.
     cancel: async func(binding: workspace-binding, id: string) -> result<_, workspaces-error>;
 }

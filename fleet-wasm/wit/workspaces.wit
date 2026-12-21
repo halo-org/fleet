@@ -6,8 +6,9 @@
 /// Paths use / separators. Relative paths start in the workspace directory.
 /// Absolute paths refer to the workspace environment. Access is controlled by the provider.
 interface workspaces {
+    use children.{child};
     use types.{
-        workspace, workspace-context, workspace-write, workspace-command, workspace-output,
+        workspace, workspace-context, workspace-write, workspace-command,
         workspaces-error,
     };
 
@@ -44,17 +45,18 @@ interface workspaces {
     write: async func(context: workspace-context, file: workspace-write)
         -> result<_, workspaces-error>;
 
-    /// Runs a command to completion in an open workspace.
+    /// Starts a command in an open workspace.
     ///
     /// is-retry indicates that this execution may have been attempted before. An earlier attempt
     /// may still be running or may have completed. Reuse the command ID when retrying.
+    /// Enforce timeout from launch even if the caller is idle. Timeout and nonzero exit
+    /// are terminal child events, not provider failures.
     /// Cancelling the call does not guarantee that the program stops.
-    /// Timeouts and nonzero exit codes are returned as command outcomes.
     /// A retry that could repeat effects returns unsafe-to-retry.
-    exec: async func(context: workspace-context, is-retry: bool, command: workspace-command)
-        -> result<workspace-output, workspaces-error>;
+    spawn: async func(context: workspace-context, is-retry: bool, command: workspace-command)
+        -> result<child, workspaces-error>;
 
-    /// Requests termination after dropping exec. Use the original context and command ID.
+    /// Requests termination after losing the child. Use the original context and command ID.
     /// Repeated requests and requests for an absent command succeed.
     cancel: async func(context: workspace-context, id: string) -> result<_, workspaces-error>;
 }
@@ -62,5 +64,6 @@ interface workspaces {
 /// A component that provides workspaces.
 world workspace-provider {
     import configuration;
+    export children;
     export workspaces;
 }

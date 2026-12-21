@@ -109,11 +109,14 @@ pub mod process_host {
         path: "wit",
         world: "process-host",
         imports: { default: store | trappable },
-        with: { "fleet:providers/process.child": crate::wasm_process::WasmProcess },
+        with: {
+            "fleet:providers/types": super::types,
+            "fleet:providers/children.child": crate::wasm_process::WasmChild,
+        },
     });
 }
 
-pub use process_host::fleet::providers::process;
+pub use process_host::fleet::providers::{children, process};
 
 pub mod worker_host {
     wasmtime::component::bindgen!({
@@ -146,7 +149,7 @@ pub mod workspace_access_host {
     wasmtime::component::bindgen!({
         path: "wit",
         world: "workspace-access-host",
-        with: { "fleet:providers/types": super::types },
+        with: { "fleet:providers/types": super::types, "fleet:providers/children": super::children },
     });
 }
 
