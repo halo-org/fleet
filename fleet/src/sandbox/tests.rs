@@ -681,7 +681,15 @@ fn scripted_agents_write_load_and_copy_skills() {
 
 #[test]
 fn retried_skill_tools_finish_without_repeating_writes() {
-    run_with(json!({}), async |fleet, registry| {
+    runtime().block_on(async {
+        use fleet_core::{
+            ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _, ToolCall,
+            ToolKey,
+        };
+        let _permit = fleet_permit().await;
+        let (fleet, providers) = open(config(json!({})), &directory()).await.unwrap();
+        let fleet = &fleet;
+        let registry = providers.registry();
         put_skill(fleet, "pdf").await;
         let role = json!({
             "model": { "name": "sandbox:scripted" },
@@ -689,7 +697,35 @@ fn retried_skill_tools_finish_without_repeating_writes() {
         });
         let (status, _) = put(fleet, "/roles/author", None, &role).await;
         assert_eq!(status, StatusCode::CREATED);
-        start(fleet, "author", &json!({ "steps": [{ "text": "Done." }] })).await;
+        let agent = json!({ "id": "1", "role": "author", "message": message(1, &json!({})) });
+        let (status, _) = call(fleet, "POST", "/agents", Some(&agent)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let store = fleet.blob_store();
+        store.consume_messages(1.into(), None, true).await.unwrap();
+        let response = ModelResponse {
+            output: vec![ModelOutput::ToolCall(ToolCall {
+                id: "call".into(),
+                tool: ToolKey::Tool("skills".into()),
+                is_async: false,
+                input: JsonObject::new(),
+            })],
+            usage: ModelUsage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+                context: 2,
+            },
+            provenance: ModelProvenance {
+                provider_id: "sandbox".into(),
+                model_id: "scripted".into(),
+            },
+            continuation_token: None,
+        };
+        store
+            .append_model_response(1.into(), 0.into(), true, &response)
+            .await
+            .unwrap();
         let context = workspace("sandbox:default", 1);
         let write_workspace = async |path: &str, content: &[u8]| {
             let file = WorkspaceWrite {
@@ -755,6 +791,7 @@ fn retried_skill_tools_finish_without_repeating_writes() {
             .unwrap();
         assert_eq!(text(&output), "Saved forms.md to skill pdf.");
         assert_eq!(fleet.skill("pdf").await.unwrap(), None);
+        providers.shutdown().await;
     });
 }
 

@@ -37,6 +37,8 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
+    /// Scratch only. Writing host metadata marks the database as incompatible with format 16.
+    ///
     /// Formats 5 through 15 are upgraded transactionally to format 16, which adds typed
     /// attachments. Format 15 assigned random blob IDs and one owner per blob. Format 14 stored private
     /// checkpoints separately from tool call records. Earlier upgrades recorded detached
@@ -71,7 +73,7 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(16) => {}
+                Some(16 | u32::MAX) => {}
                 None | Some(15) => records.put(&[], &16_u32)?,
                 Some(format @ 5..=14) => {
                     if format == 5 {

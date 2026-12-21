@@ -37,12 +37,9 @@ interface workspace-access {
         cancel: async func(id: string) -> result<_, workspaces-error>;
     }
 
-    /// Resolve and open the current grant. Retain through read-modify-write.
+    /// Open the current grant. Retain through read-modify-write. For tools, call-state.checkpoint
+    /// after open records this view for recovery. Interruption can only cancel on a saved view.
     open: async func() -> result<workspace-binding, workspaces-error>;
-
-    /// For tools only. Pin the first successful binding to this invocation across retries.
-    /// Interruption can recover a pin but cannot create one or provision a new environment.
-    open-pinned: async func() -> result<workspace-binding, workspaces-error>;
 }
 
 world workspace-resolver-provider {

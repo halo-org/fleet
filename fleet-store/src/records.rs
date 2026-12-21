@@ -712,7 +712,8 @@ mod tests {
 
                     let state = access::key(1, &json!(["call", []]))?;
                     let stored = records.0.get(state.as_slice())?.unwrap();
-                    let (_, bytes) = access::checkpoint(stored.value())?;
+                    let (_, bytes, metadata) = access::checkpoint(stored.value())?;
+                    assert!(metadata.is_empty());
                     assert_eq!(bytes, b"waiting");
                     let migrated = records.get::<serde_json::Value>(&call)?.unwrap();
                     assert_eq!(migrated["detach"], json!({ "event": 2 }));

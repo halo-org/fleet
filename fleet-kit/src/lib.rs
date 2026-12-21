@@ -58,8 +58,8 @@ pub use self::{
         UsageDimension, UsageInterval, UsageKind, UsageLedger, UsageModel, UsageQuery, UsageTotal,
     },
     workspace_access::{
-        BoundWorkspace, WorkspaceAccess, WorkspacePin, WorkspaceResolution, WorkspaceResolvers,
-        WorkspaceSource,
+        BoundWorkspace, Checkpoint, InvocationState, WorkspaceAccess, WorkspaceResolution,
+        WorkspaceResolvers, WorkspaceSource,
     },
     workspaces::{
         CapturedOutput, RoleWorkspace, Workspace, WorkspaceActor, WorkspaceCommand,

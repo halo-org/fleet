@@ -2,8 +2,6 @@
 
 #![cfg(test)]
 
-mod common;
-
 use core::{assert_matches, convert::Infallible, future::ready, pin::pin, time::Duration};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ConfiguredTool, ContentBlock, Error as _,
@@ -299,20 +297,28 @@ fn providers(
             tools_component,
             &JsonObject::new(),
             WasmCapabilities {
-                call_state: Some(common::call_state()),
                 tool_calls: Some(WasmToolCalls::new(|_, _| Handles)),
                 workspace_access: Some(WasmWorkspaceAccess::tools(
-                    move |agent, call, executing| {
+                    move |agent, call, tool, executing| {
                         let live = AgentWorkspaces::new(
                             agent,
                             workspace_store.agent_access(agent),
                             workspace_store.clone(),
                             providers.clone(),
                         );
-                        let pin = workspace_store
-                            .tool_access_scope(agent, call)
-                            .workspace_pin(4096);
-                        (live.clone(), live.pinned(pin, executing))
+                        // File calls in this fixture run before the delegate even consumes its message.
+                        let drive = workspace_store.tool_access_scope(1.into(), "drive".into());
+                        let scope = if call.as_ref() == "drive" {
+                            drive
+                        } else {
+                            drive.nested(vec![(0, format!("{agent}:{call}"))])
+                        };
+                        live.invocation(
+                            scope.invocation(4096),
+                            executing,
+                            tool.into(),
+                            BTreeMap::from([("native".into(), "v1".into())]),
+                        )
                     },
                 )),
                 blobs: Some(
@@ -324,7 +330,9 @@ fn providers(
         )
         .unwrap();
     let tools_registry = WasmRegistry::new();
-    tools_registry.insert("tools", tools).unwrap();
+    tools_registry
+        .insert("tools", tools.with_publication("tools:v1".into()))
+        .unwrap();
 
     (registry, tools_registry, cancelled)
 }
@@ -420,30 +428,35 @@ async fn tool_output(
 #[test]
 fn legacy_bash_checkpoints_recover_logs_without_opening_a_workspace() {
     let wasm = Wasm::new().unwrap();
-    let (_, tools) = components(&wasm);
-    let legacy = json!({
-        "binding": { "workspace": "dev:default", "config": "{}", "id": [0, 42], "directory": null },
-        "log": "/tmp/output.log",
-    });
-    let state = common::Checkpoint::default();
-    *state.0.lock().unwrap() = Some(serde_json::to_vec(&legacy).unwrap());
-    let capabilities = WasmCapabilities {
-        call_state: Some(fleet_wasm::WasmCallState::new(move |_, _| state.clone())),
-        ..WasmCapabilities::default()
-    };
-    let registry = WasmRegistry::new();
-    let provider = wasm
-        .provider(&tools, &JsonObject::new(), capabilities)
-        .unwrap();
-    registry.insert("tools", provider).unwrap();
+    let (agents, tools) = components(&wasm);
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let store = Store::memory().unwrap();
+        start(&store).await;
+        let (_, registry, cancelled) = providers(&wasm, &agents, &tools, &store, &Arc::default(), &Arc::default());
+        let scope = store.tool_access_scope(1.into(), "drive".into());
         let context = context(1.into(), "tools:bash", "drive");
         let input = object(json!({ "command": "pwd" }));
-        let retry = tool_output(registry.execute(&context, true, &input)).await.unwrap();
-        let interrupted = registry.interrupt(&context, &input).await.unwrap();
-        assert_eq!(retry, interrupted);
-        assert!(interrupted.is_error);
-        assert_matches!(interrupted.content.as_slice(), [ContentBlock::Text(text)] if text.ends_with("Output: /tmp/output.log"));
+        let path = "/tmp/fleet-bash-old/output.log";
+        for bytes in [
+            path.as_bytes().to_vec(),
+            serde_json::to_vec(&json!({
+                "binding": { "workspace": "dev:default", "config": "{}", "id": [0, 42], "directory": null },
+                "log": path,
+            })).unwrap(),
+            serde_json::to_vec(&json!({"pinned": true, "log": path})).unwrap(),
+        ] {
+            scope.checkpoint(&bytes, &[], 4096).await.unwrap();
+            let retry = tool_output(registry.execute(&context, true, &input)).await.unwrap();
+            let interrupted = registry.interrupt(&context, &input).await.unwrap();
+            assert_eq!(retry, interrupted);
+            assert!(interrupted.is_error);
+            assert_matches!(interrupted.content.as_slice(), [ContentBlock::Text(text)] if text.ends_with(path));
+        }
+        scope.checkpoint(br#"{"bound":true}"#, &[], 4096).await.unwrap();
+        let forged = tool_output(registry.execute(&context, true, &input)).await.unwrap_err();
+        assert!(forged.to_string().contains("no workspace receipt"));
+        assert!(registry.interrupt(&context, &input).await.is_err());
+        assert!(cancelled.lock().unwrap().is_none());
     });
 }
 
@@ -626,6 +639,7 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
         .unwrap()
         .block_on(async {
             let store = Store::memory().unwrap();
+            start(&store).await;
             let reads = Arc::new(Mutex::new(Vec::new()));
             let writes = Arc::new(Mutex::new(Vec::new()));
             let (_, tools, _) = providers(
@@ -636,7 +650,7 @@ fn workspace_agent_lookup_failures_remain_provider_errors() {
                 &reads,
                 &writes,
             );
-            let context = self::context(1.into(), "tools:read", "read");
+            let context = self::context(2.into(), "tools:read", "read");
 
             let error =
                 tool_output(tools.execute(&context, false, &object(json!({ "path": "file" }))))

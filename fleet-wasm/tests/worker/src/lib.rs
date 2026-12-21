@@ -112,7 +112,6 @@ mod component {
     }
 
     async fn probe() -> Result<types::ModelResponseChunk, types::WorkspacesError> {
-        assert!(workspace_access::open_pinned().await.is_err());
         let view = workspace_access::open().await?;
         view.write(types::WorkspaceWrite {
             path: "state".into(),
@@ -521,6 +520,13 @@ mod component {
             let (mut writer, reader) = bindings::wit_stream::new();
             drop(wit_bindgen::spawn_local(async move {
                 let output = match context.tool.name.as_str() {
+                    "workspace-probe" => {
+                        let _view = workspace_access::open().await.unwrap();
+                        call_state::checkpoint(b"opened".to_vec())
+                            .await
+                            .map(|()| text("saved".into()))
+                            .map_err(state_error)
+                    }
                     "compose" => Ok(compose(&input).await),
                     "message" => Ok(message(&context, &input).await),
                     "detach" => {
@@ -553,6 +559,36 @@ mod component {
         }
 
         async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+            if context.tool.name == "workspace-probe" {
+                let opened = workspace_access::open().await;
+                if saved().await?.is_none() {
+                    assert!(opened.is_err());
+                    return Ok(text("no grant".into()));
+                }
+                let view = opened.unwrap();
+                let denied = "only cancellation is permitted during interruption";
+                let read = view.read("ran".into(), 10).await.unwrap_err();
+                assert_eq!(read.message, denied);
+                let exec = view
+                    .exec(
+                        false,
+                        types::WorkspaceCommand {
+                            id: "probe".into(),
+                            program: "unused".into(),
+                            args: vec![],
+                            cwd: None,
+                            env: vec![],
+                            stdin: vec![],
+                            timeout_ms: 1,
+                            output_limit: 1,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(exec.message, denied);
+                view.cancel("absent".into()).await.unwrap();
+                return Ok(text("cancel only".into()));
+            }
             if !matches!(context.tool.name.as_str(), "detach" | "suspend") {
                 return Ok(output(context, "interrupted"));
             }

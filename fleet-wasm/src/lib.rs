@@ -37,7 +37,7 @@
 //! available only to tool calls.
 //! [`WasmWorkspaceAccess`] binds tools to the acting agent or generation to one provider-private
 //! environment. Only the host can open a binding. Resolvers select ordinary sources through the
-//! agent's authorized providers. A tool's invocation pin is separate from guest checkpoints.
+//! agent's authorized providers. Only the host can attach a workspace to a checkpoint.
 //! Components may export `fleet:providers/setup` to describe their configuration with
 //! [`Wasm::schema`] and the access a configuration requires with [`Wasm::requirements`].
 //! Both run with nothing granted, and requirements grant nothing.

@@ -106,6 +106,7 @@ struct State {
 
 /// A provider that is ready to be registered.
 struct Loaded {
+    digest: String,
     provider: WasmProvider,
     credentials: ProviderCredentials,
     connections: PreparedConnections,
@@ -160,7 +161,7 @@ impl Providers {
             };
             let status = match loaded {
                 Ok(loaded) => {
-                    providers.register(&name, loaded).await;
+                    providers.register(&name, stored.version, loaded).await;
                     if let Err(error) = state.authentication.delete_unregistered(&name).await {
                         eprintln!(
                             "Could not delete stale credentials of provider {name}: {}",
@@ -409,7 +410,7 @@ impl Providers {
                 return Err(error);
             }
         };
-        self.register(&name, loaded).await;
+        self.register(&name, version, loaded).await;
         let stored = StoredProvider {
             provider: Some(provider),
             version,
@@ -592,8 +593,12 @@ impl Providers {
                 return Err(error);
             }
         };
-        for ((provider_name, _), loaded) in providers.iter().zip(loaded) {
-            self.register(provider_name, loaded).await;
+        for ((provider_name, (_, entry)), loaded) in providers.iter().zip(loaded) {
+            let version = versions
+                .get(provider_name)
+                .copied()
+                .unwrap_or(entry.stored.version);
+            self.register(provider_name, version, loaded).await;
         }
         let names: Vec<_> = providers.keys().cloned().collect();
         let stored = StoredPlugin {
@@ -787,6 +792,7 @@ impl Providers {
             &credentials,
         )
         .map_err(ProvidersError::Load)?;
+        let digest = plugin.digest(provider);
         let origins = capabilities.http.clone();
         let provider = state
             .plugins
@@ -820,6 +826,7 @@ impl Providers {
             }
         };
         Ok(Loaded {
+            digest,
             provider,
             credentials,
             connections,
@@ -829,12 +836,13 @@ impl Providers {
     /// Puts a loaded provider and its connections in place of any it replaces.
     ///
     /// The replaced provider loses access to credentials and its workers stop.
-    async fn register(&self, name: &str, loaded: Loaded) {
+    async fn register(&self, name: &str, version: u128, loaded: Loaded) {
+        let publication = format!("{name}:{version}:{}", loaded.digest);
         let state = &*self.0;
         state.authentication.register(loaded.connections).await;
         let replaced = state
             .registry
-            .insert(name, loaded.provider)
+            .insert(name, loaded.provider.with_publication(publication))
             .expect("provider names are valid");
         let credentials = self.credentials().insert(name.into(), loaded.credentials);
         if let Some(credentials) = credentials {

@@ -53,6 +53,7 @@ pub struct WasmRegistry {
 /// share the provider's tool list.
 #[derive(Clone)]
 pub struct WasmProvider {
+    publication: Option<String>,
     models: Option<WasmModels>,
     tools: Option<WasmTools>,
     prompts: Option<WasmPrompts>,
@@ -111,7 +112,8 @@ impl WasmRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error if the namespace is invalid.
+    /// Returns an error if the namespace is invalid or a workspace-using tool provider
+    /// lacks a publication identity.
     pub fn insert(
         &self,
         namespace: &str,
@@ -120,6 +122,17 @@ impl WasmRegistry {
         Self::check_namespace(namespace)?;
 
         if let Some(tools) = &provider.tools {
+            if provider
+                .environment
+                .workspace_access
+                .as_ref()
+                .is_some_and(crate::WasmWorkspaceAccess::needs_publication)
+                && provider.publication().is_none_or(str::is_empty)
+            {
+                return Err(WasmError::provider(
+                    "workspace tools require a publication identity".into(),
+                ));
+            }
             tools.forget_list();
         }
         let replaced = self
@@ -264,6 +277,22 @@ impl WasmRegistry {
 }
 
 impl WasmProvider {
+    /// Tags this provider and its tools with the host's durable publication identity.
+    #[must_use]
+    pub fn with_publication(mut self, id: String) -> Self {
+        if let Some(tools) = &mut self.tools {
+            tools.set_publication(id.clone());
+        }
+        self.publication = Some(id);
+        self
+    }
+
+    /// The host's tag for this exact publication, if known.
+    #[must_use]
+    pub fn publication(&self) -> Option<&str> {
+        self.publication.as_deref()
+    }
+
     pub(crate) fn new(
         component: &Component,
         linker: &Linker<WasmState>,
@@ -342,6 +371,7 @@ impl WasmProvider {
         }
 
         Ok(Self {
+            publication: None,
             models,
             tools,
             prompts,
@@ -842,6 +872,7 @@ mod tests {
 
     fn provider(config: &str) -> WasmProvider {
         WasmProvider {
+            publication: None,
             models: None,
             tools: None,
             prompts: None,

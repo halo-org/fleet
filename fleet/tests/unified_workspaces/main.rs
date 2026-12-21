@@ -8,6 +8,10 @@
 
 mod fake;
 mod host;
+#[cfg(unix)]
+mod recovery;
+#[cfg(unix)]
+mod sealed;
 mod sprites;
 
 use core::assert_matches;
@@ -57,6 +61,8 @@ fn build() -> PathBuf {
             "fleet-wasm-test-worker",
             "-p",
             "fleet-plugin-host",
+            "-p",
+            "fleet-plugin-tools",
             "-p",
             "fleet-plugin-sprites",
         ])

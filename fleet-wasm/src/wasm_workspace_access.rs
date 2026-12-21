@@ -5,7 +5,7 @@ use crate::{
 use core::fmt;
 use fleet_core::{AgentId, ToolCallId};
 use fleet_kit::{
-    BoundWorkspace, CapturedOutput, WorkspaceAccess, WorkspaceExit, WorkspaceOutput,
+    BoundWorkspace, CallState, CapturedOutput, WorkspaceAccess, WorkspaceExit, WorkspaceOutput,
     WorkspacesErrorKind,
 };
 use futures_util::future::BoxFuture;
@@ -18,14 +18,18 @@ pub struct WasmWorkspaceAccess(Grant);
 
 #[derive(Clone)]
 enum Grant {
-    Tools(Arc<dyn Fn(AgentId, ToolCallId, bool) -> Session + Send + Sync>),
+    Tools(Arc<Factory>),
     Generation(Arc<dyn Opener>),
 }
 
+type Factory = dyn Fn(AgentId, ToolCallId, &str, bool) -> (Session, crate::wasm_call_state::Checkpoint)
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 pub struct Session {
-    live: Option<Arc<dyn Opener>>,
-    pinned: Option<Arc<dyn Opener>>,
+    access: Arc<dyn Opener>,
+    cancel_only: bool,
 }
 
 pub struct Binding(Arc<dyn Operations>);
@@ -48,22 +52,29 @@ trait Operations: Send + Sync {
 }
 
 impl WasmWorkspaceAccess {
-    /// Supplies live and invocation-pinned agent access. The last argument permits creating a pin
-    /// during execution. Interruption receives only the existing pin.
-    pub fn tools<W, P>(
-        factory: impl Fn(AgentId, ToolCallId, bool) -> (W, P) + Send + Sync + 'static,
+    /// Shares one host session between workspace access and the tool's call state.
+    /// Requires `WasmProvider::with_publication`. Supersedes `WasmCapabilities::call_state`.
+    /// The last arguments identify the published tool and whether this is execution (not cleanup).
+    pub fn tools<W>(
+        factory: impl Fn(AgentId, ToolCallId, &str, bool) -> W + Send + Sync + 'static,
     ) -> Self
     where
-        W: WorkspaceAccess<Binding: Send + Sync + 'static> + Send + Sync + 'static,
-        P: WorkspaceAccess<Binding: Send + Sync + 'static> + Send + Sync + 'static,
+        W: WorkspaceAccess<Binding: Send + Sync + 'static> + CallState + Send + Sync + 'static,
     {
-        Self(Grant::Tools(Arc::new(move |agent, call, executing| {
-            let (live, pinned) = factory(agent, call, executing);
-            Session {
-                live: executing.then(|| Arc::new(live) as Arc<dyn Opener>),
-                pinned: Some(Arc::new(pinned)),
-            }
-        })))
+        Self(Grant::Tools(Arc::new(
+            move |agent, call, name, executing| {
+                let access = Arc::new(factory(agent, call, name, executing));
+                let cancel_only = !executing;
+                let checkpoint = crate::wasm_call_state::Checkpoint::new(access.clone(), executing);
+                (
+                    Session {
+                        access,
+                        cancel_only,
+                    },
+                    checkpoint,
+                )
+            },
+        )))
     }
 
     /// Grants one host-selected provider environment to model generation only.
@@ -74,14 +85,19 @@ impl WasmWorkspaceAccess {
         Self(Grant::Generation(Arc::new(workspace)))
     }
 
+    pub(crate) const fn needs_publication(&self) -> bool {
+        matches!(self.0, Grant::Tools(_))
+    }
+
     pub(crate) fn for_call(
         &self,
         agent: AgentId,
         call: ToolCallId,
+        name: &str,
         executing: bool,
-    ) -> Option<Session> {
+    ) -> Option<(Session, crate::wasm_call_state::Checkpoint)> {
         match &self.0 {
-            Grant::Tools(factory) => Some(factory(agent, call, executing)),
+            Grant::Tools(factory) => Some(factory(agent, call, name, executing)),
             Grant::Generation(_) => None,
         }
     }
@@ -89,8 +105,8 @@ impl WasmWorkspaceAccess {
     pub(crate) fn for_generation(&self) -> Option<Session> {
         match &self.0 {
             Grant::Generation(access) => Some(Session {
-                live: Some(access.clone()),
-                pinned: None,
+                access: access.clone(),
+                cancel_only: false,
             }),
             Grant::Tools(_) => None,
         }
@@ -177,50 +193,49 @@ impl workspace_access::HostWithStore<WasmState> for HasSelf<WasmState> {
     async fn open(
         store: &Accessor<WasmState, Self>,
     ) -> wasmtime::Result<Result<Resource<Binding>>> {
-        open(store, |session| session.live).await
-    }
-
-    async fn open_pinned(
-        store: &Accessor<WasmState, Self>,
-    ) -> wasmtime::Result<Result<Resource<Binding>>> {
-        open(store, |session| session.pinned).await
-    }
-}
-
-async fn open(
-    store: &Accessor<WasmState, HasSelf<WasmState>>,
-    select: impl FnOnce(Session) -> Option<Arc<dyn Opener>>,
-) -> wasmtime::Result<Result<Resource<Binding>>> {
-    let access = store.with(|mut access| {
-        let state = access.get();
-        state
-            .workspace_access()
-            .and_then(select)
-            .ok_or_else(|| types::WorkspacesError {
-                kind: types::WorkspacesErrorKind::Other,
-                message: state.unavailable(
-                    WasmCapability::WorkspaceAccess,
-                    "workspace access is not available in this operation",
-                ),
-            })
-    });
-    let result = match access {
-        Ok(access) => access.open().await,
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(binding) => Ok(Ok(
-            store.with(|mut access| access.get().table().push(binding))?
-        )),
-        Err(error) => Ok(Err(error)),
+        let access = store.with(|mut access| {
+            let state = access.get();
+            state
+                .workspace_access()
+                .map(|session| session.access)
+                .ok_or_else(|| types::WorkspacesError {
+                    kind: types::WorkspacesErrorKind::Other,
+                    message: state.unavailable(
+                        WasmCapability::WorkspaceAccess,
+                        "workspace access is not available in this operation",
+                    ),
+                })
+        });
+        let result = match access {
+            Ok(access) => access.open().await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(binding) => Ok(Ok(
+                store.with(|mut access| access.get().table().push(binding))?
+            )),
+            Err(error) => Ok(Err(error)),
+        }
     }
 }
 
 fn operations(
     store: &Accessor<WasmState, HasSelf<WasmState>>,
     resource: &Resource<Binding>,
-) -> wasmtime::Result<Arc<dyn Operations>> {
-    store.with(|mut access| Ok(access.get().table().get(resource)?.0.clone()))
+) -> wasmtime::Result<Result<Arc<dyn Operations>>> {
+    store.with(|mut access| {
+        let state = access.get();
+        if state
+            .workspace_access()
+            .is_none_or(|session| session.cancel_only)
+        {
+            return Ok(Err(types::WorkspacesError {
+                kind: types::WorkspacesErrorKind::Other,
+                message: "only cancellation is permitted during interruption".into(),
+            }));
+        }
+        Ok(Ok(state.table().get(resource)?.0.clone()))
+    })
 }
 
 impl workspace_access::HostWorkspaceBindingWithStore<WasmState> for HasSelf<WasmState> {
@@ -230,7 +245,10 @@ impl workspace_access::HostWorkspaceBindingWithStore<WasmState> for HasSelf<Wasm
         path: String,
         limit: u64,
     ) -> wasmtime::Result<Result<Vec<u8>>> {
-        Ok(operations(store, &binding)?.read(path, limit).await)
+        Ok(match operations(store, &binding)? {
+            Ok(ops) => ops.read(path, limit).await,
+            Err(error) => Err(error),
+        })
     }
 
     async fn write(
@@ -238,7 +256,10 @@ impl workspace_access::HostWorkspaceBindingWithStore<WasmState> for HasSelf<Wasm
         binding: Resource<Binding>,
         file: types::WorkspaceWrite,
     ) -> wasmtime::Result<Result<()>> {
-        Ok(operations(store, &binding)?.write(file).await)
+        Ok(match operations(store, &binding)? {
+            Ok(ops) => ops.write(file).await,
+            Err(error) => Err(error),
+        })
     }
 
     async fn exec(
@@ -247,7 +268,10 @@ impl workspace_access::HostWorkspaceBindingWithStore<WasmState> for HasSelf<Wasm
         is_retry: bool,
         command: types::WorkspaceCommand,
     ) -> wasmtime::Result<Result<types::WorkspaceOutput>> {
-        Ok(operations(store, &binding)?.exec(is_retry, command).await)
+        Ok(match operations(store, &binding)? {
+            Ok(ops) => ops.exec(is_retry, command).await,
+            Err(error) => Err(error),
+        })
     }
 
     async fn cancel(
@@ -255,7 +279,14 @@ impl workspace_access::HostWorkspaceBindingWithStore<WasmState> for HasSelf<Wasm
         binding: Resource<Binding>,
         id: String,
     ) -> wasmtime::Result<Result<()>> {
-        Ok(operations(store, &binding)?.cancel(id).await)
+        let operations = store.with(|mut access| {
+            access
+                .get()
+                .table()
+                .get(&binding)
+                .map(|binding| binding.0.clone())
+        })?;
+        Ok(operations.cancel(id).await)
     }
 
     fn drop(

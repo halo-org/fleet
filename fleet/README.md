@@ -1083,7 +1083,7 @@ Releasing an environment asks its provider to discard what it holds for it, such
 as a sprite. A later open provisions it again. Fleet releases only an agent's own
 environment, resolved from the agent's current role. It never opens or provisions
 one to release it, and does nothing for an agent that owns no environment. Release
-does not consult tool invocation pins. If the role or its workspace config was
+does not consult tool checkpoints. If the role or its workspace config was
 edited or deleted since, the release may do nothing, and the old environment must
 be removed by hand.
 
@@ -1117,10 +1117,12 @@ deleted, is logged and dropped.
 
 On this exploration branch `workspace-access.open` returns an opaque resource.
 Use its methods through the operation. Dropping it does not release the workspace
-and dropping `exec` does not guarantee the command stops. Tools such as Bash use
-`open-pinned` to keep the original selection across attempts. During interruption
-use `open-pinned` to recover it and call the resource's `cancel` with the original
-command ID. Repeated requests and absent commands are safe.
+and dropping `exec` does not guarantee the command stops. Tools such as Bash call
+`call-state.checkpoint` after opening and before executing. The host records the
+ordinary view with the checkpoint. `open` during recovery requires the original
+publications. During interruption only `cancel` is available. Use the original
+command ID. Repeated requests and absent commands are safe. **Disposable stores
+only:** this branch uses an incompatible scratch checkpoint format.
 
 Workspace providers must implement `cancel` and `release`. Check the host's
 `workspace-target` and `workspace-actor` on all operations. Reject private targets

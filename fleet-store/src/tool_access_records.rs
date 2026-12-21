@@ -3,8 +3,8 @@
 //! Keys are the agent ID and a JSON array: `[call]` for the scope's stored size, `[call, keys]`
 //! for the state of the call made through the keys, and `[call, keys, key]` for a receipt. The
 //! keys are pairs of the generation a call started in and its key. A state is stored after the
-//! caller's generation as eight big-endian bytes. Appending null instead of a pair to keys
-//! addresses the invocation's host-only workspace pin, never a guest checkpoint or receipt.
+//! caller's nonzero generation as eight big-endian bytes. An initial zero (never written by
+//! legacy saves) instead encodes [zero, generation, metadata length, metadata, state].
 
 use crate::{
     Store, StoreError, data,
@@ -37,7 +37,7 @@ impl Store {
         agent: AgentId,
         call: &ToolCallId,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        read(self, agent, call, &[(); 0]).await
+        Ok(read(self, agent, call, &[]).await?.map(|(state, _)| state))
     }
 }
 
@@ -45,8 +45,8 @@ pub async fn read(
     store: &Store,
     agent: AgentId,
     call: &ToolCallId,
-    keys: &(impl serde::Serialize + Sync),
-) -> Result<Option<Vec<u8>>, StoreError> {
+    keys: &[(u64, String)],
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, StoreError> {
     let agent = u128::from(agent);
     let call = call.to_string();
     let key = key(agent, &(&call, keys))?;
@@ -64,7 +64,10 @@ pub async fn read(
             records
                 .0
                 .get(key.as_slice())?
-                .map(|value| Ok(checkpoint(value.value())?.1.to_vec()))
+                .map(|value| {
+                    let (_, state, metadata) = checkpoint(value.value())?;
+                    Ok((state.to_vec(), metadata.to_vec()))
+                })
                 .transpose()
         })
         .await
@@ -110,9 +113,42 @@ pub fn save(
     key: &[u8],
     state: &[u8],
     removed: u64,
+    metadata: &[u8],
+    budget: u64,
 ) -> Result<(), StoreError> {
-    let generation = generation(records, key)?.saturating_add(1);
-    let value = [generation.to_be_bytes().as_slice(), state].concat();
+    let previous = records.0.get(key)?;
+    let (generation, _, attached) = previous
+        .as_ref()
+        .map_or(Ok((0, &[][..], &[][..])), |value| checkpoint(value.value()))?;
+    if !metadata.is_empty() && !attached.is_empty() && metadata != attached {
+        return Err(StoreError::IdempotencyConflict);
+    }
+    let metadata = if metadata.is_empty() {
+        attached
+    } else {
+        metadata
+    };
+    if len(metadata).saturating_add(len(state)) > budget {
+        return Err(StoreError::BudgetExceeded);
+    }
+    let generation = generation.saturating_add(1).to_be_bytes();
+    let value = if metadata.is_empty() {
+        [generation.as_slice(), state].concat()
+    } else {
+        [
+            &[0; 8][..],
+            &generation,
+            &len(metadata).to_be_bytes(),
+            metadata,
+            state,
+        ]
+        .concat()
+    };
+    let framed = !metadata.is_empty();
+    drop(previous);
+    if framed && records.get::<u32>(&[])? != Some(u32::MAX) {
+        records.put(&[], &u32::MAX)?;
+    }
     replace(records, size, key, &value, removed)
 }
 
@@ -149,14 +185,21 @@ pub fn generation<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
         .map_or(Ok(0), |value| Ok(checkpoint(value.value())?.0))
 }
 
-/// Splits a caller's stored checkpoint into its generation and state.
-pub fn checkpoint(value: &[u8]) -> Result<(u64, &[u8]), StoreError> {
-    let (generation, state) = value.split_first_chunk().ok_or_else(|| {
-        StoreError::Encoding(serde::de::Error::custom(
-            "tool access state lacks a generation",
-        ))
-    })?;
-    Ok((u64::from_be_bytes(*generation), state))
+pub fn checkpoint(value: &[u8]) -> Result<(u64, &[u8], &[u8]), StoreError> {
+    let invalid = || StoreError::UnsupportedFormat;
+    let (generation, state) = value.split_first_chunk().ok_or_else(invalid)?;
+    let generation = u64::from_be_bytes(*generation);
+    if generation != 0 {
+        return Ok((generation, state, &[]));
+    }
+    let (generation, rest) = state.split_first_chunk().ok_or_else(invalid)?;
+    let (length, rest) = rest.split_first_chunk().ok_or_else(invalid)?;
+    let length = usize::try_from(u64::from_be_bytes(*length)).map_err(|_| invalid())?;
+    let (metadata, state) = rest.split_at_checked(length).ok_or_else(invalid)?;
+    if metadata.is_empty() || *generation == [0; 8] {
+        return Err(invalid());
+    }
+    Ok((u64::from_be_bytes(*generation), state, metadata))
 }
 
 pub fn len(value: &[u8]) -> u64 {
@@ -207,7 +250,7 @@ pub fn migrate_checkpoints(
                     return Err(StoreError::UnsupportedFormat);
                 }
                 let size = key(agent, &(&call,))?;
-                save(records, &size, &state, resume.as_bytes(), 0)?;
+                save(records, &size, &state, resume.as_bytes(), 0, &[], u64::MAX)?;
             }
             let record = records
                 .get::<records::ToolCallRecord>(&record_key)?

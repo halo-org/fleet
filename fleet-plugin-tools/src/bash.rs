@@ -21,12 +21,12 @@ struct Input {
 #[derive(Deserialize, serde::Serialize)]
 struct Execution {
     #[serde(default)]
-    pinned: bool,
+    bound: bool,
     log: Option<String>,
 }
 
 async fn checkpoint(log: Option<String>) -> Result<(), Error> {
-    let execution = Execution { pinned: true, log };
+    let execution = Execution { bound: true, log };
     call_state::checkpoint(serde_json::to_vec(&execution).expect("execution serializes"))
         .await
         .map_err(|error| Error::Tools(checkpoint_error(&error)))
@@ -48,7 +48,7 @@ async fn saved() -> Result<Option<Execution>, ToolsError> {
     };
     if bytes.starts_with(b"/tmp/fleet-bash-") {
         return Ok(Some(Execution {
-            pinned: false,
+            bound: false,
             log: Some(String::from_utf8_lossy(&bytes).into_owned()),
         }));
     }
@@ -64,8 +64,8 @@ pub async fn interrupt(context: &ToolContext) -> Result<Option<String>, ToolsErr
     let Some(execution) = saved().await? else {
         return Ok(None);
     };
-    if execution.pinned {
-        workspace_access::open_pinned()
+    if execution.bound {
+        workspace_access::open()
             .await
             .map_err(crate::service_error)?
             .cancel(id(context))
@@ -128,11 +128,11 @@ pub async fn execute(
         None
     };
     if let Some(legacy) = &previous
-        && !legacy.pinned
+        && !legacy.bound
     {
         return Ok(crate::interrupted(legacy.log.as_deref()));
     }
-    let workspace = workspace_access::open_pinned()
+    let workspace = workspace_access::open()
         .await
         .map_err(crate::workspace_error)?;
     let input: Input = serde_json::from_str(input)?;

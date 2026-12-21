@@ -9,7 +9,7 @@ use fleet_core::{
     MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
     ToolCall, ToolKey, ToolOutput, ToolResult,
 };
-use fleet_kit::WorkspacePin as _;
+use fleet_kit::InvocationState as _;
 use fleet_store::{Store, StoreError, ToolAccessReceipt, ToolAccessScope};
 
 const BUDGET: u64 = 2048;
@@ -192,23 +192,35 @@ fn checkpoints_replace_state_and_forget_calls_with_their_nested_calls() {
 }
 
 #[test]
-fn workspace_pins_are_write_once_and_separate_from_guest_checkpoints() {
+fn checkpoint_metadata_is_atomic_and_not_guest_state() {
     futures_executor::block_on(async {
         let store = Store::memory().unwrap();
         agent(&store).await;
         let scope = store.tool_access_scope(1.into(), "drive".into());
-        let pin = scope.clone().workspace_pin(BUDGET);
-        pin.pin(b"root").await.unwrap();
-        pin.pin(b"root").await.unwrap();
-        let conflict = pin.pin(b"other").await.unwrap_err();
+        let root = scope.clone().invocation(BUDGET);
+        let forged = [0; 32];
+        scope.checkpoint(&forged, &[], BUDGET).await.unwrap();
+        assert!(root.load().await.unwrap().unwrap().metadata.is_empty());
+        root.save(b"first", b"root").await.unwrap();
+        let conflict = root.save(b"second", b"other").await.unwrap_err();
         assert_matches!(conflict, StoreError::IdempotencyConflict);
-        assert_eq!(scope.state().await.unwrap(), None);
-        assert_eq!(complete(&scope, "a", "file").await, 0);
-        let nested = scope.clone().nested(vec![(0, "a".into())]);
-        let child = nested.clone().workspace_pin(BUDGET);
-        child.pin(b"child").await.unwrap();
+        let large = root.save(&[0; 2048], &[]).await.unwrap_err();
+        assert_matches!(large, StoreError::BudgetExceeded);
+        assert_eq!(scope.state().await.unwrap().unwrap(), b"first");
+        assert_eq!(
+            store
+                .tool_checkpoint(1.into(), &"drive".into())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(complete(&scope, "a", "file").await, 2);
+        let nested = scope.clone().nested(vec![(2, "a".into())]);
+        let child = nested.clone().invocation(BUDGET);
+        child.save(b"state", b"child").await.unwrap();
         nested.checkpoint(b"forged", &[], BUDGET).await.unwrap();
-        assert_eq!(child.get().await.unwrap().unwrap(), b"child");
+        assert_eq!(child.load().await.unwrap().unwrap().metadata, b"child");
         assert_eq!(nested.state().await.unwrap().unwrap(), b"forged");
         assert!(nested.pending().await.unwrap().is_empty());
 
@@ -216,15 +228,21 @@ fn workspace_pins_are_write_once_and_separate_from_guest_checkpoints() {
             .checkpoint(b"guest", &["a".into()], BUDGET)
             .await
             .unwrap();
-        assert_eq!(child.get().await.unwrap(), None);
+        assert!(child.load().await.unwrap().is_none());
+        assert_eq!(complete(&scope, "a", "file").await, 3);
+        let reused = scope
+            .clone()
+            .nested(vec![(3, "a".into())])
+            .invocation(BUDGET);
+        assert!(reused.load().await.unwrap().is_none());
         store
             .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
             .await
             .unwrap();
-        assert_eq!(pin.get().await.unwrap().unwrap(), b"root");
-        let closed = child.pin(b"late").await.unwrap_err();
+        assert_eq!(root.load().await.unwrap().unwrap().metadata, b"root");
+        let closed = child.save(b"late", b"child").await.unwrap_err();
         assert_matches!(closed, StoreError::ScopeClosed);
-        assert_eq!(child.get().await.unwrap(), None);
+        assert!(child.load().await.unwrap().is_none());
     });
 }
 

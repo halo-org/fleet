@@ -321,6 +321,7 @@ pub enum PluginSource {
 
 /// A plugin that is loaded.
 pub struct Plugin {
+    digest: String,
     component: WasmComponent,
     schema: Option<JsonObject>,
 }
@@ -510,9 +511,12 @@ impl Plugins {
         bytes: Vec<u8>,
     ) -> Result<Plugin, Box<dyn Error + Send + Sync>> {
         let wasm = self.wasm.clone();
-        let component = tokio::task::spawn_blocking(move || wasm.compile(&bytes))
-            .await
-            .expect("compilation completes")?;
+        let (component, digest) = tokio::task::spawn_blocking(move || {
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            wasm.compile(&bytes).map(|component| (component, digest))
+        })
+        .await
+        .expect("compilation completes")?;
         let schema = describe(name, "its config", self.wasm.schema(&component))
             .await
             .unwrap_or_else(|error| {
@@ -522,7 +526,11 @@ impl Plugins {
                 );
                 None
             });
-        Ok(Plugin { component, schema })
+        Ok(Plugin {
+            digest,
+            component,
+            schema,
+        })
     }
 
     fn installed(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PluginEntry>> {
@@ -547,6 +555,12 @@ impl PluginEntry {
 }
 
 impl Plugin {
+    /// Fingerprints both the actual component and its approved provider record.
+    pub fn digest(&self, provider: &ProviderConfig) -> String {
+        let bytes = serde_json::to_vec(&(&self.digest, provider)).expect("provider serializes");
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
     /// Returns the plugin's config schema, if it describes one.
     pub const fn schema(&self) -> Option<&JsonObject> {
         self.schema.as_ref()
@@ -626,33 +640,12 @@ pub fn capabilities_for(
         .map(|origin| origin.parse::<WasmOrigin>())
         .collect::<Result<_, _>>()?;
     let workspace_access = (!capabilities.workspaces.is_empty()).then(|| {
-        let store = fleet.blob_store().clone();
-        let locks = fleet.workspace_locks().clone();
-        let names = capabilities.workspaces.clone();
-        let registry = Arc::downgrade(registry);
-        let calls = nested_calls.clone();
-        WasmWorkspaceAccess::tools(move |agent, call, executing| {
-            let workspaces = WasmRegistry::new();
-            for name in &names {
-                if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name)) {
-                    workspaces
-                        .insert(name, provider)
-                        .expect("registered namespaces are valid");
-                }
-            }
-            let live = fleet_workspaces::AgentWorkspaces::new(
-                agent,
-                store.agent_access(agent),
-                store.clone(),
-                locks.wrap(workspaces),
-            );
-            let scope = calls.scope(agent, call);
-            let pin = store
-                .tool_access_scope(agent, scope.call)
-                .nested(scope.keys)
-                .workspace_pin(calls.budget());
-            (live.clone(), live.pinned(pin, executing))
-        })
+        workspace_access(
+            fleet,
+            registry,
+            nested_calls,
+            capabilities.workspaces.clone(),
+        )
     });
     let blob_store = fleet.blob_store().clone();
     Ok(WasmCapabilities {
@@ -700,7 +693,7 @@ pub fn capabilities_for(
         } else {
             tool_calls(fleet, registry, nested_calls).bind_only()
         }),
-        call_state: Some({
+        call_state: capabilities.workspaces.is_empty().then(|| {
             let store = fleet.blob_store().clone();
             let calls = nested_calls.clone();
             WasmCallState::new(move |agent, call| {
@@ -852,6 +845,44 @@ fn skills(fleet: &Fleet, provider: &str) -> WasmSkills {
 
 fn registry_access(providers: &WeakProviders) -> WasmPluginRegistry {
     WasmPluginRegistry::new(PluginRegistry::new(providers.clone()))
+}
+
+fn workspace_access(
+    fleet: &Fleet,
+    registry: &Arc<WasmRegistry>,
+    nested_calls: &Arc<NestedCalls<WasmRegistry>>,
+    names: Vec<String>,
+) -> WasmWorkspaceAccess {
+    let store = fleet.blob_store().clone();
+    let locks = fleet.workspace_locks().clone();
+    let registry = Arc::downgrade(registry);
+    let calls = nested_calls.clone();
+    WasmWorkspaceAccess::tools(move |agent, call, consumer, executing| {
+        let workspaces = WasmRegistry::new();
+        let mut publications = BTreeMap::new();
+        for name in &names {
+            if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name))
+                && let Some(id) = provider.publication()
+            {
+                publications.insert(name.clone(), id.to_owned());
+                workspaces
+                    .insert(name, provider)
+                    .expect("registered namespaces are valid");
+            }
+        }
+        let live = fleet_workspaces::AgentWorkspaces::new(
+            agent,
+            store.agent_access(agent),
+            store.clone(),
+            locks.wrap(workspaces),
+        );
+        let scope = calls.scope(agent, call);
+        let state = store
+            .tool_access_scope(agent, scope.call)
+            .nested(scope.keys)
+            .invocation(calls.budget());
+        live.invocation(state, executing, consumer.to_owned(), publications)
+    })
 }
 
 fn agents(fleet: &Fleet, nested_calls: &Arc<NestedCalls<WasmRegistry>>) -> WasmAgents {

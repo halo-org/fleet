@@ -3,12 +3,15 @@
 use core::{error::Error, fmt};
 use fleet_core::{Agent, AgentId, Configured, RoleInstance, RoleName, Roles};
 use fleet_kit::{
-    Agents, BoundWorkspace, Extension as _, RoleWorkspace, WorkspaceAccess, WorkspaceCommand,
-    WorkspaceContext, WorkspaceId, WorkspaceName, WorkspaceOutput, WorkspacePin,
-    WorkspaceResolvers, WorkspaceSource, WorkspaceTarget, WorkspaceWrite, Workspaces,
-    WorkspacesErrorKind,
+    Agents, BoundWorkspace, CallState, Extension as _, InvocationState, RoleWorkspace,
+    WorkspaceAccess, WorkspaceCommand, WorkspaceContext, WorkspaceId, WorkspaceName,
+    WorkspaceOutput, WorkspaceResolvers, WorkspaceSource, WorkspaceTarget, WorkspaceWrite,
+    Workspaces, WorkspacesErrorKind,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
 
 /// Workspace access for one acting agent.
 pub struct AgentWorkspaces<A, R, W> {
@@ -42,10 +45,13 @@ pub struct ProviderWorkspace<W> {
     context: WorkspaceContext,
 }
 
-struct Pinned<A, R, W, S> {
+struct Invocation<A, R, W, S> {
     access: AgentWorkspaces<A, R, W>,
     state: S,
-    writable: bool,
+    executing: bool,
+    consumer: String,
+    publications: BTreeMap<String, String>,
+    receipt: OnceLock<Vec<u8>>,
 }
 
 /// A workspace resolution or access error.
@@ -67,22 +73,27 @@ impl<A, R, W> AgentWorkspaces<A, R, W> {
         }
     }
 
-    /// Pins the first successful open to a host-only invocation slot. Never use guest state.
-    /// A read-only slot permits recovery during interruption but not provisioning.
-    pub fn pinned<S: WorkspacePin + Sync>(
+    /// Associates the first open with subsequent checkpoints. The host supplies the calling
+    /// tool's identity and the publication identities of the exact backend snapshot in use.
+    pub fn invocation<S: InvocationState + Sync>(
         self,
         state: S,
-        writable: bool,
-    ) -> impl WorkspaceAccess<Error = WorkspaceError, Binding = Binding<W>>
+        executing: bool,
+        consumer: String,
+        publications: BTreeMap<String, String>,
+    ) -> impl WorkspaceAccess<Error = WorkspaceError, Binding = Binding<W>> + CallState<Error = S::Error>
     where
         A: Agents + Sync,
         R: Roles<Error: Send> + Sync,
         W: Workspaces<Error: Send> + WorkspaceResolvers<Error: Send> + Send + Sync,
     {
-        Pinned {
+        Invocation {
             access: self,
             state,
-            writable,
+            executing,
+            consumer,
+            publications,
+            receipt: OnceLock::new(),
         }
     }
 }
@@ -232,50 +243,94 @@ where
     }
 }
 
-impl<A, R, W, S> WorkspaceAccess for Pinned<A, R, W, S>
+impl<A: Sync, R: Sync, W: Send + Sync, S: InvocationState + Sync> CallState
+    for Invocation<A, R, W, S>
+{
+    type Error = S::Error;
+
+    async fn get(&self) -> Result<Option<Vec<u8>>, S::Error> {
+        Ok(self.state.load().await?.map(|saved| saved.state))
+    }
+
+    async fn checkpoint(&self, state: &[u8]) -> Result<(), S::Error> {
+        let metadata = self.receipt.get().map_or(&[][..], Vec::as_slice);
+        self.state.save(state, metadata).await
+    }
+}
+
+impl<A, R, W, S> Invocation<A, R, W, S> {
+    fn publication(&self, name: &WorkspaceName) -> Result<&str, WorkspaceError> {
+        let namespace = name
+            .as_ref()
+            .split_once(':')
+            .map_or_else(|| name.as_ref(), |(namespace, _)| namespace);
+        self.publications
+            .get(namespace)
+            .map(String::as_str)
+            .ok_or_else(|| unavailable("workspace publication is unavailable"))
+    }
+
+    fn restore(&self, bytes: &[u8]) -> Result<Binding<W>, WorkspaceError> {
+        let (consumer, publication, name, config, id, directory): (String, String, _, _, _, _) =
+            serde_json::from_slice(bytes)
+                .map_err(|source| failure("invalid host workspace receipt", source))?;
+        if consumer != self.consumer || publication != self.publication(&name)? {
+            return Err(unavailable("workspace or tool publication changed"));
+        }
+        Ok(Binding {
+            workspaces: self.access.workspaces.clone(),
+            context: WorkspaceContext::agent(Configured { name, config }, id, self.access.agent),
+            directory,
+        })
+    }
+}
+
+impl<A, R, W, S> WorkspaceAccess for Invocation<A, R, W, S>
 where
     A: Agents + Sync,
     R: Roles<Error: Send> + Sync,
     W: Workspaces<Error: Send> + WorkspaceResolvers<Error: Send> + Send + Sync,
-    S: WorkspacePin + Sync,
+    S: InvocationState + Sync,
 {
     type Error = WorkspaceError;
     type Binding = Binding<W>;
 
     async fn open(&self) -> Result<Self::Binding, WorkspaceError> {
-        if let Some(bytes) = self
-            .state
-            .get()
-            .await
-            .map_err(|source| failure("could not load workspace pin", source))?
-        {
-            let (name, config, id, directory) = serde_json::from_slice(&bytes)
-                .map_err(|source| failure("invalid workspace pin", source))?;
-            return Ok(Binding {
-                workspaces: self.access.workspaces.clone(),
-                context: WorkspaceContext::agent(
-                    Configured { name, config },
-                    id,
-                    self.access.agent,
-                ),
-                directory,
-            });
+        if let Some(receipt) = self.receipt.get() {
+            return self.restore(receipt);
         }
-        if !self.writable {
-            return Err(invalid("no workspace pin for this invocation"));
+        if let Some(saved) = self
+            .state
+            .load()
+            .await
+            .map_err(|source| failure("could not read workspace checkpoint", source))?
+        {
+            if saved.metadata.is_empty() {
+                return Err(unavailable("no workspace receipt in this checkpoint"));
+            }
+            return self.restore(self.receipt.get_or_init(|| saved.metadata));
+        }
+        if !self.executing {
+            return Err(unavailable("no workspace checkpoint to interrupt"));
         }
         let binding = self.access.open().await?;
         let WorkspaceTarget::Workspace(id) = binding.context.target else {
-            return Err(invalid("only agent workspaces can be pinned"));
+            return Err(invalid("only agent workspaces can be checkpointed"));
         };
         let workspace = &binding.context.workspace;
-        let bytes =
-            serde_json::to_vec(&(&workspace.name, &workspace.config, id, &binding.directory))
-                .map_err(|source| failure("could not encode workspace pin", source))?;
-        self.state
-            .pin(&bytes)
-            .await
-            .map_err(|source| failure("could not pin workspace", source))?;
+        let publication = self.publication(&workspace.name)?;
+        let bytes = serde_json::to_vec(&(
+            &self.consumer,
+            publication,
+            &workspace.name,
+            &workspace.config,
+            id,
+            &binding.directory,
+        ))
+        .map_err(|source| failure("could not encode workspace receipt", source))?;
+        if self.receipt.set(bytes).is_err() {
+            return self.restore(self.receipt.get().expect("another open won"));
+        }
         Ok(binding)
     }
 }
@@ -373,6 +428,14 @@ fn view_path<W>(binding: &Binding<W>, path: &str) -> String {
             format!("{directory}/{path}")
         }
         _ => path.into(),
+    }
+}
+
+fn unavailable(message: &'static str) -> WorkspaceError {
+    WorkspaceError {
+        kind: WorkspacesErrorKind::Other,
+        message,
+        source: None,
     }
 }
 

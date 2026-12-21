@@ -38,7 +38,8 @@ pub struct WasmCapabilities {
     ///
     /// Access restricted to binding handles and signaling detach timers is not a grant.
     pub tool_calls: Option<WasmToolCalls>,
-    /// Private checkpoints for tool calls. This is not a capability grant.
+    /// Private checkpoints for tool calls without a tool workspace session. Such a session
+    /// supplies its own checkpoints. This is not a capability grant.
     pub call_state: Option<crate::WasmCallState>,
     /// The tools of the calling agent's role, available within tool calls.
     pub tool_access: Option<WasmToolAccess>,
@@ -572,17 +573,13 @@ mod tests {
     #[test]
     fn ungranted_workspace_access_is_denied() {
         run(async |accessor| {
-            for result in [
-                <Host as workspace_access::HostWithStore<WasmState>>::open(accessor).await,
-                <Host as workspace_access::HostWithStore<WasmState>>::open_pinned(accessor).await,
-            ] {
-                let error = result.unwrap().unwrap_err();
-                assert_matches!(error.kind, types::WorkspacesErrorKind::Other);
-                assert_eq!(
-                    error.message,
-                    "this provider was not granted workspace access"
-                );
-            }
+            let result = <Host as workspace_access::HostWithStore<WasmState>>::open(accessor).await;
+            let error = result.unwrap().unwrap_err();
+            assert_matches!(error.kind, types::WorkspacesErrorKind::Other);
+            assert_eq!(
+                error.message,
+                "this provider was not granted workspace access"
+            );
         });
     }
 }

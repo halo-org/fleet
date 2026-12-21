@@ -46,17 +46,29 @@ pub trait WorkspaceResolvers {
     ) -> impl Future<Output = Result<WorkspaceResolution, Self::Error>> + Send;
 }
 
-/// A host-only pin for one agent tool invocation, separate from guest checkpoints.
-/// Resolution or forgetting the invocation discards the pin.
-pub trait WorkspacePin {
+/// Host side of one invocation's checkpoint. Never expose metadata to the guest.
+pub trait InvocationState {
     /// Storage error.
-    type Error: core::error::Error + Send + 'static;
+    type Error: fleet_core::Error<crate::ToolAccessErrorKind> + Send + 'static;
 
-    /// Reads the pin, including during interruption.
-    fn get(&self) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send;
+    /// Reads the saved state and its host metadata, including during interruption.
+    fn load(&self) -> impl Future<Output = Result<Option<Checkpoint>, Self::Error>> + Send;
 
-    /// Saves the first binding. Reject a different binding or a closed scope.
-    fn pin(&self, binding: &[u8]) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Atomically replaces guest state. Nonempty metadata must match any already attached.
+    /// Empty metadata preserves the existing attachment.
+    fn save(
+        &self,
+        state: &[u8],
+        metadata: &[u8],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// The two parts of a tool checkpoint.
+pub struct Checkpoint {
+    /// Guest bytes.
+    pub state: Vec<u8>,
+    /// Host-only bytes. Empty for plain and legacy checkpoints.
+    pub metadata: Vec<u8>,
 }
 
 /// Opens an environment selected by the host, not by the consumer.

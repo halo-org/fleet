@@ -2,7 +2,7 @@
 
 **Unify the operations, not the grants.** A CLI model gets a private home, not a way to pick a machine. A tool gets the acting agent's workspace, not a way to borrow the model's login. Both need the same operations once the host has chosen a destination. Running arbitrary commands is already strong authority over everything in that environment. An allowlist for a CLI is not a substitute for choosing the right environment.
 
-This is an incompatible exploration on top of `3bf1e09`, not a deployable upgrade. It replaces the approach in [the earlier probe](https://github.com/halo-org/fleet/tree/6ad3ab3/fleet/tests/provider_environments). No core or scheduling changes. The Rust ports, WIT, host bridge, agent tools, tool store and workspace plugins are real changes. **Private provider registration is a test host**, not a new setting in Fleet. No live credentials, HTTP access to Sprites, CLI login or VM creation.
+This is an incompatible exploration on top of `29d559c`, not a deployable upgrade. **Use disposable data only.** The metadata experiment marks a database with `u32::MAX` on the first host attachment, which older binaries cannot open. [Recovery comparison and recommendation](RECOVERY.md). It replaces the approach in [the earlier probe](https://github.com/halo-org/fleet/tree/6ad3ab3/fleet/tests/provider_environments). No core or scheduling changes. The Rust ports, WIT, host bridge, agent tools, tool store and workspace plugins are real changes. **Private provider registration is a test host**, not a new setting in Fleet. No live credentials, HTTP access to Sprites, CLI login or VM creation.
 
 ## Boundary
 
@@ -10,7 +10,7 @@ This is an incompatible exploration on top of `3bf1e09`, not a deployable upgrad
 | --- | --- | --- |
 | Who acts? | Original calling agent, even through a parent reference | Host-authenticated configured provider, not the prompting agent or compiled plugin |
 | Who selects the destination? | Host loads roles, parameters and authorized resolver results | Admin selects one trusted concrete publication; host allocates an ID |
-| What persists? | Ordinary ID (default: subject's ID), role config and optional view; one invocation can pin a selection | Private ID for this provider in this Fleet store, backend scope and approval. No role config or view |
+| What persists? | Ordinary ID (default: subject's ID), role config and optional view; a checkpoint can retain the selection | Private ID for this provider in this Fleet store, backend scope and approval. No role config or view |
 | Who owns cleanup? | Existing agent release policy for direct roles without explicit IDs; not borrowers, explicit IDs or resolver results | Explicit admin purge of a detached slot, never agent settlement, close, deletion or handle drop |
 
 * [Kit backend](../../../fleet-kit/src/workspaces.rs) and [WIT](../../../fleet-wasm/wit/types.wit): target is `workspace(id)` or `private(id)` within a concrete workspace. Actor is `agent(id)` or `provider(name)`. The key is backend resource scope + workspace + target, **not** actor, role, directory, plugin or edit version. A provider name is for attribution, not proof of ownership. The host controls assignment. An ID is not a bearer token. `Workspaces` is a trusted backend port with lifecycle operations, not the interface granted to a guest. Direct native callers of that port are trusted too.
@@ -22,9 +22,7 @@ This is an incompatible exploration on top of `3bf1e09`, not a deployable upgrad
 
 The old Bash checkpoint contained a guest-writable workspace name, config, ID and view. Checking just the acting agent would not prove that any of them were authorized. Replacing it with a Wasmtime handle would not work either: interrupt and retry use fresh stores. Re-resolving after a role change could cancel on the wrong machine.
 
-For operations needing continuity there is **one optional tool-only entrance**, `open-pinned()`. The [host pin](../../../fleet-store/src/tool_access.rs) uses the driving agent/call and nested generation/key path, with a null suffix no guest key can produce. First write wins, conflicts fail, and the pin shares the scope's byte budget and cleanup without advancing the guest checkpoint generation. It stores only the ordinary selection and view; the actor comes from the current invocation. A repeated open uses the pin and the current restricted backend snapshot, without provisioning. Interruption cannot mint a pin or do a live open. Bash checkpoints just whether it pinned and the log path. File edits and skill copies retain one live binding, not a durable pin. [Tests](../../../fleet-wasm/tests/subagents.rs) remove the role workspace before retry and interruption; [store tests](../../../fleet-store/tests/tool_access.rs) cover nested forget, conflict and guest checkpoint isolation.
-
-This pins a *logical* ordinary destination, not a historical backend implementation or account. Removing the backend grant prevents dispatch; replacing a backend under the same authorized name can still change the physical destination. A pin intentionally outlives role edits for the invocation. It is a full view, including on interrupt, not cancel-only. First provision and pin creation are not atomic: a lost race can provision before the conflicting pin is rejected. With legacy pending Bash checkpoints there is no authenticated binding to recover. Retry and interrupt report interruption with any saved log path, without replay or cancellation. The old program may still run. Drain before migrating or retain a separately isolated legacy host until those calls finish. Never promote old guest bytes to a pin.
+This revision uses only `open()` and the existing `call-state` imports. The [host session](../../../fleet-workspaces/src/lib.rs) couples Bash's pre-exec checkpoint to the original ordinary selection. It restores without provisioning, refuses changed publications, and limits interruption to cancel. No guest bytes select a workspace. [Compare the host frame and sealed envelope](RECOVERY.md), including the limitations on backend identity, legacy commands and restart evidence.
 
 ## Sprites: check both directions
 
@@ -61,7 +59,7 @@ The [test catalog](host.rs) models one published backend at a time. Proposed pro
 ## Minimal change versus clean break
 
 * **Smallest safe intermediate:** keep the old consumer ABI *only for ordinary agents*. Give providers a second implicit opener or exec import. Still change every eligible backend to distinguish private targets and reject reserved names, and gate rollout across aliases. Old agent bindings remain forgeable among ordinary environments. Two operation surfaces and two future streaming bridges are the price. A host-only prefix check, fabricated agent, passing `sprite` as config or wrapping the local process capability does not solve reverse access or cleanup.
-* **This branch:** break both sides once. One host-minted resource and one backend interface; two selection policies. Keep resolver output deliberately narrower than backend input. The cost is rebuilding components, migrating pending calls and keeping pins. This changes the experimental `0.0.0` WIT in place; version incompatible interfaces for a staged rollout. The split target/actor makes mismatches testable and attribution explicit. If only these two pairs will ever be valid, a single tagged request carrying ordinary `(id, actor, config)` or private `(id, owner)` would eliminate invalid combinations. Keep the target projection independent for locks and cleanup either way.
+* **This branch:** break both sides once. One host-minted resource and one backend interface; two selection policies. Keep resolver output deliberately narrower than backend input. The cost is rebuilding components, draining pending calls and retaining authenticated checkpoint metadata. This changes the experimental `0.0.0` WIT in place; version incompatible interfaces for a staged rollout. The split target/actor makes mismatches testable and attribution explicit. If only these two pairs will ever be valid, a single tagged request carrying ordinary `(id, actor, config)` or private `(id, owner)` would eliminate invalid combinations. Keep the target projection independent for locks and cleanup either way.
 * **Next transport step, not implemented here:** put nonbuffering file and child operations on the same bound view. Carry the lease through the last stream/child, not just until spawn returns. Keep a command identity for recovery separate from any ephemeral process handle. Make bounded capture, timeout, head/tail omission, log collection and one-shot `exec` adapters above that layer. Do not put provider-specific pipes, HTTP or scheduling in core. Today's backend WIT still copies buffers and waits for completion. The view consumes owned writes/commands to avoid another payload clone. This proves ownership, not duplex support, cancellation of a live CLI, backpressure or a viable streaming Sprites transport.
 
 ## Repeat offline
@@ -72,10 +70,15 @@ With the target installed and dependencies cached, `cargo test --locked -p fleet
 rustup target add wasm32-unknown-unknown
 cargo build --locked --target wasm32-unknown-unknown --config profile.dev.opt-level=1 \
   -p fleet-wasm-test-worker -p fleet-plugin-sprites -p fleet-plugin-host \
-  -p fleet-plugin-agents -p fleet-plugin-tools
+  -p fleet-plugin-agents -p fleet-plugin-tools -p fleet-plugin-skills \
+  -p fleet-plugin-registry -p fleet-plugin-roles -p fleet-plugin-tasks -p fleet-plugin-sandbox
 export FLEET_TEST_WASM=$PWD/target/wasm32-unknown-unknown/debug
 cargo test --locked -p fleet --test unified_workspaces
 cargo test --locked -p fleet-wasm --test subagents
+cargo test --locked -p fleet --bin fleet -- sandbox::tests::retried_skill_tools \
+  sandbox::tests::scripted_agents_write sandbox::tests::workspace_providers \
+  sandbox::tests::delegated_agents_share sandbox::tests::cancelling_background_bash \
+  sandbox::tests::bash_ --test-threads=2
 cargo test --locked -p fleet-workspaces -p fleet-plugin-sprites
 cargo test --locked -p fleet-store --features tool-access --test tool_access
 ```

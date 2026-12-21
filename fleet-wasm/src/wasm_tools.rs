@@ -31,6 +31,7 @@ const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
 /// or until its stream is dropped.
 #[derive(Clone)]
 pub struct WasmTools {
+    publication: Option<String>,
     call_state: Option<crate::WasmCallState>,
     list: WasmToolList,
     blobs: Option<crate::WasmBlobs>,
@@ -54,6 +55,7 @@ impl WasmTools {
         workers: Option<WasmWorkers>,
     ) -> Result<Self, WasmError> {
         Ok(Self {
+            publication: None,
             list: WasmToolList::default(),
             call_state: None,
             blobs: None,
@@ -64,6 +66,10 @@ impl WasmTools {
             environment,
             workers,
         })
+    }
+
+    pub(crate) fn set_publication(&mut self, id: String) {
+        self.publication = Some(id);
     }
 
     pub(crate) fn set_call_state(&mut self, state: Option<crate::WasmCallState>) {
@@ -150,7 +156,7 @@ impl WasmTools {
     ) -> impl Stream<Item = Result<ToolEvent, WasmError>> + Send + use<> {
         let tools = self.clone();
         let tool_context = types::ToolContext::new(name, definition, context);
-        let mut store = self.call_store(context, true);
+        let mut store = self.call_store(context, name, true);
         let input = serde_json::to_string(input);
         let (sender, receiver) = mpsc::channel(0);
         let run = async move {
@@ -225,7 +231,7 @@ impl WasmTools {
                 .interrupt(context.agent_id, context.call_id.clone())
                 .await?;
         }
-        let mut store = self.call_store(context, false);
+        let mut store = self.call_store(context, name, false);
         let instance = self
             .instance
             .instantiate_async(&mut store)
@@ -248,28 +254,36 @@ impl WasmTools {
             .await
     }
 
-    fn call_store(&self, context: &ToolContext, executing: bool) -> Store<WasmState> {
+    fn call_store(&self, context: &ToolContext, name: &str, executing: bool) -> Store<WasmState> {
         let mut store = self.store();
         store.data_mut().set_blobs(
             self.blobs
                 .as_ref()
                 .and_then(|blobs| blobs.for_call(context.agent_id, context.call_id.clone())),
         );
-        store
-            .data_mut()
-            .set_workspace_access(
-                self.environment
-                    .workspace_access
-                    .as_ref()
-                    .and_then(|access| {
-                        access.for_call(context.agent_id, context.call_id.clone(), executing)
-                    }),
-            );
-        store.data_mut().set_checkpoint(
-            self.call_state
+        if let Some((session, checkpoint)) =
+            self.environment
+                .workspace_access
                 .as_ref()
-                .map(|state| state.for_call(context.agent_id, context.call_id.clone(), executing)),
-        );
+                .and_then(|access| {
+                    let consumer = format!("{}:{name}", self.publication.as_ref()?);
+                    access.for_call(
+                        context.agent_id,
+                        context.call_id.clone(),
+                        &consumer,
+                        executing,
+                    )
+                })
+        {
+            store.data_mut().set_workspace_access(Some(session));
+            store.data_mut().set_checkpoint(Some(checkpoint));
+        } else {
+            store.data_mut().set_checkpoint(
+                self.call_state.as_ref().map(|state| {
+                    state.for_call(context.agent_id, context.call_id.clone(), executing)
+                }),
+            );
+        }
         if !executing {
             return store;
         }

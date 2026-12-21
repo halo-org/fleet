@@ -23,6 +23,12 @@ pub struct Checkpoint {
     writable: bool,
 }
 
+impl Checkpoint {
+    pub(crate) fn new(state: Arc<impl CallState + Send + Sync + 'static>, writable: bool) -> Self {
+        Self { state, writable }
+    }
+}
+
 trait State: Send + Sync {
     fn get(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, ToolAccessError>>;
     fn checkpoint(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), ToolAccessError>>;
