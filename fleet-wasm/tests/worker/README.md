@@ -4,6 +4,15 @@ This fixture exports an ordinary prompt provider and a private worker from the
 same component. Fresh prompt calls exchange bytes with a persistent echo worker.
 It also exercises startup failure and shutdown of a CPU-bound worker.
 
+`cargo test --offline --locked -p fleet-wasm --lib reconnect_to_worker_owned_child`
+uses Linux `/proc` and grants only `/bin/sh -c` with the exact `challenge.sh` script.
+With `interactive_seconds`, the prompt name selects a one-shot worker. `start`
+returns `challenge:PID`. The worker waits for client closure before accepting
+`reply:PID` on another connection. Only that child can return `accepted:PID`.
+The test checks wrong-key and stale replies and PID disappearance on success,
+expiry (2 seconds instead of 10) and provider replacement. Keys and PIDs are
+not authorization. No credentials or workspace backend are involved.
+
 Its tools export lists the names in the config's `tools` array and the toolkits
 in its `toolkits` object, which maps each toolkit's name to its aliases and tool
 names. Each tool's description counts the lists so far, which the `tools` worker

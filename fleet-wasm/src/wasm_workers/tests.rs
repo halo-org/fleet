@@ -88,7 +88,10 @@ fn context(config: JsonObject) -> PromptContext {
 }
 
 async fn echo(provider: &WasmRegistry, text: &str) -> String {
-    let context = context(JsonObject::new());
+    render(provider, context(JsonObject::new()), text).await
+}
+
+async fn render(provider: &WasmRegistry, context: PromptContext, text: &str) -> String {
     let input = json!({ "text": text }).as_object().unwrap().clone();
     let response = provider.render(&context, &input).await.unwrap();
     let PromptOutput::Assistant(blocks) = response.output.first().unwrap() else {
@@ -98,6 +101,83 @@ async fn echo(provider: &WasmRegistry, text: &str) -> String {
         panic!("expected text")
     };
     text.clone()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reconnect_to_worker_owned_child() {
+    async fn call(registry: &WasmRegistry, name: &str, text: &str) -> String {
+        let seconds = if name == "abandoned" { 2 } else { 10 };
+        let config = json!({ "interactive_seconds": seconds });
+        let mut context = context(config.as_object().unwrap().clone());
+        context.prompt.name = format!("test:{name}").into();
+        render(registry, context, text).await
+    }
+
+    async fn start(registry: &WasmRegistry, name: &str) -> u32 {
+        let challenge = call(registry, name, "start").await;
+        let pid = challenge
+            .trim_end()
+            .strip_prefix("challenge:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        pid
+    }
+
+    async fn reaped(pid: u32) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while Path::new(&format!("/proc/{pid}")).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let wasm = Wasm::new().unwrap();
+    let component = component(&wasm);
+    let load = || {
+        let command = crate::WasmCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                include_str!("../../tests/worker/challenge.sh").into(),
+            ],
+            cwd: None,
+            inherit_env: false,
+            env: Vec::new(),
+        };
+        let capabilities = WasmCapabilities {
+            workers: true,
+            process: crate::WasmProcessAccess::Commands(vec![command]),
+            ..WasmCapabilities::default()
+        };
+        wasm.provider(&component, &JsonObject::new(), capabilities)
+            .unwrap()
+    };
+    let registry = registry(load());
+    run(async {
+        let pid = start(&registry, "session").await;
+        let reply = format!("reply:{pid}");
+        let wrong = call(&registry, "other", &reply).await;
+        assert_eq!(wrong, "no session");
+        let result = call(&registry, "session", &reply).await;
+        assert_eq!(result, format!("accepted:{pid}\n"));
+        reaped(pid).await;
+
+        let abandoned = start(&registry, "abandoned").await;
+        reaped(abandoned).await;
+
+        let old = start(&registry, "reload").await;
+        let replaced = registry.insert("test", load()).unwrap().unwrap();
+        replaced.shutdown().await;
+        reaped(old).await;
+        let stale = call(&registry, "reload", &format!("reply:{old}")).await;
+        assert_eq!(stale, "no session");
+        registry.shutdown().await;
+    });
 }
 
 #[test]

@@ -27,7 +27,7 @@ mod component {
         },
         fleet::providers::{
             agents::{self, AgentsErrorKind, MessageId},
-            blobs, call_state, configuration, tool_access,
+            blobs, call_state, configuration, process, tool_access,
             types::{
                 Attachment, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse,
                 Tool, ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
@@ -501,8 +501,103 @@ mod component {
         }
     }
 
+    async fn request(connection: &Connection) -> Result<String, String> {
+        let input = connection.read()?;
+        let bytes = read(input.data).await;
+        input.result.await?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| error.to_string())?;
+        value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "missing text".into())
+    }
+
+    async fn respond(connection: Connection, bytes: Vec<u8>) -> Result<(), String> {
+        let (mut writer, reader) = bindings::wit_stream::new();
+        let written = connection.write(reader)?;
+        if !writer.write_all(bytes).await.is_empty() {
+            return Err("reply stream closed".into());
+        }
+        drop(writer);
+        written.await?;
+        connection.closed().await
+    }
+
+    async fn exchange(
+        incoming: &Listener,
+        running: &mut Option<process::Child>,
+    ) -> Result<(), String> {
+        let Some(first) = incoming.accept().await else {
+            return Ok(());
+        };
+        if request(&first).await? != "start" {
+            return respond(first, b"no session".to_vec()).await;
+        }
+        let child = running.insert(process::spawn_group(&process::Command {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), include_str!("../challenge.sh").into()],
+            cwd: None,
+            inherit_env: false,
+            env: Vec::new(),
+        })?);
+        let mut output = child.stdout()?;
+        let mut challenge = Vec::new();
+        while !challenge.ends_with(b"\n") {
+            let (status, chunk) = output.data.read(Vec::with_capacity(64)).await;
+            if matches!(status, StreamResult::Dropped) {
+                return Err("child exited before challenge".into());
+            }
+            challenge.extend(chunk);
+        }
+        respond(first, challenge).await?;
+        let Some(second) = incoming.accept().await else {
+            return Ok(());
+        };
+        let reply = request(&second).await?;
+        let (mut writer, reader) = bindings::wit_stream::new();
+        let written = child.write_stdin(reader)?;
+        let remaining = writer.write_all(format!("{reply}\n").into_bytes()).await;
+        if !remaining.is_empty() {
+            return Err("child input closed".into());
+        }
+        drop(writer);
+        written.await?;
+        let result = read(output.data).await;
+        output.result.await?;
+        let exit = child.wait().await?;
+        *running = None;
+        if !matches!(exit, process::ExitStatus::Code(0)) {
+            return Err("child rejected reply".into());
+        }
+        respond(second, result).await
+    }
+
     impl worker::Guest for Component {
         async fn run(initialization: Vec<u8>, incoming: Listener) -> Result<(), String> {
+            let config: Value = serde_json::from_slice(&initialization).unwrap_or_default();
+            if let Some(seconds) = config.get("interactive_seconds").and_then(Value::as_u64) {
+                let timeout = seconds.saturating_mul(1_000_000_000);
+                let mut child = None;
+                let result = {
+                    let session = core::pin::pin!(exchange(&incoming, &mut child));
+                    let deadline = core::pin::pin!(monotonic_clock::wait_for(timeout));
+                    match future::select(session, deadline).await {
+                        future::Either::Left((result, _)) => result,
+                        future::Either::Right(_) => Err("interactive session expired".into()),
+                    }
+                };
+                if let Some(child) = child {
+                    let killed = child.kill();
+                    let waited = child.wait().await;
+                    result?;
+                    killed?;
+                    waited?;
+                    return Ok(());
+                }
+                return result;
+            }
             if initialization == b"{\"fail\":true}" {
                 return Err("fixture startup failure".into());
             }
