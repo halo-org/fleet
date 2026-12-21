@@ -18,7 +18,7 @@ use bindings::{
     fleet::{
         probe::{
             remote,
-            wire::{Command, Event},
+            wire::{Command, Event, Input},
         },
         providers::types::{self, ModelOutput, ModelResponseChunk as Chunk},
     },
@@ -66,32 +66,53 @@ impl Guest for Model {
     }
 }
 
+type Events = StreamReader<Result<Event, String>>;
+
+async fn start(
+    mode: &str,
+    prompt: Vec<u8>,
+) -> Result<(Events, Option<StreamWriter<Input>>), String> {
+    let cmd = Command {
+        program: "python3".into(),
+        args: vec!["peer.py".into(), mode.into(), "private argument".into()],
+        cwd: Some("work".into()),
+        env: vec![("NAME".into(), "private\nvalue".into())],
+        timeout_ms: match mode {
+            "timeout" => 500,
+            "fixed" => 1_800_000,
+            _ => 15_000,
+        },
+    };
+    if matches!(
+        mode,
+        "interactive" | "early" | "abandon" | "blocked" | "nocommit" | "lostack" | "closed"
+    ) {
+        let (mut writer, reader) = bindings::wit_stream::new();
+        let events = remote::interactive(&cmd, reader);
+        if mode != "early" && writer.write_one(Input::Data(prompt)).await.is_some() {
+            return Err("stdin closed".into());
+        }
+        Ok((events, Some(writer)))
+    } else {
+        let mut input = prompt;
+        if mode == "fixed" {
+            input.extend((0..=u8::MAX).cycle().take(256 * 1024));
+        }
+        Ok((remote::fixed(&cmd, &input), None))
+    }
+}
+
 async fn run(
     mode: &str,
     prompt: Vec<u8>,
     out: &mut StreamWriter<Result<Chunk, ModelsError>>,
 ) -> Result<(), String> {
-    let cmd = Command {
-        program: "python3".into(),
-        args: vec!["peer.py".into(), mode.into()],
-    };
-    let mut stdin = None;
-    let mut events = if matches!(mode, "duplex" | "buffered" | "early" | "abandon") {
-        let (mut writer, reader) = bindings::wit_stream::new();
-        let events = remote::duplex(&cmd, reader);
-        if writer.write_one(prompt).await.is_some() {
-            return Err("stdin closed".into());
-        }
-        stdin = Some(writer);
-        events
-    } else {
-        remote::fixed(&cmd, &prompt)
-    };
-
+    let (mut events, mut stdin) = start(mode, prompt).await?;
     out.write_one(Ok(Chunk::TextStart(0))).await;
     let mut text = String::new();
     let mut line = Vec::new();
-    let mut diagnostic = (0..=u8::MAX).cycle().take(1024 * 1024);
+    let mut binary = (0..=u8::MAX).cycle().take(1024 * 1024);
+    let mut diagnostic = binary.clone();
     loop {
         match events.next().await.ok_or("no exit")?? {
             Event::Stderr(bytes) => {
@@ -103,18 +124,38 @@ async fn run(
             }
             Event::Stdout(bytes) => {
                 for b in bytes {
+                    if !text.is_empty()
+                        && let Some(expected) = binary.next()
+                    {
+                        if expected != b {
+                            return Err("corrupt stdout".into());
+                        }
+                        continue;
+                    }
                     line.push(b);
                     if line.len() > 4096 {
                         return Err("long line".into());
                     }
                     if b == b'\n' {
-                        if mode != "abandon"
+                        if mode == "nocommit" {
+                            drop(stdin.take());
+                        } else if matches!(mode, "interactive" | "blocked" | "closed")
                             && let Some(mut writer) = stdin.take()
                         {
-                            if writer.write_one(line.clone()).await.is_some() {
+                            let mut reply = line.clone();
+                            reply.extend(
+                                (0..=u8::MAX)
+                                    .cycle()
+                                    .take(32_768_usize.saturating_sub(line.len())),
+                            );
+                            if writer.write_one(Input::Data(reply)).await.is_some() {
                                 return Err("reply rejected".into());
                             }
-                            drop(writer);
+                            if matches!(mode, "blocked" | "closed") {
+                                stdin = Some(writer);
+                            } else if writer.write_one(Input::Eof).await.is_some() {
+                                return Err("EOF rejected".into());
+                            }
                         }
                         let delta = String::from_utf8(core::mem::take(&mut line))
                             .map_err(|_| "not UTF-8")?;
@@ -123,12 +164,14 @@ async fn run(
                     }
                 }
             }
+            Event::TimedOut => return Err("peer timeout".into()),
             Event::Exit(0) => break,
             Event::Exit(code) => return Err(format!("peer exited {code}")),
         }
     }
     if stdin.is_some()
         || !line.is_empty()
+        || binary.next().is_some()
         || diagnostic.next().is_some()
         || !text.ends_with("done\n")
     {

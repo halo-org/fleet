@@ -1,180 +1,305 @@
-//! Scratch transport, not registered by Fleet. One preselected open sprite.
+//! Offline experiment with Fleet's two octet-stream exec paths.
 
-use super::{Method, Request, Timeouts, client, consume, key, prepare, query};
+use super::{Method, Request, Response, Timeouts};
 use crate::{
-    Sprites,
+    Config, Sprite, Sprites, WorkspaceCommand,
     bindings::{
         self,
         exports::fleet::probe::backend::Guest,
-        fleet::probe::wire::{Command, Event},
+        fleet::probe::wire::{Command, Event, Input},
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::{Either, select};
 use wit_bindgen::{StreamReader, StreamResult, StreamWriter};
 
-const RUN: &str = include_str!("../../../probes/process/run.sh");
+const RUN: &[u8] = include_bytes!("../../../probes/process/run.py");
+const CONTROL: &[u8] = include_bytes!("../../../probes/process/control.py");
+const BOOT: &str = "import sys\nb=sys.stdin.buffer.read()\nif len(b)!=int(sys.argv[2]): sys.exit(1)\nsource,payload=b.split(b'\\0',1)\nexec(source)";
+const BLOCK: usize = 32768;
 type Item = Result<Event, String>;
-
-enum Input {
-    Fixed(Vec<u8>),
-    Duplex(StreamReader<Vec<u8>>),
-}
 
 #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT exports")]
 impl Guest for Sprites {
-    async fn fixed(target: String, id: String, cmd: Command, input: Vec<u8>) -> StreamReader<Item> {
-        start(&target, &id, &cmd, Input::Fixed(input))
+    async fn fixed(target: String, id: String, cmd: Command, bytes: Vec<u8>) -> StreamReader<Item> {
+        start(target, id, cmd, bytes, None)
     }
 
-    async fn duplex(
+    async fn interactive(
         target: String,
         id: String,
         cmd: Command,
-        input: StreamReader<Vec<u8>>,
+        stdin: StreamReader<Input>,
     ) -> StreamReader<Item> {
-        start(&target, &id, &cmd, Input::Duplex(input))
+        start(target, id, cmd, Vec::new(), Some(stdin))
     }
 
     async fn cancel(target: String, id: String) -> Result<(), String> {
-        let path = path(&target, crate::exec::CANCEL, &id, None)?;
-        match send(path, Input::Fixed(Vec::new()), None).await? {
-            0 => Ok(()),
-            code => Err(format!("cancel exited {code}")),
+        let (_, sprite) = load(&target)?;
+        let mut body = id.into_bytes();
+        body.push(0);
+        let mut response = sprite.post("cancel", CONTROL, body, 12_000).await?;
+        if response.line().await? != "K" {
+            return Err("no cancel acknowledgement".into());
         }
+        response.finish().await
     }
 }
 
-fn start(target: &str, id: &str, cmd: &Command, input: Input) -> StreamReader<Item> {
-    let path = path(target, RUN, id, Some(cmd));
+fn load(target: &str) -> Result<(Config, Sprite), String> {
+    let provider = crate::config::ProviderConfig::load()?;
+    let config = Config::parse(target).map_err(|e| e.message)?;
+    let name = config.sprite.clone().ok_or("expected named sprite")?;
+    Ok((config, Sprite::new(name, provider.api_beta)))
+}
+
+fn start(
+    target: String,
+    id: String,
+    cmd: Command,
+    bytes: Vec<u8>,
+    stdin: Option<StreamReader<Input>>,
+) -> StreamReader<Item> {
     let (mut writer, reader) = bindings::wit_stream::new();
     drop(wit_bindgen::spawn_local(async move {
-        let event = match path {
-            Ok(path) => send(path, input, Some(&mut writer)).await.map(Event::Exit),
-            Err(e) => Err(e),
-        };
+        let event = run(&target, id, cmd, bytes, stdin, &mut writer).await;
         writer.write_one(event).await;
     }));
     reader
 }
 
-fn path(target: &str, script: &str, id: &str, cmd: Option<&Command>) -> Result<String, String> {
-    let config = crate::Config::parse(target).map_err(|e| e.message)?;
-    let sprite = crate::Sprite::new(config.sprite.ok_or("expected named sprite")?, None);
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("bad ID".into());
+async fn run(
+    target: &str,
+    id: String,
+    cmd: Command,
+    bytes: Vec<u8>,
+    stdin: Option<StreamReader<Input>>,
+    writer: &mut StreamWriter<Item>,
+) -> Item {
+    let (config, sprite) = load(target)?;
+    let mut env = crate::workspaces::env(&config)
+        .await
+        .map_err(|e| e.message)?;
+    env.extend(cmd.env);
+    let cwd = crate::config::path(crate::config::HOME, cmd.cwd.as_deref().unwrap_or(""))
+        .map_err(|e| e.message)?;
+    let mut timeout = cmd.timeout_ms;
+    if sprite.api_beta.is_some() {
+        timeout = timeout.min(super::EXEC_TIMEOUT_MS.saturating_sub(super::REPORT_MS));
     }
-    let mut args = vec![
-        ("cmd", "bash"),
-        ("cmd", "-c"),
-        ("cmd", script),
-        ("cmd", "bash"),
-        ("cmd", id),
-        ("frames", "length"),
-        ("stdin", "true"),
-    ];
-    if let Some(cmd) = cmd {
-        args.push(("cmd", &cmd.program));
-        args.extend(cmd.args.iter().map(|s| ("cmd", s.as_str())));
+    let command = WorkspaceCommand {
+        id: id.clone(),
+        program: cmd.program,
+        args: cmd.args,
+        cwd: None,
+        env,
+        stdin: bytes,
+        timeout_ms: timeout,
+        output_limit: u64::MAX,
+    };
+    let payload = crate::exec::body(command, &cwd).map_err(|e| e.message)?;
+    let mode = if stdin.is_some() {
+        "interactive"
+    } else {
+        "fixed"
+    };
+    let mut records = sprite.post(mode, RUN, payload, timeout).await?;
+    if records.line().await? != "R" {
+        return Err("missing ready".into());
     }
-    Ok(format!("{}/exec?{}", sprite.path(), query(&args)))
-}
-
-async fn send(
-    path: String,
-    input: Input,
-    mut output: Option<&mut StreamWriter<Item>>,
-) -> Result<u8, String> {
-    let mut request = Request::new(Method::Post, path);
-    request.content_type = Some("application/octet-stream");
-    request.timeouts = Some(Timeouts {
-        first_byte: 5 * super::SECOND,
-        between_bytes: 5 * super::SECOND,
-    });
-    let (mut body, contents) = bindings::wit_stream::new();
-    let key = key().await.map_err(|e| e.message)?;
-    let http = prepare(&request, None, &key, contents).map_err(|e| e.message)?;
-    let upload = async move {
-        match input {
-            Input::Fixed(data) => {
-                if !body.write_all(data).await.is_empty() {
-                    return Err("short input".to_owned());
-                }
-            }
-            Input::Duplex(mut data) => {
-                while let Some(chunk) = data.next().await {
-                    if !body.write_all(chunk).await.is_empty() {
-                        return Err("short input".to_owned());
-                    }
-                }
-            }
-        }
-        drop(body);
-        Ok(())
+    let download = records.forward(writer);
+    let Some(input) = stdin else {
+        return download.await;
     };
-    let download = async {
-        let response = client::send(http).await.map_err(|e| format!("send: {e}"))?;
-        if response.get_status_code() != 200 {
-            return Err(format!("HTTP {}", response.get_status_code()));
-        }
-        if response.get_headers().get("sprites-exec-frames") != [b"length"] {
-            return Err("no framing; command may have run".into());
-        }
-        let mut response = consume(Ok(response)).map_err(|e| e.message)?;
-        let mut bytes = Vec::new();
-        let mut exit = None;
-        loop {
-            let (status, chunk) = response.body.read(Vec::with_capacity(16384)).await;
-            bytes.extend(chunk);
-            while let Some(frame) = decode(&mut bytes)? {
-                if exit.is_some() {
-                    return Err("output after exit".into());
-                }
-                if let Event::Exit(code) = frame {
-                    exit = Some(code);
-                } else if let Some(writer) = output.as_mut()
-                    && writer.write_one(Ok(frame)).await.is_some()
-                {
-                    return Err("reader dropped".into());
-                }
-            }
-            if matches!(status, StreamResult::Dropped) {
-                break;
-            }
-        }
-        drop(response.body);
-        response.trailers.await.map_err(|e| format!("body: {e}"))?;
-        if !bytes.is_empty() {
-            return Err("truncated frame".into());
-        }
-        exit.ok_or_else(|| "missing exit".into())
-    };
-    match select(core::pin::pin!(upload), core::pin::pin!(download)).await {
-        Either::Left((result, output)) => {
+    let upload = sprite.feed(&id, input);
+    match select(core::pin::pin!(download), core::pin::pin!(upload)).await {
+        Either::Left((result, _)) => result,
+        Either::Right((result, output)) => {
             result?;
             output.await
         }
-        Either::Right((result, _)) => Err(format!("exit {} before stdin EOF", result?)),
     }
 }
 
-fn decode(bytes: &mut Vec<u8>) -> Result<Option<Event>, String> {
-    let &[id, a, b, c, d, ..] = bytes.as_slice() else {
-        return Ok(None);
-    };
-    let size = u32::from_be_bytes([a, b, c, d]) as usize;
-    if size > 1024 * 1024 {
-        return Err("oversized frame".into());
+impl Sprite {
+    async fn feed(&self, id: &str, mut input: StreamReader<Input>) -> Result<(), String> {
+        let mut seq = 0_u64;
+        loop {
+            let data = match input.next().await.ok_or("stdin abandoned")? {
+                Input::Data(bytes) if bytes.is_empty() => continue,
+                Input::Data(bytes) if bytes.len() <= BLOCK => bytes,
+                Input::Data(_) => return Err("large stdin batch".into()),
+                Input::Eof => Vec::new(),
+            };
+            let body = [id.as_bytes(), &[0], &seq.to_be_bytes(), &data].concat();
+            let mut response = self.post("write", CONTROL, body, 12_000).await?;
+            let ack = response.line().await?;
+            response.finish().await?;
+            match ack.as_str() {
+                "C" => return Ok(()),
+                "K" if data.is_empty() => return Ok(()),
+                "K" => seq = seq.saturating_add(1),
+                _ => return Err("no stdin acknowledgement".into()),
+            }
+        }
     }
-    let end = 5 + size;
-    let Some(payload) = bytes.get(5..end) else {
-        return Ok(None);
-    };
-    let event = match (id, payload) {
-        (1, data) => Event::Stdout(data.to_vec()),
-        (2, data) => Event::Stderr(data.to_vec()),
-        (3, &[code]) => Event::Exit(code),
-        _ => return Err("bad frame".into()),
-    };
-    bytes.drain(..end);
-    Ok(Some(event))
+
+    async fn post(
+        &self,
+        op: &str,
+        source: &[u8],
+        payload: Vec<u8>,
+        timeout: u64,
+    ) -> Result<Records, String> {
+        if source.len().saturating_add(1).saturating_add(payload.len()) > super::EXEC_LIMIT {
+            return Err("exec exceeds 10 MiB including wrapper".into());
+        }
+        let body = [source, &[0], &payload].concat();
+        drop(payload);
+        let query = super::query(&[
+            ("cmd", "python3"),
+            ("cmd", "-I"),
+            ("cmd", "-c"),
+            ("cmd", BOOT),
+            ("cmd", op),
+            ("cmd", &body.len().to_string()),
+            ("stdin", "true"),
+        ]);
+        let path = if self.api_beta.is_some() {
+            let ms = timeout.saturating_add(super::REPORT_MS);
+            format!("{}/exec?{query}&timeout_ms={ms}", self.path())
+        } else {
+            format!("{}/exec?{query}", self.path())
+        };
+        let mut request = Request::new(Method::Post, path);
+        request.content_type = Some("application/octet-stream");
+        request.timeouts = Some(Timeouts {
+            first_byte: timeout
+                .saturating_mul(1_000_000)
+                .saturating_add(60 * super::SECOND),
+            between_bytes: 60 * super::SECOND,
+        });
+        let key = super::key().await.map_err(|e| e.message)?;
+        let (mut tx, rx) = bindings::wit_stream::new();
+        let http =
+            super::prepare(&request, self.api_beta.as_deref(), &key, rx).map_err(|e| e.message)?;
+        let (short, response) = futures_util::future::join(
+            async move {
+                let rest = tx.write_all(body).await;
+                drop(tx);
+                !rest.is_empty()
+            },
+            super::client::send(http),
+        )
+        .await;
+        let response = super::consume(response).map_err(|e| e.message)?;
+        if response.status != 200 {
+            return Err(format!("{op}: HTTP {}", response.status));
+        }
+        if short {
+            return Err("short upload".into());
+        }
+        Ok(Records {
+            response,
+            chunk: Vec::new().into_iter(),
+            dropped: false,
+            started: false,
+        })
+    }
+}
+
+struct Records {
+    response: Response,
+    chunk: std::vec::IntoIter<u8>,
+    dropped: bool,
+    started: bool,
+}
+
+impl Records {
+    async fn next(&mut self) -> Option<u8> {
+        loop {
+            if let Some(b) = self.chunk.next() {
+                return Some(b);
+            }
+            if self.dropped {
+                return None;
+            }
+            let (status, chunk) = self.response.body.read(Vec::with_capacity(16384)).await;
+            self.dropped = matches!(status, StreamResult::Dropped);
+            self.chunk = chunk.into_iter();
+        }
+    }
+
+    async fn line(&mut self) -> Result<String, String> {
+        let mut line = String::new();
+        while line.len() <= 44_000 {
+            match self.next().await {
+                Some(1) => self.started = true,
+                Some(b'\n') if self.started => return Ok(line),
+                Some(b @ 32..=126) if self.started => line.push(char::from(b)),
+                _ => return Err("wrapper failed or truncated record".into()),
+            }
+        }
+        Err("oversized record".into())
+    }
+
+    async fn finish(mut self) -> Result<(), String> {
+        if self.next().await != Some(3)
+            || self.next().await != Some(0)
+            || self.next().await.is_some()
+        {
+            return Err("bad wrapper exit".into());
+        }
+        drop(self.response.body);
+        self.response
+            .trailers
+            .await
+            .map_err(|e| format!("body: {e}"))?;
+        Ok(())
+    }
+
+    async fn forward(mut self, output: &mut StreamWriter<Item>) -> Item {
+        let (mut stdout, mut stderr) = (0, 0);
+        loop {
+            let line = self.line().await?;
+            if line == "." {
+                continue;
+            }
+            if let Some(exit) = line.strip_prefix('X') {
+                let status = exit
+                    .strip_suffix(&format!(":{stdout}:{stderr}"))
+                    .ok_or("incomplete output")?;
+                let event = if status == "timeout" {
+                    Event::TimedOut
+                } else {
+                    Event::Exit(status.parse().map_err(|_| "bad exit")?)
+                };
+                self.finish().await?;
+                return Ok(event);
+            }
+            let event = if let Some(data) = line.strip_prefix('o') {
+                Event::Stdout(decode(data, &mut stdout)?)
+            } else if let Some(data) = line.strip_prefix('e') {
+                Event::Stderr(decode(data, &mut stderr)?)
+            } else {
+                return Err("bad record".into());
+            };
+            if output.write_one(Ok(event)).await.is_some() {
+                return Err("reader dropped".into());
+            }
+        }
+    }
+}
+
+fn decode(data: &str, count: &mut u64) -> Result<Vec<u8>, String> {
+    let (offset, payload) = data.split_once(':').ok_or("bad output")?;
+    if offset != count.to_string() {
+        return Err("output gap".into());
+    }
+    let bytes = STANDARD.decode(payload).map_err(|_| "bad base64")?;
+    if bytes.is_empty() || bytes.len() > BLOCK {
+        return Err("bad block size".into());
+    }
+    *count = count.saturating_add(bytes.len() as u64);
+    Ok(bytes)
 }

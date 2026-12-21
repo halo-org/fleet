@@ -336,7 +336,7 @@ fn parse(context: &WorkspaceContext) -> Result<(Config, Sprite, ProviderConfig),
 }
 
 /// Returns the configured environment with the current credentials of connections.
-async fn env(config: &Config) -> Result<Vec<(String, String)>, WorkspacesError> {
+pub async fn env(config: &Config) -> Result<Vec<(String, String)>, WorkspacesError> {
     let mut credentials = BTreeMap::<&String, String>::new();
     let mut env = Vec::new();
     for (name, variable) in &config.env {

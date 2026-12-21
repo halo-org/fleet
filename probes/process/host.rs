@@ -30,7 +30,7 @@ mod bindings {
 }
 use bindings::{
     ProviderPre,
-    fleet::probe::wire::{Command, Event},
+    fleet::probe::wire::{Command, Event, Input as Write},
 };
 
 type Item = Result<Event, String>;
@@ -112,7 +112,7 @@ struct Route {
 
 enum Input {
     Fixed(Vec<u8>),
-    Duplex(Receiver<Vec<u8>>),
+    Interactive(Receiver<Write>),
 }
 
 impl Route {
@@ -124,8 +124,8 @@ impl Route {
         })?;
         let route = self.clone();
         remote.func_wrap(
-            "duplex",
-            move |mut store, (cmd, input): (Command, StreamReader<Vec<u8>>)| {
+            "interactive",
+            move |mut store, (cmd, input): (Command, StreamReader<Write>)| {
                 let (tx, rx) = mpsc::channel(0);
                 input.pipe(
                     &mut store,
@@ -134,7 +134,7 @@ impl Route {
                         observe: Box::new(|_| ()),
                     },
                 )?;
-                let input = Input::Duplex(Receiver {
+                let input = Input::Interactive(Receiver {
                     queue: rx,
                     _lifetime: None,
                 });
@@ -155,21 +155,27 @@ impl Route {
         let route = self.clone();
         tokio::spawn(async move {
             let outcome = {
+                let limit =
+                    Duration::from_millis(cmd.timeout_ms).saturating_add(Duration::from_secs(70));
                 let work = route.execute(id.clone(), cmd, input, tx);
-                match future::select(Box::pin(work), dropped).await {
-                    Either::Left((Ok(true), _)) => "exit",
-                    Either::Left((Ok(false), _)) => "failure",
-                    Either::Left((Err(e), _)) => {
+                match timeout(limit, future::select(Box::pin(work), dropped)).await {
+                    Ok(Either::Left((Ok(true), _))) => "exit",
+                    Ok(Either::Left((Ok(false), _))) => "failure",
+                    Ok(Either::Left((Err(e), _))) => {
                         eprintln!("backend trap: {e:#}");
                         "trap"
                     }
-                    Either::Right(_) => "abandoned",
+                    Ok(Either::Right(_)) => "abandoned",
+                    Err(_) => "deadline",
                 }
             };
             let report = if outcome == "exit" {
                 Ok(outcome)
             } else {
-                route.cancel(id).await.map(|()| outcome)
+                timeout(Duration::from_secs(15), route.cancel(id))
+                    .await
+                    .map_err(wasmtime::Error::new)
+                    .and_then(|result| result.map(|()| outcome))
             };
             route.reports.unbounded_send(report).unwrap();
         });
@@ -201,17 +207,17 @@ impl Route {
                             .call_fixed(accessor, self.target.clone(), id, cmd, data)
                             .await?
                     }
-                    Input::Duplex(data) => {
+                    Input::Interactive(data) => {
                         let stream = accessor.with(|mut a| StreamReader::new(&mut a, data))?;
                         provider
-                            .call_duplex(accessor, self.target.clone(), id, cmd, stream)
+                            .call_interactive(accessor, self.target.clone(), id, cmd, stream)
                             .await?
                     }
                 };
                 let (done, finished) = oneshot::channel();
                 let mut done = Some(done);
                 let observe = Box::new(move |item: &Item| {
-                    if matches!(item, Ok(Event::Exit(_)) | Err(_)) {
+                    if matches!(item, Ok(Event::Exit(_) | Event::TimedOut) | Err(_)) {
                         done.take().unwrap().send(item.is_ok()).unwrap();
                     }
                 });
@@ -270,11 +276,12 @@ fn providers(
     let route = Route {
         backend: ProviderPre::new(wasm.linker.instantiate_pre(&sprites).unwrap()).unwrap(),
         environment: WasmEnvironment {
+            config: std::env::var("FIXTURE_CONFIG").unwrap().into(),
             origins: WasmOrigins::fixture(port),
             credentials: Some(WasmCredentials::new(Fixture)),
             ..Default::default()
         },
-        target: r#"{"sprite":"fixture"}"#.into(),
+        target: r#"{"sprite":"fixture","env":{"NAME":"default","ROLE":"model"}}"#.into(),
         next: Arc::default(),
         reports,
     };
@@ -289,6 +296,26 @@ fn providers(
     (models, results)
 }
 
+const MODES: &[&str] = &[
+    "fixed",
+    "interactive",
+    "nonzero",
+    "early",
+    "timeout",
+    "cancel",
+    "abandon",
+    "blocked",
+    "nocommit",
+    "truncated",
+    "badexit",
+    "gap",
+    "badbase64",
+    "oversize",
+    "denied",
+    "lostack",
+    "closed",
+];
+
 #[test]
 #[ignore = "start using probes/process/fixture.py"]
 fn remote_process() {
@@ -301,20 +328,10 @@ fn remote_process() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        for mode in [
-            "duplex",
-            "fixed",
-            "buffered",
-            "unframed",
-            "truncated",
-            "nonzero",
-            "cancel",
-            "early",
-            "abandon",
-        ] {
+        for &mode in MODES {
             timeout(Duration::from_secs(10), async {
                 let started = Instant::now();
-                let mut context = ModelContext {
+                let context = ModelContext {
                     model: Configured {
                         name: mode.into(),
                         config: JsonObject::new(),
@@ -324,9 +341,6 @@ fn remote_process() {
                     tools: Vec::new(),
                     role_extensions: JsonObject::new(),
                 };
-                if mode == "fixed" {
-                    context.system_prompt.push_str(&"x".repeat(256 * 1024));
-                }
                 let mut stream = Box::pin(models.generate(mode, &context, None, &[]));
                 let mut text = String::new();
                 let terminal = loop {
@@ -338,7 +352,13 @@ fn remote_process() {
                                 delta.trim_end()
                             );
                             text.push_str(&delta);
-                            if matches!(mode, "cancel" | "abandon") {
+                            if mode == "blocked" {
+                                let marker = Path::new(&dir).join("stalled");
+                                while !marker.exists() {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
+                            }
+                            if matches!(mode, "cancel" | "abandon" | "blocked") {
                                 break "dropped".to_owned();
                             }
                             if mode == "fixed" && text == "preview\n" {
@@ -355,22 +375,36 @@ fn remote_process() {
                 let outcome = results.next().await.unwrap().unwrap();
                 eprintln!("{mode} +{}ms: {outcome}", started.elapsed().as_millis());
                 match mode {
-                    "fixed" | "duplex" => {
+                    "fixed" | "interactive" => {
                         assert_eq!(terminal, "success");
                         assert_eq!(outcome, "exit");
                         assert_eq!(text.lines().count(), 2);
                     }
-                    "nonzero" => {
-                        assert!(terminal.contains("peer exited 7"));
+                    "nonzero" | "early" | "closed" => {
+                        let code = match mode {
+                            "nonzero" => 7,
+                            "closed" => 8,
+                            _ => 9,
+                        };
+                        assert!(terminal.contains(&format!("peer exited {code}")));
                         assert_eq!(outcome, "exit");
                     }
-                    "early" => assert!(terminal.contains("exit 9 before stdin EOF")),
-                    "buffered" => assert!(terminal.contains("HTTP 408")),
-                    "unframed" => assert!(terminal.contains("no framing")),
-                    "truncated" => assert!(terminal.contains("truncated frame")),
-                    "cancel" | "abandon" => {
+                    "timeout" => {
+                        assert!(terminal.contains("peer timeout"));
+                        assert_eq!(text, "partial\n");
+                        assert_eq!(outcome, "exit");
+                    }
+                    "denied" => assert!(terminal.contains("HTTP 429")),
+                    "lostack" => assert!(terminal.contains("write: HTTP 502")),
+                    "truncated" => assert!(terminal.contains("truncated record")),
+                    "badexit" => assert!(terminal.contains("bad wrapper exit")),
+                    "gap" => assert!(terminal.contains("output gap")),
+                    "badbase64" => assert!(terminal.contains("bad base64")),
+                    "oversize" => assert!(terminal.contains("oversized record")),
+                    "nocommit" => assert!(terminal.contains("stdin abandoned")),
+                    "cancel" | "abandon" | "blocked" => {
                         assert_eq!(terminal, "dropped");
-                        assert_eq!(outcome, "abandoned");
+                        assert!(matches!(outcome, "abandoned" | "failure"));
                     }
                     _ => unreachable!(),
                 }

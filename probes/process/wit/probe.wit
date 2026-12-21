@@ -4,29 +4,38 @@ interface wire {
     record command {
         program: string,
         args: list<string>,
+        env: list<tuple<string, string>>,
+        cwd: option<string>,
+        timeout-ms: u64,
+    }
+
+    variant input {
+        data(list<u8>),
+        eof,
     }
 
     variant event {
         stdout(list<u8>),
         stderr(list<u8>),
         exit(u8),
+        timed-out,
     }
 }
 
 /// Bound to one provider environment, not the acting agent's workspace.
 interface remote {
-    use wire.{command, event};
+    use wire.{command, input, event};
 
-    fixed: func(cmd: command, input: list<u8>) -> stream<result<event, string>>;
-    duplex: func(cmd: command, input: stream<list<u8>>) -> stream<result<event, string>>;
+    fixed: func(cmd: command, bytes: list<u8>) -> stream<result<event, string>>;
+    interactive: func(cmd: command, stdin: stream<input>) -> stream<result<event, string>>;
 }
 
 /// The host assigns an ID before starting a command. Cancel can race startup.
 interface backend {
-    use wire.{command, event};
+    use wire.{command, input, event};
 
-    fixed: async func(target: string, id: string, cmd: command, input: list<u8>) -> stream<result<event, string>>;
-    duplex: async func(target: string, id: string, cmd: command, input: stream<list<u8>>) -> stream<result<event, string>>;
+    fixed: async func(target: string, id: string, cmd: command, bytes: list<u8>) -> stream<result<event, string>>;
+    interactive: async func(target: string, id: string, cmd: command, stdin: stream<input>) -> stream<result<event, string>>;
     cancel: async func(target: string, id: string) -> result<_, string>;
 }
 
