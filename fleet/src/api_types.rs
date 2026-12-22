@@ -1071,6 +1071,11 @@ pub enum ApiModelInput {
         #[serde(flatten)]
         compaction: ApiModelCompaction,
     },
+    /// A turn boundary.
+    TurnEnd {
+        /// Why the turn ended.
+        reason: ApiTurnEnd,
+    },
 }
 
 /// A response from a model.
@@ -1868,6 +1873,9 @@ impl From<ModelInput> for ApiModelInput {
             ModelInput::Compaction(provenance, compaction) => Self::Compaction {
                 provenance: provenance.into(),
                 compaction: compaction.into(),
+            },
+            ModelInput::TurnEnd(reason) => Self::TurnEnd {
+                reason: reason.into(),
             },
         }
     }
@@ -3009,6 +3017,9 @@ mod tests {
             };
             let value = serde_json::to_value(ApiEvent::from(event)).unwrap();
 
+            let input =
+                serde_json::to_value(ApiModelInput::from(ModelInput::TurnEnd(turn_end))).unwrap();
+            assert_eq!(input, value["payload"]);
             assert_eq!(
                 value["payload"],
                 json!({

@@ -152,7 +152,7 @@ fn open_preserves_records_and_idempotency() {
 }
 
 #[test]
-fn open_preserves_message_origins() {
+fn open_preserves_message_origins_and_compacted_turn_ends() {
     let path =
         std::env::temp_dir().join(format!("fleet-store-origins-{}.redb", std::process::id()));
     let agent = agent();
@@ -163,7 +163,11 @@ fn open_preserves_message_origins() {
     };
     let compaction = Compaction {
         last_event: 0.into(),
-        input: vec![ModelInput::User(origin.clone(), message.content.clone())],
+        input: vec![
+            ModelInput::TurnEnd(TurnEnd::Completed),
+            ModelInput::User(origin.clone(), message.content.clone()),
+            ModelInput::TurnEnd(TurnEnd::Interrupted),
+        ],
         pending_tool_calls: vec![],
         usage: response(vec![]).usage,
     };

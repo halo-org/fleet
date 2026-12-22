@@ -63,6 +63,7 @@ pub fn encode(
                     encode_result(&mut items, result, recordings);
                 }
             }
+            ModelInput::TurnEnd(_) => {}
             ModelInput::Compaction(source, compaction) => {
                 compacted = true;
                 if let Some(redacted) = &compaction.redacted_content {

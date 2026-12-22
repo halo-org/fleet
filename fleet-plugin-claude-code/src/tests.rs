@@ -3,7 +3,7 @@ use crate::{
     bindings::fleet::providers::types::{
         AgentId, Configured, ModelCompaction, ModelContext, ModelContinuation, ModelInput,
         ModelOutput, ModelProvenance, ModelProviderToolCall, ModelResponseChunk, ModelTool,
-        ToolKey,
+        ToolKey, TurnEnd,
     },
     response::Response,
 };
@@ -68,7 +68,10 @@ fn reconstruction_omits_opaque_history() {
             payload: "private".into(),
         }),
     ];
-    let input = [ModelInput::Assistant((provenance(), output))];
+    let input = [
+        ModelInput::Assistant((provenance(), output)),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+    ];
     let request = crate::input::request(&context(), "claude:test", "{}", None, &input, None)
         .now_or_never()
         .unwrap()

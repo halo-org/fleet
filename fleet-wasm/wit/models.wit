@@ -1,5 +1,8 @@
 /// Provides access to models.
 ///
+/// Generation and compaction receive input in chronological order after any continuation.
+/// Turn ends mark boundaries between turns, not messages to send to the model.
+///
 /// Use the input provenance to determine whether provider tool calls can be replayed.
 /// Omit incompatible calls or replace them with a text marker.
 interface models {

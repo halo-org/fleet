@@ -252,7 +252,7 @@ impl State {
             config.generate_expire_continuation,
         )?;
 
-        history.extend_from_slice(input);
+        history.extend(messages(input));
 
         validate_compactions(&provenance, &history)?;
 
@@ -314,7 +314,7 @@ impl State {
             config.generate_expire_continuation,
         )?;
 
-        history.extend_from_slice(input);
+        history.extend(messages(input));
 
         validate_compactions(&provenance, &history)?;
 
@@ -673,6 +673,13 @@ fn validate_compactions(
     Ok(())
 }
 
+fn messages(input: &[ModelInput]) -> impl Iterator<Item = ModelInput> {
+    input
+        .iter()
+        .filter(|item| !matches!(item, ModelInput::TurnEnd(_)))
+        .cloned()
+}
+
 fn context_size(context: &ModelContext, history: &[ModelInput]) -> usize {
     format!(
         "{:?} {:?} {history:?}",
@@ -956,6 +963,19 @@ mod tests {
                 assert!(reasoning.attestation.is_some());
             }
         }
+    }
+
+    #[test]
+    fn turn_ends_do_not_cost_tokens() {
+        let scheduler = Scheduler::new(0);
+        let simulator = simulator(&scheduler);
+        let end = ModelInput::TurnEnd(fleet_core::TurnEnd::Completed);
+        let before = chunks(&simulator, &[]);
+        let after = chunks(&simulator, &[end]);
+        assert_eq!(
+            completed(&before).usage.input,
+            completed(&after).usage.input
+        );
     }
 
     #[test]

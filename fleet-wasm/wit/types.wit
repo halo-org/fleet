@@ -61,7 +61,16 @@ interface types {
         input-schema: json-object,
     }
 
+    /// The end of a turn.
+    enum turn-end {
+        /// The agent finished responding.
+        completed,
+        /// The turn was interrupted.
+        interrupted,
+    }
+
     /// Input to a model.
+    /// Compaction and context reduction may omit earlier history, including turn ends.
     variant model-input {
         /// Content of a message to the agent.
         user(tuple<message-origin, list<content-block>>),
@@ -76,6 +85,8 @@ interface types {
         tool-result(tool-result),
         /// Compacted context from a model.
         compaction(tuple<model-provenance, model-compaction>),
+        /// A turn boundary, not a message or prompt.
+        turn-end(turn-end),
     }
 
     /// A response from a model.

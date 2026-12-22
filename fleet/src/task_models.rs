@@ -229,7 +229,8 @@ fn from_call<'a>(
         ModelInput::User(MessageOrigin::Client, _)
         | ModelInput::Assistant(..)
         | ModelInput::ToolResult(_)
-        | ModelInput::Compaction(..) => None,
+        | ModelInput::Compaction(..)
+        | ModelInput::TurnEnd(_) => None,
     }
 }
 

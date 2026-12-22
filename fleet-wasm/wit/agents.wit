@@ -2,7 +2,7 @@
 interface agents {
     use types.{
         json-object, agent-id, configured, content-block, message-origin, model-input,
-        model-response, model-usage, tool-call, tool-result,
+        model-response, model-usage, tool-call, tool-result, turn-end,
     };
 
     /// The ID of a message.
@@ -29,14 +29,6 @@ interface agents {
         role: configured,
         /// Additional data not interpreted by core.
         extensions: json-object,
-    }
-
-    /// The end of a turn.
-    enum turn-end {
-        /// The agent finished responding.
-        completed,
-        /// The turn was interrupted.
-        interrupted,
     }
 
     /// The event that ended a turn.

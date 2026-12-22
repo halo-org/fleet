@@ -62,7 +62,8 @@ impl<S> ModelRequest<'_, S> {
     }
 
     /// Trims tool text first, then removes the oldest quarter of messages by last activity.
-    /// Keeps the latest client request and treats the previous compaction as one unit.
+    /// Keeps the latest client request and turn ends after the previous compaction.
+    /// Treats the compaction as one unit, including any turn ends it retained.
     fn reduce_input(&mut self) -> bool {
         if self.trim_tool_output() {
             return true;
@@ -87,6 +88,10 @@ impl<S> ModelRequest<'_, S> {
                     groups.push(calls.get(&result.call_id).copied());
                     continue;
                 }
+                ModelInput::TurnEnd(_) => {
+                    groups.push(None);
+                    continue;
+                }
                 ModelInput::User(MessageOrigin::ToolCall(_), _) | ModelInput::Compaction(..) => {}
             }
             groups.push(Some(index));
@@ -106,12 +111,14 @@ impl<S> ModelRequest<'_, S> {
             keep.insert(*group);
         }
         if messages == 1 {
+            self.input.drain(..self.compacted_len);
+            groups.drain(..self.compacted_len);
             self.compacted_len = 0;
         }
         let mut groups = groups.into_iter();
-        self.input.retain(|_| match groups.next().flatten() {
+        self.input.retain(|item| match groups.next().flatten() {
             Some(group) => keep.contains(&group),
-            None => self.compacted_len != 0,
+            None => self.compacted_len != 0 || matches!(item, ModelInput::TurnEnd(_)),
         });
         true
     }
@@ -277,7 +284,7 @@ where
                         input.clone_from(&compaction.input);
                     }
                 }
-                EventPayload::TurnEnd(_) => {}
+                EventPayload::TurnEnd(end) => input_buffer.push(ModelInput::TurnEnd(*end)),
             }
         }
 
@@ -487,6 +494,7 @@ mod tests {
                 MessageOrigin::Client,
                 vec![ContentBlock::Text("first".into())],
             ),
+            ModelInput::TurnEnd(TurnEnd::Completed),
             ModelInput::User(
                 MessageOrigin::ToolCall("call".into()),
                 vec![ContentBlock::Text("second".into())],
@@ -504,6 +512,47 @@ mod tests {
                 .unwrap();
             assert_eq!(request.input(), &expected);
         });
+    }
+
+    #[test]
+    fn turn_ends_distinguish_new_input_from_steering() {
+        for end in [None, Some(TurnEnd::Completed), Some(TurnEnd::Interrupted)] {
+            let events = [
+                Some(input(4, "next")),
+                end.map(|end| Event {
+                    cursor: 3.into(),
+                    payload: EventPayload::TurnEnd(end),
+                }),
+                Some(Event {
+                    cursor: 2.into(),
+                    payload: EventPayload::ToolResult(tool_result("done")),
+                }),
+                Some(tool_call(1, true, "token")),
+            ];
+            let stream = stream::iter(events.into_iter().flatten().map(Ok::<_, fmt::Error>));
+            let mut log = EventLog::new(stream);
+            let mut expected = vec![ModelInput::ToolResult(tool_result("done"))];
+            expected.extend(end.map(ModelInput::TurnEnd));
+            expected.push(ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("next".into())],
+            ));
+
+            futures_executor::block_on(async {
+                let mut request = ModelRequest::prepare(&mut log, context(), 4096, false)
+                    .await
+                    .unwrap();
+                assert_eq!(request.continuation().unwrap().token, "token");
+                assert_eq!(request.input(), expected);
+
+                request
+                    .recover(ModelsErrorKind::InvalidContinuation)
+                    .await
+                    .unwrap();
+                expected.insert(0, ModelInput::Assistant(provenance(), vec![build(true)]));
+                assert_eq!(request.input(), expected);
+            });
+        }
     }
 
     #[test]
@@ -875,6 +924,60 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rebuilt.input(), original);
+        });
+    }
+
+    #[test]
+    fn reduction_does_not_count_turn_ends_as_messages() {
+        let events = [
+            input(5, "latest"),
+            Event {
+                cursor: 4.into(),
+                payload: EventPayload::TurnEnd(TurnEnd::Interrupted),
+            },
+            input(3, "older"),
+            Event {
+                cursor: 2.into(),
+                payload: EventPayload::Compaction(Compaction {
+                    last_event: 1.into(),
+                    input: vec![
+                        compacted_input("summary"),
+                        ModelInput::TurnEnd(TurnEnd::Completed),
+                    ],
+                    pending_tool_calls: vec![],
+                    usage: USAGE,
+                }),
+            },
+            Event {
+                cursor: 1.into(),
+                payload: EventPayload::TurnEnd(TurnEnd::Completed),
+            },
+        ];
+        let mut log = EventLog::new(stream::iter(events.map(Ok::<_, fmt::Error>)));
+        futures_executor::block_on(async {
+            let mut request = ModelRequest::prepare(&mut log, context(), 4096, true)
+                .await
+                .unwrap();
+            let latest = ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("latest".into())],
+            );
+            let end = ModelInput::TurnEnd(TurnEnd::Interrupted);
+            let too_long = ModelsErrorKind::ContextTooLong;
+            request.recover(too_long).await.unwrap();
+            assert_eq!(
+                request.input(),
+                [
+                    compacted_input("summary"),
+                    ModelInput::TurnEnd(TurnEnd::Completed),
+                    end.clone(),
+                    latest.clone()
+                ]
+            );
+            request.recover(too_long).await.unwrap();
+            assert_eq!(request.input(), [end, latest]);
+            let recovered = request.recover(too_long).await.unwrap();
+            assert!(!recovered);
         });
     }
 

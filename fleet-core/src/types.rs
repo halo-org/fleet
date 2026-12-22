@@ -194,6 +194,8 @@ pub struct ModelTool {
 }
 
 /// Input to a model.
+///
+/// Compaction and context reduction may omit earlier history, including turn ends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ModelInput {
     /// Content of a message to the agent.
@@ -209,6 +211,8 @@ pub enum ModelInput {
     ToolResult(ToolResult),
     /// Compacted context from a model.
     Compaction(ModelProvenance, ModelCompaction),
+    /// A turn boundary, not a message or prompt.
+    TurnEnd(TurnEnd),
 }
 
 /// A response from a model.

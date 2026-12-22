@@ -113,6 +113,7 @@ impl Guest for ClaudeCode {
         let instructions = instructions.as_deref().unwrap_or(
             "Summarize the conversation for another assistant to continue. Preserve the user's goals, constraints, decisions, progress, tool results, pending calls and next steps.",
         );
+        input.retain(|item| !matches!(item, ModelInput::TurnEnd(_)));
         let latest = if input
             .iter()
             .any(|item| matches!(item, ModelInput::Assistant(_)))

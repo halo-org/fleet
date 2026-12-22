@@ -5,7 +5,7 @@ use crate::{
 use core::{fmt, num::NonZeroUsize};
 use fleet_core::{
     AgentId, Compaction, Configured, ContentBlock, Event, EventCursor, EventPayload, JsonObject,
-    MessageId, RoleName, ToolCallId, ToolResult, TurnEnd,
+    MessageId, RoleName, ToolCallId, ToolResult,
 };
 use fleet_kit::{
     AgentScope, AgentTasks, Agents, AgentsErrorKind, EventDirection, EventQuery, TurnEndEvent,
@@ -544,15 +544,6 @@ impl From<TurnEndEvent> for agents::TurnEndEvent {
         Self {
             cursor: value.cursor.into(),
             payload: value.payload.into(),
-        }
-    }
-}
-
-impl From<TurnEnd> for agents::TurnEnd {
-    fn from(value: TurnEnd) -> Self {
-        match value {
-            TurnEnd::Completed => Self::Completed,
-            TurnEnd::Interrupted => Self::Interrupted,
         }
     }
 }

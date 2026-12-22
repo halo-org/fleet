@@ -85,8 +85,12 @@ impl Guest for Sandbox {
         }
         let position = crate::script::position(&input)
             .map(|position| serde_json::to_string(&position).expect("positions serialize"));
+        let count = input
+            .iter()
+            .filter(|item| !matches!(item, ModelInput::TurnEnd(_)))
+            .count();
         let compaction = ModelCompaction {
-            content: Some(format!("Compacted {} inputs.", input.len())),
+            content: Some(format!("Compacted {count} inputs.")),
             redacted_content: position,
             attestation: None,
         };
@@ -294,6 +298,7 @@ fn usage(input: &[ModelInput], output: usize) -> ModelUsage {
     let input = input
         .iter()
         .map(|input| match input {
+            ModelInput::TurnEnd(_) => 0,
             ModelInput::User((_, content)) => blocks(content),
             ModelInput::Assistant((_, output)) => size(output),
             ModelInput::ToolCallDetached(result) | ModelInput::ToolResult(result) => {

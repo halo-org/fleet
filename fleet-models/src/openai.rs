@@ -704,10 +704,13 @@ mod tests {
         let api = models(TestHttp::default());
         let codex = codex(TestHttp::default());
         let mut context = context_with_prompt();
-        let input = [ModelInput::User(
-            MessageOrigin::Client,
-            vec![ContentBlock::Text("Help.".into())],
-        )];
+        let input = [
+            ModelInput::TurnEnd(fleet_core::TurnEnd::Interrupted),
+            ModelInput::User(
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("Help.".into())],
+            ),
+        ];
         for model in ["gpt-5.6", "gpt-6.1-sol"] {
             context.model.name = model.into();
             let (request, _) = api.request(&context, None, &input).unwrap();
@@ -736,6 +739,7 @@ mod tests {
         }
 
         let (request, _) = codex.request(&context, None, &input).unwrap();
+        assert_eq!(request.input.len(), 2);
         assert_eq!(request.input[0]["content"], "Be helpful.");
         context.model.name = "gpt-5.5".into();
         let (request, _) = api.request(&context, None, &input).unwrap();
@@ -818,6 +822,7 @@ mod tests {
                     input: JsonObject::new(),
                 })],
             ),
+            ModelInput::TurnEnd(fleet_core::TurnEnd::Completed),
             ModelInput::User(
                 MessageOrigin::Client,
                 vec![ContentBlock::Text("Any news?".into())],
