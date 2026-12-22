@@ -28,6 +28,7 @@
 
       pluginNames = [
         "agents"
+        "agy"
         "codemode"
         "host"
         "mcp"
@@ -158,7 +159,8 @@
           }
         );
 
-      wasmComponents = lib.genAttrs' pluginNames (
+      # agy needs a private provider workspace before it can ship.
+      wasmComponents = lib.genAttrs' (lib.remove "agy" pluginNames) (
         name: lib.nameValuePair "fleet-plugin-${name}" (component "fleet-plugin-${name}")
       );
 

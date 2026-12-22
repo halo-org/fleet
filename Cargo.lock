@@ -652,6 +652,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-plugin-agy"
+version = "0.0.0"
+dependencies = [
+ "fleet-core",
+ "fleet-models",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "fleet-plugin-codemode"
 version = "0.0.0"
 dependencies = [

@@ -426,6 +426,10 @@ impl process::HostWithStore<WasmState> for HasSelf<WasmState> {
     }
 }
 
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod agy;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
