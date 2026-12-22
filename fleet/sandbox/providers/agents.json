@@ -2,6 +2,7 @@
   "plugin": "agents",
   "capabilities": {
     "agents": true,
+    "agent_tasks": true,
     "blobs": true,
     "roles": "read"
   }

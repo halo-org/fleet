@@ -33,6 +33,8 @@ use std::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
+mod agent_tasks;
+
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";
 
 fn directory() -> PathBuf {
@@ -480,8 +482,10 @@ fn plugins_declare_toolkits() {
             json!(declared),
             json!({
                 "agents:default": [
+                    ["message_agent", "agents:message_agent"],
                     ["oneshot_agent", "agents:oneshot_agent"],
                     ["oneshot_agent_async", "agents:oneshot_agent_async"],
+                    ["spawn_agent", "agents:spawn_agent"],
                 ],
                 "registry:default": [
                     ["install_plugin", "registry:install_plugin"],
@@ -3255,8 +3259,13 @@ fn providers_list_their_tools_and_toolkits() {
                 ],
             })
         );
-        assert_eq!(agents["tools"][0]["name"], "oneshot_agent");
-        assert_eq!(agents["tools"][0]["title"], "Delegate to agent");
+        let delegate = agents["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "oneshot_agent")
+            .unwrap();
+        assert_eq!(delegate["title"], "Delegate to agent");
         assert_eq!(sandbox, json!({ "tools": [], "toolkits": [] }));
     });
 }

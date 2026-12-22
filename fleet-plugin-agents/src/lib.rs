@@ -10,7 +10,10 @@ pub(crate) use self::{
             Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError,
         },
         fleet::providers::{
-            agents::{self, AgentsError, EventDirection, EventPayload, EventQuery, TurnEnd},
+            agents::{
+                self, AgentScope, AgentsError, AgentsErrorKind, EventDirection, EventPayload,
+                EventQuery, TurnEnd,
+            },
             blobs::{self, BlobsErrorKind},
             roles,
             tool_calls::{self, ToolCallsErrorKind},
@@ -50,6 +53,25 @@ struct Input {
     task: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spawn {
+    task: String,
+    role: String,
+    #[serde(default)]
+    parameters: Map<String, Value>,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    agent: String,
+    prompt: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
 impl Guest for Agents {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn list_tools() -> Result<ToolList, ToolsError> {
@@ -69,6 +91,20 @@ impl Guest for Agents {
                  Name the task to wait for or cancel it with other tools.",
                 true,
             ),
+            metadata(
+                "spawn_agent",
+                "Start an idle agent",
+                "Starts an agent without a prompt. Use message_agent with its task name. Cancel \
+                 the task to stop it. Inside a script the name and agent last only for that call.",
+                false,
+            ),
+            metadata(
+                "message_agent",
+                "Message an agent",
+                "Queues a prompt for a spawned agent and returns the response to that message. \
+                 Does not interrupt the agent.",
+                false,
+            ),
         ];
         Ok(ToolList {
             toolkits: vec![toolkit("default", &tools)],
@@ -83,58 +119,112 @@ impl Guest for Agents {
         _is_retry: bool,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
-        output_stream(async move {
-            if !matches!(
-                context.tool.name.as_str(),
-                "oneshot_agent" | "oneshot_agent_async"
-            ) {
-                return Ok(error_output("The tool is not available."));
-            }
-            match oneshot(&context, &input).await {
-                Ok(output) => Ok(output),
-                Err(Error::Input(message)) => Ok(error_output(message)),
-                Err(Error::Interrupted) => Ok(interrupted()),
+        let (mut writer, reader) = bindings::wit_stream::new();
+        drop(wit_bindgen::spawn_local(async move {
+            let result = match context.tool.name.as_str() {
+                "spawn_agent" => spawn(&context, &input).await,
+                "message_agent" => message(&context, &input).await.map(ToolEvent::Output),
+                "oneshot_agent" | "oneshot_agent_async" => {
+                    oneshot(&context, &input).await.map(ToolEvent::Output)
+                }
+                _ => Err(Error::Input("The tool is not available.".into())),
+            };
+            let event = match result {
+                Ok(ToolEvent::Detached(output)) => {
+                    drop(writer.write_one(Ok(ToolEvent::Detached(output))).await);
+                    Ok(ToolEvent::Suspended(None))
+                }
+                Ok(event) => Ok(event),
+                Err(Error::Input(message)) => Ok(ToolEvent::Output(error_output(message))),
+                Err(Error::Interrupted) => Ok(ToolEvent::Output(interrupted())),
                 Err(Error::Tools(error)) => Err(error),
-            }
-        })
+            };
+            drop(writer.write_one(event).await);
+        }));
+        reader
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
-    async fn interrupt(_context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
-        Ok(interrupted())
+    async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+        match context.tool.name.as_str() {
+            "spawn_agent" => Ok(ToolOutput {
+                content: Vec::new(),
+                structured_content: None,
+                is_error: false,
+            }),
+            "message_agent" => Ok(error_output(
+                "Stopped waiting. Queued messages are not withdrawn.",
+            )),
+            _ => Ok(interrupted()),
+        }
     }
 }
 
-/// Streams the output of an execution that does not detach.
-fn output_stream(
-    output: impl Future<Output = Result<ToolOutput, ToolsError>> + 'static,
-) -> StreamReader<Result<ToolEvent, ToolsError>> {
-    let (mut writer, reader) = bindings::wit_stream::new();
-    drop(wit_bindgen::spawn_local(async move {
-        drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
-    }));
-    reader
-}
-
-async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error> {
+async fn spawn(context: &ToolContext, input: &str) -> Result<ToolEvent, Error> {
     let config = Config::load(context).map_err(Error::Tools)?;
-    let input: Map<String, Value> = serde_json::from_str(input)?;
-    let is_async = context.tool.name == "oneshot_agent_async";
-    if !is_async && input.contains_key("task") {
-        return Err(Error::Input("unknown field `task`".into()));
+    let input: Spawn = serde_json::from_str(input)?;
+    if input.task.trim().is_empty() {
+        return Err(Error::Input("Choose a nonblank task name.".into()));
     }
-    let input: Input = serde_json::from_value(Value::Object(input))?;
-    if let Some(task) = &input.task {
-        bind_task(task).await?;
-    }
-    let role = roles::get(input.role.clone())
+    let (role, extensions) = child(&config, input.role, input.parameters, input.title).await?;
+    let scope = agents::spawn("agent".into(), input.task.clone(), role, extensions)
+        .await
+        .map_err(|error| match error.kind {
+            AgentsErrorKind::Conflict => Error::Input(format!(
+                "The task name {} is in use. Choose a different name.",
+                input.task
+            )),
+            AgentsErrorKind::AccessDenied => Error::Input(error.message),
+            AgentsErrorKind::ScopeClosed => Error::Interrupted,
+            _ => agents_error("failed to spawn agent", &error),
+        })?;
+    let ready = |text: String| ToolOutput {
+        content: vec![ContentBlock::Text(text)],
+        structured_content: None,
+        is_error: false,
+    };
+    Ok(match scope {
+        AgentScope::Task => ToolEvent::Detached(ready(format!("Agent {} is ready.", input.task))),
+        AgentScope::Local => ToolEvent::Output(ready(format!(
+            "Agent {} is ready for this call.",
+            input.task
+        ))),
+    })
+}
+
+async fn message(context: &ToolContext, input: &str) -> Result<ToolOutput, Error> {
+    let config = Config::load(context).map_err(Error::Tools)?;
+    let input: Message = serde_json::from_str(input)?;
+    let prompt = prompt(input.prompt, &input.attachments).await?;
+    let (agent, message) =
+        agents::message("message".into(), input.agent.clone(), config.roles, prompt)
+            .await
+            .map_err(|error| match error.kind {
+                AgentsErrorKind::AgentNotFound | AgentsErrorKind::ScopeClosed => {
+                    Error::Input(format!("Agent {} is not available.", input.agent))
+                }
+                AgentsErrorKind::AccessDenied | AgentsErrorKind::Conflict => {
+                    Error::Input(error.message)
+                }
+                _ => agents_error("failed to queue agent message", &error),
+            })?;
+    response(agent, message).await
+}
+
+async fn child(
+    config: &Config,
+    name: String,
+    parameters: Map<String, Value>,
+    title: Option<String>,
+) -> Result<(Configured, String), Error> {
+    let role = roles::get(name.clone())
         .await
         .map_err(|error| service_error("failed to read role", &error.message))?;
     let role = match role {
         Some(stored) if config.allows(&stored.role.name) => stored.role,
-        _ => return Err(Error::Input(unknown_role(&config, &input.role).await?)),
+        _ => return Err(Error::Input(unknown_role(config, &name).await?)),
     };
-    if let Some(name) = input.parameters.keys().find(|name| {
+    if let Some(name) = parameters.keys().find(|name| {
         !role
             .parameters
             .iter()
@@ -156,17 +246,27 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
         )));
     }
     let mut extensions = Map::new();
-    if let Some(title) = input.title {
+    if let Some(title) = title {
         extensions.insert("fleet.title".into(), title.into());
     }
-    if input.attachments.len() > ATTACHMENT_COUNT_LIMIT {
+    Ok((
+        Configured {
+            name: role.name,
+            config: Value::Object(parameters).to_string(),
+        },
+        Value::Object(extensions).to_string(),
+    ))
+}
+
+async fn prompt(text: String, attachments: &[String]) -> Result<Vec<ContentBlock>, Error> {
+    if attachments.len() > ATTACHMENT_COUNT_LIMIT {
         return Err(Error::Input(format!(
             "Attach at most {ATTACHMENT_COUNT_LIMIT} attachments."
         )));
     }
-    let mut prompt = vec![ContentBlock::Text(input.prompt)];
+    let mut prompt = vec![ContentBlock::Text(text)];
     let mut size = 0_u64;
-    for reference in &input.attachments {
+    for reference in attachments {
         let attachment = match fleet_kit::parse_blob_uri(reference) {
             Some(id) => attachment_metadata(id.into()).await?.map(|info| (id, info)),
             None => None,
@@ -186,16 +286,25 @@ async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error
     if size > ATTACHMENT_SIZE_LIMIT {
         return Err(Error::Input("Attach at most 40 MiB of attachments.".into()));
     }
-    let agent = agents::create(
-        "agent".into(),
-        Configured {
-            name: role.name,
-            config: Value::Object(input.parameters).to_string(),
-        },
-        Value::Object(extensions).to_string(),
-    )
-    .await
-    .map_err(|error| agents_error("failed to create agent", &error))?;
+    Ok(prompt)
+}
+
+async fn oneshot(context: &ToolContext, input: &str) -> Result<ToolOutput, Error> {
+    let config = Config::load(context).map_err(Error::Tools)?;
+    let input: Map<String, Value> = serde_json::from_str(input)?;
+    let is_async = context.tool.name == "oneshot_agent_async";
+    if !is_async && input.contains_key("task") {
+        return Err(Error::Input("unknown field `task`".into()));
+    }
+    let input: Input = serde_json::from_value(Value::Object(input))?;
+    if let Some(task) = &input.task {
+        bind_task(task).await?;
+    }
+    let (role, extensions) = child(&config, input.role, input.parameters, input.title).await?;
+    let prompt = prompt(input.prompt, &input.attachments).await?;
+    let agent = agents::create("agent".into(), role, extensions)
+        .await
+        .map_err(|error| agents_error("failed to create agent", &error))?;
     let message = agents::send("message".into(), agent, prompt)
         .await
         .map_err(|error| agents_error("failed to queue agent message", &error))?;
@@ -219,7 +328,15 @@ async fn bind_task(task: &str) -> Result<(), Error> {
 async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutput, Error> {
     let end = agents::wait_for_turn_end(agent, message)
         .await
-        .map_err(|error| agents_error("failed to wait for agent", &error))?;
+        .map_err(|error| match error.kind {
+            AgentsErrorKind::MessageNotFound => {
+                Error::Input("The agent stopped before taking the message.".into())
+            }
+            AgentsErrorKind::AgentNotFound => {
+                Error::Input("The agent is no longer available.".into())
+            }
+            _ => agents_error("failed to wait for agent", &error),
+        })?;
     let text = match end.payload {
         TurnEnd::Completed => {
             let events = agents::events(
@@ -371,17 +488,31 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
     });
     let mut required = vec!["role", "prompt"];
     let mut extensions = Map::from_iter([("fleet.title".into(), title.into())]);
-    if is_async {
-        properties
-            .as_object_mut()
-            .expect("properties are an object")
-            .insert(
-                "task".into(),
-                json!({
-                    "type": "string",
-                    "description": "A name for the task, unique among running tasks.",
-                }),
-            );
+    let properties = properties
+        .as_object_mut()
+        .expect("properties are an object");
+    if name == "spawn_agent" {
+        properties.remove("prompt");
+        properties.remove("attachments");
+        required = vec!["role"];
+    } else if name == "message_agent" {
+        properties.remove("role");
+        properties.remove("parameters");
+        properties.remove("title");
+        properties.insert(
+            "agent".into(),
+            json!({"type": "string", "description": "The task name given to spawn_agent."}),
+        );
+        required = vec!["agent", "prompt"];
+    }
+    if is_async || name == "spawn_agent" {
+        properties.insert(
+            "task".into(),
+            json!({
+                "type": "string",
+                "description": "A name for the task, unique among running tasks.",
+            }),
+        );
         required.push("task");
         extensions.insert("fleet.task_handle".into(), "task".into());
     }

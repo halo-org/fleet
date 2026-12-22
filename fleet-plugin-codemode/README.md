@@ -32,6 +32,47 @@ Give the role the [tasks plugin](../fleet-plugin-tasks) to `wait` for or `cancel
 not undo its effects. Interrupting just the turn leaves a detached call running. Through tool
 access a nested `execute` binds the outermost call and the caller still waits for its result.
 
+## Subagents
+
+Expose `spawn_agent` and `message_agent` from the [agents plugin](../fleet-plugin-agents)
+to the role. Grant `agents` and `agent_tasks` to that provider, alongside its
+usual blobs and read-only roles. Code Mode only needs its normal tool and blob
+access. These tools are different from `agent.send`, which messages the calling
+agent itself.
+
+For a child shared across scripts, have the model call `spawn_agent` directly
+with `{ "task": "editor", "role": "reviewer" }`. After the readiness acknowledgement,
+one `execute` can run:
+
+```js
+return await tools.message_agent({agent: 'editor', prompt: 'Review the draft.'});
+```
+
+A later `execute` can use the same name:
+
+```js
+return await tools.message_agent({agent: 'editor', prompt: 'Which fix matters most?'});
+```
+
+Cancel the **spawn** task with `tasks:cancel` when done. Ending a script does not
+stop that child. Cancelling a send does not recall accepted work.
+
+For children local to one `execute`, call `spawn_agent` inside the script:
+
+```js
+await tools.spawn_agent({task: 'a', role: 'reviewer'});
+await tools.spawn_agent({task: 'b', role: 'worker'});
+const ask = (agent, prompt) => tools.message_agent({agent, prompt});
+const review = await ask('a', 'Review the draft.');
+return await ask('b', `Revise the draft using this review: ${review}`);
+```
+
+Await each creation before using its name. Local names take precedence over
+parent tasks and do not bind task handles. They cannot be cancelled separately.
+The outermost call owns all of these children until it resolves or is interrupted,
+even if it detaches. No JavaScript context survives between executions. The usual
+nested-call ordering and replay rules below apply.
+
 ## Scripts
 
 The input's `code` is the body of an async function, so it can use `await` and `return`. It is
