@@ -1,0 +1,384 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { isDeepStrictEqual as equal } from 'node:util';
+import { check, frames, LIMIT, listen, packet } from './io.mjs';
+
+const profile = `---
+name: fleet
+description: Fleet assistant
+mainAgent: true
+subagent: false
+excludeDefaultComponents: true
+inheritCustomizations: false
+inheritMcp: false
+commandExecutionPolicy: "off"
+tools: []
+hooks: [guard.json]
+---
+`;
+
+function executable() {
+  const dirs = process.env.PATH.split(':').filter(isAbsolute);
+  const path = ['agy', 'antigravity'].flatMap(name => dirs.map(dir => join(dir, name))).find(existsSync);
+  if (!path) throw new Error('agy not installed on trusted PATH');
+  return realpathSync(path);
+}
+
+function configure(home, { system, tools }) {
+  const agents = join(home, '.gemini/config/agents');
+  mkdirSync(agents, { recursive: true });
+  mkdirSync(join(home, 'work'), { recursive: true });
+  writeFileSync(join(agents, 'fleet.md'), profile + system + '\n');
+  const hook = { type: 'command', command: 'fleet-hook' };
+  const fleet = { PreInvocation: [hook], PreToolUse: [{ matcher: '*', hooks: [hook] }], Stop: [hook] };
+  writeFileSync(join(agents, 'guard.json'), packet({ fleet }));
+  const enabledTools = tools.map(tool => tool.mcp.name);
+  const config = join(home, '.gemini/antigravity-cli');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, 'settings.json'), packet({
+    allowNonWorkspaceAccess: false,
+    permissions: {
+      allow: enabledTools.map(name => `mcp(fleet/${name})`),
+      deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)'],
+    },
+  }));
+}
+
+function counters(tokens) {
+  const cache_read = tokens.cachedReadTokens ?? 0;
+  const cache_write = tokens.cachedWriteTokens ?? 0;
+  return {
+    input: (tokens.inputTokens ?? 0) + cache_read + cache_write,
+    output: tokens.outputTokens ?? 0, cache_read, cache_write,
+  };
+}
+
+function reply(event, id) {
+  check(event.jsonrpc === '2.0' && event.id === id, 'wrong agy ACP reply');
+  check(!event.error, `agy ACP request ${id} failed: ${event.error?.code}`);
+  return event.result;
+}
+
+export class Job {
+  socket = resolve(randomBytes(8).toString('hex') + '.sock');
+  events = new PassThrough({ objectMode: true, highWaterMark: 32 });
+  listed = Promise.withResolvers();
+  steering = [];
+  invocations = 0;
+  expectedUsers = [];
+  usage = counters({});
+  used = 0;
+
+  constructor(home, context) {
+    this.home = home;
+    this.context = context;
+    this.tools = new Map(context.tools.map(tool => [tool.mcp.name, tool]));
+  }
+
+  async start(resume) {
+    check(!import.meta.dirname.includes(':'), 'invalid agy hook directory');
+    configure(this.home, this.context);
+    this.disconnect = await listen(this.socket, socket => this.peer(socket));
+    check(!this.failed, 'agy launch interrupted');
+    const args = [
+      'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet',
+    ];
+    const child = spawn(executable(), args, {
+      cwd: join(this.home, 'work'), stdio: ['pipe', 'pipe', 'ignore'],
+      env: {
+        HOME: this.home, PATH: import.meta.dirname, FLEET_AGY_HOOK: this.socket,
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_MODEL_API_MAX_RETRIES: '0',
+      },
+    });
+    await this.initialize(child, resume);
+  }
+
+  async initialize(child, resume) {
+    this.child = child;
+    this.exited = new Promise(resolve => {
+      child.once('exit', resolve);
+      child.on('error', () => {
+        if (!child.pid) resolve(null);
+        this.fail();
+      });
+    });
+    child.stdin.on('error', () => this.fail());
+    const output = frames(child.stdout, 'agy output');
+    const setup = async (id, method, params) => {
+      this.send(id, method, params);
+      for (;;) {
+        const { value: event, done } = await output.next();
+        if (done) throw new Error('agy exited before initialization');
+        if (!('method' in event)) return reply(event, id);
+        this.update(event);
+      }
+    };
+    const init = await setup(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+    check(init.protocolVersion === 1 && init.agentInfo.version === '1.6.1', 'unsupported agy ACP version');
+    this.capabilities = init.agentCapabilities.promptCapabilities;
+    this.session = resume;
+    const params = { cwd: join(this.home, 'work'), mcpServers: [] };
+    if (this.tools.size) {
+      const args = [join(import.meta.dirname, 'relay.mjs'), this.socket];
+      params.mcpServers.push({ name: 'fleet', command: process.execPath, args, env: [] });
+      params._meta = { antigravity: { eagerMcpServers: ['fleet'] } };
+    }
+    if (resume) params.sessionId = resume;
+    const opened = await setup(2, resume ? 'session/resume' : 'session/new', params);
+    const session = opened.sessionId;
+    check(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(session) && (!resume || resume === session),
+      'wrong agy session');
+    this.session = session;
+    if (this.tools.size) {
+      check(await Promise.race([this.listed.promise, this.exited]) === true, 'agy did not list Fleet tools');
+    }
+    const { model, thoughtLevel } = this.context;
+    const select = (id, configId, value) => setup(id, 'session/set_config_option', { sessionId: session, configId, value });
+    let options = await select(3, 'model', model);
+    if (thoughtLevel != null) options = await select(4, 'thought_level', thoughtLevel);
+    const current = id => options.configOptions.find(option => option.id === id)?.currentValue;
+    const level = current('thought_level');
+    check(current('model') === model && (thoughtLevel == null || level === thoughtLevel), 'wrong agy options');
+    check(opened.models.availableModels.some(m => m.modelId === `${model}-${level}`), 'unknown agy model');
+    this.read(output);
+  }
+
+  send(id, method, params) {
+    this.child.stdin.write(packet({ jsonrpc: '2.0', id, method, params }));
+  }
+
+  update(event) {
+    check(event.jsonrpc === '2.0' && event.method === 'session/update' && !('id' in event),
+      'unexpected agy ACP request or notification');
+    check(this.session && event.params.sessionId === this.session, 'wrong agy update session');
+    return event.params.update;
+  }
+
+  async read(output) {
+    try {
+      for await (const event of output) {
+        if (!this.events.write({ event })) await once(this.events, 'drain');
+      }
+    } catch (error) {
+      this.fail(error);
+    } finally {
+      this.events.end();
+    }
+  }
+
+  fail(error) {
+    if (this.failed) return;
+    this.failed = error ?? new Error('agy job stopped');
+    this.kill();
+  }
+
+  kill() {
+    this.child?.stdout.destroy();
+    this.child?.kill('SIGKILL');
+  }
+
+  async close() {
+    clearTimeout(this.timer);
+    this.disconnect?.();
+    this.events.destroy();
+    this.kill();
+    await this.exited;
+  }
+
+  async peer(socket) {
+    try {
+      for await (const request of frames(socket, 'agy hook or MCP request')) {
+        if ('hookEventName' in request) {
+          socket.end(packet(this.hook(request)));
+          return;
+        }
+        const reply = this.mcp(request, socket);
+        if (reply && !socket.write(packet(reply))) await once(socket, 'drain');
+        if (reply && request.method === 'tools/list') this.listed.resolve(true);
+      }
+      check(this.pending?.socket !== socket, 'lost MCP callback');
+      socket.end();
+    } catch (error) {
+      socket.end(packet({ decision: 'deny', reason: 'Invalid Fleet hook or MCP request' }));
+      this.fail(error);
+    }
+  }
+
+  hook(event) {
+    check(this.session && event.rootConversationId === this.session && event.conversationId === this.session,
+      'wrong agy hook session');
+    if (event.hookEventName === 'PreInvocation' && !this.invocations) {
+      check(event.modelName.startsWith(`${this.context.model}-`), 'wrong agy model family');
+      this.hookModel = event.modelName;
+    }
+    check(this.prompted && !this.stop && this.hookModel && event.modelName === this.hookModel,
+      'unexpected agy hook or model');
+    if (event.hookEventName === 'Stop') {
+      check(event.fullyIdle && !event.continuationActive && event.terminationReason, 'ambiguous agy stop');
+      this.stop = event.terminationReason;
+      return { decision: 'stop' };
+    }
+    if (event.hookEventName === 'PreInvocation') {
+      check(!this.pending && event.invocationNum === this.invocations, 'unexpected agy invocation');
+      this.invocations++;
+      this.expectedUsers = this.expectedUsers.concat(this.steering);
+      return { injectSteps: this.steering.splice(0).map(userMessage => ({ userMessage })) };
+    }
+    const { name, args, id } = event.toolCall;
+    check(event.hookEventName === 'PreToolUse' && this.invocations && !this.pending && !this.guard && id &&
+      this.offered(name) && typeof args.toolSummary === 'string', 'unexpected native tool');
+    this.guard = { name, args, id };
+    return {};
+  }
+
+  offered(name) {
+    const prefix = 'mcp_fleet_';
+    return name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
+  }
+
+  mcp({ id, method, params }, socket) {
+    check(method !== 'notifications/cancelled', 'agy canceled the callback');
+    if (id === undefined) return;
+    const reply = { jsonrpc: '2.0', id };
+    switch (method) {
+      case 'initialize':
+        reply.result = {
+          protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+          serverInfo: { name: 'fleet', version: '1' },
+        };
+        break;
+      case 'tools/list':
+        reply.result = { tools: this.context.tools.map(tool => tool.mcp) };
+        break;
+      case 'tools/call': {
+        const { _meta, name, arguments: input = {} } = params;
+        check(this.session && _meta['antigravity.google/conversation_id'] === this.session &&
+          _meta['antigravity.google/root_conversation_id'] === this.session, 'wrong MCP session');
+        check(!this.pending && !this.stop && !this.events.writableEnded && this.tools.has(name) &&
+          this.guard?.name === `mcp_fleet_${name}`, 'unexpected MCP request');
+        const { toolSummary, ...authorized } = this.guard.args;
+        check(equal(input, authorized), 'mismatched MCP arguments');
+        const call = { id: randomBytes(16).toString('hex'), index: this.tools.get(name).index, input };
+        this.pending = { call, socket, reply };
+        this.events.write({ call });
+        return;
+      }
+      case 'ping':
+        reply.result = {};
+        break;
+      default:
+        reply.error = { code: -32601, message: 'Method not found' };
+    }
+    return reply;
+  }
+
+  holding(call) {
+    return !this.failed && this.child.exitCode === null && this.child.signalCode === null &&
+      this.pending?.socket.writable && !this.pending.socket.readableEnded && equal(call, this.pending.call);
+  }
+
+  observe(update) {
+    switch (update.sessionUpdate) {
+      case 'agent_thought_chunk':
+      case 'agent_message_chunk':
+        check(update.content.type === 'text', 'unexpected agy response content');
+        return { type: update.sessionUpdate === 'agent_thought_chunk' ? 'reasoning' : 'text', text: update.content.text };
+      case 'user_message_chunk':
+        check(update.content.type === 'text' && this.expectedUsers.shift() === update.content.text,
+          'unexpected agy steering echo');
+        break;
+      case 'usage_update': {
+        const tokens = update._meta?.antigravity?.turnUsage;
+        if (tokens) {
+          this.usage = counters(tokens);
+          this.used = update.used;
+        }
+        break;
+      }
+      case 'tool_call':
+        check(this.offered(update.name) && !this.announced, 'unexpected native tool');
+        this.announced = { name: update.name, args: update.rawInput, id: update.toolCallId };
+        break;
+      case 'tool_call_update':
+        check(this.announced && update.toolCallId === this.announced.id && update.name === this.announced.name,
+          'unexpected native tool');
+        if (['completed', 'failed'].includes(update.status)) {
+          check(update.status === this.announced.expectedStatus, 'unexpected agy tool outcome');
+          this.announced = null;
+        }
+        break;
+      default:
+        check(['available_commands_update', 'session_info_update', 'config_option_update']
+          .includes(update.sessionUpdate), 'unexpected agy update');
+    }
+  }
+
+  async advance(result, messages, preview) {
+    if (!result) {
+      const text = messages.map(message => message.text).join('\n\n');
+      const prompt = [{ type: 'text', text }, ...messages.flatMap(message => message.media)];
+      this.prompted = true;
+      this.send(5, 'session/prompt', { sessionId: this.session, prompt });
+    } else {
+      const { socket, reply } = this.pending;
+      this.pending = null;
+      this.announced.expectedStatus = result.error ? 'failed' : 'completed';
+      reply.result = { content: [{ type: 'text', text: result.text }, ...result.media], isError: result.error };
+      socket.write(packet(reply));
+    }
+
+    const before = this.usage;
+    const blocks = [];
+    let size = 0;
+    let final = false;
+    let call;
+    for await (const item of this.events.iterator({ destroyOnReturn: false })) {
+      if (this.failed) throw this.failed;
+      const { event } = item;
+      if (final) {
+        check(event && this.update(event).sessionUpdate === 'session_info_update', 'extra agy output');
+      } else if (item.call) {
+        call = item.call;
+      } else if (!('method' in event)) {
+        const answer = reply(event, 5);
+        check(answer.stopReason === 'end_turn', 'incomplete agy prompt');
+        if (answer.usage) this.usage = counters(answer.usage);
+        final = true;
+        this.child.stdin.end();
+      } else {
+        const delta = this.observe(this.update(event));
+        if (delta?.text) {
+          size += Buffer.byteLength(delta.text);
+          check(size <= LIMIT, 'agy response too large');
+          if (blocks.at(-1)?.type !== delta.type) blocks.push({ type: delta.type, text: '' });
+          blocks.at(-1).text += delta.text;
+          preview(blocks.length - 1, delta);
+        }
+      }
+      if (call && this.announced) {
+        check(equal(this.announced, this.guard), 'mismatched agy tool announcement');
+        this.guard = null;
+        break;
+      }
+    }
+    if (this.failed) throw this.failed;
+    if (!call) {
+      check(this.stop !== 'ERROR', 'agy root Stop reported ERROR; reconcile native and Fleet history');
+      check(final && await this.exited === 0 && !this.failed && this.stop === 'NO_TOOL_CALL' && this.invocations &&
+        !this.pending && !this.guard && !this.steering.length && !this.expectedUsers.length && !this.announced,
+        'incomplete agy task');
+    } else {
+      check(!final && !this.stop && !this.guard && this.holding(call), 'incomplete agy callback');
+    }
+    const usage = { context: this.used };
+    for (const [key, value] of Object.entries(this.usage)) {
+      check(value >= before[key], 'agy turn usage regressed');
+      usage[key] = value - before[key];
+    }
+    return { call, blocks, usage };
+  }
+}
