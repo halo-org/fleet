@@ -8,6 +8,7 @@ use crate::{
     response::Response,
 };
 use core::assert_matches;
+use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 
 fn context() -> ModelContext {
@@ -42,7 +43,10 @@ fn provenance() -> ModelProvenance {
 #[test]
 fn callbacks_can_only_select_offered_tools() {
     let context = context();
-    let bytes = crate::request::encode(&context, "agy:test", None, &[]).unwrap();
+    let bytes = crate::request::encode(&context, "agy:test", None, &[])
+        .now_or_never()
+        .unwrap()
+        .unwrap();
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     let tools = request["context"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
@@ -111,13 +115,19 @@ fn detached_output_is_data_not_steering() {
             vec![ContentBlock::Text("second".into())],
         )),
     ];
-    let bytes = crate::request::encode(&context, "agy:test", None, &input).unwrap();
+    let bytes = crate::request::encode(&context, "agy:test", None, &input)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(request["token"], "checkpoint");
     assert_eq!(request["messages"], json!(["first", "second"]));
     assert_eq!(request["result"]["text"], "background data");
     input.push(ModelInput::ToolResult(result));
-    let error = crate::request::encode(&context, "agy:test", None, &input).unwrap_err();
+    let error = crate::request::encode(&context, "agy:test", None, &input)
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
     assert_matches!(error.recovery, Recovery::Never);
 }
 
@@ -127,6 +137,9 @@ fn foreign_tokens_request_a_rebuild() {
         token: "foreign".into(),
         provenance: provenance(),
     };
-    let error = crate::request::encode(&context(), "agy:other", Some(previous), &[]).unwrap_err();
+    let error = crate::request::encode(&context(), "agy:other", Some(previous), &[])
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
     assert_matches!(error.kind, ModelsErrorKind::InvalidContinuation);
 }

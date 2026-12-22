@@ -1,7 +1,8 @@
 # agy models: ACP experiment
 
-Scratch only, based on #122 at `74415e8`. **Keep print for now.** See
-[the comparison](ACP.md) for measurements and limitations.
+Scratch only. See [PNG tool results and native steering](IMAGES.md) for this
+branch's experiment on top of `fc4cb75`. The earlier [ACP and print
+comparison](ACP.md) was based on #122 at `74415e8`. **Keep print for now.**
 
 Fleet wraps **one whole stock Antigravity CLI task**, not a model endpoint. agy owns
 inference, its internal loop, native conversation and compaction. Fleet supplies the
@@ -32,6 +33,9 @@ new API or server policy here. The build includes agy but OCI publication does n
   roles and callers. A separate directory or a different workspace ID alone is
   not isolation. Restrict network access, protect sockets, enforce quotas and
   own retention, cleanup, revocation and draining of the entire process tree.
+- To exercise PNG delivery, grant the model read-only `blobs` access to
+  the store used for tool results. Without this grant or above the lab's
+  1 MiB read limit the model adapter sends the old text reference instead.
 - The Linux image needs system `python3` (3.11+ with the standard library) and
   a verified, unmodified 1.6.1 Linux x64 CLI as `agy` or `antigravity` on a
   trusted absolute PATH. No Fleet scripts or service need provisioning. Allow
@@ -144,7 +148,11 @@ losing a live callback requires reconciliation, not automatic replay.
    usage is absent. Only a nonempty answer with `end_turn` and clean exit emits
    `ResponseEnd`. A later task starts another ACP process and uses `session/load`.
    Load updates aren't new work. Initial client messages are
-   joined in order. Attachments are references only. No private reasoning import.
+   joined in order. User attachments are references only. This scratch build
+   uses the model's read-only blob capability for a successful tool result of
+   exactly text then one typed PNG (1 MiB test cap). It appends the image to
+   that MCP reply. Other attachment shapes remain references. No private
+   reasoning import.
 
 `Yield` ends the stream, not the turn. It is not a wait or a poll. It requests
 ordinary reconciliation with `ends_turn = false`. Synchronous calls still block,
@@ -227,7 +235,8 @@ uses loopback only and disposable homes and work directories. Only the stock CLI
 is on the fixture's additional PATH. No runtime files or running worker are
 provided. The test workspace injects dummy-key Gemini settings at subprocess
 launch. The fixture observes mock SSE requests. It runs
-`fleet_core::run`, the file store and both Wasm plugins with a fixed test binding,
+`fleet_core::run`, the file store and the host and agy Wasm plugins (plus
+`tools` for the image experiment) with a fixed test binding,
 not a deployment sandbox. It checks clean staging, owner contention, concurrent
 startup, rejected symlinks, shutdown with an open relay, abrupt provider loss, launch retry,
 hook denial, replacement of an unsubmitted checkpoint, committed calls,

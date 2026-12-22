@@ -4,8 +4,8 @@
     reason = "test doubles for the isolated agy fixture"
 )]
 use crate::{
-    Wasm, WasmCapabilities, WasmCommand, WasmError, WasmMount, WasmProcessAccess, WasmRegistry,
-    WasmWorkspaceAccess,
+    Wasm, WasmBlobs, WasmCapabilities, WasmCommand, WasmError, WasmMount, WasmProcessAccess,
+    WasmRegistry, WasmWorkspaceAccess,
 };
 use core::error::Error;
 use fleet_core::{
@@ -16,8 +16,8 @@ use fleet_core::{
     Toolkit, ToolkitName, Tools, TurnEnd,
 };
 use fleet_kit::{
-    RoleStore as _, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand, WorkspaceContext,
-    WorkspaceProcess, WorkspaceWrite, Workspaces as _,
+    Blobs as _, RoleStore as _, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand,
+    WorkspaceContext, WorkspaceProcess, WorkspaceWrite, Workspaces as _,
 };
 use fleet_store::Store;
 use futures_util::{Stream, TryStreamExt as _, stream};
@@ -57,8 +57,16 @@ impl WorkspaceAccess for Fixed {
             .await
     }
 
-    async fn read(&self, _: &WorkspaceBinding, _: &str, _: u64) -> Result<Vec<u8>, WasmError> {
-        panic!("no file access")
+    async fn read(
+        &self,
+        binding: &WorkspaceBinding,
+        path: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, WasmError> {
+        assert_eq!(binding, &self.binding);
+        assert_eq!(binding.context.agent_id, 42.into());
+        assert_eq!(path, "screen.png");
+        self.host.read(&binding.context, path, limit).await
     }
 
     async fn write(&self, _: &WorkspaceBinding, _: &WorkspaceWrite) -> Result<(), WasmError> {
@@ -71,7 +79,7 @@ impl WorkspaceAccess for Fixed {
     }
 }
 
-fn providers() -> (WasmRegistry, impl Fn() -> WasmRegistry) {
+fn providers(blobs: Option<WasmBlobs>) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
     let network = fs::read_to_string("/proc/net/dev").unwrap();
     assert_eq!(network.lines().skip(2).count(), 1);
     assert!(network.contains("lo:"));
@@ -157,6 +165,7 @@ fn providers() -> (WasmRegistry, impl Fn() -> WasmRegistry) {
         let registry = WasmRegistry::new();
         let capabilities = WasmCapabilities {
             workspace_access,
+            blobs: blobs.clone(),
             workers: true,
             ..WasmCapabilities::default()
         };
@@ -286,7 +295,7 @@ impl ErrorHandler for Check {
     }
 }
 
-async fn setup(store: &Store) -> (ModelContext, ModelInput) {
+async fn create(store: &Store, alias: &str, name: &str) -> (Role, Message) {
     let role = Role {
         name: "probe".into(),
         parameters: BTreeMap::new(),
@@ -295,10 +304,10 @@ async fn setup(store: &Store) -> (ModelContext, ModelInput) {
             config: JsonObject::new(),
         },
         tools: BTreeMap::from([(
-            "square".into(),
+            alias.into(),
             RoleTool {
                 tool: Configured {
-                    name: "square".into(),
+                    name: name.into(),
                     config: JsonObject::new(),
                 },
                 is_hidden: false,
@@ -313,7 +322,7 @@ async fn setup(store: &Store) -> (ModelContext, ModelInput) {
     let agent = Agent {
         id: 42.into(),
         role: Configured {
-            name: role.name,
+            name: role.name.clone(),
             config: JsonObject::new(),
         },
         extensions: JsonObject::new(),
@@ -328,6 +337,11 @@ async fn setup(store: &Store) -> (ModelContext, ModelInput) {
         .create_agent("create", &agent, Some(&message))
         .await
         .unwrap();
+    (role, message)
+}
+
+async fn setup(store: &Store) -> (ModelContext, ModelInput) {
+    let (role, message) = create(store, "square", "square").await;
     let (mut tools, _) = Square(store.clone())
         .load(&["square".into()], &[])
         .await
@@ -335,7 +349,7 @@ async fn setup(store: &Store) -> (ModelContext, ModelInput) {
     let tool = tools.pop().unwrap();
     let context = ModelContext {
         model: role.model,
-        agent_id: agent.id,
+        agent_id: 42.into(),
         system_prompt: role.system_prompt,
         tools: vec![ModelTool {
             key: ToolKey::Tool("square".into()),
@@ -346,6 +360,137 @@ async fn setup(store: &Store) -> (ModelContext, ModelInput) {
         role_extensions: JsonObject::new(),
     };
     (context, ModelInput::User(message.origin, message.content))
+}
+
+fn read_tools(store: Store) -> WasmRegistry {
+    let wasm = Wasm::new().unwrap();
+    let modules = env::var("FLEET_TEST_WASM").unwrap();
+    let load = |name: &str, capabilities| {
+        let bytes = fs::read(format!("{modules}/fleet_plugin_{name}.wasm")).unwrap();
+        wasm.provider(
+            &wasm.compile(&bytes).unwrap(),
+            &JsonObject::new(),
+            capabilities,
+        )
+        .unwrap()
+    };
+    let host = WasmRegistry::new();
+    let root = env::current_dir().unwrap();
+    host.insert(
+        "host",
+        load(
+            "host",
+            WasmCapabilities {
+                filesystem: vec![
+                    WasmMount {
+                        host_path: root.join("workspace"),
+                        guest_path: "/workspace".into(),
+                        read_only: true,
+                    },
+                    WasmMount {
+                        host_path: root.join("tool-state"),
+                        guest_path: "/state".into(),
+                        read_only: false,
+                    },
+                ],
+                ..WasmCapabilities::default()
+            },
+        ),
+    )
+    .unwrap();
+    let access = WasmWorkspaceAccess::new(move |agent_id| {
+        assert_eq!(agent_id, 42.into());
+        Fixed {
+            host: host.clone(),
+            binding: WorkspaceBinding {
+                context: WorkspaceContext {
+                    workspace: Configured {
+                        name: "host:default".into(),
+                        config: json!({"cwd": "/workspace"}).as_object().unwrap().clone(),
+                    },
+                    id: 1.into(),
+                    agent_id,
+                },
+                directory: None,
+            },
+        }
+    });
+    let registry = WasmRegistry::new();
+    registry
+        .insert(
+            "tools",
+            load(
+                "tools",
+                WasmCapabilities {
+                    workspace_access: Some(access),
+                    blobs: Some(
+                        WasmBlobs::new(store.clone())
+                            .with_agents(move |id, _| store.agent_blobs(id)),
+                    ),
+                    ..WasmCapabilities::default()
+                },
+            ),
+        )
+        .unwrap();
+    registry
+}
+
+#[tokio::test]
+#[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
+async fn image() {
+    let store = Store::open("events.redb").unwrap();
+    create(&store, "read", "tools:read").await;
+    let blobs = env::var_os("NO_MODEL_BLOBS")
+        .is_none()
+        .then(|| WasmBlobs::new(store.clone()));
+    let (_, registry) = providers(blobs);
+    let models = registry();
+    let tools = read_tools(store.clone());
+    fleet_core::run(Check, Check, &store, &store, &models, &tools).await;
+    models.shutdown().await;
+    let events = history(&store).await;
+    let [
+        EventPayload::Input(..),
+        EventPayload::ModelResponse(_),
+        EventPayload::ModelResponse(step),
+        EventPayload::ToolResult(result),
+        EventPayload::Compaction(_),
+        EventPayload::ModelResponse(answer),
+        EventPayload::TurnEnd(TurnEnd::Completed),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected history {events:?}");
+    };
+    let [ModelOutput::ToolCall(call)] = step.output.as_slice() else {
+        panic!("expected read")
+    };
+    assert_eq!(call.tool, ToolKey::Tool("read".into()));
+    assert_eq!(
+        call.input,
+        *json!({"path":"screen.png"}).as_object().unwrap()
+    );
+    assert_eq!(call.id, result.call_id);
+    assert!(!result.output.is_error);
+    let [
+        ContentBlock::Text(description),
+        ContentBlock::Attachment(file),
+    ] = result.output.content.as_slice()
+    else {
+        panic!("unexpected result {result:?}");
+    };
+    assert_eq!(description, "screen.png: image/png image, 960x540 pixels.");
+    assert_eq!(file.media_type, "image/png");
+    let bytes = store.read(file.blob_id, 1024 * 1024).await.unwrap();
+    let original = fs::read("workspace/screen.png").unwrap();
+    assert_eq!(bytes, original);
+    println!(
+        "Committed read {} -> text: {description} attachment: fleet://blob/{} ({}, {} bytes)",
+        String::from(call.id.clone()),
+        u128::from(file.blob_id),
+        file.media_type,
+        bytes.len()
+    );
+    assert_eq!(answer.output, [ModelOutput::Text("ANSWER_2".into())]);
 }
 
 async fn history(store: &Store) -> Vec<EventPayload> {
@@ -371,7 +516,7 @@ async fn startup(
     input: ModelInput,
     cold: bool,
 ) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
-    let (unbound, registry) = providers();
+    let (unbound, registry) = providers(None);
     let mut models = registry();
     let input = [input];
     let denied = unbound
@@ -498,7 +643,7 @@ async fn check_retries(models: &WasmRegistry, context: &ModelContext, prefix: &[
 async fn native_tool() {
     let store = Store::open("events.redb").unwrap();
     let (context, input) = setup(&store).await;
-    let (_, registry) = providers();
+    let (_, registry) = providers(None);
     let models = registry();
     let literal = ModelInput::User(
         MessageOrigin::Client,

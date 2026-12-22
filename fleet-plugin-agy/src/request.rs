@@ -1,14 +1,18 @@
 use crate::{
     ModelsError, ModelsErrorKind,
-    bindings::fleet::providers::types::{
-        ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput, ModelTool,
-        ToolKey,
+    bindings::fleet::providers::{
+        blobs::{self, BlobsErrorKind},
+        types::{
+            ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput, ModelTool,
+            ToolKey,
+        },
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fleet_models::{ToolNameRules, ToolNames};
 use serde_json::{Value, json};
 
-pub fn encode(
+pub async fn encode(
     context: &ModelContext,
     provider: &str,
     continuation: Option<ModelContinuation>,
@@ -52,7 +56,7 @@ pub fn encode(
                 if token.is_some() && result.is_none() && messages.is_empty() =>
             {
                 let output = &value.output;
-                let mut body = text(&output.content);
+                let (mut body, image) = tool_content(item, &output.content).await?;
                 if body.is_empty()
                     && let Some(structured) = &output.structured_content
                 {
@@ -61,6 +65,7 @@ pub fn encode(
                 result = Some(json!({
                     "id": value.call_id,
                     "text": body,
+                    "image": image,
                     "error": output.is_error,
                     "detached": matches!(item, ModelInput::ToolCallDetached(_)),
                 }));
@@ -88,6 +93,31 @@ pub fn encode(
     })
     .to_string()
     .into_bytes())
+}
+
+async fn tool_content(
+    item: &ModelInput,
+    blocks: &[ContentBlock],
+) -> Result<(String, Option<Value>), ModelsError> {
+    if let ModelInput::ToolResult(result) = item
+        && !result.output.is_error
+        && let [
+            ContentBlock::Text(description),
+            ContentBlock::Attachment(file),
+        ] = blocks
+        && file.media_type == "image/png"
+    {
+        match blobs::read(file.blob_id, 1024 * 1024).await {
+            Ok(png) => {
+                let image =
+                    json!({"type": "image", "mimeType": "image/png", "data": STANDARD.encode(png)});
+                return Ok((description.clone(), Some(image)));
+            }
+            Err(e) if matches!(e.kind, BlobsErrorKind::Denied | BlobsErrorKind::TooLarge) => {}
+            Err(e) => return Err(crate::error(format!("read agy tool image: {}", e.message))),
+        }
+    }
+    Ok((text(blocks), None))
 }
 
 fn text(blocks: &[ContentBlock]) -> String {

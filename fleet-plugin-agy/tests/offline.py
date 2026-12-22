@@ -43,3 +43,16 @@ async def offline(*argv, env, **kwargs):
 
 
 asyncio.create_subprocess_exec = offline
+
+# Observe the worker's outgoing ACP prompts and MCP replies in the image test only.
+if Path("sent.jsonl").is_file():
+    send_frame = asyncio.StreamWriter.write
+
+    def trace_frame(writer, data):
+        msg = json.loads(data)
+        if msg.get("method") == "session/prompt" or "content" in msg.get("result", {}):
+            with Path("sent.jsonl").open("ab") as frames:
+                frames.write(data)
+        send_frame(writer, data)
+
+    asyncio.StreamWriter.write = trace_frame

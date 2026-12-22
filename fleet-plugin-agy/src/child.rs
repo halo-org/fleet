@@ -28,7 +28,7 @@ pub async fn run(
         return Err(crate::error("agy model not configured"));
     }
     let provider = format!("agy:{}", config.provider_id);
-    let request = crate::request::encode(context, &provider, continuation, input)?;
+    let request = crate::request::encode(context, &provider, continuation, input).await?;
     let binding = workspace_access::open()
         .await
         .map_err(|e| crate::error(format!("open private agy workspace: {}", e.message)))?;

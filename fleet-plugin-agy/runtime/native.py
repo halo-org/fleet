@@ -317,10 +317,10 @@ class Job:
             _, writer, reply = self.pending
             self.pending = None
             self.steering.extend(messages)
-            reply["result"] = {
-                "content": [{"type": "text", "text": result["text"]}],
-                "isError": result["error"],
-            }
+            content = [{"type": "text", "text": result["text"]}]
+            if result["image"]:
+                content.append(result["image"])
+            reply["result"] = {"content": content, "isError": result["error"]}
             writer.write(packet(reply))
             await writer.drain()
 
