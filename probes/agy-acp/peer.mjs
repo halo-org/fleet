@@ -52,6 +52,7 @@ if (process.argv[1] === '/probe/peer.mjs') {
     let answer = {};
     if (event.hookEventName === 'PreToolUse') {
       if (action === 'broken') process.exit(1);
+      if (action === 'allow') answer = { decision: 'allow' };
       if (action === 'block') answer = { decision: 'deny', reason: 'GUARD_MARK' };
     } else if (event.invocationNum === 1) {
       answer = { injectSteps: [{ userMessage: 'STEER_MARK' }] };

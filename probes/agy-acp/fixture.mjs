@@ -9,7 +9,7 @@ const url = 'http://127.0.0.1:39193/fleet';
 const node = '/probe/node';
 const peer = '/probe/peer.mjs';
 
-export function setup({ transport, policy, hook, inherit, ambient, components, readOnly }) {
+export function setup({ transport, policy, hook, matcher = '*', steer = true, inherit, ambient, components, readOnly }) {
   const home = mkdtempSync('/tmp/session-');
   const cwd = readOnly ? '/empty' : home + '/work';
   const config = home + '/.gemini/config';
@@ -49,7 +49,7 @@ ROLE_MARK
   if (hook) {
     const command = { type: 'command', command: `${node} ${peer} hook ${home}/hooks ${hook}` };
     writeFileSync(agents + '/guard.json', JSON.stringify({ fleet: {
-      PreInvocation: [command], PreToolUse: [{ matcher: '*', hooks: [command] }],
+      PreInvocation: steer ? [command] : [], PreToolUse: [{ matcher, hooks: [command] }],
     } }));
   }
 
@@ -83,7 +83,7 @@ async function body(request) {
   return JSON.parse(text);
 }
 
-export async function listen() {
+export async function listen(respond = reply) {
   const mcp = [];
   const tools = createServer(async (req, res) => {
     if (req.url.startsWith('/.well-known/')) {
@@ -97,7 +97,7 @@ export async function listen() {
     const message = await body(req);
     console.log('http', JSON.stringify(message));
     mcp.push(message);
-    const answer = reply(message);
+    const answer = respond(message);
     if (!answer) return res.writeHead(202).end();
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(answer));
   });
@@ -114,6 +114,7 @@ export async function listen() {
       requests.push({ url: req.url, ...request });
       part = script.shift();
       assert(part, 'unscripted model request');
+      console.log('proposal', JSON.stringify(part));
     } else {
       console.log('aux', JSON.stringify(request.contents));
     }

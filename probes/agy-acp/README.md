@@ -1,5 +1,9 @@
 # Fleet as a client of stock agy 1.6.1
 
+**Follow-up:** [Eager vs default ACP tools](EAGER.md) tests direct MCP
+schemas, permissions and image results without a prompt catalog. The
+original ACP cases below omit `eagerMcpServers`.
+
 **Use ACP for the conversation. For Fleet tools, add one scoped HTTP MCP
 endpoint if reachable, otherwise a trusted stdio server.** No MCP at all for
 an observer UI. I couldn't get tools over the ACP pipe itself. The big saving
@@ -44,7 +48,8 @@ MCP uses a separate loopback port; local metadata discovery gets 404. No login,
 live service, credentials or real effects. This is not a production sandbox.
 
 `client`, `acp` and `print` trace the UI wire. `gemini` is the actual model
-request; `aux` (title) is separate. `http` logs MCP live; `stdio.log` and
+request; `proposal` is the scripted response part and `aux` (title) is
+separate. `http` logs MCP live; `stdio.log` and
 `hook.log` are read back after exit, not interleaved by time. `PASS` reports
 first-request declarations and counts of permissions, MCP calls and loop
 requests. The fake intentionally proposes calls even when not declared.

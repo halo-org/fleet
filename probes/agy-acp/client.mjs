@@ -44,7 +44,7 @@ export async function run({ acp, cwd, env, ...options }) {
   }
 }
 
-async function session(send, read, cwd, { servers, load, append, configure, decide, text }) {
+async function session(send, read, cwd, { servers, load, append, eager, configure, beforePrompt, decide, text }) {
   let id = 0;
   const updates = [];
   const permissions = [];
@@ -74,7 +74,10 @@ async function session(send, read, cwd, { servers, load, append, configure, deci
   const init = await rpc('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(init.agentInfo.version, '1.6.1');
   const setup = { cwd, mcpServers: servers };
-  if (append) setup._meta = { antigravity: { systemPrompt: { append } } };
+  const antigravity = {};
+  if (eager) antigravity.eagerMcpServers = ['fleet'];
+  if (append) antigravity.systemPrompt = { append };
+  if (eager || append) setup._meta = { antigravity };
   const info = load ? await rpc('session/load', { ...setup, sessionId: load })
                     : await rpc('session/new', setup);
   const { sessionId } = info;
@@ -83,6 +86,7 @@ async function session(send, read, cwd, { servers, load, append, configure, deci
     await rpc('session/set_config_option', { sessionId, configId: 'model', value: 'gemini-3.8-flash' });
     await rpc('session/set_mode', { sessionId, modeId: 'plan' });
   }
+  if (beforePrompt) await beforePrompt();
   const replay = updates.splice(0);
   const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
   return { sessionId, init, info, replay, updates, permissions, result };

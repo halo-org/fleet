@@ -26,5 +26,7 @@ env -i PATH=/usr/bin:/usr/sbin:/bin unshare -Urnmpf --kill-child bash -eu -c '
     done
     mount --bind "$PWD" /run/probe
     mount -o remount,bind,ro /run/probe
-    exec chroot /run /usr/bin/setpriv --bounding-set=-all --no-new-privs /probe/node /probe/probe.mjs "$@"
+    entry=probe
+    if [[ ${1:-} == eager ]]; then entry=eager; shift; fi
+    exec chroot /run /usr/bin/setpriv --bounding-set=-all --no-new-privs /probe/node "/probe/$entry.mjs" "$@"
 ' bash "$@" </dev/null
