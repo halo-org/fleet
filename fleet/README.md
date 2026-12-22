@@ -1548,6 +1548,15 @@ is not a retry, so `is-retry` is false, but a retry of it, such as after a resta
 Intervals, schedules and time zones are up to the tool, which can read the time through
 `wasi:clocks/system-clock`.
 
+An async or detached call can also suspend without a time. Only interruption runs it
+again, through `interrupt`. This schedules no alarm and does not prevent idle shutdown,
+even with open child scopes. Fleet still reconciles closing scopes before idle shutdown
+and on restart.
+
+If a blocking call tries to suspend without a time, Fleet logs the error and
+[stalls the agent](#stalled-agents) without a deadline. The reason is `tool_error` or
+`toolkit_error`. Fix the plugin, then resume the agent to retry the call.
+
 Suspending adds no event, so the model does not see it, and is independent of detaching. A
 blocking call that suspends keeps the turn waiting, as one that is still running does. A detached
 or async call that suspends does not delay the turn. Interrupts treat a suspended call as any

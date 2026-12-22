@@ -315,6 +315,15 @@ impl Fleet {
                         continue;
                     }
                 }
+                // The runtime may have closed a scope since the last background sweep.
+                match state.store.reconcile_agent_scopes().await {
+                    Ok(0) => {}
+                    Ok(_) => continue,
+                    Err(error) => {
+                        eprintln!("Could not settle agent scopes: {}", ErrorChain(&error));
+                        continue;
+                    }
+                }
                 if state.idle_handler.try_shutdown(last_activity) {
                     return;
                 }
@@ -2205,6 +2214,49 @@ mod tests {
             assert!(crate::fleet::now() >= until);
             let state = fleet.state.store.agent_state(1.into()).await.unwrap();
             assert!(!state.unwrap().is_stalled);
+        });
+    }
+
+    #[test]
+    fn idle_shutdown_preserves_a_suspended_call_and_its_child() {
+        use fleet_kit::Agents as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = fleet().await.state.store.clone();
+            let response = ModelResponse {
+                output: vec![ModelOutput::ToolCall(tool_call("call", true))],
+                ..model_response("")
+            };
+            store.consume_messages(1.into(), None, true).await.unwrap();
+            store
+                .append_model_response(1.into(), 0.into(), true, &response)
+                .await
+                .unwrap();
+            let access = store.agent_access(1.into()).for_call("call".into());
+            let role = Configured {
+                name: "child".into(),
+                config: JsonObject::new(),
+            };
+            let child = access
+                .create("child", &role, &JsonObject::new())
+                .await
+                .unwrap();
+            store
+                .suspend_tool_call(1.into(), &"call".into(), None)
+                .await
+                .unwrap();
+            let fleet = Fleet::new(store, Some(Duration::from_millis(10)));
+
+            let registry = WasmRegistry::new();
+            let run = fleet.run(&registry, &registry, &registry);
+            tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .unwrap();
+
+            access.send("message", child, &[]).await.unwrap();
         });
     }
 
