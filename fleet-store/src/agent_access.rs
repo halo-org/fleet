@@ -1,3 +1,7 @@
+mod tasks;
+
+pub use self::tasks::{AgentDelivery, AgentTaskAccess};
+
 use crate::{
     Store, StoreError, Topic, data,
     listeners::Notified,
@@ -246,15 +250,17 @@ impl AgentAccess {
                     let (agent, wake, ancestors, caller) =
                         crate::store::apply_agent_request(&mut records, &request)?;
                     crate::agents::sync_agent(&mut records, &agent, crate::agents::now_millis())?;
-                    scopes.insert(
-                        id,
-                        serde_json::to_vec(&Scope {
-                            agent: owner,
-                            call,
-                            closing: false,
-                        })?
-                        .as_slice(),
-                    )?;
+                    if matches!(request, Request::CreateAgent(..)) {
+                        scopes.insert(
+                            id,
+                            serde_json::to_vec(&Scope {
+                                agent: owner,
+                                call,
+                                closing: false,
+                            })?
+                            .as_slice(),
+                        )?;
+                    }
                     receipts.insert(key.as_str(), serde_json::to_vec(&request)?.as_slice())?;
                     (wake, ancestors, caller)
                 };
@@ -395,18 +401,12 @@ impl Agents for AgentAccess {
     ) -> Result<AgentId, StoreError> {
         let key = self.key(key)?;
         let id = identity(&key, b'a');
-        let mut extensions = extensions.clone();
-        AgentParent {
+        let parent = AgentParent {
             agent: self.agent,
             call: self.call.clone().ok_or(StoreError::ScopeClosed)?,
-        }
-        .insert(&mut extensions)?;
-        let agent = Agent {
-            id: id.into(),
-            role: role.clone(),
-            extensions,
         };
-        self.mutate(key, Request::CreateAgent(agent.into(), None), id)
+        let agent = child(parent, id, role, extensions)?;
+        self.mutate(key, Request::CreateAgent(agent, None), id)
             .await?;
         Ok(id.into())
     }
@@ -545,6 +545,22 @@ impl OwnMessage {
     }
 }
 
+fn child(
+    parent: AgentParent,
+    id: u128,
+    role: &Configured<RoleName>,
+    extensions: &JsonObject,
+) -> Result<data::Agent, StoreError> {
+    let mut extensions = extensions.clone();
+    parent.insert(&mut extensions)?;
+    Ok(Agent {
+        id: id.into(),
+        role: role.clone(),
+        extensions,
+    }
+    .into())
+}
+
 fn withdraw_messages(
     records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
     agent: &mut AgentRecord,
@@ -671,7 +687,9 @@ impl fleet_core::Error<AgentsErrorKind> for StoreError {
                 AgentsErrorKind::AccessDenied
             }
             Self::ScopeClosed => AgentsErrorKind::ScopeClosed,
-            Self::Conflict(_) | Self::IdempotencyConflict => AgentsErrorKind::Conflict,
+            Self::Conflict(_) | Self::IdempotencyConflict | Self::TaskHandleInUse => {
+                AgentsErrorKind::Conflict
+            }
             _ => AgentsErrorKind::Other,
         }
     }

@@ -97,6 +97,8 @@ pub struct ProviderCapabilities {
     #[serde(default)]
     agents: bool,
     #[serde(default)]
+    agent_tasks: bool,
+    #[serde(default)]
     tool_calls: bool,
     #[serde(default)]
     tool_access: bool,
@@ -182,6 +184,7 @@ pub struct ProviderRequirements {
     roles: RoleCapability,
     skills: SkillCapability,
     agents: bool,
+    agent_tasks: bool,
     tool_calls: bool,
     tool_access: bool,
     registry: RegistryCapability,
@@ -620,6 +623,9 @@ pub fn capabilities_for(
     directory: &Path,
     credentials: &ProviderCredentials,
 ) -> Result<WasmCapabilities, Box<dyn Error + Send + Sync>> {
+    if capabilities.agent_tasks && !capabilities.agents {
+        return Err("agent_tasks requires agents".into());
+    }
     let http = capabilities
         .http
         .iter()
@@ -687,7 +693,9 @@ pub fn capabilities_for(
                 Some(skills(fleet, name).read_only())
             }
         },
-        agents: capabilities.agents.then(|| agents(fleet, nested_calls)),
+        agents: capabilities
+            .agents
+            .then(|| agents(fleet, registry, nested_calls, capabilities.agent_tasks)),
         tool_calls: Some(if capabilities.tool_calls {
             tool_calls(fleet, registry, nested_calls)
         } else {
@@ -725,6 +733,9 @@ impl PluginConfig {
 
 impl ProviderRequirements {
     fn new(requirements: WasmRequirements) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        if requirements.agent_tasks && !requirements.agents {
+            return Err("agent_tasks requires agents".into());
+        }
         for origin in &requirements.http {
             origin.parse::<WasmOrigin>()?;
         }
@@ -773,6 +784,7 @@ impl ProviderRequirements {
                 WasmSkillAccess::Write => SkillCapability::Enabled(true),
             },
             agents: requirements.agents,
+            agent_tasks: requirements.agent_tasks,
             tool_calls: requirements.tool_calls,
             tool_access: requirements.tool_access,
             registry: match requirements.registry {
@@ -847,17 +859,39 @@ fn registry_access(providers: &WeakProviders) -> WasmPluginRegistry {
     WasmPluginRegistry::new(PluginRegistry::new(providers.clone()))
 }
 
-fn agents(fleet: &Fleet, nested_calls: &Arc<NestedCalls<WasmRegistry>>) -> WasmAgents {
+fn agents(
+    fleet: &Fleet,
+    registry: &Arc<WasmRegistry>,
+    nested_calls: &Arc<NestedCalls<WasmRegistry>>,
+    agent_tasks: bool,
+) -> WasmAgents {
     let store = fleet.blob_store().clone();
-    let nested_calls = nested_calls.clone();
-    WasmAgents::new(move |agent, call| {
+    let calls = nested_calls.clone();
+    let agents = WasmAgents::new(move |agent, call| {
         let access = store.agent_access(agent);
         match call {
             Some(call) => {
-                let scope = nested_calls.scope(agent, call);
+                let scope = calls.scope(agent, call);
                 access.for_call(scope.call).nested(scope.keys)
             }
             None => access,
+        }
+    });
+    if !agent_tasks {
+        return agents;
+    }
+    let store = fleet.blob_store().clone();
+    let registry = Arc::downgrade(registry);
+    let nested_calls = nested_calls.clone();
+    agents.with_tasks(move |agent, call| {
+        let scope = nested_calls.scope(agent, call);
+        let agents = store
+            .agent_task_access(agent, scope.call.clone())
+            .nested(scope.keys);
+        let access = store.tool_call_access(agent, scope.call);
+        crate::plugin_tool_calls::PluginAgentTasks {
+            agents,
+            calls: PluginToolCalls::new(store.clone(), agent, access, registry.clone()),
         }
     })
 }

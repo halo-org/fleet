@@ -150,6 +150,26 @@ interface agents {
     create: async func(key: string, role: configured, extensions: json-object)
         -> result<agent-id, agents-error>;
 
+    /// Where a child was published.
+    enum agent-scope {
+        /// The driving call bound the child's name as a task handle.
+        task,
+        /// The name is local to the outermost driving call, not a task handle.
+        local,
+    }
+
+    /// Creates an idle child and publishes it atomically. Requires agent tasks access.
+    /// Direct calls bind a task and nested calls publish a local name instead.
+    /// Either way, the child lives only until the driving call ends.
+    spawn: async func(key: string, task: string, role: configured, extensions: json-object)
+        -> result<agent-scope, agents-error>;
+
+    /// Queues input to a published child in the driving call's context. Requires agent tasks
+    /// access. Nested calls look up local names first. Roles are exact names or prefixes with
+    /// a trailing *. A retry recovers the same child and message, even after name reuse.
+    message: async func(key: string, task: string, roles: option<list<string>>, content: list<content-block>)
+        -> result<tuple<agent-id, message-id>, agents-error>;
+
     /// Queues a message to the caller's own agent or an agent created by the driving tool call.
     ///
     /// A message to the caller's own agent comes from the driving call. It is placed after a

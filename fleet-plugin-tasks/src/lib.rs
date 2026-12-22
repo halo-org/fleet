@@ -408,6 +408,7 @@ const fn requirements() -> RequiredAccess {
         roles: RoleAccess::None,
         skills: SkillAccess::None,
         agents: false,
+        agent_tasks: false,
         tool_calls: true,
         tool_access: false,
         registry: RegistryAccess::None,

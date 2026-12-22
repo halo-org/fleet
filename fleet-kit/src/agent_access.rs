@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 use fleet_core::{
     Agent, AgentId, Configured, ContentBlock, Event, JsonObject, MessageId, RoleName,
@@ -97,6 +97,61 @@ pub trait Agents {
         &self,
         message: MessageId,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+}
+
+/// Additional access to named children of the calling agent.
+///
+/// Operations are keyed within the driving call and nested invocation path. A retry with the
+/// same arguments recovers the original receipt, even after closure or reuse of the name.
+pub trait AgentTasks {
+    /// Provider error.
+    type Error: fleet_core::Error<AgentsErrorKind> + Send + 'static;
+
+    /// Creates an idle child and publishes it with its name in one operation.
+    ///
+    /// A direct call binds the task handle. A nested call publishes only within the outermost
+    /// driving call and binds no handle. Both children live until the driving call ends.
+    fn spawn(
+        &self,
+        key: &str,
+        task: &str,
+        role: &Configured<RoleName>,
+        extensions: &JsonObject,
+    ) -> impl Future<Output = Result<AgentScope, Self::Error>> + Send;
+
+    /// Queues a message to a published child in the driving call's context.
+    ///
+    /// Nested calls look up local names first. Waits for declared names to bind or resolve.
+    /// `roles` restricts delivery to matching child roles. Returns the child and message to
+    /// use with [`Agents::wait_for_turn_end`]. Does not change ownership.
+    fn message(
+        &self,
+        key: &str,
+        task: &str,
+        roles: Option<&[String]>,
+        content: &[ContentBlock],
+    ) -> impl Future<Output = Result<(AgentId, MessageId), Self::Error>> + Send;
+}
+
+/// Where a child was published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentScope {
+    /// A task of the parent agent.
+    Task,
+    /// A name local to the driving call.
+    Local,
+}
+
+/// Whether a role matches an optional list of names or prefixes ending in `*`.
+#[must_use]
+pub fn role_allowed(roles: Option<&[String]>, name: &str) -> bool {
+    roles.is_none_or(|patterns| {
+        patterns.iter().any(|pattern| {
+            pattern
+                .strip_suffix('*')
+                .map_or_else(|| pattern == name, |prefix| name.starts_with(prefix))
+        })
+    })
 }
 
 /// The kind of error returned by agent access.

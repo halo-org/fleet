@@ -1,13 +1,13 @@
 use core::{error::Error, fmt};
 use fleet_core::{
-    AgentId, JsonValue, Role, RoleName, Roles as _, RuntimeStore as _, ToolCall, ToolCallId,
-    ToolKey, ToolName, Tools,
+    AgentId, Configured, ContentBlock, JsonObject, JsonValue, Role, RoleName, Roles as _,
+    RuntimeStore as _, ToolCall, ToolCallId, ToolKey, ToolName, Tools,
 };
 use fleet_kit::{
-    Extension as _, Revision, TaskHandleProperty, TaskWait, ToolCalls, ToolCallsErrorKind,
-    ToolCallsState,
+    AgentScope, AgentTasks, AgentsErrorKind, Extension as _, Revision, TaskHandleProperty,
+    TaskWait, ToolCalls, ToolCallsErrorKind, ToolCallsState,
 };
-use fleet_store::{Store, StoreError, ToolCallAccess};
+use fleet_store::{AgentDelivery, AgentTaskAccess, Store, StoreError, ToolCallAccess};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Weak,
@@ -214,6 +214,66 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
             .interrupt(key, calls)
             .await
             .map_err(PluginToolCallsError::Store)
+    }
+}
+
+/// Publication and messaging within the same context as task handle lookup.
+pub struct PluginAgentTasks<T> {
+    /// Agent access of this invocation.
+    pub agents: AgentTaskAccess,
+    /// Resolves the declarations of other pending calls.
+    pub calls: PluginToolCalls<T>,
+}
+
+impl<T: Tools<Error: Send> + Send + Sync> AgentTasks for PluginAgentTasks<T> {
+    type Error = PluginToolCallsError<T::Error>;
+
+    async fn spawn(
+        &self,
+        key: &str,
+        task: &str,
+        role: &Configured<RoleName>,
+        extensions: &JsonObject,
+    ) -> Result<AgentScope, Self::Error> {
+        self.agents
+            .spawn_task(key, task, role, extensions)
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
+    async fn message(
+        &self,
+        key: &str,
+        task: &str,
+        roles: Option<&[String]>,
+        content: &[ContentBlock],
+    ) -> Result<(AgentId, fleet_core::MessageId), Self::Error> {
+        loop {
+            match self
+                .agents
+                .send_task(key, task, roles, content)
+                .await
+                .map_err(PluginToolCallsError::Store)?
+            {
+                AgentDelivery::Queued(id, message) => return Ok((id, message)),
+                AgentDelivery::Unbound { revision, calls } => {
+                    let declared = self.calls.declarations(calls, &[task.to_owned()]).await?;
+                    if declared.is_empty() {
+                        return Err(PluginToolCallsError::Store(StoreError::AgentNotFound));
+                    }
+                    self.calls.state(Some(revision), &[]).await?;
+                }
+            }
+        }
+    }
+}
+
+impl<E: Error + 'static> fleet_core::Error<AgentsErrorKind> for PluginToolCallsError<E> {
+    fn kind(&self) -> AgentsErrorKind {
+        match self {
+            Self::Store(error) => fleet_core::Error::<AgentsErrorKind>::kind(error),
+            _ => AgentsErrorKind::Other,
+        }
     }
 }
 

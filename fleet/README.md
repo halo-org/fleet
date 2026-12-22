@@ -176,6 +176,7 @@ optional `name`:
     "roles": false,
     "skills": false,
     "agents": false,
+    "agent_tasks": false,
     "tool_calls": false,
     "tool_access": false,
     "registry": false
@@ -288,6 +289,7 @@ plugin whose providers to describe:
         "roles": "read",
         "skills": false,
         "agents": false,
+        "agent_tasks": false,
         "tool_calls": false,
         "tool_access": false,
         "registry": false
@@ -303,6 +305,7 @@ plugin whose providers to describe:
         "roles": "read",
         "skills": false,
         "agents": false,
+        "agent_tasks": false,
         "tool_calls": false,
         "tool_access": false,
         "registry": false
@@ -1180,7 +1183,24 @@ permitted history and wait for the first turn end after a message is consumed. T
 [send messages to their own agent](#messages-from-tool-calls).
 Metadata access covers relatives; history access covers the caller and its descendants.
 Workspace resolvers receive metadata access only. See [the agents plugin](../fleet-plugin-agents)
-for the simple delegation tools and parent workspace configuration.
+for the delegation tools and parent workspace configuration.
+
+Optionally approve `"agent_tasks": true` in addition to `"agents": true` to let
+tools publish and message named children. Without this grant, `spawn` and `message`
+are denied. `spawn` creates an idle child and publishes it atomically with its
+[task handle](#tool-calls). `message` queues input to a published child of the
+direct parent in the sender's task context and returns the child and message IDs
+for `wait-for-turn-end`. It does not grant `tool_calls` or change `send` by ID.
+A task handle alone does not publish a child. In particular, oneshots remain private.
+
+Through [tool access](#tool-access), `spawn` instead publishes locally to the
+outermost driving call, without binding a task handle. Nested `message` checks
+local names first. Both operations use the sender's own keys and nested path.
+A repeated send recovers the original destination and receipt even after closure
+or name reuse. New sends require an open sender, owner and ancestor scopes and
+check the destination's role in the enqueue transaction. They do not transfer
+ownership. Stopping a sender does not retract accepted input. See the
+[Code Mode examples](../fleet-plugin-codemode#subagents).
 
 An agent runs only within the call that created it, including queued input and
 background work. Durable resolution or interruption closes that scope recursively;
@@ -1570,8 +1590,9 @@ interrupted output. Interrupting the agent cancels the request instead, and bloc
 delayed this way, since a turn makes no model requests while one waits. The calls of a stalled
 agent do not wake until its stall clears. While a call waits for a time, Fleet does not shut down
 when idle. Only calls Fleet executes for an agent can suspend. A call made through tool access
-that suspends fails. Tool providers must be rebuilt against the updated WIT files, since a call's
-events now include `suspended`.
+that suspends fails. Tool providers must be rebuilt against the updated WIT files, since `suspended`
+now takes an optional timestamp. Rebuild providers exporting `setup` too: `required-access`
+now includes `agent-tasks`.
 
 ## Tool calls
 
@@ -1593,10 +1614,10 @@ since the model may learn a handle from the detach's output.
 A tool that takes a name chosen by the model declares the input property that holds it in its
 extensions, such as `"fleet.task_handle": "task"`. A call with a string in that property declares
 the name, and one without declares nothing. The tool still binds the name itself, before any other
-handle, whenever the call carries one, whether or not the call is async or detaches. Only `bind`
-claims a name, and the tool reports a refused bind in its own words. A name a tool invents while it
-runs, such as an ID from a service, needs no declaration, since the model only learns it after the
-bind.
+handle, whenever the call carries one, whether or not the call is async or detaches. A direct
+`agents.spawn` claims a name atomically with publication. Otherwise `bind` claims the name,
+and the tool reports a refused bind in its own words. A name a tool invents while it runs,
+such as an ID from a service, needs no declaration, since the model only learns it after the bind.
 
 A handle resolves among the calls in the driving call's context: the pending calls of the latest
 compaction before the driving call's response, and the calls of the responses since, up to and

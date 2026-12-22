@@ -39,7 +39,8 @@
 //!
 //! The `subagents` feature provides scoped `fleet_kit::Agents` access. Hosts must run
 //! `Store::reconcile_agent_scopes` on startup and after `Store::agent_scopes_changed` to stop
-//! execution whose driving call has ended. Scope records are preserved with all feature sets.
+//! execution whose driving call has ended. The separate `AgentTaskAccess` grant allows calls to
+//! publish and message named children. Scope records are preserved with all feature sets.
 //!
 //! The `tool-calls` feature provides `ToolCallAccess`, which binds task handles, reads the state
 //! of an agent's own tool calls and interrupts them for `fleet_kit::ToolCalls`, and
@@ -101,7 +102,7 @@ mod worker;
 mod queries;
 
 #[cfg(feature = "subagents")]
-pub use self::agent_access::AgentAccess;
+pub use self::agent_access::{AgentAccess, AgentDelivery, AgentTaskAccess};
 #[cfg(feature = "blobs")]
 pub use self::blobs::{AgentBlobs, MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, Upload};
 #[cfg(feature = "notifications")]
