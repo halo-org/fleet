@@ -28,6 +28,7 @@
 
       pluginNames = [
         "agents"
+        "claude-code"
         "codemode"
         "host"
         "mcp"
@@ -121,8 +122,32 @@
         }
       );
 
+      claudeCodeBuild = {
+        nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.nodejs ];
+        FLEET_CLAUDE_CODE_NPM =
+          let
+            npmRoot = ./fleet-plugin-claude-code/runtime;
+            lock = lib.importJSON (npmRoot + "/package-lock.json");
+            # Don't fetch the SDK's optional platform binaries.
+            packages = lib.mapAttrs (
+              name: package:
+              if lib.hasPrefix "node_modules/@anthropic-ai/claude-agent-sdk-" name then
+                builtins.removeAttrs package [ "resolved" ]
+              else
+                package
+            ) lock.packages;
+          in
+          pkgs.importNpmLock {
+            inherit npmRoot;
+            packageLock = lock // {
+              inherit packages;
+            };
+          };
+      };
+
       guest = withDependencies (
         common
+        // claudeCodeBuild
         // {
           cargoExtraArgs =
             "--locked" + lib.concatMapStrings (name: " --package fleet-plugin-${name}") pluginNames;
@@ -140,6 +165,7 @@
         let
           args = withDependencies (
             common
+            // lib.optionalAttrs (package == "fleet-plugin-claude-code") claudeCodeBuild
             // {
               pname = package;
               cargoExtraArgs = "--locked --package ${package}";
@@ -158,7 +184,8 @@
           }
         );
 
-      wasmComponents = lib.genAttrs' pluginNames (
+      # Claude Code needs a private provider workspace before it can ship.
+      wasmComponents = lib.genAttrs' (lib.remove "claude-code" pluginNames) (
         name: lib.nameValuePair "fleet-plugin-${name}" (component "fleet-plugin-${name}")
       );
 
@@ -197,12 +224,15 @@
         FLEET_MEDIA_BIN = mediaBin;
         packages = common.nativeBuildInputs ++ [
           pkgs.nixfmt
+          pkgs.nodejs
           pkgs.rust-analyzer
           pkgs.wasm-tools
         ];
       };
 
       checks.${system} = ci.lib.outputChecks self system // {
+        claude-code = component "fleet-plugin-claude-code";
+
         fmt = craneLib.cargoFmt (common // { cargoExtraArgs = "--all"; });
 
         nix-fmt = pkgs.runCommand "fleet-nix-fmt" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''

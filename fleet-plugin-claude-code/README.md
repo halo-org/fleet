@@ -1,0 +1,197 @@
+# Claude Code plugin
+
+Runs one Fleet model step using the TypeScript Claude Agent SDK and its unmodified
+Claude Code executable. Fleet owns the conversation, scheduling and tool execution.
+
+**Not deployable on the current Fleet server.** The workspace child transport is
+available, but Fleet only binds workspace access for tools. A role's `workspaces`
+grant does not and must not enable this plugin. Model lookup works without a
+workspace. Generation and compaction require a separate host change. The plugin
+builds locally with `cargo plugins` but is excluded from OCI publication.
+
+## Deployment prerequisites
+
+- Grant provider-private `workers`. Bind `workspace-access` **in the worker**
+  to a private environment owned by one configured provider and account. Both
+  `generate` and `compact` use it. Approval must cover the exact plugin, backend
+  and account. Do not follow the calling agent's workspace, grant host process
+  access to the model, or share a machine, home or CLI profile with agent tools.
+  A directory or workspace ID alone is not isolation. The existing setup boolean
+  describes role access, not this approval, so the plugin does not export setup.
+- Supply Node 24+ and the official, unmodified native Claude Code **2.1.353**
+  executable (`claude`) on a trusted absolute `PATH`. The adapter resolves the
+  real path, checks `--version` and passes `pathToClaudeCodeExecutable` to the SDK.
+  It also checks the initialization message. Keep executables immutable. No npm,
+  package cache, workspace scripts, service or special image is required.
+- Use a clean environment, writable private workspace and persistent private `HOME`.
+  Only trusted provider processes may write there. The backend must enforce command
+  deadlines and kill the whole process group on leader exit, command cancellation,
+  client loss or revocation, including a lost spawn response. A backend that only
+  kills the direct child on drop is insufficient. Drain workers before disposal.
+  Limit disk, memory, processes and network access. Forks copy history. Agent
+  directories separate sessions but are not a security boundary.
+- Provide authorized native authentication only where permitted. Claude Code uses
+  `$HOME/.claude`. The adapter allows `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`
+  from the **private workspace** environment, not Fleet config or the calling agent.
+  Do not inherit host secrets, untrusted endpoint overrides or Node options. There
+  is no login UI, token extraction or Fleet connection. Subscription eligibility,
+  account acceptance and credential refresh are unverified. Review authorization
+  separately. Factual outputs may be inaccurate and should be independently checked.
+
+## Build
+
+From the repository root with Node, npm and the `wasm32-unknown-unknown` target:
+
+```sh
+cargo build --locked --release --target wasm32-unknown-unknown -p fleet-plugin-claude-code
+```
+
+Install only `target/wasm32-unknown-unknown/release/fleet_plugin_claude_code.wasm`.
+Fleet accepts this output directly. `cargo plugins --locked` builds the same
+plugin. The flake's `checks.x86_64-linux.claude-code` builds the wrapped component.
+The guest build runs `npm ci` in Cargo's output directory from `runtime/package-lock.json`
+without lifecycle scripts or optional native binaries. Nix supplies integrity-pinned
+local tarballs for offline builds. Locked `esbuild-wasm` bundles the adapter,
+Claude Agent SDK 0.3.353, MCP SDK 1.32.3 and their required JS dependencies into
+one embedded ES module. Nothing is installed or fetched on first use.
+
+**Do not publish the binary pending redistribution review.** The plugin source
+license does not cover the bundled dependencies. The build checks external imports
+and package licenses and embeds license texts and notices at the head of the
+staged module. The [SDK](https://github.com/anthropics/claude-agent-sdk-typescript/blob/v0.3.353/LICENSE.md)
+is proprietary. Its package includes prebundled code. Review that code and the
+[Commercial Terms](https://www.anthropic.com/legal/commercial-terms) and confirm
+permission with Anthropic before redistributing. The build's explicit SDK exception
+is not a redistribution grant. Neither Node nor the CLI is included.
+
+Example provider **config only**, not a grant:
+
+```json
+{
+  "provider_id": "personal",
+  "models": [
+    {
+      "name": "claude-sonnet-4-6",
+      "context_window": 200000,
+      "compaction_threshold": 150000
+    }
+  ]
+}
+```
+
+Use explicit model IDs and limits appropriate for the account. Entries also accept
+an `extensions` object. Keep `provider_id` stable for compatible state and change it
+when changing accounts. A role selects e.g. `personal:claude-sonnet-4-6` with an
+empty model config. Grant read-only model blob access for images.
+
+## Model steps
+
+Each disposable generation connects to a private Wasm worker keyed by agent.
+On startup the worker atomically replaces `fleet-claude-code-<sha256>.mjs` in the
+workspace with the embedded bytes. It never trusts a cached file. Concurrent
+writers publish identical bytes and upgrades use different paths. Old bundles
+can be removed after draining. No untrusted writer may race execution.
+
+Each worker holds a Node process and can keep a CLI process alive between steps.
+Fleet permits 64 workers and 64 connections per provider. It rejects excess work
+rather than evicting another agent's idle session. Fleet can retry with backoff.
+
+The worker starts Node once with a fresh command ID. No daemon, detached child
+or socket is involved. Each connection carries one request (up to 64 MiB) and
+streams previews. Node reads one JSON line at a time and terminates each sequence
+of response lines with NUL. The Wasm guest requires a complete response and
+successful transport before `ResponseEnd`. Responses are limited to 32 MiB.
+A worker serializes its agent's steps, retires after 30 idle seconds and drops
+and cancels the command on shutdown, transport failure, in-flight disconnect or
+a nine-minute step timeout. After 50 minutes it also tries to retire between
+steps. The one-hour command deadline can still interrupt a step. Loss of a child
+can fail a request. Fleet handles retries, not the transport. Cancellation does
+not prove remote inference stopped.
+
+The adapter disables built-in tools, ambient settings and MCP discovery, hooks from
+settings, memory, automatic compaction, tool search and slash commands. It uses
+verbatim composed input and a custom system prompt. These are not security boundaries.
+Managed policy and CLI reminders, including environment details, may still apply.
+The turn limit and reduced retries do **not** guarantee a single HTTP request or
+bound charges. The adapter rejects extra visible model streams, but cannot undo
+inference. Incomplete, truncated or unexpected stops are errors, not completed
+Fleet turns. Usage comes from the current streamed message, including cache reads
+and writes, not the cumulative query result.
+
+Fleet tools use their JSON schemas with an in-process MCP server. Names use Fleet's
+alias and `toolkit__alias` rules within 52 characters plus `mcp__fleet__`. Collisions
+fail the request. At `message_stop` the assistant blocks identify the entire batch,
+including siblings whose callbacks **have not started**. Fleet gets the original
+keys, async flags and call IDs. MCP callbacks do not execute tools or acknowledge
+proposals. They wait for the **next** Fleet generation with the matching token
+and committed results. The worker checks each invocation's ID, name and arguments
+and answers by ID, even when Claude invokes the siblings serially. An async-only
+batch ends the turn normally. There is no request just to close the callbacks.
+A text-only response also requires the SDK's successful end-turn result.
+
+## History and recovery
+
+- A continuation identifies an exact session and last assistant UUID. Local
+  transcript writes can lag `message_stop`. Before issuing a token, the worker
+  reads back the saved prefix and every new assistant block, with bounded retries.
+  It omits the token if it cannot verify the prefix or the served model differs
+  from the configured model. This tests process loss, not power loss.
+- Even a warm resume validates a digest of the SDK-visible prefix, open batch,
+  agent, provider config, model, system prompt, role extensions and tool catalog.
+  This relies on trusted storage, not an authenticated transcript. Fleet does not
+  expose role identity or private tool configuration to Models. Use a different
+  provider identity for incompatible changes outside the visible context.
+- Only the exact parked token can advance a live query. Reuse it for a new prompt
+  after end-turn or for a complete batch of short, successful single-text results
+  (including structured JSON rendered as text). This conservative cutoff of 8,000
+  characters avoids relying on native MCP rendering of large, multipart or error
+  results. Discard the live query on cancellation, expiry or after 64 steps.
+  The short lease is deliberately below the native MCP timeout. If a client loses
+  the response, an identical request with a continuation can replay the last
+  parked step without reopening the gate. There is no durable generation ID.
+  Without a parent token, identical input need not
+  identify the same step. Those requests, and retries after expiry or restart,
+  can repeat inference.
+  Only Fleet commits proposals and runs tools. A new proposal for the same action
+  is not automatically an idempotent business operation.
+- After worker loss or for incompatible input, fork **through the validated UUID**,
+  never the latest session tail. This also handles older checkpoints, pending or
+  detached calls, errors, media and steering during a batch. Sending steering to a
+  held query could fold it into a tool result. Instead supply committed results by
+  ID followed by separate user blocks. Missing async results get a nonfinal pending
+  marker. Detach output takes the result slot. Later output is labeled data, not a
+  second native result. This can reorder results ahead of steering or late data.
+  Fork behavior and CLI additions such as reminders are version-sensitive.
+- Missing or incompatible continuations, including intervening assistant history,
+  request a rebuild from Fleet. Cold input sends readable history as labeled data
+  in one composed user message, not genuine historical roles. It omits opaque
+  reasoning and provider payloads. New client input follows the history. This is
+  lossy, and labels are not a trust boundary. No stored events are changed.
+- Compaction requests explicit history and uses a fresh, tool-free summary query
+  with the role's instructions. The replacement is a readable summary with a final
+  client message retained separately when summarizing earlier assistant history.
+  Unreadable checkpoints request recompaction. Explicit prompt overflow is reported
+  as `ContextTooLong`; other failures use Fleet's existing recovery behavior.
+- Explicit PNG, JPEG, GIF and WebP attachments use blob metadata and bounded reads
+  (3 MiB each, 8 MiB per input, newest messages first). Error outputs, unsupported,
+  missing and over-budget media keep references. Bare blob URIs are never fetched.
+  This budget excludes previously cached session history.
+
+## Offline checks
+
+```sh
+cargo test --locked -p fleet-plugin-claude-code
+CLAUDE_BIN=/absolute/path/to/claude fleet-plugin-claude-code/tests/isolated.sh
+```
+
+The build needs registry access or cached dependencies. The integration script
+needs Python 3, `ip`, `timeout` and Linux user, network and PID namespaces. It
+runs the real SDK and CLI with loopback only, a disposable home, an empty
+workspace, a cleared environment, only Node and Claude on `PATH` and a dummy key.
+A synthetic Messages endpoint checks the requests. Only the ignored tests bind a
+fixed workspace using the host plugin for files and Fleet's process group runner
+for commands. The fixture kills Node after Fleet commits a batch, checks that its
+CLI dies too and inspects the restored request. It also checks warm reuse, stale
+bundle replacement, cancellation, expiry, queue, role changes, usage, compaction
+and streaming. Further checks drive the staged module directly. This same-user
+fixture is **not** a deployment backend. No live inference, sign-in or cloud is tested.

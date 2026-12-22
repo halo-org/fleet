@@ -746,7 +746,10 @@ cargo run -p fleet -- sandbox fleet/sandbox
 ```
 
 `cargo plugins` builds this repository's plugins into
-`target/wasm32-unknown-unknown/release`.
+`target/wasm32-unknown-unknown/release`. Building the
+[Claude Code plugin](../fleet-plugin-claude-code) requires Node 24+, npm and
+registry access or cached build dependencies. The Nix build supplies the locked
+dependencies offline.
 
 ## Remote plugins
 
@@ -1159,7 +1162,8 @@ between pipes are not guaranteed.
 
 The previous buffered workspace `exec` and separate process pipe interfaces are
 not ABI compatible. Drain running commands before upgrading. Rebuild the server
-and plugins together from the same revision:
+and plugins together from the same revision. The full plugin build requires
+Node 24+, npm and registry access or cached dependencies:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -1976,13 +1980,13 @@ Native model providers use `OpenAiModels::with_blobs(...)` and optionally
 `with_media(fleet_media::Ffmpeg::new(blobs, directory))` with the same blob access and a
 private directory for temporary files.
 The OpenAI adapter stores durable references rather than data URLs in compactions.
-For out-of-tree adapters including Claude,
-regenerate bindings and update any `Blobs` implementation (deny `put` for models). Use
+For out-of-tree adapters, regenerate bindings and update any `Blobs` implementation
+(deny `put` for models). Use
 `fleet_kit::blob_uri` for labels and include the Markdown hint. Resolve only typed attachments,
 including on replay. Replace an absent attachment or a read racing deletion (`not-found`) with a
 short note; propagate permission, corruption and storage errors. Reject incompatible old
 compactions with the normal provider error. Test generation, compaction and replay after owner
-deletion before switching over. Claude is not built or tested in this repository.
+deletion before switching over.
 
 ## Notifications
 
