@@ -94,7 +94,13 @@ enum ReconcileAction {
     Stop,
 }
 
+struct GenerationState<'a> {
+    cursor: EventCursor,
+    changes: &'a mut SignalReceiver,
+}
+
 enum ModelResult {
+    Reconcile,
     Response(ModelResponse),
     Compaction(ModelCompactionResponse),
 }
@@ -284,6 +290,7 @@ where
         agent_id: AgentId,
         idle_cursor: Option<EventCursor>,
     ) -> Option<EventCursor> {
+        let (notify, mut changes) = crate::signal_channel();
         let mut state = ReconcileState::new(idle_cursor);
         let mut tool_call_futures = FuturesUnordered::new();
 
@@ -292,7 +299,7 @@ where
             let mut received_check = false;
 
             let action = {
-                let mut step = pin!(self.reconcile_step(agent_id, &state));
+                let mut step = pin!(self.reconcile_step(agent_id, &state, &mut changes));
                 let mut abort = pin!(Fuse::terminated());
 
                 loop {
@@ -322,6 +329,7 @@ where
                         Either::Left(tool_outcome) => tool_outcomes.push(tool_outcome),
                         Either::Right(Signal::Check) => {
                             received_check = true;
+                            notify.send(Signal::Check);
                             abort.set(self.abort_interrupted_tool_calls(agent_id, &state).fuse());
                         }
                         Either::Right(Signal::Stop) => break ReconcileAction::Stop,
@@ -420,7 +428,12 @@ where
         }
     }
 
-    async fn reconcile_step(&self, agent_id: AgentId, state: &ReconcileState) -> ReconcileAction {
+    async fn reconcile_step(
+        &self,
+        agent_id: AgentId,
+        state: &ReconcileState,
+        changes: &mut SignalReceiver,
+    ) -> ReconcileAction {
         let Some(agent) = self
             .retry(agent_id, async || {
                 self.store
@@ -464,7 +477,9 @@ where
             .values()
             .find_map(|task| task.stall(&agent))
         {
-            return self.stall(agent_id, &agent, stall).await;
+            return self
+                .stall(agent_id, agent.latest_event, agent.stall_token, stall)
+                .await;
         }
 
         let tool_calls = state.startable_tool_calls(&agent);
@@ -490,8 +505,15 @@ where
             return self.reconcile_parked(agent_id, None).await;
         };
 
-        self.reconcile_conversation(agent_id, &agent, state, latest_event, is_parked)
-            .await
+        self.reconcile_conversation(
+            agent_id,
+            agent.stall_token,
+            state,
+            latest_event,
+            is_parked,
+            changes,
+        )
+        .await
     }
 
     async fn reconcile_tool_calls(
@@ -591,7 +613,9 @@ where
 
         for task in state.interrupted_tool_calls(agent) {
             if let Some(stall) = task.stall(agent) {
-                return self.stall(agent_id, agent, stall).await;
+                return self
+                    .stall(agent_id, agent.latest_event, agent.stall_token, stall)
+                    .await;
             }
 
             if task.registration.is_some() {
@@ -677,10 +701,11 @@ where
     async fn reconcile_conversation(
         &self,
         agent_id: AgentId,
-        agent: &AgentState,
+        stall_token: StallToken,
         state: &ReconcileState,
         latest_event: EventCursor,
         is_parked: bool,
+        changes: &mut SignalReceiver,
     ) -> ReconcileAction {
         let mut event_log = EventLog::new(self.events(agent_id, latest_event, None));
 
@@ -703,7 +728,14 @@ where
             }
         }
 
+        let mut generation = GenerationState {
+            cursor: latest_event,
+            changes,
+        };
         let result = retry_or_stall!(self, agent_id, async {
+            if generation.cursor != latest_event {
+                return Ok(ReconcileAction::Continue);
+            }
             let Outcome::Completed(mut agent_role) = self.agent_role(agent_id).await? else {
                 return Ok(ReconcileAction::Stop);
             };
@@ -750,7 +782,7 @@ where
             let Outcome::Completed(model_result) = self
                 .run_model(
                     &agent_role,
-                    latest_event,
+                    &mut generation,
                     model.context_window,
                     should_compact,
                     &mut event_log,
@@ -760,14 +792,17 @@ where
                 return Ok(ReconcileAction::Stop);
             };
 
-            self.append_model_result(&agent_role, latest_event, state, model_result)
+            self.append_model_result(&agent_role, generation.cursor, state, model_result)
                 .await
         })
         .await;
 
         match result {
             Ok(action) => action,
-            Err(stall) => self.stall(agent_id, agent, &stall).await,
+            Err(stall) => {
+                self.stall(agent_id, Some(generation.cursor), stall_token, &stall)
+                    .await
+            }
         }
     }
 
@@ -977,7 +1012,7 @@ where
     async fn run_model<L>(
         &self,
         agent_role: &AgentRole,
-        latest_event: EventCursor,
+        generation: &mut GenerationState<'_>,
         context_window: u32,
         should_compact: bool,
         event_log: &mut EventLog<L>,
@@ -985,6 +1020,7 @@ where
     where
         L: Stream<Item = Result<Event, AgentNotFound>>,
     {
+        let latest_event = generation.cursor;
         let compaction_instructions = agent_role
             .role
             .compaction
@@ -1016,19 +1052,22 @@ where
             } else {
                 self.generate_model_response(
                     agent_role.agent.id,
-                    latest_event,
+                    generation,
                     model_request.context(),
                     model_request.continuation(),
                     model_request.input(),
                 )
                 .await
-                .map(ModelResult::Response)
             };
 
             let error = match result {
                 Ok(model_result) => return Ok(Outcome::Completed(model_result)),
                 Err(error) => error,
             };
+
+            if generation.cursor != latest_event {
+                return Err(error);
+            }
 
             let error_kind = match &error {
                 OperationError::GenerateModelResponse { source, .. }
@@ -1047,27 +1086,73 @@ where
     async fn generate_model_response(
         &self,
         agent_id: AgentId,
-        latest_event: EventCursor,
+        generation: &mut GenerationState<'_>,
         context: &ModelContext,
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
-    ) -> Result<ModelResponse, OperationError<S::Error, R::Error, M::Error, T::Error>> {
-        let mut stream = pin!(self.models.generate(context, continuation, input));
+    ) -> Result<ModelResult, OperationError<S::Error, R::Error, M::Error, T::Error>> {
+        let (access, requests) = crate::generation::channel(generation.changes);
+        let mut requests = pin!(requests.fuse());
+        let mut stream = pin!(
+            self.models
+                .generate_scoped(context, continuation, input, access)
+        );
         let mut chunk_sequence = Some(0);
 
-        while let Some(chunk) =
-            stream
-                .try_next()
-                .await
-                .map_err(|source| OperationError::GenerateModelResponse {
-                    model: context.model.name.clone(),
-                    source,
-                })?
-        {
+        loop {
+            let chunk = match future::select(requests.next(), stream.next()).await {
+                Either::Left((None, next)) => next.await,
+                Either::Right((chunk, _)) => chunk,
+                Either::Left((Some(request), _)) => {
+                    if request
+                        .progress
+                        .iter()
+                        .flat_map(|response| &response.output)
+                        .any(|block| matches!(block, ModelOutput::ToolCall(_)))
+                    {
+                        return Err(OperationError::ToolCallInCheckpoint {
+                            model: context.model.name.clone(),
+                        });
+                    }
+                    let cursor = generation.cursor;
+                    let commit = self
+                        .retry(agent_id, async || {
+                            match self
+                                .store
+                                .checkpoint_generation(agent_id, cursor, request.progress.as_ref())
+                                .await
+                            {
+                                Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => {
+                                    Ok(None)
+                                }
+                                result => result
+                                    .map(Some)
+                                    .map_err(OperationError::CheckpointGeneration),
+                            }
+                        })
+                        .await;
+                    let Some((latest, steering)) = commit else {
+                        return Ok(ModelResult::Reconcile);
+                    };
+                    if latest != cursor {
+                        generation.cursor = latest;
+                        chunk_sequence = Some(0);
+                    }
+                    if request.committed.send(steering).is_err() {
+                        return Ok(ModelResult::Reconcile);
+                    }
+                    continue;
+                }
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk.map_err(|source| OperationError::GenerateModelResponse {
+                model: context.model.name.clone(),
+                source,
+            })?;
             if let Some(sequence) = chunk_sequence {
                 let result = self
                     .store
-                    .publish_model_response_chunk(agent_id, latest_event, sequence, &chunk)
+                    .publish_model_response_chunk(agent_id, generation.cursor, sequence, &chunk)
                     .await;
 
                 match result {
@@ -1088,13 +1173,13 @@ where
             }
 
             if let ModelResponseChunk::ResponseEnd(response) = chunk {
-                return Ok(response);
+                return Ok(ModelResult::Response(response));
             }
         }
 
         Err(OperationError::IncompleteModelResponse {
             model: context.model.name.clone(),
-            latest_event,
+            latest_event: generation.cursor,
         })
     }
 
@@ -1143,6 +1228,7 @@ where
         let agent_id = agent_role.agent.id;
 
         let result = match model_result {
+            ModelResult::Reconcile => return Ok(ReconcileAction::Continue),
             ModelResult::Response(response) => {
                 let ends_turn = !response
                     .output
@@ -1336,14 +1422,20 @@ where
         RuntimeError::new(agent_id, source)
     }
 
-    async fn stall(&self, agent_id: AgentId, agent: &AgentState, stall: &Stall) -> ReconcileAction {
+    async fn stall(
+        &self,
+        agent_id: AgentId,
+        latest_event: Option<EventCursor>,
+        stall_token: StallToken,
+        stall: &Stall,
+    ) -> ReconcileAction {
         self.retry(agent_id, async || {
             let result = self
                 .store
                 .stall(
                     agent_id,
-                    agent.latest_event,
-                    agent.stall_token,
+                    latest_event,
+                    stall_token,
                     &stall.reason,
                     stall.until,
                 )

@@ -594,6 +594,7 @@ name = "fleet-core"
 version = "0.0.0"
 dependencies = [
  "fleet-simulator",
+ "futures-channel",
  "futures-executor",
  "futures-util",
  "serde_json",

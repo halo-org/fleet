@@ -15,6 +15,7 @@ pub enum OperationError<S, R, M, T> {
     LoadAgent(S),
     LoadAgentState(S),
     ConsumeMessages(S),
+    CheckpointGeneration(S),
     ParkAgent(S),
     StallAgent(S),
     SettleInterrupt(S),
@@ -117,6 +118,9 @@ pub enum OperationError<S, R, M, T> {
         role: RoleName,
         alias: ToolkitAlias,
         toolkit: ToolkitName,
+    },
+    ToolCallInCheckpoint {
+        model: ModelName,
     },
     IncompleteModelResponse {
         model: ModelName,
@@ -242,6 +246,7 @@ where
             | Self::LoadAgent(_)
             | Self::LoadAgentState(_)
             | Self::ConsumeMessages(_)
+            | Self::CheckpointGeneration(_)
             | Self::ParkAgent(_)
             | Self::StallAgent(_)
             | Self::SettleInterrupt(_)
@@ -254,6 +259,7 @@ where
             | Self::PublishModelResponseChunk { .. }
             | Self::PublishCompactionStarted { .. }
             | Self::LoadRole { .. }
+            | Self::ToolCallInCheckpoint { .. }
             | Self::IncompleteModelResponse { .. }
             | Self::IncompleteToolOutput { .. } => return None,
         };
@@ -285,6 +291,7 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
             Self::LoadAgent(_) => f.write_str("could not load agent"),
             Self::LoadAgentState(_) => f.write_str("could not load agent state"),
             Self::ConsumeMessages(_) => f.write_str("could not consume messages"),
+            Self::CheckpointGeneration(_) => f.write_str("could not checkpoint generation"),
             Self::ParkAgent(_) => f.write_str("could not park agent"),
             Self::StallAgent(_) => f.write_str("could not stall agent"),
             Self::SettleInterrupt(_) => f.write_str("could not settle interrupt"),
@@ -414,6 +421,9 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
                 f,
                 r#"could not find toolkit "{toolkit}" used as "{alias}" by role "{role}""#,
             ),
+            Self::ToolCallInCheckpoint { model } => {
+                write!(f, r#"model "{model}" requested a tool in a checkpoint"#)
+            }
             Self::IncompleteModelResponse {
                 model,
                 latest_event,
@@ -455,6 +465,7 @@ where
             | Self::LoadAgent(source)
             | Self::LoadAgentState(source)
             | Self::ConsumeMessages(source)
+            | Self::CheckpointGeneration(source)
             | Self::ParkAgent(source)
             | Self::StallAgent(source)
             | Self::SettleInterrupt(source)
@@ -482,6 +493,7 @@ where
             | Self::ModelNotFound { .. }
             | Self::ToolNotFound { .. }
             | Self::ToolkitNotFound { .. }
+            | Self::ToolCallInCheckpoint { .. }
             | Self::IncompleteModelResponse { .. }
             | Self::IncompleteToolOutput { .. } => None,
         }

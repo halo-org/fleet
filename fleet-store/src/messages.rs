@@ -155,6 +155,29 @@ pub fn withdraw(
     remove_pending(records, agent, record)
 }
 
+/// Selects all steering or, when allowed and there is no steering, the first queued message.
+pub fn select<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    agent_id: u128,
+    allow_queued: bool,
+) -> Result<Vec<MessageRecord>, StoreError> {
+    let mut messages = Vec::new();
+    let mut queued = None;
+    for record in queue(records, agent_id)? {
+        let record = record?;
+        let message = record.message.as_ref().expect("queued message is pending");
+        match message.mode {
+            data::MessageMode::Steer => messages.push(record),
+            data::MessageMode::Queue if allow_queued && queued.is_none() => queued = Some(record),
+            data::MessageMode::Queue => {}
+        }
+    }
+    if messages.is_empty() {
+        messages.extend(queued);
+    }
+    Ok(messages)
+}
+
 /// Appends a pending message to the event log at the agent's revision.
 pub fn consume(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,

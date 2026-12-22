@@ -879,28 +879,58 @@ impl RuntimeStore for Store {
                     if agent.interrupt_intent {
                         return Err(StoreError::Conflict("agent has an interrupt intent"));
                     }
-                    let mut messages = Vec::new();
-                    let mut queued = None;
-                    for record in crate::messages::queue(records, agent.agent.id)? {
-                        let record = record?;
-                        let message = record.message.as_ref().expect("queued message is pending");
-
-                        match message.mode {
-                            data::MessageMode::Steer => messages.push(record),
-                            data::MessageMode::Queue if allow_queued && queued.is_none() => {
-                                queued = Some(record);
-                            }
-                            data::MessageMode::Queue => {}
-                        }
-                    }
-                    if messages.is_empty() {
-                        messages.extend(queued);
-                    }
+                    let messages = crate::messages::select(records, agent.agent.id, allow_queued)?;
                     let consumed = !messages.is_empty();
                     for record in messages {
                         crate::messages::consume(records, agent, record)?;
                     }
                     Ok(consumed)
+                })
+            })
+            .await
+    }
+
+    async fn checkpoint_generation(
+        &self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        progress: Option<&ModelResponse>,
+    ) -> Result<(EventCursor, Vec<Message>), StoreError> {
+        let progress = progress.cloned().map(data::ModelResponse::from);
+        self.worker()
+            .call(move |worker| {
+                worker.mutate_in(agent_id.into(), |tx, records, agent| {
+                    agent.check_latest_event(Some(expected_latest_event.into()))?;
+                    if agent.interrupt_intent
+                        || agent.stalled.is_some()
+                        || agent.parked_at == agent.latest_event
+                        || agent.synchronous_tool_calls != 0
+                    {
+                        return Err(StoreError::Conflict("generation is no longer active"));
+                    }
+                    if let Some(response) = progress {
+                        if response
+                            .output
+                            .iter()
+                            .any(|block| matches!(block, data::ModelOutput::ToolCall(_)))
+                        {
+                            return Err(StoreError::Conflict("progress cannot request tools"));
+                        }
+                        crate::usage_records::record_response(tx, agent, &response)?;
+                        records.append_event(agent, data::EventPayload::ModelResponse(response))?;
+                    }
+                    let mut messages = Vec::new();
+                    for record in crate::messages::select(records, agent.agent.id, false)? {
+                        messages.push(
+                            record
+                                .message
+                                .clone()
+                                .expect("selected pending message")
+                                .into(),
+                        );
+                        crate::messages::consume(records, agent, record)?;
+                    }
+                    Ok((agent.latest_event.expect("checked cursor").into(), messages))
                 })
             })
             .await

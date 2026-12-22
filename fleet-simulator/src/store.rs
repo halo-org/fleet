@@ -600,6 +600,69 @@ impl RuntimeStore for StorePartition<'_, '_> {
             .await
     }
 
+    async fn checkpoint_generation(
+        &self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        progress: Option<&ModelResponse>,
+    ) -> Result<(EventCursor, Vec<Message>), Self::Error> {
+        self.store
+            .scheduler
+            .wrap(
+                &self.store.config.append_model_response,
+                StoreSimulatorError::random,
+                async {
+                    self.store.mutate(|state| {
+                        let agent = state
+                            .agents
+                            .get_mut(&agent_id)
+                            .ok_or_else(|| RuntimeError::conflict("agent does not exist"))?;
+                        agent.check_latest_event(Some(expected_latest_event))?;
+                        if agent.interrupt_intent
+                            || agent.stalled.is_some()
+                            || agent.parked_at == Some(expected_latest_event)
+                            || agent
+                                .unresolved_tool_calls
+                                .values()
+                                .any(|call| !call.is_async)
+                        {
+                            return Err(RuntimeError::conflict("generation is no longer active"));
+                        }
+                        if let Some(response) = progress {
+                            if response
+                                .output
+                                .iter()
+                                .any(|block| matches!(block, ModelOutput::ToolCall(_)))
+                            {
+                                return Err(RuntimeError::conflict(
+                                    "progress cannot request tools",
+                                ));
+                            }
+                            agent.append_event(EventPayload::ModelResponse(response.clone()));
+                        }
+                        let mut messages = Vec::new();
+                        agent.consume_messages(|message| {
+                            if message.mode == MessageMode::Steer {
+                                messages.push(message.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        let latest = agent.latest_event().expect("checked cursor");
+                        if latest != expected_latest_event {
+                            agent.response_stream = Some(ResponseStreamState {
+                                cursor: expected_latest_event,
+                                status: ResponseStreamStatus::Superseded,
+                            });
+                        }
+                        Ok((latest, messages))
+                    })
+                },
+            )
+            .await
+    }
+
     async fn publish_model_response_chunk(
         &self,
         agent_id: AgentId,

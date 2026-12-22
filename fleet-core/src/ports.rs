@@ -1,9 +1,9 @@
 use crate::{
-    Agent, AgentId, AgentState, Compaction, Event, EventCursor, JsonObject, Message, Model,
-    ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
-    ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
-    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent,
-    ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
+    Agent, AgentId, AgentState, Compaction, Event, EventCursor, Generation, JsonObject, Message,
+    Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName,
+    ModelResponse, ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role,
+    RoleName, StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext,
+    ToolEvent, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
 };
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::fmt;
@@ -72,6 +72,20 @@ pub trait Models {
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
     ) -> impl Stream<Item = Result<ModelResponseChunk, Self::Error>> + Send;
+
+    /// Streams a response with access to in-progress checkpoints and steering.
+    ///
+    /// The default ignores the capability. As in [`generate`](Self::generate), only the
+    /// final response ends the stream. It excludes already checkpointed output and usage.
+    fn generate_scoped(
+        &self,
+        context: &ModelContext,
+        continuation: Option<&ModelContinuation>,
+        input: &[ModelInput],
+        _generation: Generation<'_>,
+    ) -> impl Stream<Item = Result<ModelResponseChunk, Self::Error>> + Send {
+        self.generate(context, continuation, input)
+    }
 
     /// Compacts the provided input.
     ///
@@ -435,6 +449,22 @@ pub trait RuntimeStore {
         expected_latest_event: Option<EventCursor>,
         allow_queued: bool,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+
+    /// Atomically appends optional model progress without ending the turn, then consumes
+    /// all steering as in [`consume_messages`](Self::consume_messages) with queues disabled.
+    /// Returns the resulting cursor and just the consumed messages in event order.
+    ///
+    /// # Errors
+    ///
+    /// Conflicts if the agent is missing, parked, stalled, interrupted, waiting for synchronous
+    /// tools, at another cursor or if progress requests Fleet tools. Other errors may leave the
+    /// commit outcome unknown.
+    fn checkpoint_generation(
+        &self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        progress: Option<&ModelResponse>,
+    ) -> impl Future<Output = Result<(EventCursor, Vec<Message>), Self::Error>> + Send;
 
     /// Publishes a model response chunk as a live preview.
     ///
@@ -820,6 +850,16 @@ macro_rules! impl_models_for_pointer {
                 (**self).generate(context, continuation, input)
             }
 
+            fn generate_scoped(
+                &self,
+                context: &ModelContext,
+                continuation: Option<&ModelContinuation>,
+                input: &[ModelInput],
+                generation: Generation<'_>,
+            ) -> impl Stream<Item = Result<ModelResponseChunk, Self::Error>> + Send {
+                (**self).generate_scoped(context, continuation, input, generation)
+            }
+
             fn compact(
                 &self,
                 context: &ModelContext,
@@ -1024,6 +1064,15 @@ macro_rules! impl_runtime_store_for_pointer {
                 allow_queued: bool,
             ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
                 (**self).consume_messages(agent_id, expected_latest_event, allow_queued)
+            }
+
+            fn checkpoint_generation(
+                &self,
+                agent_id: AgentId,
+                expected_latest_event: EventCursor,
+                progress: Option<&ModelResponse>,
+            ) -> impl Future<Output = Result<(EventCursor, Vec<Message>), Self::Error>> + Send {
+                (**self).checkpoint_generation(agent_id, expected_latest_event, progress)
             }
 
             fn publish_model_response_chunk(

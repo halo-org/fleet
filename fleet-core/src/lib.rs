@@ -7,6 +7,7 @@ extern crate alloc;
 mod backoff;
 mod error;
 mod event_log;
+mod generation;
 mod model_request;
 mod operation_error;
 mod parameters;
@@ -31,6 +32,7 @@ pub(crate) use self::{
 };
 pub use self::{
     error::{Error, Recovery},
+    generation::Generation,
     parameters::ParametersError,
     ports::{
         ClientStore, ClientStoreErrorKind, ErrorHandler, IdleHandler, Models, ModelsErrorKind,
