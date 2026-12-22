@@ -587,7 +587,7 @@ fn retry_repeats_a_suspension_before_resuming_on_wake() {
         let retried = execute(true).await;
         let woken = execute(false).await;
 
-        assert_eq!(first, [ToolEvent::Suspended(1_000.into())]);
+        assert_eq!(first, [ToolEvent::Suspended(Some(1_000.into()))]);
         assert_eq!(retried, first);
         assert_eq!(
             woken,

@@ -750,19 +750,34 @@ fn suspend_tool_call_restarts_preparation() {
                 .unwrap()
         };
         prepare("sync").await;
+        let error = store
+            .suspend_tool_call(agent.id, &"sync".into(), None)
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
         store
             .detach_tool_call(agent.id, &"sync".into(), &detach)
             .await
             .unwrap();
         store
-            .suspend_tool_call(agent.id, &"sync".into(), u64::MAX.into())
+            .suspend_tool_call(agent.id, &"sync".into(), Some(u64::MAX.into()))
             .await
             .unwrap();
+        store
+            .suspend_tool_call(agent.id, &"sync".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(store.next_tool_call_wake().await.unwrap(), None);
+        store.wake_tool_calls(u64::MAX).await.unwrap();
         let suspended = store.agent_state(agent.id).await.unwrap().unwrap();
+        store
+            .suspend_tool_call(agent.id, &"sync".into(), Some(u64::MAX.into()))
+            .await
+            .unwrap();
         store.wake_tool_calls(u64::MAX).await.unwrap();
         let woken = [prepare("sync").await, prepare("sync").await];
         store
-            .suspend_tool_call(agent.id, &"sync".into(), 1.into())
+            .suspend_tool_call(agent.id, &"sync".into(), Some(1.into()))
             .await
             .unwrap();
         store
@@ -772,7 +787,7 @@ fn suspend_tool_call_restarts_preparation() {
         let passed = store.agent_state(agent.id).await.unwrap().unwrap();
         let replaced = prepare("sync").await;
         store
-            .suspend_tool_call(agent.id, &"async".into(), 1.into())
+            .suspend_tool_call(agent.id, &"async".into(), Some(1.into()))
             .await
             .unwrap();
         store
@@ -785,7 +800,7 @@ fn suspend_tool_call_restarts_preparation() {
             .await
             .unwrap();
         let resolved = store
-            .suspend_tool_call(agent.id, &"sync".into(), 1.into())
+            .suspend_tool_call(agent.id, &"sync".into(), Some(1.into()))
             .await
             .unwrap_err();
         let events = store
@@ -840,13 +855,13 @@ fn suspended_tool_calls_wake_at_their_time_unless_stalled() {
         };
         drain().await;
         store
-            .suspend_tool_call(agent.id, &"call".into(), 1.into())
+            .suspend_tool_call(agent.id, &"call".into(), Some(1.into()))
             .await
             .unwrap();
         let passed = drain().await;
         let changed = store.tool_call_wake_changed();
         store
-            .suspend_tool_call(agent.id, &"call".into(), LATER.into())
+            .suspend_tool_call(agent.id, &"call".into(), Some(LATER.into()))
             .await
             .unwrap();
         let next = store.next_tool_call_wake().await.unwrap();
@@ -857,7 +872,7 @@ fn suspended_tool_calls_wake_at_their_time_unless_stalled() {
         let state = store.agent_state(agent.id).await.unwrap().unwrap();
 
         store
-            .suspend_tool_call(agent.id, &"call".into(), LATER.into())
+            .suspend_tool_call(agent.id, &"call".into(), Some(LATER.into()))
             .await
             .unwrap();
         store
@@ -885,7 +900,7 @@ fn suspended_tool_calls_wake_at_their_time_unless_stalled() {
         let released = drain().await;
 
         store
-            .suspend_tool_call(agent.id, &"call".into(), LATER.into())
+            .suspend_tool_call(agent.id, &"call".into(), Some(LATER.into()))
             .await
             .unwrap();
         store
@@ -924,7 +939,7 @@ fn deleting_agents_removes_their_tool_call_wakes() {
             .await
             .unwrap();
         store
-            .suspend_tool_call(agent.id, &"call".into(), u64::MAX.into())
+            .suspend_tool_call(agent.id, &"call".into(), Some(u64::MAX.into()))
             .await
             .unwrap();
         store.delete_agent(agent.id).await.unwrap();
@@ -956,7 +971,7 @@ fn passed_tool_call_wakes_wake_calls_after_reopening() {
                 .unwrap();
             let until = u64::try_from(now.as_millis()).unwrap() + 50;
             store
-                .suspend_tool_call(agent.id, &"call".into(), until.into())
+                .suspend_tool_call(agent.id, &"call".into(), Some(until.into()))
                 .await
                 .unwrap();
             assert_eq!(store.next_tool_call_wake().await.unwrap(), Some(until));

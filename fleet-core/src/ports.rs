@@ -149,9 +149,10 @@ pub trait Tools {
     /// suspension is not a retry.
     ///
     /// A successful stream emits exactly one [`Output`](ToolEvent::Output) or
-    /// [`Suspended`](ToolEvent::Suspended) as its final item. Before it, a
-    /// [`Detached`](ToolEvent::Detached) lets the call continue in the background. Ending without
-    /// either means an incomplete execution.
+    /// [`Suspended`](ToolEvent::Suspended) as its final item. Ending without either means an
+    /// incomplete execution, which the runtime retries. Before the final item, a
+    /// [`Detached`](ToolEvent::Detached) lets the call continue in the background. If a blocking
+    /// call suspends without a time, the runtime stalls the agent until a client clears the stall.
     ///
     /// # Errors
     ///
@@ -573,13 +574,14 @@ pub trait RuntimeStore {
         output: &ToolOutput,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Records that a tool call waits until a time.
+    /// Suspends a tool call, optionally until a time.
     ///
     /// The next preparation of the call returns `false`. The call is
     /// one of the agent's [`suspended_tool_calls`](AgentState::suspended_tool_calls) until its time
-    /// passes. Then the agent is woken, unless it is stalled, also when the time has already passed.
+    /// passes or the call resolves. A time that passes wakes the agent unless it is stalled,
+    /// also when the time has already passed. Only async or detached calls may omit the time.
     /// Suspending does not change the event log. Suspending a call that is already suspended
-    /// replaces its time.
+    /// replaces its time, including removing it.
     ///
     /// # Errors
     ///
@@ -588,12 +590,13 @@ pub trait RuntimeStore {
     /// - [`Conflict`](RuntimeStoreErrorKind::Conflict) when:
     ///   - there is no agent with the provided ID.
     ///   - there is no unresolved tool call with the provided ID.
+    ///   - the time is absent and the call is blocking.
     /// - [`Other`](RuntimeStoreErrorKind::Other) when there are any other provider specific errors.
     fn suspend_tool_call(
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        until: Timestamp,
+        until: Option<Timestamp>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends a tool result to the agent's event log.
@@ -1084,7 +1087,7 @@ macro_rules! impl_runtime_store_for_pointer {
                 &self,
                 agent_id: AgentId,
                 call_id: &ToolCallId,
-                until: Timestamp,
+                until: Option<Timestamp>,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
                 (**self).suspend_tool_call(agent_id, call_id, until)
             }

@@ -798,6 +798,8 @@ where
         agent_id: AgentId,
         tool_call: ToolCall,
     ) -> Result<Outcome<ToolCallEnd>, Stall> {
+        let mut detached = false;
+
         retry_or_stall!(self, agent_id, async {
             let Outcome::Completed(agent_role) = self.agent_role(agent_id).await? else {
                 return Ok(Outcome::Obsolete);
@@ -813,7 +815,6 @@ where
                 };
 
                 let mut events = pin!(self.tools.execute(&context, is_retry, &tool_call.input));
-                let mut detached = false;
 
                 loop {
                     match events.next().await {
@@ -823,6 +824,14 @@ where
                                     .await;
                                 detached = true;
                             }
+                        }
+                        Some(Ok(ToolEvent::Suspended(None)))
+                            if !detached && !tool_call.is_async =>
+                        {
+                            return Err(OperationError::MissingSuspensionDeadline {
+                                tool: context.tool.clone(),
+                                call_id: tool_call.id.clone(),
+                            });
                         }
                         Some(Ok(ToolEvent::Suspended(until))) => {
                             self.suspend_tool_call(agent_id, &tool_call.id, until).await;
@@ -940,7 +949,12 @@ where
         .await;
     }
 
-    async fn suspend_tool_call(&self, agent_id: AgentId, call_id: &ToolCallId, until: Timestamp) {
+    async fn suspend_tool_call(
+        &self,
+        agent_id: AgentId,
+        call_id: &ToolCallId,
+        until: Option<Timestamp>,
+    ) {
         self.retry(agent_id, async || {
             match self.store.suspend_tool_call(agent_id, call_id, until).await {
                 Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),

@@ -34,7 +34,7 @@ pub struct AgentRecord {
     pub interrupt_includes_async_tool_calls: bool,
     #[serde(default)]
     pub tool_call_interrupt_intents: BTreeSet<String>,
-    /// The tool calls waiting for a wake time, absent in earlier records.
+    /// The suspended tool calls, absent in earlier records.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub suspended_tool_calls: BTreeSet<String>,
     pub revision: u128,
@@ -134,7 +134,7 @@ pub struct ToolCallRecord {
     /// The task handles bound to the call.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub task_handles: BTreeSet<String>,
-    /// The call's latest suspension, absent in earlier records.
+    /// The call's latest timed suspension, absent in earlier records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspension: Option<ToolCallSuspension>,
 }
@@ -146,7 +146,7 @@ pub struct ToolCallDetach {
     pub event: Option<u128>,
 }
 
-/// A tool call's latest suspension.
+/// A tool call's latest timed suspension.
 #[derive(Serialize, Deserialize)]
 pub struct ToolCallSuspension {
     pub until: u64,

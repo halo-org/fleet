@@ -331,7 +331,7 @@ fn scheduling_preserves_the_calls_checkpoint() {
             .await
             .unwrap();
         store
-            .suspend_tool_call(1.into(), &id, 1.into())
+            .suspend_tool_call(1.into(), &id, Some(1.into()))
             .await
             .unwrap();
 

@@ -40,7 +40,7 @@ pub struct AgentState {
     pub interrupt_intent: bool,
     /// The unresolved tool calls that should be interrupted.
     pub tool_call_interrupt_intents: BTreeSet<ToolCallId>,
-    /// The unresolved tool calls that are suspended until a time that has not passed.
+    /// The unresolved tool calls suspended indefinitely or until a time that has not passed.
     pub suspended_tool_calls: BTreeSet<ToolCallId>,
     /// Whether the agent has pending messages.
     pub has_pending_messages: bool,
@@ -472,8 +472,10 @@ pub enum ToolEvent {
     /// Only the first detach of a call counts.
     /// The output is shown to the model unless the call was already async.
     Detached(ToolOutput),
-    /// The call waits until the given time. This ends the execution without resolving the call.
-    Suspended(Timestamp),
+    /// Ends execution without resolving the call. The call waits until the given time or,
+    /// without a time, until interruption.
+    /// Only async or detached calls may suspend without a time.
+    Suspended(Option<Timestamp>),
     /// The output of the call, which ends its execution.
     Output(ToolOutput),
 }
