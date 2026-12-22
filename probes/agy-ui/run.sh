@@ -4,12 +4,18 @@ lab=$(mktemp -d /tmp/agy-ui.XXXXXXXX)
 trap 'rm -rf "$lab"' EXIT
 cp "${1:?pass the Linux x64 antigravity 1.6.1 executable}" "$lab/antigravity"
 shift
-cp "$(dirname "$0")"/{fixture,probe}.py "$lab"
+cp "$(dirname "$0")"/{fixture,probe,media}.py "$lab"
 cd "$lab"
 echo 'd39b7e9a7f31e1c8f7cee3ad4774dce578a9a377c413c6fd31c95fe104908ac00a8e8a28b5f981ad6ca5cbceab91ebdd74efd2fc43aad92fa42c828c6dd7a2b5  antigravity' | sha512sum -c - >&2
 
 env -i PATH=/usr/bin:/usr/sbin:/bin unshare -Urnmpf --kill-child bash -eu -c '
     ip link set lo up
+    test "$(ip -o link show | cut -d: -f2)" = " lo"
+    script=probe
+    if [[ ${1-} == media ]]; then
+        script=media
+        shift
+    fi
     mount -t tmpfs tmpfs /run
     mkdir -p /run/{usr/{bin,lib,lib64},dev,tmp,probe}
     for dir in /usr/{bin,lib,lib64}; do
@@ -24,5 +30,5 @@ env -i PATH=/usr/bin:/usr/sbin:/bin unshare -Urnmpf --kill-child bash -eu -c '
     mount --bind "$PWD" /run/probe
     mount -o remount,bind,ro /run/probe
     exec chroot /run /usr/bin/setpriv --bounding-set=-all --no-new-privs \
-        /usr/bin/timeout 180 /usr/bin/python3 -IBu /probe/probe.py "$@"
+        /usr/bin/timeout 180 /usr/bin/python3 -IBu /probe/$script.py "$@"
 ' bash "$@" </dev/null
