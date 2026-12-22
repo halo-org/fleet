@@ -6,6 +6,8 @@
 //! An AI agent harness.
 
 mod admin_auth;
+#[cfg(test)]
+mod agentic;
 mod api;
 mod api_types;
 mod authentication;
