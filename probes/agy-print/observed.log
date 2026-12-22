@@ -1,0 +1,116 @@
+antigravity: OK
+=== seed
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", "", "--resume", "deadbeef-1234-4678-9988-123456789abc"]
+error: conversation "deadbeef-1234-4678-9988-123456789abc" not found
+result {"conversation_id": "deadbeef-1234-4678-9988-123456789abc", "status": "ERROR", "response": "", "error": "conversation \"deadbeef-1234-4678-9988-123456789abc\" not found", "duration_seconds": 0.00019068, "num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}, "finished_reason": "error"}
+exit 1
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", ""]
+init "584f5e4d-caa7-43e2-954e-c127d0edbe58"
+exit 0
+list "Saved conversations: 1 (total 416.0 KB)\n\nID                                    SIZE      MODIFIED          STATUS  TITLE\n584f5e4d-caa7-43e2-954e-c127d0edbe58  416.0 KB  2026-12-21 23:43  idle    (untitled)\n"
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", "", "--resume", "584f5e4d-caa7-43e2-954e-c127d0edbe58"]
+init "584f5e4d-caa7-43e2-954e-c127d0edbe58"
+exit 0
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", "", "--resume", "584f5e4d-caa7-43e2-954e-c127d0edbe58"]
+init "584f5e4d-caa7-43e2-954e-c127d0edbe58"
+send "RESUME_MARK"
+PASS seed requests 0 MCP 0 + 0 transcript None resumed RESUME
+PASS init requests 0 MCP 0 + 0 transcript None resumed RESUME
+PASS infer requests 1 MCP 0 + 0 transcript TASK resumed TASK RESUME
+PASS partial requests 1 MCP 0 + 0 transcript TASK resumed TASK RESUME
+PASS pre requests 1 MCP 0 + 0 transcript TASK CALL resumed TASK CALL CANCELED RESUME
+=== blocked
+init "181a15b3-a320-4be8-a638-bdc84298b69e"
+send "TASK_MARK"
+call {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"_meta": {"antigravity.google/artifacts_dir": "/tmp/home/.gemini/antigravity-cli/brain/181a15b3-a320-4be8-a638-bdc84298b69e", "antigravity.google/conversation_id": "181a15b3-a320-4be8-a638-bdc84298b69e", "antigravity.google/root_conversation_id": "181a15b3-a320-4be8-a638-bdc84298b69e", "progressToken": "add95d50-038c-49ee-9cd1-671ca00ff944:2"}, "name": "test", "arguments": {"label": "CALL_MARK"}}}
+SIGKILL "call"
+exit -9
+list "Saved conversations: 1 (total 960.4 KB)\n\nID                                    SIZE      MODIFIED          STATUS  TITLE\n181a15b3-a320-4be8-a638-bdc84298b69e  960.4 KB  2026-12-21 23:43  idle    (untitled)\n"
+init "181a15b3-a320-4be8-a638-bdc84298b69e"
+exit 0
+init "181a15b3-a320-4be8-a638-bdc84298b69e"
+send "RESUME_MARK"
+exit 0
+PASS blocked requests 1 MCP 1 + 0 transcript TASK CALL resumed TASK CALL CANCELED RESUME
+=== post
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", ""]
+init "163eb624-4f24-4f49-b4d9-f761948b5274"
+send "TASK_MARK"
+call.reply {"content": [{"type": "text", "text": "RESULT_MARK"}]}
+PostToolUse {"artifactDirectoryPath": "/tmp/home/.gemini/antigravity-cli/brain/163eb624-4f24-4f49-b4d9-f761948b5274", "conversationId": "163eb624-4f24-4f49-b4d9-f761948b5274", "cwd": "/tmp/work", "error": "", "hookEventName": "PostToolUse", "lastUserInput": "TASK_MARK", "modelName": "gemini-3.1-pro-low", "result": "RESULT_MARK", "rootConversationId": "163eb624-4f24-4f49-b4d9-f761948b5274", "stepIdx": 2, "toolCall": {"args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "id": "gem-1", "name": "call_mcp_tool"}, "transcriptPath": "/tmp/home/.gemini/antigravity-cli/brain/163eb624-4f24-4f49-b4d9-f761948b5274/.system_generated/logs/transcript_full.jsonl", "workspacePaths": ["/tmp/work"]}
+SIGKILL "PostToolUse"
+exit -9
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", "", "--resume", "163eb624-4f24-4f49-b4d9-f761948b5274"]
+init "163eb624-4f24-4f49-b4d9-f761948b5274"
+send "RESUME_MARK"
+model.in [{"parts": [{"text": "<USER_REQUEST>\nTASK_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:43:35Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}], "role": "user"}, {"parts": [{"functionCall": {"args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "id": "gem-1", "name": "call_mcp_tool"}, "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}], "role": "model"}, {"parts": [{"functionResponse": {"id": "gem-1", "name": "call_mcp_tool", "response": {"error": "Tool execution was canceled"}}}], "role": "model"}, {"parts": [{"text": "<USER_REQUEST>\nRESUME_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:43:36Z.\n</ADDITIONAL_METADATA>"}], "role": "user"}, {"parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T23:43:36Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"}], "role": "user"}]
+result {"conversation_id": "163eb624-4f24-4f49-b4d9-f761948b5274", "status": "SUCCESS", "response": "RECOVERED_MARK\n", "duration_seconds": 1.7041880329999999, "num_turns": 2, "usage": {"input_tokens": 20, "output_tokens": 6, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 26}}
+exit 0
+PASS post requests 1 MCP 1 + 0 transcript TASK CALL resumed TASK CALL CANCELED RESUME
+=== repeat
+call {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"_meta": {"antigravity.google/artifacts_dir": "/tmp/home/.gemini/antigravity-cli/brain/07c2a898-eca2-4c79-8157-e45dbd8d0219", "antigravity.google/conversation_id": "07c2a898-eca2-4c79-8157-e45dbd8d0219", "antigravity.google/root_conversation_id": "07c2a898-eca2-4c79-8157-e45dbd8d0219", "progressToken": "4fda0478-fbfb-4e61-8a97-11dc3b0eb702:2"}, "name": "test", "arguments": {"label": "CALL_MARK"}}}
+SIGKILL "PostToolUse"
+exit -9
+call {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"_meta": {"antigravity.google/artifacts_dir": "/tmp/home/.gemini/antigravity-cli/brain/07c2a898-eca2-4c79-8157-e45dbd8d0219", "antigravity.google/conversation_id": "07c2a898-eca2-4c79-8157-e45dbd8d0219", "antigravity.google/root_conversation_id": "07c2a898-eca2-4c79-8157-e45dbd8d0219", "progressToken": "4fda0478-fbfb-4e61-8a97-11dc3b0eb702:6"}, "name": "test", "arguments": {"label": "CALL_MARK"}}}
+exit 0
+PASS repeat requests 1 MCP 1 + 1 transcript TASK CALL resumed TASK CALL CANCELED RESUME
+=== done
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", ""]
+init "a2262899-f978-405c-8ffb-e8005c16c86b"
+step {"conversation_id": "a2262899-f978-405c-8ffb-e8005c16c86b", "step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "call_mcp_tool", "duration_seconds": 0.366961372, "tool_info": {"name": "call_mcp_tool", "parameters": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "output": "RESULT_MARK"}}
+SIGKILL "tool-done"
+exit -9
+launch ["--no-server", "--agent", "limited", "--disable-slash-commands", "--output-format", "stream-json", "--input-format", "stream-json", "-p", "", "--resume", "a2262899-f978-405c-8ffb-e8005c16c86b"]
+PostInvocation {"artifactDirectoryPath": "/tmp/home/.gemini/antigravity-cli/brain/a2262899-f978-405c-8ffb-e8005c16c86b", "conversationId": "a2262899-f978-405c-8ffb-e8005c16c86b", "cwd": "/tmp/work", "hookEventName": "PostInvocation", "initialNumSteps": 1, "invocationNum": 0, "lastUserInput": "TASK_MARK", "modelName": "gemini-3.1-pro-low", "rootConversationId": "a2262899-f978-405c-8ffb-e8005c16c86b", "transcriptPath": "/tmp/home/.gemini/antigravity-cli/brain/a2262899-f978-405c-8ffb-e8005c16c86b/.system_generated/logs/transcript_full.jsonl", "workspacePaths": ["/tmp/work"]}
+init "a2262899-f978-405c-8ffb-e8005c16c86b"
+model.in [{"parts": [{"text": "<USER_REQUEST>\nTASK_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:43:42Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}], "role": "user"}, {"parts": [{"functionCall": {"args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "id": "gem-1", "name": "call_mcp_tool"}, "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}], "role": "model"}, {"parts": [{"functionResponse": {"id": "gem-1", "name": "call_mcp_tool", "response": {"output": "RESULT_MARK"}}}], "role": "model"}, {"parts": [{"text": "<USER_REQUEST>\nRESUME_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:43:44Z.\n</ADDITIONAL_METADATA>"}], "role": "user"}, {"parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T23:43:44Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"}], "role": "user"}]
+exit 0
+PASS done requests 1 MCP 1 + 0 transcript TASK CALL RESULT resumed TASK CALL RESULT RESUME
+PASS post-invocation requests 1 MCP 1 + 0 transcript TASK CALL RESULT resumed TASK CALL RESULT RESUME
+PASS followup requests 2 MCP 1 + 0 transcript TASK CALL RESULT resumed TASK CALL RESULT RESUME
+PASS stop requests 2 MCP 1 + 0 transcript TASK CALL RESULT FINAL resumed TASK CALL RESULT FINAL RESUME
+=== final
+init "d98f73b7-8ae0-449c-a41c-a267d6bb5958"
+send "TASK_MARK"
+result {"conversation_id": "d98f73b7-8ae0-449c-a41c-a267d6bb5958", "status": "SUCCESS", "response": "FINAL_MARK\n", "duration_seconds": 1.064902316, "num_turns": 1, "usage": {"input_tokens": 20, "output_tokens": 6, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 26}}
+SIGKILL "result"
+exit -9
+list "Saved conversations: 1 (total 1.3 MB)\n\nID                                    SIZE    MODIFIED          STATUS  TITLE\nd98f73b7-8ae0-449c-a41c-a267d6bb5958  1.3 MB  2026-12-21 23:43  idle    (untitled)\n"
+init "d98f73b7-8ae0-449c-a41c-a267d6bb5958"
+exit 0
+init "d98f73b7-8ae0-449c-a41c-a267d6bb5958"
+send "RESUME_MARK"
+result {"conversation_id": "d98f73b7-8ae0-449c-a41c-a267d6bb5958", "status": "SUCCESS", "response": "RECOVERED_MARK\n", "duration_seconds": 3.094613544, "num_turns": 2, "usage": {"input_tokens": 30, "output_tokens": 9, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 39}}
+exit 0
+PASS final requests 2 MCP 1 + 0 transcript TASK CALL RESULT FINAL resumed TASK CALL RESULT FINAL RESUME
+PASS plain-blocked requests 1 MCP 1 + 0 transcript None resumed TASK CALL CANCELED RESUME
+PASS plain-done requests 1 MCP 1 + 0 transcript None resumed TASK CALL RESULT RESUME
+PASS queue-kill requests 1 MCP 1 + 0 transcript TASK CALL resumed TASK CALL CANCELED RESUME
+PASS queue requests 3 MCP 1 + 0 transcript TASK CALL RESULT FINAL STEER NEXT resumed TASK CALL RESULT FINAL STEER NEXT RESUME
+=== steer-kill
+init "44fad2cf-0611-435d-b651-2f2fde5ec7a8"
+PreInvocation.reply {"injectSteps": [{"userMessage": "STEER_MARK"}]}
+model.in [{"parts": [{"text": "<USER_REQUEST>\nTASK_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:14Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}], "role": "user"}, {"parts": [{"functionCall": {"args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "id": "gem-1", "name": "call_mcp_tool"}, "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}], "role": "model"}, {"parts": [{"functionResponse": {"id": "gem-1", "name": "call_mcp_tool", "response": {"output": "RESULT_MARK"}}}], "role": "model"}, {"parts": [{"text": "<USER_REQUEST>\nSTEER_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:15Z.\n</ADDITIONAL_METADATA>"}], "role": "user"}]
+SIGKILL "request-2"
+exit -9
+init "44fad2cf-0611-435d-b651-2f2fde5ec7a8"
+model.in [{"parts": [{"text": "<USER_REQUEST>\nTASK_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:14Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}], "role": "user"}, {"parts": [{"functionCall": {"args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "id": "gem-1", "name": "call_mcp_tool"}, "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}], "role": "model"}, {"parts": [{"functionResponse": {"id": "gem-1", "name": "call_mcp_tool", "response": {"output": "RESULT_MARK"}}}], "role": "model"}, {"parts": [{"text": "<USER_REQUEST>\nSTEER_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:15Z.\n</ADDITIONAL_METADATA>"}], "role": "user"}, {"parts": [{"text": "<USER_REQUEST>\nRESUME_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:16Z.\n</ADDITIONAL_METADATA>"}], "role": "user"}, {"parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T23:44:16Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"}], "role": "user"}]
+exit 0
+PASS steer-kill requests 2 MCP 1 + 0 transcript TASK CALL RESULT STEER resumed TASK CALL RESULT STEER RESUME
+=== steer
+result {"conversation_id": "4d556e37-e49b-4af6-a131-578e050b89d3", "status": "SUCCESS", "response": "FINAL_MARK\n", "duration_seconds": 1.261944519, "num_turns": 2, "usage": {"input_tokens": 20, "output_tokens": 6, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 26}}
+transcript [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-21T23:44:18Z", "content": "<USER_REQUEST>\nTASK_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:18Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}, {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-21T23:44:19Z", "model": "gemini-3.1-pro-low", "input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 3, "tool_calls": [{"name": "call_mcp_tool", "args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}}]}, {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": "2026-12-21T23:44:19Z", "content": "Created At: 2026-12-21T23:44:19Z\nCompleted At: 2026-12-21T23:44:19Z\nRESULT_MARK"}, {"step_index": 3, "source": "SYSTEM_SDK", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-21T23:44:19Z", "content": "<USER_REQUEST>\nSTEER_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:19Z.\n</ADDITIONAL_METADATA>"}, {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-21T23:44:19Z", "model": "gemini-3.1-pro-low", "input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 3, "content": "FINAL_MARK"}]
+PASS steer requests 2 MCP 1 + 0 transcript TASK CALL RESULT STEER FINAL resumed TASK CALL RESULT STEER FINAL RESUME
+=== continue
+Stop.reply {"decision": "continue", "reason": "LATE_MARK"}
+model.in [{"parts": [{"text": "<USER_REQUEST>\nTASK_MARK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T23:44:22Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}], "role": "user"}, {"parts": [{"functionCall": {"args": {"Arguments": {"label": "CALL_MARK"}, "ServerName": "probe", "ToolName": "test"}, "id": "gem-1", "name": "call_mcp_tool"}, "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}], "role": "model"}, {"parts": [{"functionResponse": {"id": "gem-1", "name": "call_mcp_tool", "response": {"output": "RESULT_MARK"}}}], "role": "model"}, {"parts": [{"text": "FINAL_MARK"}], "role": "model"}, {"parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: LATE_MARK\n</SYSTEM_MESSAGE>"}], "role": "user"}]
+Stop {"artifactDirectoryPath": "/tmp/home/.gemini/antigravity-cli/brain/2ac626dd-d832-4b5c-a46d-28803eee7d42", "continuationActive": true, "conversationId": "2ac626dd-d832-4b5c-a46d-28803eee7d42", "cwd": "/tmp/work", "error": "", "executionNum": 1, "fullyIdle": true, "hookEventName": "Stop", "lastUserInput": "TASK_MARK", "modelName": "gemini-3.1-pro-low", "rootConversationId": "2ac626dd-d832-4b5c-a46d-28803eee7d42", "terminationReason": "NO_TOOL_CALL", "transcriptPath": "/tmp/home/.gemini/antigravity-cli/brain/2ac626dd-d832-4b5c-a46d-28803eee7d42/.system_generated/logs/transcript_full.jsonl", "workspacePaths": ["/tmp/work"]}
+result {"conversation_id": "2ac626dd-d832-4b5c-a46d-28803eee7d42", "status": "SUCCESS", "response": "FINAL_MARK\nNEXT_MARK\n", "duration_seconds": 1.715908856, "num_turns": 1, "usage": {"input_tokens": 30, "output_tokens": 9, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 39}}
+PASS continue requests 3 MCP 1 + 0 transcript TASK CALL RESULT FINAL LATE NEXT resumed TASK CALL RESULT FINAL LATE NEXT RESUME
+=== pause
+PostInvocation.reply {"terminationBehavior": "terminate"}
+Stop {"artifactDirectoryPath": "/tmp/home/.gemini/antigravity-cli/brain/77b99eba-3a9b-4a15-a705-dde330cdc2bb", "continuationActive": false, "conversationId": "77b99eba-3a9b-4a15-a705-dde330cdc2bb", "cwd": "/tmp/work", "error": "", "executionNum": 0, "fullyIdle": true, "hookEventName": "Stop", "lastUserInput": "TASK_MARK", "modelName": "gemini-3.1-pro-low", "rootConversationId": "77b99eba-3a9b-4a15-a705-dde330cdc2bb", "terminationReason": "TERMINAL_CUSTOM_HOOK", "transcriptPath": "/tmp/home/.gemini/antigravity-cli/brain/77b99eba-3a9b-4a15-a705-dde330cdc2bb/.system_generated/logs/transcript_full.jsonl", "workspacePaths": ["/tmp/work"]}
+result {"conversation_id": "77b99eba-3a9b-4a15-a705-dde330cdc2bb", "status": "SUCCESS", "response": "", "duration_seconds": 0.791504816, "num_turns": 1, "usage": {"input_tokens": 10, "output_tokens": 3, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 13}}
+PASS pause requests 1 MCP 1 + 0 transcript TASK CALL RESULT resumed TASK CALL RESULT RESUME
+PASS deny requests 2 MCP 0 + 0 transcript TASK CALL FINAL resumed TASK CALL DENIED FINAL RESUME
+PASS broken requests 2 MCP 1 + 0 transcript TASK CALL RESULT FINAL resumed TASK CALL RESULT FINAL RESUME
