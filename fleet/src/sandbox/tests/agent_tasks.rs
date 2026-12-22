@@ -1,0 +1,343 @@
+use super::*;
+use fleet_core::RuntimeStore as _;
+
+async fn enable_scripts(fleet: &Fleet) {
+    let provider = json!({
+        "plugin": "codemode",
+        "capabilities": { "tool_access": true, "blobs": true },
+    });
+    let (status, _) = put_provider(fleet, "codemode", None, &provider).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+async fn setup(fleet: &Fleet) {
+    enable_scripts(fleet).await;
+    let role = json!({
+        "model": { "name": "sandbox:scripted" },
+        "tools": {
+            "execute": { "name": "codemode:execute" },
+            "spawn_agent": { "name": "agents:spawn_agent" },
+            "message_agent": { "name": "agents:message_agent" },
+            "restricted": { "name": "agents:message_agent", "config": { "roles": ["other"] } },
+            "cancel": { "name": "tasks:cancel" },
+            "wait": { "name": "tasks:wait" },
+        },
+    });
+    let (status, _) = put(fleet, "/roles/coder", None, &role).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+fn spawn() -> Value {
+    json!({ "tool": "spawn_agent", "input": { "role": "helper", "task": "editor" } })
+}
+
+fn ask(prompt: &str) -> Value {
+    json!({ "tool": "message_agent", "input": { "agent": "editor", "prompt": prompt } })
+}
+
+async fn children(fleet: &Fleet, state: &str, count: usize) -> Vec<Value> {
+    let path = format!("/agents?parent=1&state={state}");
+    loop {
+        let (status, page) = call(fleet, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let children = page["agents"].as_array().unwrap();
+        if children.len() == count {
+            return children.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn scripts_message_a_detached_child_until_cancellation() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        start(fleet, "coder", &json!({ "tool_calls": [spawn()] })).await;
+        let history = events(fleet, "1").await;
+        assert_eq!(history[2]["type"], "tool_call_detached");
+        assert_eq!(
+            history[2]["output"]["content"][0]["text"],
+            "Agent editor is ready."
+        );
+        let child = &children(fleet, "idle", 1).await[0];
+        let id = child["id"].as_str().unwrap();
+        assert_eq!(events(fleet, id).await, [] as [Value; 0]);
+        let store = fleet.blob_store();
+        let state = store.agent_state(1.into()).await.unwrap().unwrap();
+        assert_eq!(state.suspended_tool_calls.len(), 1);
+        assert_eq!(store.next_tool_call_wake().await.unwrap(), None);
+
+        for (message, prompt) in [(2, "one"), (3, "two")] {
+            let code =
+                format!("return await tools.message_agent({{agent:'editor', prompt:'{prompt}'}})");
+            let script =
+                json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+            send(fleet, message, &script).await;
+            let history = events(fleet, "1").await;
+            let result = history
+                .iter()
+                .rfind(|event| event["type"] == "tool_result")
+                .unwrap();
+            assert_eq!(
+                result["output"]["content"][0]["text"],
+                format!("You said: {prompt}")
+            );
+        }
+        let cancel =
+            json!({ "tool_calls": [{ "tool": "cancel", "input": { "tasks": ["editor"] } }] });
+        send(fleet, 4, &cancel).await;
+        assert_eq!(children(fleet, "ended", 1).await[0]["id"], id);
+        assert_eq!(
+            event_types(&events(fleet, id).await),
+            [
+                "input",
+                "model_response",
+                "turn_end",
+                "input",
+                "model_response",
+                "turn_end"
+            ]
+        );
+        send(fleet, 5, &json!({ "tool_calls": [ask("late")] })).await;
+        let parent = events(fleet, "1").await;
+        let outputs = parent
+            .iter()
+            .filter(|event| event["type"] == "tool_result")
+            .map(|event| &event["output"])
+            .collect::<Vec<_>>();
+        assert_eq!(outputs[2]["content"], json!([]));
+        assert_eq!(outputs[3]["content"][0]["text"], "Stopped: editor.");
+        assert_eq!(outputs[4]["is_error"], true);
+    });
+}
+
+#[test]
+fn nested_spawns_are_local_to_one_execute_and_bind_no_tasks() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let code = r"
+            const start = task => tools.spawn_agent({task, role:'helper'});
+            const ask = (agent, prompt) => tools.message_agent({agent, prompt});
+            await Promise.all([start('a'), start('b')]);
+            return await Promise.all([ask('a','one'), ask('b','two'), ask('a','three')]);
+        ";
+        let late = "return await tools.message_agent({agent:'a', prompt:'late'})";
+        let outputs = run_code(fleet, &[code, late]).await;
+        assert_eq!(
+            outputs[0]["content"][0]["text"],
+            r#"["You said: one","You said: two","You said: three"]"#
+        );
+        assert_eq!(outputs[1]["is_error"], true);
+        let children = children(fleet, "ended", 2).await;
+        let owner = children[0]["parent"]["call"].as_str().unwrap();
+        assert_eq!(children[1]["parent"]["call"], owner);
+        let handles = fleet
+            .blob_store()
+            .task_handles(1.into(), [owner.into()].into())
+            .await
+            .unwrap();
+        assert!(handles.values().all(std::collections::BTreeSet::is_empty));
+    });
+}
+
+#[test]
+fn an_agents_grant_alone_does_not_publish_or_message_children() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        start(fleet, "coder", &json!({ "tool_calls": [spawn()] })).await;
+        let provider = json!({
+            "plugin": "agents",
+            "capabilities": { "agents": true, "blobs": true, "roles": "read" },
+        });
+        replace_provider(fleet, "agents", &provider).await;
+        let code = r"
+            const attempt = async action => action.then(() => 'accepted', e => e.message);
+            return [await attempt(tools.spawn_agent({task:'local', role:'helper'})),
+                    await attempt(tools.message_agent({agent:'editor', prompt:'no'}))];
+        ";
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        send(fleet, 2, &script).await;
+        let history = events(fleet, "1").await;
+        let result = history
+            .iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(
+            result["output"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .matches("agent_tasks")
+                .count(),
+            2
+        );
+        let (_, page) = call(fleet, "GET", "/agents?parent=1", None).await;
+        assert_eq!(page["agents"].as_array().unwrap().len(), 1);
+        let id = page["agents"][0]["id"].as_str().unwrap();
+        assert_eq!(events(fleet, id).await, [] as [Value; 0]);
+    });
+}
+
+#[test]
+fn restarting_mid_turn_replays_nested_sends_without_duplicate_input() {
+    runtime().block_on(async {
+        let code = r"
+            const ask = text => tools.message_agent({
+                agent:'editor', prompt: JSON.stringify({text, delay_ms:500})
+            });
+            return await Promise.all([ask('one'), ask('two')]);
+        ";
+        let script = json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        let store = Store::memory().unwrap();
+        for restarted in [false, true] {
+            let _permit = fleet_permit().await;
+            let (fleet, providers) = open_store(codemode_config(), &directory(), store.clone())
+                .await
+                .unwrap();
+            if restarted {
+                enable_scripts(&fleet).await;
+            } else {
+                setup(&fleet).await;
+            }
+            let registry = providers.registry();
+            let run = fleet.run(registry, registry, registry);
+            let test = async {
+                if restarted {
+                    fleet.wait_for_turn_end(1.into(), 2.into()).await.unwrap();
+                    let parent = events(&fleet, "1").await;
+                    let output = parent
+                        .iter()
+                        .find(|event| event["type"] == "tool_result")
+                        .unwrap();
+                    assert_eq!(output["output"]["content"][0]["text"], r#"["one","two"]"#);
+                    let page = children(&fleet, "idle", 1).await;
+                    assert_eq!(
+                        events(&fleet, page[0]["id"].as_str().unwrap()).await.len(),
+                        6
+                    );
+                } else {
+                    start(&fleet, "coder", &json!({ "tool_calls": [spawn()] })).await;
+                    post_message(&fleet, &script).await;
+                    wait_for_queue(&fleet).await;
+                }
+                fleet.shutdown();
+            };
+            tokio::time::timeout(Duration::from_secs(60), future::join(run, test))
+                .await
+                .unwrap();
+            providers.shutdown().await;
+        }
+    });
+}
+
+async fn post_message(fleet: &Fleet, script: &Value) {
+    let (status, _) = call(
+        fleet,
+        "POST",
+        "/agents/1/messages",
+        Some(&message(2, script)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[test]
+fn interrupting_a_turn_spares_the_spawn_and_accepted_messages() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        start(fleet, "coder", &json!({ "tool_calls": [spawn()] })).await;
+        let prompt = json!({ "text": "accepted", "delay_ms": 500 }).to_string();
+        let script = json!({ "tool_calls": [ask(&prompt), ask(&prompt)] });
+        post_message(fleet, &script).await;
+        wait_for_queue(fleet).await;
+        fleet
+            .interrupt_agent("stop".into(), 1.into(), false, None)
+            .await
+            .unwrap();
+        let turn = fleet.wait_for_turn_end(1.into(), 2.into()).await.unwrap();
+        assert_eq!(turn.payload, TurnEnd::Interrupted);
+
+        send(fleet, 3, &json!({ "tool_calls": [ask("again")] })).await;
+        let page = children(fleet, "idle", 1).await;
+        let history = events(fleet, page[0]["id"].as_str().unwrap()).await;
+        let replies = history
+            .iter()
+            .filter_map(|event| event["output"][0]["text"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(replies, ["accepted", "accepted", "You said: again"]);
+    });
+}
+
+async fn wait_for_queue(fleet: &Fleet) {
+    let page = children(fleet, "working", 1).await;
+    let child = page[0]["id"].as_str().unwrap();
+    let id = child.parse::<u128>().unwrap().into();
+    loop {
+        let state = fleet.blob_store().agent_state(id).await.unwrap().unwrap();
+        if state.latest_event.is_some() && state.has_pending_messages {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[test]
+fn cancelling_the_owner_releases_the_active_and_queued_waiters() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let code = r"
+            const prompt = JSON.stringify({text:'slow', delay_ms:60000});
+            const ask = () => tools.message_agent({agent:'editor', prompt}).catch(e => e.message);
+            return (await Promise.all([ask(), ask()])).sort();
+        ";
+        let script = json!({ "tool_calls": [spawn(), { "tool": "execute", "input": {
+            "code": code, "task": "sender", "background_after_ms": 0,
+        } }] });
+        start(fleet, "coder", &script).await;
+        wait_for_queue(fleet).await;
+        let stop = json!({ "tool_calls": [
+            { "tool": "cancel", "input": { "tasks": ["editor"] } },
+            { "tool": "wait", "input": { "tasks": ["sender"] } },
+        ] });
+        send(fleet, 2, &stop).await;
+        let history = events(fleet, "1").await;
+        let replies = json!([
+            "The agent stopped before taking the message.",
+            "The agent was interrupted before finishing."
+        ])
+        .to_string();
+        assert!(
+            history
+                .iter()
+                .any(|event| event["output"]["content"][0]["text"] == replies)
+        );
+    });
+}
+
+#[test]
+fn messages_in_the_spawning_response_wait_for_publication() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let mut denied = ask("not allowed");
+        denied["tool"] = "restricted".into();
+        let script = json!({ "tool_calls": [ask("one"), denied, ask("two"), spawn()] });
+        start(fleet, "coder", &script).await;
+        let history = events(fleet, "1").await;
+        let result = |index: usize| {
+            let id = &history[1]["output"][index]["id"];
+            &history
+                .iter()
+                .find(|event| event["type"] == "tool_result" && event["call_id"] == *id)
+                .unwrap()["output"]
+        };
+        assert_eq!(result(0)["content"][0]["text"], "You said: one");
+        assert_eq!(result(1)["is_error"], true);
+        assert_eq!(result(2)["content"][0]["text"], "You said: two");
+        let children = children(fleet, "idle", 1).await;
+        assert_eq!(
+            events(fleet, children[0]["id"].as_str().unwrap())
+                .await
+                .len(),
+            6
+        );
+    });
+}

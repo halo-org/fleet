@@ -4,10 +4,61 @@
 return its response. `parent` resolves a workspace from the parent
 agent's current role. The plugin needs agent, blob and read-only role access; it
 does not need tool call, workspace I/O, process, filesystem or HTTP access. Its
-[toolkit](../fleet/README.md#toolkits) `default` has both tools, each aliased by its
-name.
+[toolkit](../fleet/README.md#toolkits) `default` also includes `spawn_agent` and
+`message_agent`. These need the additional `agent_tasks` approval on this provider.
 
-## Calls and responses
+## Long-lived children
+
+Call the tools directly, for example:
+
+```json
+{ "task": "editor", "role": "reviewer", "title": "Review notes" }
+```
+
+`spawn_agent` takes this input and optionally `parameters`, validated as for a
+oneshot. It takes no prompt. It creates an idle child and binds and publishes
+its nonblank task name atomically. A name in use fails without creating a child.
+The call starts in the foreground, detaches with `Agent editor is ready.` and
+suspends without a timer. No plugin stays running. A normal turn interrupt after
+detach, turn end, retry or restart does not stop the child.
+
+Use `message_agent` for each exchange:
+
+```json
+{ "agent": "editor", "prompt": "Review the first draft." }
+```
+
+`agent` is the task name, not an ID. `attachments` and response handling are as
+for a oneshot. The message tool's `roles` must allow the child's role. Messages
+can be in the same model response as the direct spawn: lookup waits for a
+declared name to bind or the declaring calls to finish. A failed spawn, private
+task or closed destination is not a reason to wait forever. Only calls visible
+in the sender's [task context](../fleet/README.md#tool-calls) count. A later
+response reusing the name cannot redirect an older sender. A successful enqueue
+pins the child and message on retry, even after the task ends. An attempt that
+never enqueued reserves nothing.
+
+Concurrent prompts queue in enqueue order, not necessarily call order. Each
+sender waits for its own message's turn, not the next or latest response.
+Background work can contribute to a turn. A send can clear a child's stall;
+waiting alone cannot. Cancelling a sender stops the wait, not accepted work.
+
+Use [tasks](../fleet-plugin-tasks) `cancel` with `{ "tasks": ["editor"] }` to stop
+it. `wait` waits for termination, not readiness. Spawn's cancellation result
+is empty. Closing the owner fences new sends immediately. Cleanup withdraws
+still-queued messages and interrupts remaining work; a turn can finish first.
+Interrupted or withdrawn requests return tool errors. Existing inclusive and
+ancestor interruption also close the scope. Idle children still retain their
+history, operation receipts and any workspace resources.
+
+Through [Code Mode](../fleet-plugin-codemode#subagents), the same `spawn_agent`
+instead publishes a name local to the outer call, returning immediately
+without binding a task, detaching or suspending. Await local creation before
+messaging. No other call can use that name to reach the child. Multiple local
+children share the outer call's lifetime and cancellation. Nested messages try
+local names first, then direct tasks. Use distinct names to avoid shadowing.
+
+## Oneshot calls and responses
 
 Supply `role`, `prompt` and optional `parameters`, `attachments` and `title`. `attachments`
 lists up to 20 `fleet://blob/<decimal>` URIs (40 MiB total) to attach after the prompt.
@@ -44,7 +95,6 @@ one call, and each call reports how many agents it has created.
 The host capability also supports keyed creation and queued sends within a
 single driving call. An orchestration plugin can send several messages and keep
 background work alive between responses without an explicit close operation.
-This plugin provides the simple one-message tools, not a code-mode interpreter.
 A standalone oneshot call stops its child's background work when it returns.
 
 Cleanup retries configuration and provider errors rather than treating them as
@@ -80,6 +130,7 @@ Then create the providers with `PUT /providers/helpers`:
   "config": { "roles": ["reviewer", "worker-*"] },
   "capabilities": {
     "agents": true,
+    "agent_tasks": true,
     "blobs": true,
     "roles": "read"
   }
@@ -105,7 +156,9 @@ Agent metadata reads are restricted to relatives; conversation reads are
 restricted to the caller and its descendants. An agent ID alone grants no access.
 
 The plugin's [setup](../fleet/README.md#setup) schema describes `roles`. Its requirements are
-agents, blobs and `"roles": "read"`, and an invalid config is rejected.
+agents, agent tasks, blobs and `"roles": "read"`. Invalid config is rejected. Omit
+`agent_tasks` for oneshot-only access. Setting `agents` alone never grants
+publication or messaging by name. `tool_calls` is not needed for either.
 
 Give the calling role a tool:
 
@@ -113,6 +166,12 @@ Give the calling role a tool:
 tools:
   delegate:
     name: helpers:oneshot_agent
+  spawn_agent:
+    name: helpers:spawn_agent
+  message_agent:
+    name: helpers:message_agent
+  cancel:
+    name: tasks:cancel
 ```
 
 ## Parent workspace

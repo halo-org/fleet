@@ -3,8 +3,9 @@
 Provides `wait` and `cancel` for an agent's tasks: its tool calls that bind a task
 handle, such as [background Bash commands](../fleet-plugin-tools#background-commands),
 named `execute` calls in [code mode](../fleet-plugin-codemode#background-tasks),
-`oneshot_agent_async` calls in the [agents plugin](../fleet-plugin-agents) and calls
-that an [MCP](../fleet-plugin-mcp#tasks) server runs as tasks. The plugin needs
+`oneshot_agent_async` and direct `spawn_agent` calls in the
+[agents plugin](../fleet-plugin-agents) and calls that an
+[MCP](../fleet-plugin-mcp#tasks) server runs as tasks. The plugin needs
 tool call access. It does not need process, filesystem or HTTP access. Its
 [toolkit](../fleet/README.md#toolkits) `default` has both tools, each aliased by its
 name.
@@ -16,6 +17,10 @@ name.
   turn. Each task's result arrives as its own tool result.
 - `cancel` interrupts the named tasks that are still running and returns once they
   stop. Tasks that already finished are reported as such. A call cannot cancel itself.
+
+A direct `spawn_agent` detaches when ready. `wait` waits for it to **stop**,
+not for readiness or a response. Cancel its task to stop the child. Children
+spawned through tool access have only local names, not task handles.
 
 Both tools are synchronous and have no timeout. Send a steering message or
 interrupt the call to stop a wait early. To wait for whichever comes first, a task
