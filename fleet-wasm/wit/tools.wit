@@ -61,11 +61,12 @@ interface tools {
         /// before it detaches.
         /// The output is shown to the model unless the call was already async.
         detached(tool-output),
-        /// The call waits until the given time in Unix milliseconds.
+        /// The call waits until the given time in Unix milliseconds or, without a time, until
+        /// interrupted. Only async or detached calls may omit the time.
         ///
         /// Only a call that the host executes for an agent can suspend. A call made through tool
         /// access fails instead.
-        suspended(u64),
+        suspended(option<u64>),
         /// The output of the call, which ends its execution.
         output(tool-output),
     }

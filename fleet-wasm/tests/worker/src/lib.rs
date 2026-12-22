@@ -355,7 +355,7 @@ mod component {
             .get("until")
             .and_then(Value::as_u64)
             .unwrap_or_default();
-        Ok(ToolEvent::Suspended(until))
+        Ok(ToolEvent::Suspended(Some(until)))
     }
 
     async fn image() -> Result<ToolOutput, ToolsError> {

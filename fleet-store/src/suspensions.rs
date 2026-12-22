@@ -10,17 +10,25 @@ use std::collections::BTreeMap;
 /// A suspended tool call's wake time, keyed by its time, agent and call.
 const WAKE: u8 = 31;
 
-/// Suspends the tool call until `until` and returns whether it waits for a wake time.
+/// Suspends the tool call and returns whether it stays suspended.
 ///
 /// A time at or before `now` makes the call immediately runnable.
 pub fn suspend(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     agent: &mut AgentRecord,
     call: &mut ToolCallRecord,
-    until: u64,
+    until: Option<u64>,
     now: u64,
 ) -> Result<bool, StoreError> {
     remove(records, agent, call)?;
+    let Some(until) = until else {
+        if !call.is_async() {
+            return Err(StoreError::Conflict("a blocking call needs a wake time"));
+        }
+        call.prepared = false;
+        agent.suspended_tool_calls.insert(call.call.id.clone());
+        return Ok(true);
+    };
     call.prepared = false;
     call.suspension = Some(ToolCallSuspension { until });
     if until <= now {
@@ -40,8 +48,9 @@ pub fn remove(
     agent: &mut AgentRecord,
     call: &mut ToolCallRecord,
 ) -> Result<(), StoreError> {
-    if let Some(suspension) = call.suspension.take()
-        && agent.suspended_tool_calls.remove(&call.call.id)
+    let suspension = call.suspension.take();
+    if agent.suspended_tool_calls.remove(&call.call.id)
+        && let Some(suspension) = suspension
     {
         records.remove(&wake_key(suspension.until, agent.agent.id, &call.call.id))?;
     }

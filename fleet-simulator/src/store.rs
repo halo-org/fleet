@@ -76,8 +76,17 @@ pub struct ToolCallSnapshot {
     pub is_async: bool,
     /// Whether the call has detached.
     pub is_detached: bool,
-    /// When the call is executed again, if it is suspended until a time that has not passed.
-    pub suspended_until: Option<Timestamp>,
+    /// What the call is waiting for, if suspended.
+    pub suspension: Option<ToolCallSuspension>,
+}
+
+/// When a suspended call can run again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallSuspension {
+    /// At the given time.
+    Until(Timestamp),
+    /// Only on interruption.
+    Indefinite,
 }
 
 struct State {
@@ -332,8 +341,8 @@ impl<'sim> StoreSimulator<'sim> {
                 let mut is_woken = false;
 
                 for call in agent.unresolved_tool_calls.values_mut() {
-                    if call.suspended_until.is_some_and(|until| until <= now) {
-                        call.suspended_until = None;
+                    if matches!(call.suspension, Some(ToolCallSuspension::Until(time)) if time <= now) {
+                        call.suspension = None;
                         is_woken = true;
                     }
                 }
@@ -740,7 +749,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        until: Timestamp,
+        until: Option<Timestamp>,
     ) -> Result<(), Self::Error> {
         self.store
             .scheduler
@@ -1263,7 +1272,7 @@ impl State {
                         has_been_prepared: false,
                         is_async: call.is_async,
                         is_detached: false,
-                        suspended_until: None,
+                        suspension: None,
                     },
                 );
             }
@@ -1435,7 +1444,7 @@ impl State {
         &mut self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        until: Timestamp,
+        until: Option<Timestamp>,
     ) -> Result<(), RuntimeError> {
         let agent = self
             .agents
@@ -1451,10 +1460,17 @@ impl State {
             .get_mut(call_id)
             .ok_or_else(|| RuntimeError::conflict("tool call is already resolved"))?;
 
+        if until.is_none() && !call.is_async {
+            return Err(RuntimeError::conflict("a blocking call needs a wake time"));
+        }
         call.has_been_prepared = false;
-        call.suspended_until = (until > self.now).then_some(until);
+        call.suspension = match until {
+            Some(time) if time <= self.now => None,
+            Some(time) => Some(ToolCallSuspension::Until(time)),
+            None => Some(ToolCallSuspension::Indefinite),
+        };
 
-        if call.suspended_until.is_none()
+        if call.suspension.is_none()
             && let Some(owner) = agent.wake_owner
             && let Some(wake) = agent.initial_wake()
         {
@@ -1668,7 +1684,7 @@ impl AgentRecord {
             suspended_tool_calls: self
                 .unresolved_tool_calls
                 .iter()
-                .filter(|(_, call)| call.suspended_until.is_some())
+                .filter(|(_, call)| call.suspension.is_some())
                 .map(|(id, _)| id.clone())
                 .collect(),
             has_pending_messages: !self.pending_messages.is_empty(),
@@ -2155,7 +2171,7 @@ mod tests {
             has_been_prepared,
             is_async,
             is_detached: false,
-            suspended_until: None,
+            suspension: None,
         };
 
         let queued = Message {
@@ -2744,7 +2760,7 @@ mod tests {
                 has_been_prepared: false,
                 is_async: true,
                 is_detached: true,
-                suspended_until: None,
+                suspension: None,
             }
         );
     }

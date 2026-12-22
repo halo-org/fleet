@@ -2227,7 +2227,7 @@ mod tests {
                 .unwrap();
             let until = crate::fleet::now() + 100;
             store
-                .suspend_tool_call(1.into(), &"call".into(), until.into())
+                .suspend_tool_call(1.into(), &"call".into(), Some(until.into()))
                 .await
                 .unwrap();
             let fleet = Fleet::new(store, Some(Duration::from_millis(10)));

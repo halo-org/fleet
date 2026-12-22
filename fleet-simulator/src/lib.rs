@@ -26,7 +26,7 @@ pub use self::{
     simulator::Simulator,
     store::{
         AgentSnapshot, PartitionId, StorePartition, StoreSimulator, StoreSimulatorError,
-        ToolCallSnapshot,
+        ToolCallSnapshot, ToolCallSuspension,
     },
     tools::{ToolsSimulator, ToolsSimulatorError},
 };

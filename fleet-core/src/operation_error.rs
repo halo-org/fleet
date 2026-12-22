@@ -122,6 +122,10 @@ pub enum OperationError<S, R, M, T> {
         model: ModelName,
         latest_event: EventCursor,
     },
+    MissingSuspensionDeadline {
+        tool: ConfiguredTool,
+        call_id: ToolCallId,
+    },
     IncompleteToolOutput {
         tool: ConfiguredTool,
         call_id: ToolCallId,
@@ -141,7 +145,6 @@ where
     T: Error<ToolsErrorKind>,
 {
     /// Returns the stall for an error that retrying cannot fix now.
-    #[expect(clippy::too_many_lines, reason = "maps every operation in one place")]
     pub fn stall(&self) -> Option<Stall> {
         let (reason, recovery) = match self {
             Self::RoleNotFound { role } => (
@@ -203,40 +206,16 @@ where
                 StallReason::ToolsError { role: role.clone() },
                 source.recovery(),
             ),
-            Self::ExecuteTool {
-                tool: ConfiguredTool::Tool(tool),
-                source,
-                ..
+            Self::ExecuteTool { tool, source, .. } | Self::InterruptTool { tool, source, .. } => {
+                (tool_stall_reason(tool), source.recovery())
             }
-            | Self::InterruptTool {
-                tool: ConfiguredTool::Tool(tool),
-                source,
-                ..
-            } => (
-                StallReason::ToolError {
-                    tool: tool.name.clone(),
-                },
-                source.recovery(),
-            ),
-            Self::ExecuteTool {
-                tool: ConfiguredTool::Toolkit(toolkit, _),
-                source,
-                ..
-            }
-            | Self::InterruptTool {
-                tool: ConfiguredTool::Toolkit(toolkit, _),
-                source,
-                ..
-            } => (
-                StallReason::ToolkitError {
-                    toolkit: toolkit.name.clone(),
-                },
-                source.recovery(),
-            ),
             Self::ProduceUnknownToolOutput { tool, source, .. } => (
                 StallReason::UnknownToolError { tool: tool.clone() },
                 source.recovery(),
             ),
+            Self::MissingSuspensionDeadline { tool, .. } => {
+                (tool_stall_reason(tool), Recovery::Never)
+            }
             Self::ReadWakes(_)
             | Self::ReadEvents { .. }
             | Self::LoadAgent(_)
@@ -265,6 +244,17 @@ where
         };
 
         Some(Stall { reason, until })
+    }
+}
+
+fn tool_stall_reason(tool: &ConfiguredTool) -> StallReason {
+    match tool {
+        ConfiguredTool::Tool(tool) => StallReason::ToolError {
+            tool: tool.name.clone(),
+        },
+        ConfiguredTool::Toolkit(toolkit, _) => StallReason::ToolkitError {
+            toolkit: toolkit.name.clone(),
+        },
     }
 }
 
@@ -421,6 +411,22 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
                 f,
                 r#"model "{model}" finished streaming without a final response after event {latest_event}"#,
             ),
+            Self::MissingSuspensionDeadline {
+                tool: ConfiguredTool::Tool(tool),
+                call_id,
+            } => write!(
+                f,
+                r#"tool "{}" attempted to suspend blocking tool call "{call_id}" without a deadline"#,
+                tool.name,
+            ),
+            Self::MissingSuspensionDeadline {
+                tool: ConfiguredTool::Toolkit(toolkit, tool),
+                call_id,
+            } => write!(
+                f,
+                r#"tool "{tool}" of toolkit "{}" attempted to suspend blocking tool call "{call_id}" without a deadline"#,
+                toolkit.name,
+            ),
             Self::IncompleteToolOutput {
                 tool: ConfiguredTool::Tool(tool),
                 call_id,
@@ -483,6 +489,7 @@ where
             | Self::ToolNotFound { .. }
             | Self::ToolkitNotFound { .. }
             | Self::IncompleteModelResponse { .. }
+            | Self::MissingSuspensionDeadline { .. }
             | Self::IncompleteToolOutput { .. } => None,
         }
     }
@@ -491,6 +498,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Configured, JsonObject};
     use core::convert::Infallible;
 
     #[derive(Debug)]
@@ -515,6 +523,29 @@ mod tests {
     }
 
     type TestError = OperationError<Infallible, Infallible, ModelError, Infallible>;
+
+    #[test]
+    fn a_missing_suspension_deadline_stalls_on_the_configured_toolkit() {
+        let error = TestError::MissingSuspensionDeadline {
+            tool: ConfiguredTool::Toolkit(
+                Configured {
+                    name: "kit".into(),
+                    config: JsonObject::new(),
+                },
+                "tool".into(),
+            ),
+            call_id: "call".into(),
+        };
+
+        let stall = error.stall().unwrap();
+        assert_eq!(
+            stall.reason,
+            StallReason::ToolkitError {
+                toolkit: "kit".into()
+            }
+        );
+        assert_eq!(stall.until, None);
+    }
 
     #[test]
     fn errors_stall_unless_their_recovery_is_unknown() {

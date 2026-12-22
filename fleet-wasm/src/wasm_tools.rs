@@ -368,7 +368,9 @@ impl StreamConsumer<WasmState> for EventConsumer {
                     tools::ToolEvent::Detached(detach) => {
                         detach.try_into().map(ToolEvent::Detached)
                     }
-                    tools::ToolEvent::Suspended(until) => Ok(ToolEvent::Suspended(until.into())),
+                    tools::ToolEvent::Suspended(until) => {
+                        Ok(ToolEvent::Suspended(until.map(Into::into)))
+                    }
                     tools::ToolEvent::Output(output) => output.try_into().map(ToolEvent::Output),
                 });
             let finished = matches!(

@@ -1195,10 +1195,10 @@ impl RuntimeStore for Store {
         &self,
         agent_id: AgentId,
         call_id: &ToolCallId,
-        until: Timestamp,
+        until: Option<Timestamp>,
     ) -> Result<(), StoreError> {
         let call_id = String::from(call_id.clone());
-        let until = u64::from(until);
+        let until = until.map(u64::from);
         self.worker()
             .call(move |worker| {
                 let (waits, wake) = worker.mutate(agent_id.into(), |records, agent| {
@@ -1221,7 +1221,7 @@ impl RuntimeStore for Store {
                         (!waits && agent.stalled.is_none()).then_some(agent.interrupt_intent);
                     Ok((waits, wake))
                 })?;
-                if waits {
+                if waits && until.is_some() {
                     worker.listeners.notify(Topic::ToolCallWakes);
                 }
                 if let Some(interrupt) = wake {

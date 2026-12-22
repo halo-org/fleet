@@ -683,7 +683,7 @@ mod tests {
             stream::iter([Ok(ToolEvent::Detached(text("detached")))]).chain(stream::once(
                 async move {
                     if let Some(until) = input.get("until").and_then(serde_json::Value::as_u64) {
-                        return Ok(ToolEvent::Suspended(until.into()));
+                        return Ok(ToolEvent::Suspended(Some(until.into())));
                     }
                     self.output(context, is_retry, input)
                         .await
