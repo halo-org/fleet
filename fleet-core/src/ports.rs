@@ -53,8 +53,19 @@ pub trait Models {
 
     /// Streams a response to the provided input.
     ///
-    /// A successful stream emits exactly one [`ResponseEnd`](ModelResponseChunk::ResponseEnd) as
-    /// its final item. Ending without it means an incomplete response.
+    /// A successful stream ends with exactly one [`ResponseEnd`](ModelResponseChunk::ResponseEnd)
+    /// or [`Yield`](ModelResponseChunk::Yield). Ending without either means an incomplete response.
+    ///
+    /// Yield at a resumable boundary. The runtime appends the response, runs tools and checks
+    /// for steering as usual before generating again. Yielding requests more work immediately.
+    /// It must make progress. It is not a way to wait.
+    ///
+    /// After a yield, even by another provider, input may be empty with a continuation or
+    /// end with [`ModelInput::Assistant`] on replay. Compaction may replace the checkpoint
+    /// before generation resumes.
+    ///
+    /// Emitting a response does not guarantee it commits. A generation may be repeated from
+    /// the same prefix, including after a restart.
     ///
     /// # Errors
     ///

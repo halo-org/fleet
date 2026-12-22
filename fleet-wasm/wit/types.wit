@@ -119,8 +119,11 @@ interface types {
         tool-input-delta(tuple<u32, string>),
         /// The end of a block.
         output-end(tuple<u32, model-output>),
-        /// The end of the response.
+        /// Ends the turn unless the response calls a synchronous tool.
         response-end(model-response),
+        /// Commits progress and requests another generation in this turn.
+        /// Include only this generation's output and usage.
+        yield(model-response),
     }
 
     /// A model output.
