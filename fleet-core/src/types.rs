@@ -243,7 +243,12 @@ pub enum ModelResponseChunk {
     ToolInputDelta(u32, String),
     /// The end of a block.
     OutputEnd(u32, ModelOutput),
-    /// The end of the response.
+    /// The end of a response that requests another generation in this turn.
+    ///
+    /// Include only this generation's output and usage. Make progress recoverable from the
+    /// continuation or from history. The runtime does not keep the stream alive.
+    Yield(ModelResponse),
+    /// The end of the response. Completes the turn unless it calls a synchronous tool.
     ResponseEnd(ModelResponse),
 }
 

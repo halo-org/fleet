@@ -327,9 +327,11 @@ impl From<ModelResponse> for types::ModelResponse {
     }
 }
 
-impl From<ModelResponseChunk> for types::ModelResponseChunk {
-    fn from(value: ModelResponseChunk) -> Self {
-        match value {
+impl TryFrom<ModelResponseChunk> for types::ModelResponseChunk {
+    type Error = crate::ModelsError;
+
+    fn try_from(value: ModelResponseChunk) -> Result<Self, Self::Error> {
+        Ok(match value {
             ModelResponseChunk::TextStart(index) => Self::TextStart(index),
             ModelResponseChunk::ReasoningStart(index) => Self::ReasoningStart(index),
             ModelResponseChunk::ToolCallStart(index, id, tool) => {
@@ -342,8 +344,15 @@ impl From<ModelResponseChunk> for types::ModelResponseChunk {
             ModelResponseChunk::ReasoningDelta(index, text) => Self::ReasoningDelta((index, text)),
             ModelResponseChunk::ToolInputDelta(index, text) => Self::ToolInputDelta((index, text)),
             ModelResponseChunk::OutputEnd(index, output) => Self::OutputEnd((index, output.into())),
+            ModelResponseChunk::Yield(_) => {
+                return Err(crate::ModelsError {
+                    kind: crate::ModelsErrorKind::Other,
+                    recovery: crate::Recovery::Never,
+                    message: "the plugin interface does not support generation yields".into(),
+                });
+            }
             ModelResponseChunk::ResponseEnd(response) => Self::ResponseEnd(response.into()),
-        }
+        })
     }
 }
 
