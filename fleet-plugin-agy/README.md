@@ -1,9 +1,12 @@
-# agy models
+# agy models: ACP experiment
+
+Scratch only, based on #122 at `74415e8`. **Keep print for now.** See
+[the comparison](ACP.md) for measurements and limitations.
 
 Fleet wraps **one whole stock Antigravity CLI task**, not a model endpoint. agy owns
 inference, its internal loop, native conversation and compaction. Fleet supplies the
 UI, role and tools. This is a `Models` component, not a tool, nested tool executor,
-agent driver or inference proxy. The adapter uses headless print, command hooks
+agent driver or inference proxy. The adapter uses ACP over stdio, command hooks
 and stdio MCP. It never reads model traffic, patches agy or edits native history.
 
 **Not deployable on today's server.** Model lookup needs no privileges. Generation
@@ -46,11 +49,15 @@ new API or server policy here. The build includes agy but OCI publication does n
   tool descriptions and results, session state and account material. Never
   prepopulate the home or cwd with plugins, MCP servers, hooks, instructions or
   settings. The profile excludes default components, has an empty tool list,
-  disables customization inheritance, subagent eligibility, slash commands and
-  shell automation. The worker denies command, file and URL operations, installs
-  only the Fleet server in the private global MCP config, and allows only listed
-  calls. `inheritMcp` is needed to see that server. `manage_task` and resource
-  helpers can still be declared by stock agy. `PreToolUse` denies other tools
+  disables customization inheritance, subagent eligibility and shell automation.
+  ACP **does not** disable slash commands. The prototype rejects client text
+  containing `/plan`, `/learn` or `/usage`, including innocent substrings. This
+  is not equivalent to a native off switch. agy can send the first prompt to
+  another model to generate a title. The worker denies command, file and URL
+  operations, installs only the Fleet server in the private global MCP config,
+  and allows only listed calls. `inheritMcp` is needed to see that server.
+  `manage_task` and resource helpers can still be declared by stock agy.
+  `PreToolUse` denies other tools
   and unexpected activity fails the job. **Hooks can fail open.** Do not rely on
   the profile, tool list or output parsing as a security boundary.
 
@@ -104,12 +111,14 @@ losing a live callback requires reconciliation, not automatic replay.
 1. Each `generate` spawns one bounded relay through workspace children. It sends
    one request and streams newline-delimited frames. A successful exit and a
    complete terminal frame are both required. The worker outlives the relay and
-   generation instance. It starts `--no-server` with stream JSON input and
-   output and empty `-p`. At `init`, **before submitting the first prompt**, it saves the
-   conversation ID and pending input. Fleet receives a `Yield` with the actual
-   session ID as opaque output and a fresh continuation. This makes the new
-   session recoverable even with no tool calls. An empty delta can now start
-   the task. A lost unsubmitted job can use `--resume` on that same session.
+   generation instance. It starts `agy acp --disable-telemetry` with the Fleet
+   agent, no client capabilities or client MCP servers, and calls `initialize`,
+   `session/new` and `session/set_model`. **Before submitting the first prompt**,
+   it saves the conversation ID and pending input. Fleet receives a `Yield`
+   with the actual session ID as opaque output and a fresh continuation. The
+   session is recoverable even with no tool calls. An empty delta can now start
+   the task with a single `session/prompt`. A lost unsubmitted job can use
+   `session/load` on that same session.
    Failed launches before prompt delivery can retry. A changed first request
    with no token can supersede an unsubmitted `ready` and gets a new session.
    Once prompt or result delivery begins, even a CLI error may leave effects.
@@ -117,9 +126,10 @@ losing a live callback requires reconciliation, not automatic replay.
    Fleet alias and `kit__alias` rules with a 64-character limit. The worker lists
    the schemas over MCP and in the profile since removing the default components
    can hide discovery instructions. An allowed native `tools/call` is **held**.
-   After checking the hook, arguments, root session and catalog the adapter
-   yields a real `ToolCall` with a unique Fleet ID. The runtime appends, prepares,
-   executes and stores its output. No callback can directly execute a Fleet tool.
+   After checking the hook, arguments, root session, catalog and matching ACP
+   announcement the adapter yields a real `ToolCall` with a unique Fleet ID.
+   The runtime appends, prepares, executes and stores its output. No callback can
+   directly execute a Fleet tool.
 3. Only a new generation with the matching token and committed result can answer
    the pending RPC. Text (or structured JSON when text is empty) and `isError`
    stay in the MCP result. No provisional responses or success on transport
@@ -129,12 +139,11 @@ losing a live callback requires reconciliation, not automatic replay.
    results, waiting inside it can deadlock, and agy needs an actual RPC reply.
    Concurrent callbacks are unsupported. Serial siblings can run before the
    next native invocation.
-4. Native text deltas are previews. Each segment records its new text and usage
-   from completed agent response steps, not cumulative session totals. On this
-   build step input and total exclude cache reads, output includes thinking.
-   Context is estimated from the last step. Missing usage and cache writes are
-   zero. A successful final answer closes the print job and emits `ResponseEnd`.
-   A later task uses `--resume` after clean exit. Initial client messages are
+4. Native text deltas are previews. Each segment records new text and the
+   change in ACP turn counters. `used` is a context gauge, not a delta. Title
+   usage is absent. Only a nonempty answer with `end_turn` and clean exit emits
+   `ResponseEnd`. A later task starts another ACP process and uses `session/load`.
+   Load updates aren't new work. Initial client messages are
    joined in order. Attachments are references only. No private reasoning import.
 
 `Yield` ends the stream, not the turn. It is not a wait or a poll. It requests
@@ -158,8 +167,9 @@ first submission. **Automatic steering is blocked on disambiguation.**
   to that file in the private root, then resume the stalled agent. This is an
   operator action, not an agent tool. The confirmation is for one exact request.
   The next root `PreInvocation` gets the inputs in order as `injectSteps` with
-  `userMessage`. No second prompt races inference. This checks local handoff,
-  not obedience or exactly-once delivery. No steering during an in-flight inference.
+  `userMessage`. No second prompt races inference. The worker checks ordered
+  text echoes before accepting completion, not obedience or exactly-once delivery.
+  No steering during an in-flight inference.
 - The per-agent/provider journal contains sensitive data. It records intent
   before delivery and caches only the last exact response. Checkpoints require
   matching provider, agent, model, system prompt, role extensions, supported tool
@@ -197,7 +207,7 @@ first submission. **Automatic steering is blocked on disambiguation.**
 
 ## Offline verification
 
-Run `cargo test --locked -p fleet-plugin-agy`. For the ignored integration test,
+Run `cargo test --locked -p fleet-plugin-agy`. For the ignored integration tests,
 use a disposable Linux x64 VM with user, mount, PID and network namespaces,
 iproute2, util-linux, Bash, Python and a merged `/usr`. Only dependency setup and
 download require networking. From the repository root:
@@ -224,4 +234,5 @@ hook denial, replacement of an unsubmitted checkpoint, committed calls,
 exact and divergent retries,
 ordered confirmed steering, queue exclusion, compaction, error results, usage,
 new turns, reopening Fleet, recovery before first submission and loss of a held
-callback. It does not test live inference, login, billing or production isolation.
+callback. Only the lab inspects the lost session with a separate `session/load`
+without prompting. It does not test live inference, login, billing or production isolation.

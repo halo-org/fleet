@@ -53,7 +53,7 @@ fn callbacks_can_only_select_offered_tools() {
             "text": "",
             "token": "checkpoint",
             "call": {"index": index, "id": "unique", "input": {"query": true}},
-            "usage": {"input": 5, "output": 3, "context": 8, "cache_read": 2},
+            "usage": {"input": 5, "output": 3, "context": 8, "cache_read": 2, "cache_write": 1},
         })
         .to_string()
     };
@@ -78,6 +78,7 @@ fn callbacks_can_only_select_offered_tools() {
     assert_matches!(step.output.as_slice(), [ModelOutput::ToolCall(call)]
         if matches!(&call.tool, ToolKey::Toolkit((kit, name)) if kit == "kit" && name == "find"));
     assert_eq!(step.usage.cache_read, 2);
+    assert_eq!(step.usage.cache_write, 1);
 }
 
 #[test]

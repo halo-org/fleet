@@ -123,20 +123,95 @@ def infer(number, request, deny):
     return {"text": "ANSWER" if number == 3 else "NEXT"}
 
 
+def check_acp(root, cold):
+    traces = sorted(root.glob("*/*.acp"), key=lambda p: int(p.stem))
+    assert len(traces) == (2 if cold else 3)
+    sessions, totals, replay = [], [], []
+    for trace in traces:
+        for line in trace.read_bytes().splitlines():
+            event = json.loads(line)
+            if event.get("id") == 2:
+                sessions.append(event["result"]["sessionId"])
+            if event.get("id") == 4:
+                totals.append(event["result"]["usage"]["totalTokens"])
+            if event.get("method") != "session/update":
+                continue
+            update = event["params"]["update"]
+            if usage := update.get("_meta", {}).get("antigravity", {}).get("turnUsage"):
+                print("ACP usage:", update["used"], usage)
+            if trace == traces[-1] and len(sessions) < len(traces):
+                if update["sessionUpdate"] == "tool_call":
+                    replay.append((update["toolCallId"], update["status"], update.get("rawOutput")))
+                elif update["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk"):
+                    replay.append(update["content"]["text"])
+    print("ACP sessions:", sessions, "replay:", replay, "prompt totals:", totals)
+    assert len(sessions) == len(traces) and sessions[-1] == sessions[-2]
+    if cold:
+        assert not replay and not totals
+    else:
+        assert sessions[0] != sessions[1]
+        assert totals == [69, 35]
+        assert replay == [
+            "START_MARK", ("gem-1", "completed", '{"square":49}'), "FIRST_MARK", "SECOND_MARK",
+            ("gem-2", "failed", "Too large"), "ANSWER",
+        ]
+    return sessions[-1]
+
+
+async def inspect_lost_call(root, session):
+    home, = root.glob("?" * 64)
+    cwd = home / "work"
+    assert json.loads((home / ".gemini/antigravity-cli/settings.json").read_bytes())["modelProvider"] == "gemini"
+    process = await asyncio.create_subprocess_exec(
+        LAB / "bin/agy", "acp", "--disable-telemetry", "--include-default-customizations=false",
+        "--agent", "fleet", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        cwd=cwd, env={
+            "HOME": str(home), "PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "GEMINI_API_KEY": "offline_dummy", "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:39192",
+        },
+    )
+    replay = []
+    for number, (method, params) in enumerate([
+        ("initialize", {"protocolVersion": 1, "clientCapabilities": {}}),
+        ("session/load", {"cwd": str(cwd), "sessionId": session, "mcpServers": []}),
+    ], 1):
+        process.stdin.write(packet({"jsonrpc": "2.0", "id": number, "method": method, "params": params}))
+        while True:
+            event = json.loads(await process.stdout.readline())
+            if event.get("id") == number:
+                assert "result" in event, event
+                break
+            update = event["params"]["update"]
+            if update["sessionUpdate"] == "tool_call":
+                replay.append((update["toolCallId"], update["status"], update.get("rawOutput")))
+    process.stdin.close()
+    assert await process.wait() == 0
+    print("Diagnostic load after owner loss:", replay)
+    assert replay == [("gem-1", "failed", None)]
+
+
 async def run(cold=False, deny=False):
-    count = 0
+    count = titles = 0
 
     async def gemini(reader, writer):
-        nonlocal count
+        nonlocal count, titles
         try:
             lines = (await reader.readuntil(b"\r\n\r\n")).decode().lower().split("\r\n")
             headers = dict(line.split(": ", 1) for line in lines[1:] if line)
             assert ":streamgeneratecontent?alt=sse" in lines[0]
             assert headers["x-goog-api-key"] == "offline_dummy"
             request = json.loads(await reader.readexactly(int(headers["content-length"])))
-            count += 1
-            part = infer(count, request, deny)
-            n = count + 1
+            if request.get("tools"):
+                count += 1
+                part = infer(count, request, deny)
+                n = count + 1
+            else:
+                assert "conversation title generator" in str(request["systemInstruction"])
+                assert request["contents"] == [{"role": "user", "parts": [{"text": "START_MARK"}]}]
+                titles += 1
+                print("Gemini title:", lines[0], "START_MARK")
+                part = {"text": "Offline title"}
+                n = 11
             body = {
                 "candidates": [{
                     "content": {"role": "model", "parts": [part]},
@@ -171,8 +246,14 @@ async def run(cold=False, deny=False):
         if not deny:
             await check(test, home, cold)
         assert await test.wait() == 0
-        assert count == (1 if cold or deny else 4)
         await drained()
+        if not deny:
+            session = check_acp(root, cold)
+            if cold:
+                await inspect_lost_call(root, session)
+                await drained()
+            assert titles == 1
+        assert count == (1 if cold or deny else 4)
 
 
 asyncio.run(run())

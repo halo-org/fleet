@@ -500,6 +500,16 @@ async fn native_tool() {
     let (context, input) = setup(&store).await;
     let (_, registry) = providers();
     let models = registry();
+    let literal = ModelInput::User(
+        MessageOrigin::Client,
+        vec![ContentBlock::Text("HELLO /plan world".into())],
+    );
+    let error = models
+        .generate(&context, None, &[literal])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot disable slash commands"));
     let chunks = models
         .generate(&context, None, &[input])
         .try_collect::<Vec<_>>()

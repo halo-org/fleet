@@ -1,4 +1,4 @@
-"""One headless agy task. Only the worker can release a held MCP request."""
+"""One agy ACP prompt. Only the worker can release a held MCP request."""
 
 import asyncio
 import json
@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent
 PYTHON = [sys.executable, "-I", "-B", "-S"]
 RELAY = [*PYTHON, str(ROOT / "relay.py")]
 LIMIT = 16 * 1024 * 1024
+COMMANDS = {"plan", "learn", "usage"}
 PROFILE = """---
 name: fleet
 description: Fleet assistant
@@ -42,6 +43,17 @@ def packet(value):
     return (json.dumps(value, allow_nan=False) + "\n").encode()
 
 
+def counters(tokens):
+    cache = tokens.get("cachedReadTokens", 0)
+    writes = tokens.get("cachedWriteTokens", 0)
+    return {
+        "input": tokens.get("inputTokens", 0) + cache + writes,
+        "output": tokens.get("outputTokens", 0),
+        "cache_read": cache,
+        "cache_write": writes,
+    }
+
+
 class Job:
     def __init__(self, home, context, lock):
         self.lock = lock
@@ -54,7 +66,10 @@ class Job:
         self.guards = []
         self.steering = []
         self.invocations = 0
-        self.expected_users = 1
+        self.expected_users = []
+        self.announced = []
+        self.usage = counters({})
+        self.used = 0
         self.session = None
         self.process = None
         self.server = None
@@ -101,34 +116,69 @@ class Job:
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
             "AGY_CLI_MODEL_API_MAX_RETRIES": "0",
         }
-        return settings, env
+        config = self.home / ".gemini/antigravity-cli"
+        config.mkdir(exist_ok=True)
+        (config / "settings.json").write_bytes(packet(settings))
+        return env
 
     async def start(self, resume):
-        settings, env = self.configure()
+        env = self.configure()
         self.server = await asyncio.start_unix_server(self.peer, self.socket, limit=LIMIT)
         cli = shutil.which("agy") or shutil.which("antigravity")
         if not cli or not os.path.isabs(cli):
             raise FileNotFoundError("agy not installed on trusted PATH")
         args = [
             *PYTHON, str(ROOT / "launch.py"), str(os.getpid()), cli,
-            "--no-server", "--disable-slash-commands",
-            "--agent", "fleet", "--model", self.context["model"],
-            "--settings", json.dumps(settings), "--print-timeout", "30m",
-            "--input-format", "stream-json", "--output-format", "stream-json", "-p", "",
+            "acp", "--disable-telemetry", "--include-default-customizations=false", "--agent", "fleet",
         ]
-        if resume:
-            args += ["--resume", resume]
         self.process = await asyncio.create_subprocess_exec(
             *args, env=env, cwd=self.home / "work", pass_fds=(self.lock,),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, limit=LIMIT,
         )
-        event = json.loads(await self.process.stdout.readline())
-        require(event["event"] == "init", "agy did not initialize")
-        session = event["conversation_id"]
+        init = await self.setup(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        require(init["protocolVersion"] == 1 and init["agentInfo"]["version"] == "1.6.1",
+                "unsupported agy ACP version")
+        params = {"cwd": str(self.home / "work"), "mcpServers": []}
+        if resume:
+            self.session = resume
+            params["sessionId"] = resume
+        opened = await self.setup(2, "session/load" if resume else "session/new", params)
+        session = opened["sessionId"]
         require(str(uuid.UUID(session)) == session and resume in (None, session), "wrong agy session")
         self.session = session
+        await self.setup(3, "session/set_model", {"sessionId": session, "modelId": self.context["model"]})
         self.reader = asyncio.create_task(self.read_events())
+
+    async def send(self, number, method, params):
+        self.process.stdin.write(packet({
+            "jsonrpc": "2.0", "id": number, "method": method, "params": params,
+        }))
+        await self.process.stdin.drain()
+
+    async def setup(self, number, method, params):
+        await self.send(number, method, params)
+        while True:
+            event = json.loads(await self.process.stdout.readline())
+            if "method" not in event:
+                return self.reply(event, number)
+            self.update(event)
+
+    def reply(self, event, number):
+        require(event.get("id") == number, "wrong agy ACP reply ID")
+        if "error" in event:
+            raise Stall(f"agy ACP request {number} failed with code {event['error']['code']}")
+        return event["result"]
+
+    def update(self, event):
+        require(event["method"] == "session/update" and "id" not in event,
+                "unexpected agy ACP request or notification")
+        require(self.session and event["params"]["sessionId"] == self.session, "wrong agy update session")
+        update = event["params"]["update"]
+        if update["sessionUpdate"] == "available_commands_update":
+            names = {command["name"] for command in update["availableCommands"]}
+            require(names <= COMMANDS, "unexpected agy slash command")
+        return update
 
     async def close(self):
         if self.server:
@@ -188,7 +238,7 @@ class Job:
                     "unexpected agy invocation")
             self.invocations += 1
             messages, self.steering = self.steering, []
-            self.expected_users += len(messages)
+            self.expected_users.extend(messages)
             return {"injectSteps": [{"userMessage": text} for text in messages]}
         call = event["toolCall"]
         args = call["args"]
@@ -224,7 +274,7 @@ class Job:
             self.guards.remove((name, args))
             call = {"id": secrets.token_hex(16), "index": self.tools[name]["index"], "input": args}
             self.pending = (call, writer, reply)
-            self.events.put_nowait({"event": "callback", "call": call})
+            self.events.put_nowait((name, call))
             return
         elif method == "ping":
             reply["result"] = {}
@@ -236,12 +286,33 @@ class Job:
         return (not self.failed and self.process.returncode is None and self.pending is not None
                 and self.pending[0] == expected and not self.pending[1].is_closing())
 
+    def observe(self, update):
+        kind = update["sessionUpdate"]
+        if kind == "agent_message_chunk":
+            return update["content"]["text"]
+        if kind == "user_message_chunk":
+            require(self.expected_users and self.expected_users.pop(0) == update["content"]["text"],
+                    "unexpected agy steering echo")
+        elif kind == "usage_update":
+            if tokens := update.get("_meta", {}).get("antigravity", {}).get("turnUsage"):
+                self.usage = counters(tokens)
+                self.used = update["used"]
+        elif kind in ("tool_call", "tool_call_update"):
+            require(update["name"] == "call_mcp_tool", "unexpected native tool")
+            if kind == "tool_call":
+                args = update["args"]
+                require(args["ServerName"] == "fleet" and args["ToolName"] in self.tools,
+                        "unexpected agy MCP tool")
+                self.announced.append((args["ToolName"], args.get("Arguments", {})))
+        else:
+            require(kind in ("available_commands_update", "session_info_update",
+                             "config_option_update", "agent_thought_chunk"), "unexpected agy update")
+
     async def advance(self, result, messages, preview):
         if result is None:
-            self.process.stdin.write(packet({
-                "event": "user", "message": {"role": "user", "content": "\n\n".join(messages)},
-            }))
-            await self.process.stdin.drain()
+            await self.send(4, "session/prompt", {
+                "sessionId": self.session, "prompt": [{"type": "text", "text": "\n\n".join(messages)}],
+            })
         else:
             _, writer, reply = self.pending
             self.pending = None
@@ -253,46 +324,47 @@ class Job:
             writer.write(packet(reply))
             await writer.drain()
 
-        usage = {"input": 0, "output": 0, "cache_read": 0, "context": 0}
+        before = self.usage
         text = ""
-        final = None
+        callback = None
+        final = False
         while True:
             event = await self.events.get()
             require(not self.failed, "agy callback, hook or output failure")
             if event is None:
                 require(final and await self.process.wait() == 0 and self.invocations
                         and not self.pending and not self.guards and not self.steering
-                        and self.expected_users == 0, "incomplete agy task")
-                return {"text": text.strip(), "usage": usage}
-            kind = event["event"]
-            require(final is None, "extra agy output")
-            if kind == "callback":
-                require(self.holding(event["call"]), "lost MCP callback")
-                return {"call": event["call"], "text": text.strip(), "usage": usage}
-            if kind == "result":
-                final = event["result"]
-                require(final["conversation_id"] == self.session and final["status"] == "SUCCESS"
-                        and not final.get("denied_actions") and final["response"].strip() and text.strip(),
-                        "agy did not return a successful answer")
-                self.process.stdin.close()
+                        and not self.expected_users and not self.announced, "incomplete agy task")
+                break
+            if final:
+                require(isinstance(event, dict) and "method" in event
+                        and self.update(event)["sessionUpdate"] == "session_info_update",
+                        "extra agy output")
                 continue
-            require(kind == "step_update", "unknown agy event")
-            step = event[kind]
-            require(step["conversation_id"] == self.session, "wrong agy step session")
-            if step["step_type"] == "agent_response":
-                if delta := step.get("text_delta"):
-                    text += delta
-                    require(len(text) <= LIMIT, "agy response too large")
-                    await preview(delta)
-                if step["state"] == "DONE" and (tokens := step.get("usage")):
-                    cache = tokens.get("cache_read_tokens", 0)
-                    usage["input"] += tokens["input_tokens"] + cache
-                    usage["output"] += tokens["output_tokens"]
-                    usage["cache_read"] += cache
-                    usage["context"] = tokens["total_tokens"] + cache
-            elif step["step_type"] == "user_input" and step["state"] == "DONE":
-                self.expected_users -= 1
-            elif step["step_type"] == "tool":
-                require(step["tool_name"] == "call_mcp_tool", "unexpected native tool")
-            else:
-                require(step["step_type"] in ("system_message", "checkpoint"), "unexpected agy step")
+            if isinstance(event, tuple):
+                callback = event
+            elif "method" not in event:
+                reply = self.reply(event, 4)
+                require(reply["stopReason"] == "end_turn" and text.strip(),
+                        "agy did not return a successful answer")
+                if tokens := reply.get("usage"):
+                    self.usage = counters(tokens)
+                final = True
+                self.process.stdin.close()
+            elif delta := self.observe(self.update(event)):
+                text += delta
+                require(len(text) <= LIMIT, "agy response too large")
+                await preview(delta)
+            if callback and self.announced:
+                name, call = callback
+                require(self.holding(call), "lost MCP callback")
+                require(self.announced.pop(0) == (name, call["input"]), "mismatched agy tool announcement")
+                break
+
+        usage = {key: value - before[key] for key, value in self.usage.items()}
+        require(min(usage.values()) >= 0, "agy turn usage regressed")
+        usage["context"] = self.used
+        output = {"text": text.strip(), "usage": usage}
+        if callback:
+            output["call"] = callback[1]
+        return output

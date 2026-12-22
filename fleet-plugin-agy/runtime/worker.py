@@ -8,7 +8,7 @@ import secrets
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from native import Job, LIMIT, Stall, packet, require
+from native import COMMANDS, Job, LIMIT, Stall, packet, require
 
 
 class LaunchError(Exception):
@@ -72,6 +72,10 @@ class Worker:
         request_id = digest(request)
         messages, result = request["messages"], request["result"]
         require(all(message.strip() for message in messages), "empty agy input")
+        for message in messages:
+            text = message.casefold()
+            require(not any("/" + command in text for command in COMMANDS),
+                    "agy ACP cannot disable slash commands")
         job = self.live.get(key)
         session = None
         initial = None
