@@ -32,6 +32,8 @@ type Writer = StreamWriter<Result<ModelResponseChunk, ModelsError>>;
 #[serde(deny_unknown_fields)]
 struct Config {
     provider_id: String,
+    #[serde(default)]
+    allow_native_titles: bool,
     models: Vec<Entry>,
 }
 
@@ -65,6 +67,18 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    fn generation_provider(&self, name: &str) -> Result<String, ModelsError> {
+        if !self.models.iter().any(|model| model.name == name) {
+            return Err(error("agy model not configured"));
+        }
+        if !self.allow_native_titles {
+            return Err(stall(
+                "agy ACP sends the first prompt and images to a separate title model; requires allow_native_titles",
+            ));
+        }
+        Ok(format!("agy:{}", self.provider_id))
     }
 }
 

@@ -2,13 +2,21 @@ use crate::{
     ModelContext, ModelContinuation, ModelInput, ModelResponseChunk as Chunk, ModelsErrorKind,
     Recovery,
     bindings::fleet::providers::types::{
-        AgentId, Configured, ContentBlock, MessageOrigin, ModelCompaction, ModelOutput,
-        ModelProvenance, ModelTool, ToolKey, ToolOutput, ToolResult,
+        AgentId, Attachment, BlobId, Configured, ContentBlock, MessageOrigin, ModelCompaction,
+        ModelOutput, ModelProvenance, ModelTool, ToolKey, ToolOutput, ToolResult,
     },
     response::Response,
 };
 use core::assert_matches;
+use futures_util::FutureExt as _;
 use serde_json::{Value, json};
+
+fn encode(context: &ModelContext, input: &[ModelInput]) -> Result<Value, crate::ModelsError> {
+    let bytes = crate::request::encode(context, "agy:test", None, input)
+        .now_or_never()
+        .unwrap()?;
+    Ok(serde_json::from_slice(&bytes).unwrap())
+}
 
 fn context() -> ModelContext {
     let tool = |key, is_async| ModelTool {
@@ -42,8 +50,7 @@ fn provenance() -> ModelProvenance {
 #[test]
 fn callbacks_can_only_select_offered_tools() {
     let context = context();
-    let bytes = crate::request::encode(&context, "agy:test", None, &[]).unwrap();
-    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    let request = encode(&context, &[]).unwrap();
     let tools = request["context"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["mcp"]["name"], "kit__find");
@@ -53,7 +60,7 @@ fn callbacks_can_only_select_offered_tools() {
             "text": "",
             "token": "checkpoint",
             "call": {"index": index, "id": "unique", "input": {"query": true}},
-            "usage": {"input": 5, "output": 3, "context": 8, "cache_read": 2},
+            "usage": {"input": 5, "output": 3, "context": 8, "cache_read": 2, "cache_write": 0},
         })
         .to_string()
     };
@@ -110,14 +117,50 @@ fn detached_output_is_data_not_steering() {
             vec![ContentBlock::Text("second".into())],
         )),
     ];
-    let bytes = crate::request::encode(&context, "agy:test", None, &input).unwrap();
-    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    let request = encode(&context, &input).unwrap();
     assert_eq!(request["token"], "checkpoint");
-    assert_eq!(request["messages"], json!(["first", "second"]));
+    assert_eq!(
+        request["messages"],
+        json!([{"text": "first", "images": []}, {"text": "second", "images": []}])
+    );
     assert_eq!(request["result"]["text"], "background data");
     input.push(ModelInput::ToolResult(result));
-    let error = crate::request::encode(&context, "agy:test", None, &input).unwrap_err();
+    let error = encode(&context, &input).unwrap_err();
     assert_matches!(error.recovery, Recovery::Never);
+}
+
+#[test]
+fn native_titles_require_opt_in() {
+    let config: crate::Config = serde_json::from_value(json!({
+        "provider_id": "test",
+        "models": [{"name": "native", "context_window": 100, "compaction_threshold": 90}]
+    }))
+    .unwrap();
+    let error = config.generation_provider("native").unwrap_err();
+    assert!(error.message.contains("allow_native_titles"));
+}
+
+#[test]
+fn unsupported_images_do_not_become_references() {
+    let attachment = ContentBlock::Attachment(Attachment {
+        blob_id: BlobId { high: 0, low: 1 },
+        media_type: "image/gif".into(),
+        name: None,
+    });
+    let input = [ModelInput::User((MessageOrigin::Client, vec![attachment]))];
+    let error = encode(&context(), &input).unwrap_err();
+    assert_eq!(error.message, "unsupported agy image type");
+}
+
+#[test]
+fn text_is_not_a_blob_capability() {
+    let text = ContentBlock::Text("fleet://blob/1".into());
+    let input = [ModelInput::User((MessageOrigin::Client, vec![text]))];
+    let request = encode(&context(), &input).unwrap();
+    assert_eq!(
+        request["messages"],
+        json!([{"text": "fleet://blob/1", "images": []}])
+    );
 }
 
 #[test]
@@ -126,6 +169,9 @@ fn foreign_tokens_request_a_rebuild() {
         token: "foreign".into(),
         provenance: provenance(),
     };
-    let error = crate::request::encode(&context(), "agy:other", Some(previous), &[]).unwrap_err();
+    let error = crate::request::encode(&context(), "agy:other", Some(previous), &[])
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
     assert_matches!(error.kind, ModelsErrorKind::InvalidContinuation);
 }

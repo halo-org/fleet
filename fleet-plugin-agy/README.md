@@ -1,9 +1,15 @@
-# agy models
+# agy models (ACP scratch)
+
+**Do not deploy.** On stock 1.6.1 the CLI also sent the first prompt, including
+image bytes, to a different model for a title, even with telemetry disabled.
+Generation requires explicit provider opt-in (`allow_native_titles: true`). This
+acknowledges native behavior, not a grant or a restriction to specific endpoints.
+See [the offline evidence and limits](ACP.md).
 
 Fleet wraps **one whole stock Antigravity CLI task**, not a model endpoint. agy owns
 inference, its internal loop, native conversation and compaction. Fleet supplies the
 UI, role and tools. This is a `Models` component, not a tool, nested tool executor,
-agent driver or inference proxy. The adapter uses headless print, command hooks
+agent driver or inference proxy. The adapter uses `agy acp` on stdio, command hooks
 and stdio MCP. It never reads model traffic, patches agy or edits native history.
 
 **Not deployable on today's server.** Model lookup needs no privileges. Generation
@@ -24,6 +30,10 @@ new API or server policy here. The build includes agy but OCI publication does n
   in `fleet:providers@0.0.0`. Old and new bindings are not guaranteed to link.
   Rust exhaustive matches also need updating. No new event, stored discriminant
   or migration is involved.
+- Grant the existing `blobs` capability to the model for image input. The Wasm
+  generation instance reads by ID, not the Node worker, native process or tools.
+  No agent workspace or blob writes. The provider and private environment must
+  be authorized for the images and for the native title request.
 - Grant Fleet private `workers` and bind `workspace-access` for **both** the
   model and its worker to the same fixed private environment for one trusted
   provider/account. Isolate it from agent tools, other providers,
@@ -53,9 +63,13 @@ new API or server policy here. The build includes agy but OCI publication does n
 - Treat the runtime and the private environment as trusted with all prompts,
   tool descriptions and results, session state and account material. Never
   prepopulate the home or cwd with plugins, MCP servers, hooks, instructions or
-  settings. The profile excludes default components, has an empty tool list,
-  disables customization inheritance, subagent eligibility, slash commands and
-  shell automation. The worker denies command, file and URL operations, installs
+  settings. The adapter owns and replaces the CLI settings file at launch.
+  The profile excludes default components, has an empty tool list,
+  disables customization inheritance, subagent eligibility and shell
+  automation. ACP lacks print's slash command switch. The adapter rejects known
+  command substrings in client text and unknown command advertisements. This
+  can block benign paths and is not a guarantee against native expansion.
+  The worker denies command, file and URL operations, installs
   only the Fleet server in the private global MCP config, and allows only listed
   calls. `inheritMcp` is needed to see that server. `manage_task` and resource
   helpers can still be declared by stock agy. `PreToolUse` denies other tools
@@ -67,6 +81,7 @@ Example provider config (not a grant):
 ```json
 {
   "provider_id": "personal",
+  "allow_native_titles": true,
   "models": [
     {
       "name": "gemini-3.1-pro-low",
@@ -124,12 +139,13 @@ to repeat an uncertain delivery.
 1. Each `generate` spawns one bounded relay through workspace children. It sends
    one request and streams newline-delimited frames. A successful exit and a
    complete terminal frame are both required. The worker outlives the relay and
-   generation instance. It starts `--no-server` with stream JSON input and
-   output and empty `-p`. At `init`, **before submitting the first prompt**, it saves the
+   generation instance. It initializes protocol 1 with empty client capabilities,
+   opens `session/new` or `session/resume`, then reapplies `session/set_model`.
+   It grants no ACP permission requests. **Before the first `session/prompt`**, it saves the
    conversation ID and pending input. Fleet receives a `Yield` with the actual
    session ID as opaque output and a fresh continuation. This makes the new
    session recoverable even with no tool calls. An empty delta can now start
-   the task. A lost unsubmitted job can use `--resume` on that same session.
+   the task. A lost unsubmitted job can resume that same session.
    Failed launches before prompt delivery can retry. A changed first request
    with no token can supersede an unsubmitted `ready` and gets a new session.
    Once prompt or result delivery begins, even a CLI error may leave effects.
@@ -141,21 +157,30 @@ to repeat an uncertain delivery.
    yields a real `ToolCall` with a unique Fleet ID. The runtime appends, prepares,
    executes and stores its output. No callback can directly execute a Fleet tool.
 3. Only a new generation with the matching token and committed result can answer
-   the pending RPC. Text (or structured JSON when text is empty) and `isError`
-   stay in the MCP result. No provisional responses or success on transport
+   the pending RPC. Text, inline images and `isError` stay in the MCP result.
+   Empty or image-only content also gets structured JSON when available.
+   No provisional responses or success on transport
    failure. A detach can fill the slot once. A late result cannot be delivered to
    agy. After reconciling effects, switch providers to continue. Async tools are
    not exposed: a generation may precede their
    results, waiting inside it can deadlock, and agy needs an actual RPC reply.
    Concurrent callbacks are unsupported. Serial siblings can run before the
    next native invocation.
-4. Native text deltas are previews. Each segment records its new text and usage
-   from completed agent response steps, not cumulative session totals. On this
-   build step input and total exclude cache reads, output includes thinking.
-   Context is estimated from the last step. Missing usage and cache writes are
-   zero. A successful final answer closes the print job and emits `ResponseEnd`.
-   A later task uses `--resume` after clean exit. Initial client messages are
-   joined in order. Attachments are references only. No private reasoning import.
+4. Native text deltas are previews. Each segment records its new text and the
+   delta of cumulative ACP prompt usage. Cache reads and writes are included in
+   input, thinking in output. Context comes from the latest turn usage gauge.
+   A nonempty answer with `end_turn`, increased output usage and clean exit
+   emits `ResponseEnd`. Unmetered answers are ambiguous and stall. This is
+   weaker than print's error reporting. No private reasoning import.
+5. Initial client messages are joined in order. Explicit PNG, JPEG and WebP
+   attachments supply a marker at their text position and image blocks in order
+   after the text. `image/*` uses the validated blob type. Other image types,
+   unavailable data, mismatched metadata,
+   images in tool errors or live steering and more than 10 MiB of images per
+   generation fail rather than silently degrading to references. Non-image
+   attachments remain references. Text containing a blob URI never triggers
+   a read. Preserve the private home: agy stores media there. A ready journal
+   includes the full base64 prompt until the delivery intent replaces it.
 
 `Yield` ends the stream, not the turn. It is not a wait or a poll. It requests
 ordinary reconciliation with `ends_turn = false`. Synchronous calls still block,
@@ -183,7 +208,8 @@ first submission. **Automatic steering is blocked on disambiguation.**
 - The per-agent/provider journal contains sensitive data. It records intent
   before delivery and caches only the last exact response. Checkpoints require
   matching provider, agent, model, system prompt, role extensions, supported tool
-  catalog and current token. A repeat also needs the same request digest. A held
+  catalog, transport and current token. Do not migrate a print journal in place.
+  A repeat also needs the same request digest. A held
   call requires the same live RPC. Stale, conflicting, interrupted or ambiguous
   work stalls (`Other`, `Recovery::Never`). A lost response is not a rollback.
   Keep the private home and journal together. Losing both before the first Fleet
@@ -249,4 +275,6 @@ hook denial, replacement of an unsubmitted checkpoint, committed calls,
 exact and divergent retries,
 ordered confirmed steering, queue exclusion, compaction, error results, usage,
 new turns, reopening Fleet, recovery before first submission and loss of a held
-callback. It does not test live inference, login, billing or production isolation.
+callback. The fake provider compares decoded PNG bytes, location and multiplicity
+on the title request, in the native tool loop and after process and worker restarts.
+It does not test live inference, login, billing or production isolation.

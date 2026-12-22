@@ -43,6 +43,7 @@ struct Usage {
     input: u32,
     output: u32,
     cache_read: u32,
+    cache_write: u32,
     context: u32,
 }
 
@@ -124,7 +125,7 @@ impl Response {
                         input: usage.input,
                         output: usage.output,
                         cache_read: usage.cache_read,
-                        cache_write: 0,
+                        cache_write: usage.cache_write,
                         context: usage.context,
                     },
                     provenance: ModelProvenance {

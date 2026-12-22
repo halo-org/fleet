@@ -655,6 +655,7 @@ dependencies = [
 name = "fleet-plugin-agy"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "fleet-core",
  "fleet-models",
  "futures-util",

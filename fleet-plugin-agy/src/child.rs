@@ -19,16 +19,8 @@ pub async fn run(
     input: &[ModelInput],
     writer: &mut Writer,
 ) -> Result<ModelResponseChunk, ModelsError> {
-    let config = Config::load()?;
-    if !config
-        .models
-        .iter()
-        .any(|model| model.name == context.model.name)
-    {
-        return Err(crate::error("agy model not configured"));
-    }
-    let provider = format!("agy:{}", config.provider_id);
-    let request = crate::request::encode(context, &provider, continuation, input)?;
+    let provider = Config::load()?.generation_provider(&context.model.name)?;
+    let request = crate::request::encode(context, &provider, continuation, input).await?;
     if request.len() > 16 * 1024 * 1024 {
         return Err(crate::stall("agy input too large"));
     }

@@ -17,7 +17,7 @@ for item in map(json.loads, sys.stdin):
 ')
 cp "$binary" "$lab/test"
 cp target/wasm32-unknown-unknown/release/fleet_plugin_{host,agy}.wasm "$lab/"
-cp fleet-plugin-agy/tests/{gemini.py,offline.mjs} "$lab/"
+cp fleet-store/tests/fixtures/image.png fleet-plugin-agy/tests/{gemini.py,offline.mjs} "$lab/"
 cd "$lab"
 echo 'd39b7e9a7f31e1c8f7cee3ad4774dce578a9a377c413c6fd31c95fe104908ac00a8e8a28b5f981ad6ca5cbceab91ebdd74efd2fc43aad92fa42c828c6dd7a2b5  bin/agy' | sha512sum -c -
 env -i PATH=/usr/bin:/usr/sbin:/bin unshare -Urnmpf --kill-child bash -eu -c '

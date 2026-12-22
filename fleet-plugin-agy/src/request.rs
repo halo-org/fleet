@@ -1,14 +1,18 @@
 use crate::{
     ModelsError, ModelsErrorKind,
-    bindings::fleet::providers::types::{
-        ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput, ModelTool,
-        ToolKey,
+    bindings::fleet::providers::{
+        blobs,
+        types::{
+            Attachment, ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput,
+            ModelTool, ToolKey,
+        },
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fleet_models::{ToolNameRules, ToolNames};
 use serde_json::{Value, json};
 
-pub fn encode(
+pub async fn encode(
     context: &ModelContext,
     provider: &str,
     continuation: Option<ModelContinuation>,
@@ -43,24 +47,35 @@ pub fn encode(
     } else {
         (None, input)
     };
+    let mut remaining = 10 * 1024 * 1024;
     let mut messages = Vec::new();
     let mut result = None;
     for item in input {
         match item {
-            ModelInput::User((MessageOrigin::Client, blocks)) => messages.push(text(blocks)),
+            ModelInput::User((MessageOrigin::Client, blocks)) => {
+                let (text, images) = content(blocks, &mut remaining).await?;
+                messages.push(json!({"text": text, "images": images}));
+            }
             ModelInput::ToolResult(value) | ModelInput::ToolCallDetached(value)
                 if token.is_some() && result.is_none() && messages.is_empty() =>
             {
                 let output = &value.output;
-                let mut body = text(&output.content);
-                if body.is_empty()
-                    && let Some(structured) = &output.structured_content
-                {
-                    body.clone_from(structured);
+                let (mut body, images) = content(&output.content, &mut remaining).await?;
+                if output.is_error && !images.is_empty() {
+                    return Err(crate::stall("agy cannot deliver images in tool errors"));
+                }
+                if let Some(structured) = &output.structured_content {
+                    if body.is_empty() {
+                        body.clone_from(structured);
+                    } else if output.content.len() == images.len() {
+                        body.push('\n');
+                        body.push_str(structured);
+                    }
                 }
                 result = Some(json!({
                     "id": value.call_id,
                     "text": body,
+                    "images": images,
                     "error": output.is_error,
                     "detached": matches!(item, ModelInput::ToolCallDetached(_)),
                 }));
@@ -90,21 +105,62 @@ pub fn encode(
     .into_bytes())
 }
 
-fn text(blocks: &[ContentBlock]) -> String {
-    blocks
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Text(text) => text.clone(),
+async fn content(
+    blocks: &[ContentBlock],
+    remaining: &mut u64,
+) -> Result<(String, Vec<Value>), ModelsError> {
+    let mut text = Vec::new();
+    let mut images = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text(value) => text.push(value.clone()),
             ContentBlock::Attachment(file) => {
                 let id = (u128::from(file.blob_id.high) << 64) | u128::from(file.blob_id.low);
-                format!(
-                    "Attachment: fleet://blob/{id} ({}) [reference only]",
-                    file.media_type
-                )
+                let mime = file.media_type.as_str();
+                if !mime.to_ascii_lowercase().starts_with("image/") {
+                    text.push(format!(
+                        "Attachment: fleet://blob/{id} ({mime}) [reference only]"
+                    ));
+                    continue;
+                }
+                images.push(image(file, remaining).await?);
+                text.push(format!("Image: fleet://blob/{id}"));
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        }
+    }
+    Ok((text.join("\n"), images))
+}
+
+async fn image(file: &Attachment, remaining: &mut u64) -> Result<Value, ModelsError> {
+    let supported = |mime: &str| matches!(mime, "image/png" | "image/jpeg" | "image/webp");
+    if file.media_type != "image/*" && !supported(&file.media_type) {
+        return Err(crate::stall("unsupported agy image type"));
+    }
+    let metadata = blobs::get(file.blob_id)
+        .await
+        .map_err(|e| crate::error(format!("look up agy image: {}", e.message)))?
+        .ok_or_else(|| crate::stall("missing agy image"))?;
+    if !supported(&metadata.media_type)
+        || (file.media_type != "image/*" && metadata.media_type != file.media_type)
+        || metadata.image.is_none()
+        || metadata.size == 0
+    {
+        return Err(crate::stall("invalid agy image metadata"));
+    }
+    *remaining = remaining
+        .checked_sub(metadata.size)
+        .ok_or_else(|| crate::stall("agy images exceed 10 MiB"))?;
+    let bytes = blobs::read(file.blob_id, metadata.size)
+        .await
+        .map_err(|e| crate::error(format!("read agy image: {}", e.message)))?;
+    if bytes.len() as u64 != metadata.size {
+        return Err(crate::stall("incomplete agy image"));
+    }
+    Ok(json!({
+        "type": "image",
+        "mimeType": metadata.media_type,
+        "data": STANDARD.encode(bytes),
+    }))
 }
 
 fn catalog(tools: &[ModelTool]) -> Result<Vec<Value>, ModelsError> {

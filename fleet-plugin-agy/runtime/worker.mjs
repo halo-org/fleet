@@ -64,9 +64,12 @@ async function step(key, request, preview) {
   const { context, token, messages, result } = request;
   const path = `${key}.json`;
   const home = resolve(key);
-  const scope = digest(context);
+  const scope = digest(['acp', context]);
   const id = digest(request);
-  check(messages.every(text => text.trim()), 'empty agy input');
+  for (const { text } of messages) {
+    check(text.trim(), 'empty agy input');
+    check(!/\/(plan|learn|usage)/i.test(text), 'agy ACP cannot disable slash commands');
+  }
   let job = live.get(key);
   let session = null;
   let initial;
@@ -101,7 +104,10 @@ async function step(key, request, preview) {
     } else {
       check(!job && !result && messages.length, 'expected a new agy task');
     }
-    if ((initial || call) && messages.length) confirmSteering(key, id);
+    if ((initial || call) && messages.length) {
+      check(messages.every(message => !message.images.length), 'agy steering only supports text');
+      confirmSteering(key, id);
+    }
   } else {
     check(!state || state.opening, 'interrupted agy generation; reconcile native and Fleet history');
     check(!job && !result && messages.length && token === null, 'missing agy session state');
@@ -128,13 +134,19 @@ async function step(key, request, preview) {
       job.exited.then(() => schedule(key, () => close(key, job)));
       state.session = job.session;
     }
+    if (!job.images) {
+      check(!result?.images.length && (initial ?? messages).every(message => !message.images.length),
+        'agy ACP does not support image prompts');
+    }
     const next = randomBytes(32).toString('hex');
     let response;
     if (!session) {
       state.initial = messages;
       response = { type: 'ready', token: next, session: job.session };
     } else {
-      if (initial) job.steering = messages;
+      if (initial || result) {
+        for (const { text } of messages) job.steering.push(text);
+      }
       save(key, state);
       const output = await job.advance(result, initial ?? messages, preview);
       response = { type: 'segment', token: next, ...output };

@@ -2,6 +2,7 @@ package fleet:plugin-agy@0.0.0;
 
 /// agy in a private provider environment.
 world plugin {
+    import fleet:providers/blobs@0.0.0;
     import fleet:providers/configuration@0.0.0;
     import fleet:providers/workspace-access@0.0.0;
     import fleet:providers/workers@0.0.0;

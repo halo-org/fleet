@@ -45,13 +45,30 @@ function configure(home, socket, { system, tools }) {
   const enabledTools = tools.map(tool => tool.mcp.name);
   const mcpServers = tools.length ? { fleet: { command: process.execPath, args, enabledTools } } : {};
   writeFileSync(join(agents, '../mcp_config.json'), packet({ mcpServers }));
-  return {
+  const config = join(home, '.gemini/antigravity-cli');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, 'settings.json'), packet({
     agentMode: '', allowNonWorkspaceAccess: false, historySize: 0,
     permissions: {
       allow: enabledTools.map(name => `mcp(fleet/${name})`),
       deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)'],
     },
+  }));
+}
+
+function counters(tokens) {
+  const cache_read = tokens.cachedReadTokens ?? 0;
+  const cache_write = tokens.cachedWriteTokens ?? 0;
+  return {
+    input: (tokens.inputTokens ?? 0) + cache_read + cache_write,
+    output: tokens.outputTokens ?? 0, cache_read, cache_write,
   };
+}
+
+function reply(event, id) {
+  check(event.jsonrpc === '2.0' && event.id === id, 'wrong agy ACP reply');
+  check(!event.error, `agy ACP request ${id} failed: ${event.error?.code}`);
+  return event.result;
 }
 
 export class Job {
@@ -60,7 +77,10 @@ export class Job {
   guards = [];
   steering = [];
   invocations = 0;
-  expectedUsers = 1;
+  expectedUsers = [];
+  announced = [];
+  usage = counters({});
+  used = 0;
 
   constructor(home, context) {
     this.home = home;
@@ -70,15 +90,12 @@ export class Job {
 
   async start(resume) {
     check(!import.meta.dirname.includes(':'), 'invalid agy hook directory');
-    const settings = configure(this.home, this.socket, this.context);
+    configure(this.home, this.socket, this.context);
     this.disconnect = await listen(this.socket, socket => this.peer(socket));
     check(!this.failed, 'agy launch interrupted');
     const args = [
-      '--no-server', '--disable-slash-commands', '--agent', 'fleet', '--model', this.context.model,
-      '--settings', JSON.stringify(settings), '--print-timeout', '30m',
-      '--input-format', 'stream-json', '--output-format', 'stream-json', '-p', '',
+      'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet',
     ];
-    if (resume) args.push('--resume', resume);
     const child = spawn(executable(), args, {
       cwd: join(this.home, 'work'), stdio: ['pipe', 'pipe', 'ignore'],
       env: {
@@ -100,21 +117,50 @@ export class Job {
     });
     child.stdin.on('error', () => this.fail());
     const output = frames(child.stdout, 'agy output');
-    const { value: init, done } = await output.next();
-    if (done) throw new Error('agy exited before initialization');
-    check(init.event === 'init', 'agy did not initialize');
-    const session = init.conversation_id;
+    const setup = async (id, method, params) => {
+      this.send(id, method, params);
+      for (;;) {
+        const { value: event, done } = await output.next();
+        if (done) throw new Error('agy exited before initialization');
+        if (!('method' in event)) return reply(event, id);
+        this.update(event);
+      }
+    };
+    const init = await setup(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+    check(init.protocolVersion === 1 && init.agentInfo.version === '1.6.1', 'unsupported agy ACP version');
+    this.images = init.agentCapabilities.promptCapabilities?.image === true;
+    this.session = resume;
+    const params = { cwd: join(this.home, 'work'), mcpServers: [] };
+    if (resume) params.sessionId = resume;
+    const opened = await setup(2, resume ? 'session/resume' : 'session/new', params);
+    const session = opened.sessionId;
     check(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(session) && (!resume || resume === session),
       'wrong agy session');
     this.session = session;
+    await setup(3, 'session/set_model', { sessionId: session, modelId: this.context.model });
     this.read(output);
+  }
+
+  send(id, method, params) {
+    this.child.stdin.write(packet({ jsonrpc: '2.0', id, method, params }));
+  }
+
+  update(event) {
+    check(event.jsonrpc === '2.0' && event.method === 'session/update' && !('id' in event),
+      'unexpected agy ACP request or notification');
+    check(this.session && event.params.sessionId === this.session, 'wrong agy update session');
+    const { update } = event.params;
+    if (update.sessionUpdate === 'available_commands_update') {
+      check(update.availableCommands.every(c => ['plan', 'learn', 'usage'].includes(c.name)),
+        'unexpected agy slash command');
+    }
+    return update;
   }
 
   async read(output) {
     try {
       for await (const event of output) {
-        check(['result', 'step_update'].includes(event.event), 'unknown agy event');
-        if (!this.events.write(event)) await once(this.events, 'drain');
+        if (!this.events.write({ event })) await once(this.events, 'drain');
       }
     } catch (error) {
       this.fail(error);
@@ -167,7 +213,7 @@ export class Job {
     if (event.hookEventName === 'PreInvocation') {
       check(!this.pending && event.invocationNum === this.invocations, 'unexpected agy invocation');
       this.invocations++;
-      this.expectedUsers += this.steering.length;
+      this.expectedUsers = this.expectedUsers.concat(this.steering);
       return { injectSteps: this.steering.splice(0).map(userMessage => ({ userMessage })) };
     }
     const { name, args } = event.toolCall;
@@ -202,7 +248,7 @@ export class Job {
         this.guards.splice(guard, 1);
         const call = { id: randomBytes(16).toString('hex'), index: this.tools.get(name).index, input };
         this.pending = { call, socket, reply };
-        this.events.write({ event: 'callback', call });
+        this.events.write({ call, name });
         return;
       }
       case 'ping':
@@ -219,64 +265,99 @@ export class Job {
       this.pending?.socket.writable && !this.pending.socket.readableEnded && equal(call, this.pending.call);
   }
 
+  observe(update) {
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk':
+        check(update.content.type === 'text', 'unexpected agy response content');
+        return update.content.text;
+      case 'user_message_chunk':
+        check(update.content.type === 'text' && this.expectedUsers.shift() === update.content.text,
+          'unexpected agy steering echo');
+        break;
+      case 'usage_update': {
+        const tokens = update._meta?.antigravity?.turnUsage;
+        if (tokens) {
+          this.usage = counters(tokens);
+          this.used = update.used;
+        }
+        break;
+      }
+      case 'tool_call':
+      case 'tool_call_update': {
+        check(update.name === 'call_mcp_tool', 'unexpected native tool');
+        if (update.sessionUpdate === 'tool_call') {
+          const args = update.args;
+          check(args.ServerName === 'fleet' && this.tools.has(args.ToolName), 'unexpected agy MCP tool');
+          check(this.announced.length < 64, 'too many outstanding agy tool announcements');
+          this.announced.push([args.ToolName, args.Arguments ?? {}]);
+        }
+        break;
+      }
+      default:
+        check(['agent_thought_chunk', 'available_commands_update', 'session_info_update', 'config_option_update']
+          .includes(update.sessionUpdate), 'unexpected agy update');
+    }
+  }
+
   async advance(result, messages, preview) {
     if (!result) {
-      const message = { role: 'user', content: messages.join('\n\n') };
-      this.child.stdin.write(packet({ event: 'user', message }));
+      const text = messages.map(message => message.text).join('\n\n');
+      const prompt = [{ type: 'text', text }, ...messages.flatMap(message => message.images)];
+      this.send(4, 'session/prompt', { sessionId: this.session, prompt });
     } else {
       const { socket, reply } = this.pending;
       this.pending = null;
-      this.steering = this.steering.concat(messages);
-      reply.result = { content: [{ type: 'text', text: result.text }], isError: result.error };
+      reply.result = { content: [{ type: 'text', text: result.text }, ...result.images], isError: result.error };
       socket.write(packet(reply));
     }
 
-    const usage = { input: 0, output: 0, cache_read: 0, context: 0 };
+    const before = this.usage;
     let text = '';
     let size = 0;
-    let final;
-    for await (const event of this.events.iterator({ destroyOnReturn: false })) {
+    let final = false;
+    let callback;
+    let call;
+    for await (const item of this.events.iterator({ destroyOnReturn: false })) {
       if (this.failed) throw this.failed;
-      check(!final, 'extra agy output');
-      if (event.event === 'callback') {
-        check(this.holding(event.call), 'lost MCP callback');
-        return { call: event.call, text: text.trim(), usage };
-      }
-      if (event.event === 'result') {
-        final = event.result;
-        check(final.conversation_id === this.session && final.status === 'SUCCESS' &&
-          !final.denied_actions?.length && final.response.trim() && text.trim(), 'agy did not return a successful answer');
+      const { event } = item;
+      if (final) {
+        check(event && this.update(event).sessionUpdate === 'session_info_update', 'extra agy output');
+      } else if (item.call) {
+        callback = item;
+      } else if (!('method' in event)) {
+        const answer = reply(event, 4);
+        check(answer.stopReason === 'end_turn' && text.trim(), 'agy did not return a successful answer');
+        check(answer.usage && answer.usage.outputTokens > before.output, 'unmetered or ambiguous agy answer');
+        this.usage = counters(answer.usage);
+        final = true;
         this.child.stdin.end();
-        continue;
-      }
-      const step = event.step_update;
-      check(step.conversation_id === this.session, 'wrong agy step session');
-      if (step.step_type === 'agent_response') {
-        if (step.text_delta) {
-          size += Buffer.byteLength(step.text_delta);
-          check(size <= LIMIT, 'agy response too large');
-          text += step.text_delta;
-          preview(step.text_delta);
-        }
-        if (step.state === 'DONE' && step.usage) {
-          const tokens = step.usage;
-          const cache = tokens.cache_read_tokens ?? 0;
-          usage.input += tokens.input_tokens + cache;
-          usage.output += tokens.output_tokens;
-          usage.cache_read += cache;
-          usage.context = tokens.total_tokens + cache;
-        }
-      } else if (step.step_type === 'user_input' && step.state === 'DONE') {
-        this.expectedUsers--;
-      } else if (step.step_type === 'tool') {
-        check(step.tool_name === 'call_mcp_tool', 'unexpected native tool');
       } else {
-        check(['system_message', 'checkpoint'].includes(step.step_type), 'unexpected agy step');
+        const delta = this.observe(this.update(event));
+        if (delta) {
+          size += Buffer.byteLength(delta);
+          check(size <= LIMIT, 'agy response too large');
+          text += delta;
+          preview(delta);
+        }
+      }
+      if (callback && this.announced.length) {
+        call = callback.call;
+        check(!final && this.holding(call), 'lost MCP callback');
+        check(equal(this.announced.shift(), [callback.name, callback.call.input]), 'mismatched agy tool announcement');
+        break;
       }
     }
     if (this.failed) throw this.failed;
-    check(final && await this.exited === 0 && !this.failed && this.invocations && !this.pending &&
-      !this.guards.length && !this.steering.length && !this.expectedUsers, 'incomplete agy task');
-    return { text: text.trim(), usage };
+    if (!call) {
+      check(final && await this.exited === 0 && !this.failed && this.invocations && !this.pending &&
+        !this.guards.length && !this.steering.length && !this.expectedUsers.length && !this.announced.length,
+        'incomplete agy task');
+    }
+    const usage = { context: this.used };
+    for (const [key, value] of Object.entries(this.usage)) {
+      check(value >= before[key], 'agy turn usage regressed');
+      usage[key] = value - before[key];
+    }
+    return { call, text: text.trim(), usage };
   }
 }
