@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "agy-yield"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fleet-core = { path = "../../fleet-core" }
+fleet-simulator = { path = "../../fleet-simulator" }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
