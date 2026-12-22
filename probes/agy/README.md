@@ -1,6 +1,7 @@
 # Can agy yield a Fleet model response?
 
 For Fleet as a UI around the native loop, see [ACP crash recovery](CRASH.md).
+For `session/fork` after a stale advance or lost MCP call, see [Forks](FORK.md).
 For `--resume`, native checkpoints and a scratch Rust `Models` implementation,
 see [History recovery and compaction](HISTORY.md).
 

@@ -92,7 +92,9 @@ class Client:
         self.results = asyncio.Queue()
         self.updates = []
 
-    async def start(self, resume=None, structured=False, *, replay=False):
+    async def start(
+        self, resume=None, structured=False, *, replay=False, initialize_only=False
+    ):
         if self.acp:
             args = ["acp", "--disable-telemetry"]
         else:
@@ -106,6 +108,8 @@ class Client:
                 "-p",
                 "",
             ]
+            if resume:
+                args.extend(["--resume", resume])
             if structured:
                 args.extend(["--json-schema", json.dumps(SCHEMA)])
         self.proc = await asyncio.create_subprocess_exec(
@@ -129,6 +133,8 @@ class Client:
             await self.rpc(
                 "initialize", {"protocolVersion": 1, "clientCapabilities": {}}
             )
+            if initialize_only:
+                return
             params = {"cwd": str(self.home / "work"), "mcpServers": []}
             if resume:
                 method = "session/load" if replay else "session/resume"
@@ -158,7 +164,10 @@ class Client:
                 future = self.responses[event["id"]]
                 if not future.cancelled():
                     future.set_result(event)
-            elif event["event"] != "init":
+            elif event["event"] == "init":
+                self.session = event["conversation_id"]
+                self.fixture.trace("init", self.session)
+            else:
                 self.fixture.trace("print", event)
                 self.updates.append(event)
                 if event["event"] == "result":
