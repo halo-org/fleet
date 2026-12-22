@@ -65,6 +65,17 @@ def text(value):
     return {"type": "text", "text": value}
 
 
+def environment(home):
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "AGY_CLI_MODEL_API_MAX_RETRIES": "0",
+        "GEMINI_API_KEY": "offline_dummy",
+        "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:39192",
+    }
+
+
 class Client:
     def __init__(self, acp, home, trace):
         self.acp = acp
@@ -98,14 +109,7 @@ class Client:
         self.trace("exec", args)
         self.proc = await asyncio.create_subprocess_exec(
             *args,
-            env={
-                "PATH": "/usr/bin:/bin",
-                "HOME": str(self.home),
-                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-                "AGY_CLI_MODEL_API_MAX_RETRIES": "0",
-                "GEMINI_API_KEY": "offline_dummy",
-                "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:39192",
-            },
+            env=environment(self.home),
             cwd=cwd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -437,4 +441,5 @@ async def main():
         await run(name)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

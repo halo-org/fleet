@@ -1,5 +1,8 @@
 # Stock agy 1.6.1 as a Fleet UI backend
 
+**Follow-up:** [T3 Code, supported ACP controls and the Stop hook](CONTROLS.md)
+tests title inference, literal prompts and failure detection with Fleet client identity.
+
 **Choose ACP for a UI around agy's own loop. Keep print for the separate
 scheduler integration in [PR #122](https://github.com/halo-org/fleet/pull/122)
 (`74415e8`) for now.** ACP gives a timeline, thought deltas, media, controls,

@@ -70,6 +70,11 @@ def mcp():
             (Path.home() / "listed").touch()
 
 
+WARNING = (
+    "\n⚠ agent executor error: generating and executing: Error 400, "
+    "Message: UPSTREAM_MARK, Status: INVALID_ARGUMENT, Details: []\n"
+)
+
 CALL = {
     "functionCall": {
         "name": "call_mcp_tool",
@@ -118,10 +123,12 @@ class Gemini:
         key = "title" if title else str(n)
         self.trace("in:" + key, [path, req.get("generationConfig"), contents])
         assert n <= 12
-        if not title and (
-            (self.case in ("400", "429", "503") and n == 1) or (self.case == "later" and n == 2)
+        if (
+            (title and self.case == "title-400")
+            or (not title and self.case in ("400", "429", "503") and n == 1)
+            or (not title and self.case in ("later", "tool-400") and n == 2)
         ):
-            code = 400 if self.case == "later" else int(self.case)
+            code = int(self.case) if self.case.isdecimal() else 400
             status = {400: "INVALID_ARGUMENT", 429: "RESOURCE_EXHAUSTED", 503: "UNAVAILABLE"}[code]
             error = {"error": {"code": code, "message": "UPSTREAM_MARK", "status": status}}
             self.trace("error:" + key, error)
@@ -130,7 +137,10 @@ class Gemini:
             )
             writer.write(json.dumps(error).encode())
             return
-        writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n")
+        if self.case == "short" and not title:
+            writer.write(b"Content-Length: 10000\r\n")
+        writer.write(b"\r\n")
 
         def frame(part, finish=None, tokens=None):
             candidate = {"content": {"role": "model", "parts": [part]}}
@@ -145,9 +155,23 @@ class Gemini:
         if title:
             frame({"text": "TITLE_MARK"}, "STOP", 99)
             return
+        if self.case == "echo":
+            frame({"text": WARNING}, "STOP")
+            return
         if (
             self.case
-            in ("stream", "unsigned", "cross", "limit", "eof", "config", "mid", "cancel", "overlap")
+            in (
+                "stream",
+                "unsigned",
+                "cross",
+                "limit",
+                "eof",
+                "short",
+                "config",
+                "mid",
+                "cancel",
+                "overlap",
+            )
             and n == 1
         ):
             partial = {"text": "PARTIAL_"}
@@ -161,11 +185,13 @@ class Gemini:
                 frame(part)
                 await writer.drain()
                 await asyncio.sleep(0.25)
-            if self.case in ("eof", "cancel"):
+            if self.case in ("eof", "short", "cancel"):
                 self.trace("eof", n)
                 return
         tokens = 850000 if self.case == "auto" and n == 1 else 10 * n
-        part = CALL if self.case in ("tool", "mid") and n == 1 else {"text": f"ANSWER_{n}"}
+        part = (
+            CALL if self.case in ("tool", "mid", "tool-400") and n == 1 else {"text": f"ANSWER_{n}"}
+        )
         if self.case == "no-usage":
             tokens = None
         if self.case == "safety" and n == 1:
