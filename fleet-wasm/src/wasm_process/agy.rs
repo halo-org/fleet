@@ -1,0 +1,950 @@
+//! Test-only wiring. No agent workspace resolver or production model grant.
+#![expect(
+    clippy::unused_async_trait_impl,
+    reason = "test doubles for the isolated agy fixture"
+)]
+use crate::{
+    Wasm, WasmBlobs, WasmCapabilities, WasmCommand, WasmError, WasmMount, WasmProcessAccess,
+    WasmRegistry, WasmWorkspaceAccess, bindings::process,
+};
+use core::error::Error;
+use fleet_core::{
+    Agent, AgentId, Attachment, ClientStore as _, Configured, ContentBlock, ErrorHandler,
+    EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin, ModelContext,
+    ModelContinuation, ModelInput, ModelOutput, ModelResponse, ModelResponseChunk, ModelTool,
+    Models as _, Role, RoleTool, RuntimeStore as _, Tool, ToolCall, ToolContext, ToolEvent,
+    ToolKey, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Tools, TurnEnd,
+};
+use fleet_kit::{
+    ProcessEvent, RoleStore as _, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand,
+    WorkspaceContext, WorkspaceProcess, WorkspaceWrite, Workspaces as _,
+};
+use fleet_store::Store;
+use futures_util::{Stream, TryStreamExt as _, future::BoxFuture, stream};
+use serde_json::json;
+use std::{collections::BTreeMap, env, fs};
+
+struct Owner(super::WasmChild);
+
+impl WorkspaceProcess for Owner {
+    fn send(&self, data: Option<Vec<u8>>) -> BoxFuture<'_, Result<(), String>> {
+        self.0.send(data)
+    }
+
+    fn next(&self) -> BoxFuture<'_, Result<ProcessEvent, String>> {
+        self.0.next()
+    }
+}
+
+#[derive(Clone)]
+struct Fixed {
+    host: WasmRegistry,
+    binding: WorkspaceBinding,
+}
+
+impl WorkspaceAccess for Fixed {
+    type Error = WasmError;
+
+    async fn open(&self) -> Result<WorkspaceBinding, WasmError> {
+        self.host.open(&self.binding.context).await?;
+        Ok(self.binding.clone())
+    }
+
+    async fn spawn(
+        &self,
+        binding: &WorkspaceBinding,
+        retry: bool,
+        command: &WorkspaceCommand,
+    ) -> Result<Box<dyn WorkspaceProcess>, WasmError> {
+        assert_eq!(binding, &self.binding);
+        assert!(!retry && command.pipe_stdin && command.cwd.is_none());
+        assert_eq!(command.program, "node");
+        if !command.env.is_empty() {
+            return self.host.spawn(&self.binding.context, retry, command).await;
+        }
+        assert_eq!(
+            command.args.last().unwrap(),
+            include_str!("../../../fleet-plugin-agy/runtime/bootstrap.mjs")
+        );
+        let mut args = command.args.clone();
+        args.insert(0, "--import=/run/lab/offline.mjs".into());
+        let child = super::Process::spawn_group(process::Command {
+            program: command.program.clone(),
+            args,
+            cwd: Some(env::var("HOME").unwrap() + "/private"),
+            inherit_env: true,
+            env: Vec::new(),
+            pipe_stdin: true,
+            timeout_ms: Some(command.timeout_ms),
+            output_limit: command.output_limit,
+        })
+        .unwrap();
+        Ok(Box::new(Owner(child)))
+    }
+
+    async fn read(&self, _: &WorkspaceBinding, _: &str, _: u64) -> Result<Vec<u8>, WasmError> {
+        panic!("no file access")
+    }
+
+    async fn write(&self, _: &WorkspaceBinding, _: &WorkspaceWrite) -> Result<(), WasmError> {
+        panic!("no file access")
+    }
+
+    async fn cancel(&self, binding: &WorkspaceBinding, id: &str) -> Result<(), WasmError> {
+        assert_eq!(binding, &self.binding);
+        self.host.cancel(&self.binding.context, id).await
+    }
+}
+
+fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
+    let network = fs::read_to_string("/proc/net/dev").unwrap();
+    assert_eq!(network.lines().skip(2).count(), 1);
+    assert!(network.contains("lo:"));
+    let home = std::path::PathBuf::from(env::var("HOME").unwrap());
+    let wasm = Wasm::new().unwrap();
+    let modules = env::var("FLEET_TEST_WASM").unwrap();
+    let compile = |name: &str| {
+        wasm.compile(&fs::read(format!("{modules}/{name}.wasm")).unwrap())
+            .unwrap()
+    };
+    let path = home.join("private");
+    let cwd = path.to_str().unwrap();
+    let host = WasmRegistry::new();
+    let capabilities = WasmCapabilities {
+        filesystem: vec![
+            WasmMount {
+                host_path: path.clone(),
+                guest_path: cwd.into(),
+                read_only: true,
+            },
+            WasmMount {
+                host_path: home.join("state"),
+                guest_path: "/state".into(),
+                read_only: false,
+            },
+        ],
+        process: WasmProcessAccess::Commands(vec![WasmCommand {
+            program: "node".into(),
+            args: vec![
+                "--input-type=module".into(),
+                "-e".into(),
+                include_str!("../../../fleet-plugin-agy/runtime/relay.mjs").into(),
+            ],
+            cwd: Some(cwd.into()),
+            inherit_env: true,
+            env: vec!["FLEET_AGY_OWNER".into()],
+        }]),
+        ..WasmCapabilities::default()
+    };
+    let provider = wasm
+        .provider(
+            &compile("fleet_plugin_host"),
+            &JsonObject::new(),
+            capabilities,
+        )
+        .unwrap();
+    host.insert("host", provider).unwrap();
+    let principal = 999.into();
+    let fixed = Fixed {
+        host,
+        binding: WorkspaceBinding {
+            context: WorkspaceContext {
+                workspace: Configured {
+                    name: "host:default".into(),
+                    config: json!({"cwd": cwd}).as_object().unwrap().clone(),
+                },
+                id: 777.into(),
+                agent_id: principal,
+            },
+            directory: None,
+        },
+    };
+    let access = WasmWorkspaceAccess::new(move |id| {
+        assert_eq!(id, principal);
+        fixed.clone()
+    });
+    let component = compile("fleet_plugin_agy");
+    let config = json!({
+        "provider_id": "fixture",
+        "models": [{
+            "name": "gemini-3.1-pro",
+            "context_window": 200_000,
+            "compaction_threshold": 13,
+        }]
+    });
+    let registry = move |workspace_access, blobs| {
+        let registry = WasmRegistry::new();
+        let capabilities = WasmCapabilities {
+            workspace_access,
+            blobs,
+            workers: true,
+            ..WasmCapabilities::default()
+        };
+        let provider = wasm
+            .provider(&component, config.as_object().unwrap(), capabilities)
+            .unwrap();
+        registry.insert("probe", provider).unwrap();
+        registry
+    };
+    (registry(Some(access.clone()), None), move || {
+        registry(
+            Some(access.for_agent(principal)),
+            Some(WasmBlobs::new(store.clone())),
+        )
+    })
+}
+
+struct Square(Store);
+
+impl Tools for Square {
+    type Error = WasmError;
+
+    async fn load(
+        &self,
+        names: &[ToolName],
+        _: &[ToolkitName],
+    ) -> Result<(Vec<Tool>, Vec<Toolkit>), WasmError> {
+        assert_eq!(names, &[ToolName::from("square")]);
+        let tool = Tool {
+            name: "square".into(),
+            description: Some("Square an integer".into()),
+            is_async: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"],
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            output_schema: Some(json!({"type": "object"}).as_object().unwrap().clone()),
+            extensions: JsonObject::new(),
+        };
+        Ok((vec![tool], vec![]))
+    }
+
+    fn execute(
+        &self,
+        context: &ToolContext,
+        retry: bool,
+        input: &JsonObject,
+    ) -> impl Stream<Item = Result<ToolEvent, WasmError>> + Send {
+        assert!(!retry);
+        stream::once(async move {
+            let events = history(&self.0).await;
+            core::assert_matches!(events.last(), Some(EventPayload::ModelResponse(response))
+                if matches!(response.output.as_slice(), [ModelOutput::ToolCall(call)]
+                    if call.id == context.call_id && call.input == *input));
+            assert_eq!(input.len(), 1);
+            let n = input["n"].as_u64().unwrap();
+            let output = if n == 7 {
+                let interrupt = env::var("CASE").unwrap() == "held";
+                for (id, mode, text) in [
+                    (2, MessageMode::Queue, "QUEUE_MARK"),
+                    (3, MessageMode::Steer, "FIRST_MARK"),
+                    (4, MessageMode::Steer, "SECOND_MARK"),
+                ] {
+                    if interrupt && mode == MessageMode::Queue {
+                        continue;
+                    }
+                    let message = Message {
+                        id: id.into(),
+                        origin: MessageOrigin::Client,
+                        mode,
+                        content: vec![ContentBlock::Text(text.into())],
+                    };
+                    self.0
+                        .send_message(text, context.agent_id, &message)
+                        .await
+                        .unwrap();
+                }
+                let output = square_output(&self.0).await;
+                if interrupt {
+                    self.0
+                        .interrupt_agent("stop", context.agent_id, false, None)
+                        .await
+                        .unwrap();
+                }
+                output
+            } else {
+                assert_eq!(n, 49);
+                ToolOutput {
+                    content: vec![ContentBlock::Text("Too large".into())],
+                    structured_content: None,
+                    is_error: true,
+                }
+            };
+            Ok(ToolEvent::Output(output))
+        })
+    }
+
+    async fn interrupt(&self, _: &ToolContext, _: &JsonObject) -> Result<ToolOutput, WasmError> {
+        panic!("unexpected interrupt")
+    }
+    async fn unknown_tool_output(&self, _: AgentId, _: &ToolCall) -> Result<ToolOutput, WasmError> {
+        panic!("unexpected tool")
+    }
+}
+
+async fn square_output(store: &Store) -> ToolOutput {
+    let tool_image = fs::read("tool.png").unwrap();
+    ToolOutput {
+        content: vec![upload(store, 2, &tool_image, "image/png").await],
+        structured_content: Some(json!({"square": 49})),
+        is_error: false,
+    }
+}
+
+struct Check;
+impl IdleHandler for Check {
+    async fn on_idle(&self) {}
+}
+impl ErrorHandler for Check {
+    fn handle_error<E: Error>(&self, error: E) -> impl Future<Output = ()> + Send {
+        let mut source = error.source();
+        let mut message = error.to_string();
+        while let Some(cause) = source {
+            message = cause.to_string();
+            source = cause.source();
+        }
+        async move {
+            if message.contains("unexpected native tool") {
+                fs::write("forbidden", message).unwrap();
+            } else if message.contains("agy root Stop reported ERROR") {
+                fs::write("failed", message).unwrap();
+            } else {
+                assert!(message.contains("lost agy callback"), "{message}");
+                fs::write("lost", message).unwrap();
+            }
+        }
+    }
+    fn handle_error_with_backoff<E: Error>(
+        &self,
+        error: E,
+        _: u32,
+    ) -> impl Future<Output = ()> + Send {
+        let message = format!("{error:?}");
+        async move { panic!("{message}") }
+    }
+}
+
+async fn upload(store: &Store, id: u128, bytes: &[u8], media_type: &str) -> ContentBlock {
+    let mime = if media_type == "image/*" {
+        "image/png"
+    } else {
+        media_type
+    };
+    store
+        .create_upload(id, mime, bytes.len() as u64)
+        .await
+        .unwrap();
+    store.append_upload(id, 0, bytes).await.unwrap();
+    let blob_id = store.complete_upload(id).await.unwrap();
+    ContentBlock::Attachment(Attachment {
+        blob_id,
+        media_type: media_type.into(),
+        name: None,
+    })
+}
+
+async fn setup(store: &Store) -> (ModelContext, ModelInput) {
+    let role = Role {
+        name: "probe".into(),
+        parameters: BTreeMap::new(),
+        model: Configured {
+            name: "probe:gemini-3.1-pro".into(),
+            config: json!({"thought_level": "high"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        tools: BTreeMap::from([(
+            "square".into(),
+            RoleTool {
+                tool: Configured {
+                    name: "square".into(),
+                    config: JsonObject::new(),
+                },
+                is_hidden: false,
+            },
+        )]),
+        toolkits: BTreeMap::new(),
+        system_prompt: "SYSTEM_MARK".into(),
+        compaction: None,
+        extensions: JsonObject::new(),
+    };
+    store.put_role("role", &role, None).await.unwrap();
+    let agent = Agent {
+        id: 42.into(),
+        role: Configured {
+            name: role.name,
+            config: JsonObject::new(),
+        },
+        extensions: JsonObject::new(),
+    };
+    let message = Message {
+        id: 1.into(),
+        origin: MessageOrigin::Client,
+        mode: MessageMode::Steer,
+        content: vec![
+            ContentBlock::Text("/plan START_MARK".into()),
+            upload(
+                store,
+                1,
+                include_bytes!("../../../fleet-store/tests/fixtures/image.png"),
+                "image/*",
+            )
+            .await,
+            upload(
+                store,
+                4,
+                include_bytes!("../../../fleet-store/tests/fixtures/audio.wav"),
+                "audio/wav",
+            )
+            .await,
+            upload(
+                store,
+                5,
+                include_bytes!("../../../fleet-store/tests/fixtures/video.mp4"),
+                "video/mp4",
+            )
+            .await,
+            ContentBlock::Text("END_MARK".into()),
+        ],
+    };
+    store
+        .create_agent("create", &agent, Some(&message))
+        .await
+        .unwrap();
+    let (mut tools, _) = Square(store.clone())
+        .load(&["square".into()], &[])
+        .await
+        .unwrap();
+    let tool = tools.pop().unwrap();
+    let context = ModelContext {
+        model: role.model,
+        agent_id: agent.id,
+        system_prompt: role.system_prompt,
+        tools: vec![ModelTool {
+            key: ToolKey::Tool("square".into()),
+            description: tool.description,
+            is_async: false,
+            input_schema: tool.input_schema,
+        }],
+        role_extensions: JsonObject::new(),
+    };
+    (context, ModelInput::User(message.origin, message.content))
+}
+
+async fn history(store: &Store) -> Vec<EventPayload> {
+    let mut events = store
+        .events(42.into(), u128::MAX.into(), None)
+        .map_ok(|e| e.payload)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    events.reverse();
+    events
+}
+
+async fn fixture(action: &str) {
+    fs::write(action, "").unwrap();
+    while std::path::Path::new(action).exists() {
+        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn startup(
+    store: Store,
+    context: &ModelContext,
+    input: ModelInput,
+    cold: bool,
+) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
+    let (unbound, registry) = providers(store);
+    let mut models = registry();
+    let input = [input];
+    let denied = unbound
+        .generate(context, None, &input)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        denied.to_string().contains("not granted blobs"),
+        "{denied:?}"
+    );
+    let abandoned = [ModelInput::User(
+        MessageOrigin::Client,
+        vec![ContentBlock::Text("abandoned".into())],
+    )];
+    let denied = unbound
+        .generate(context, None, &abandoned)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("workspace access is not available")
+    );
+    let mut mismatch = input.clone();
+    let ModelInput::User(_, blocks) = &mut mismatch[0] else {
+        unreachable!()
+    };
+    let ContentBlock::Attachment(file) = &mut blocks[1] else {
+        unreachable!()
+    };
+    file.media_type = "image/jpeg".into();
+    let error = models
+        .generate(context, None, &mismatch)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid agy attachment metadata"),
+        "{error:?}"
+    );
+    let initial = if cold { &input } else { &abandoned };
+    let open = async |provider: &WasmRegistry| {
+        provider
+            .generate(context, None, initial)
+            .try_collect::<Vec<_>>()
+            .await
+    };
+    fs::write("fail-launch", "").unwrap();
+    let error = open(&models).await.unwrap_err();
+    assert!(
+        error.to_string().contains("could not initialize agy"),
+        "{error:?}"
+    );
+    let ready = open(&models).await.unwrap();
+    core::assert_matches!(ready.as_slice(), [ModelResponseChunk::Yield(_)]);
+    let conflict = open(&registry()).await.unwrap_err();
+    assert!(
+        conflict.to_string().contains("already owned"),
+        "{conflict:?}"
+    );
+    if cold {
+        fixture("connect").await;
+        models.shutdown().await;
+        fixture("tamper").await;
+        let error = open(&registry()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("modified runtime bundle"),
+            "{error:?}"
+        );
+        fixture("restore").await;
+        models = registry();
+        let (a, b) = futures_util::future::try_join(open(&models), open(&models))
+            .await
+            .unwrap();
+        assert_eq!(a, ready);
+        assert_eq!(b, ready);
+    } else {
+        fixture("deny").await;
+    }
+    (models, registry)
+}
+
+async fn check_retries(
+    store: &Store,
+    models: &WasmRegistry,
+    context: &ModelContext,
+    mut previous: ModelContinuation,
+    call: &ModelResponse,
+    result: &ToolResult,
+) {
+    let repeated = models
+        .generate(context, Some(&previous), &[])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(repeated, [ModelResponseChunk::Yield(call.clone())]);
+    let mut changed = context.clone();
+    changed.system_prompt.push('!');
+    let input = [ModelInput::User(
+        MessageOrigin::Client,
+        vec![ContentBlock::Text("queued after interruption".into())],
+    )];
+    for (ctx, delta, expected) in [
+        (&changed, &[][..], "changed"),
+        (context, &input[..], "divergent"),
+    ] {
+        let error = models
+            .generate(ctx, Some(&previous), delta)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:?}");
+    }
+    previous.token = "stale".into();
+    let error = models
+        .generate(context, Some(&previous), &[])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stale"));
+    previous.token = call.continuation_token.clone().unwrap();
+    let image = result.output.content[0].clone();
+    let delta = [
+        ModelInput::ToolResult(result.clone()),
+        ModelInput::User(MessageOrigin::Client, vec![image]),
+    ];
+    let error = models
+        .generate(context, Some(&previous), &delta)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("steering only supports text"),
+        "{error:?}"
+    );
+    let mut oversize = result.clone();
+    oversize.output.content =
+        vec![upload(store, 6, &fs::read("oversize.png").unwrap(), "image/png").await];
+    let error = models
+        .generate(
+            context,
+            Some(&previous),
+            &[ModelInput::ToolResult(oversize)],
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("10 KiB"), "{error:?}");
+    let mut wrong = result.clone();
+    wrong.call_id = "another".into();
+    let error = models
+        .generate(context, Some(&previous), &[ModelInput::ToolResult(wrong)])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("mismatched"));
+}
+
+async fn checkpoint(
+    store: &Store,
+    models: &WasmRegistry,
+    context: &ModelContext,
+    input: ModelInput,
+) -> ModelContinuation {
+    store
+        .consume_messages(context.agent_id, None, true)
+        .await
+        .unwrap();
+    let chunks = models
+        .generate(context, None, &[input])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let [ModelResponseChunk::Yield(ready)] = chunks.as_slice() else {
+        panic!("expected checkpoint")
+    };
+    core::assert_matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)]);
+    store
+        .append_model_response(context.agent_id, 0.into(), false, ready)
+        .await
+        .unwrap();
+    ModelContinuation {
+        token: ready.continuation_token.clone().unwrap(),
+        provenance: ready.provenance.clone(),
+    }
+}
+
+async fn retry_replacement(
+    models: &WasmRegistry,
+    context: &ModelContext,
+    previous: &ModelContinuation,
+) {
+    let user =
+        |text: &str| ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Text(text.into())]);
+    let mut input = vec![ModelInput::TurnEnd(TurnEnd::Interrupted), user("abandoned")];
+    fs::write("fail-launch", "").unwrap();
+    let error = models
+        .generate(context, Some(previous), &input)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("could not initialize agy"),
+        "{error:?}"
+    );
+
+    input.push(user("another steer"));
+    let ready = models
+        .generate(context, Some(previous), &input)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    core::assert_matches!(ready.as_slice(), [ModelResponseChunk::Yield(_)]);
+    let stale = models
+        .generate(context, Some(previous), &[])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains("stale"), "{stale:?}");
+}
+
+async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInput, case: &str) {
+    let (_, registry) = providers(store.clone());
+    let models = registry();
+    if case != "held" {
+        let previous = checkpoint(store, &models, context, input).await;
+        let message = Message {
+            id: 2.into(),
+            origin: MessageOrigin::Client,
+            mode: MessageMode::Steer,
+            content: vec![ContentBlock::Text("FIRST_MARK".into())],
+        };
+        if matches!(case, "ready" | "replace") {
+            if case == "replace" {
+                retry_replacement(&models, context, &previous).await;
+            }
+            store
+                .interrupt_agent("stop", context.agent_id, false, Some(&message))
+                .await
+                .unwrap();
+        } else {
+            store
+                .send_message("steer", context.agent_id, &message)
+                .await
+                .unwrap();
+        }
+    }
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    models.shutdown().await;
+    let events = history(store).await;
+    core::assert_matches!(events.as_slice(), [.., EventPayload::ModelResponse(answer),
+        EventPayload::TurnEnd(TurnEnd::Completed)] if answer.output == [ModelOutput::Text("FRESH".into())]);
+    if case == "steer" {
+        assert_eq!(events.len(), 5);
+        return;
+    }
+    let [
+        EventPayload::Input(..),
+        EventPayload::ModelResponse(original),
+        middle @ ..,
+        EventPayload::ModelResponse(replacement),
+        _,
+        _,
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert_ne!(original.output, replacement.output);
+    core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Opaque(_)]);
+    if case == "held" {
+        core::assert_matches!(middle, [EventPayload::ModelResponse(_), EventPayload::ToolResult(result),
+            EventPayload::TurnEnd(TurnEnd::Interrupted), EventPayload::Compaction(checkpoint),
+            EventPayload::Input(..), EventPayload::Input(..)] if !result.output.is_error &&
+            matches!(checkpoint.input.as_slice(), [ModelInput::Compaction(..), ModelInput::ToolResult(saved),
+                ModelInput::TurnEnd(TurnEnd::Interrupted)] if saved == result));
+    } else {
+        core::assert_matches!(
+            middle,
+            [
+                EventPayload::TurnEnd(TurnEnd::Interrupted),
+                EventPayload::Input(..)
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
+async fn held_callback() {
+    let store = Store::open("events.redb").unwrap();
+    let case = env::var("CASE").unwrap();
+    let cold = case == "cold";
+    let (context, input) = setup(&store).await;
+    if matches!(case.as_str(), "held" | "ready" | "replace" | "steer") {
+        check_interrupt(&store, &context, input, &case).await;
+        return;
+    }
+    if case == "forbidden" {
+        let (_, registry) = providers(store.clone());
+        let models = registry();
+        fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;
+        models.shutdown().await;
+        let events = history(&store).await;
+        core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(ready)]
+            if matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)]));
+        assert!(std::path::Path::new("forbidden").exists());
+        return;
+    }
+    let (mut models, registry) = startup(store.clone(), &context, input.clone(), cold).await;
+    if cold {
+        let previous = checkpoint(&store, &models, &context, input).await;
+        let chunks = models
+            .generate(&context, Some(&previous), &[])
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let [ModelResponseChunk::Yield(call)] = chunks.as_slice() else {
+            panic!("expected a call")
+        };
+        let [ModelOutput::ToolCall(tool)] = call.output.as_slice() else {
+            panic!("expected a call")
+        };
+        store
+            .append_model_response(context.agent_id, 1.into(), false, call)
+            .await
+            .unwrap();
+        let result = ToolResult {
+            call_id: tool.id.clone(),
+            output: square_output(&store).await,
+        };
+        store
+            .append_tool_result(context.agent_id, &result)
+            .await
+            .unwrap();
+        check_retries(&store, &models, &context, previous, call, &result).await;
+        fixture("crash").await;
+        drop(models);
+        let error = registry()
+            .generate(&context, None, &[])
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already owned"), "{error:?}");
+        fixture("restart").await;
+        models = registry();
+    }
+    fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;
+    models.shutdown().await;
+    drop(models);
+    drop(registry);
+    drop(store);
+    let store = Store::open("events.redb").unwrap();
+    let events = history(&store).await;
+    if cold {
+        core::assert_matches!(
+            events.as_slice(),
+            [
+                EventPayload::Input(..),
+                EventPayload::ModelResponse(_),
+                EventPayload::ModelResponse(_),
+                EventPayload::ToolResult(_),
+                EventPayload::Compaction(_)
+            ]
+        );
+        assert!(
+            store
+                .agent_state(context.agent_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_stalled
+        );
+        assert!(std::path::Path::new("lost").exists());
+        return;
+    }
+    check_turns(&events);
+    let agent = store.agent(context.agent_id).await.unwrap().unwrap();
+    assert!(agent.extensions.is_empty());
+    check_restart(&store, context.agent_id).await;
+}
+
+fn check_turns(events: &[EventPayload]) {
+    let [
+        EventPayload::Input(..),
+        EventPayload::ModelResponse(_),
+        EventPayload::ModelResponse(first),
+        EventPayload::ToolResult(result),
+        EventPayload::Compaction(_),
+        EventPayload::Input(..),
+        EventPayload::Input(..),
+        EventPayload::ModelResponse(second),
+        EventPayload::ToolResult(error),
+        EventPayload::Compaction(_),
+        EventPayload::ModelResponse(answer),
+        EventPayload::TurnEnd(TurnEnd::Completed),
+        EventPayload::Compaction(completed),
+        EventPayload::Input(id, ..),
+        EventPayload::ModelResponse(next),
+        EventPayload::TurnEnd(TurnEnd::Completed),
+    ] = events
+    else {
+        panic!("unexpected history {events:?}")
+    };
+    core::assert_matches!(
+        completed.input.as_slice(),
+        [
+            ModelInput::Compaction(..),
+            ModelInput::TurnEnd(TurnEnd::Completed)
+        ]
+    );
+    assert!(!format!("{events:?}").contains("Offline title"));
+    assert_eq!(*id, 2.into());
+    assert_ne!(first.continuation_token, second.continuation_token);
+    assert_ne!(result.call_id, error.call_id);
+    assert_eq!(
+        result.output.structured_content,
+        Some(json!({"square": 49}))
+    );
+    assert!(error.output.is_error);
+    core::assert_matches!(answer.output.as_slice(), [ModelOutput::Reasoning(reasoning), ModelOutput::Text(text)]
+        if reasoning.content.as_deref() == Some("THOUGHT_MARK") && text == "ANSWER");
+    assert_eq!(next.output, [ModelOutput::Text("NEXT".into())]);
+    for (response, input, read, output, context) in [
+        (first, 10, 2, 7, 17),
+        (second, 15, 3, 8, 23),
+        (answer, 20, 4, 9, 29),
+        (next, 25, 5, 10, 35),
+    ] {
+        assert_eq!(response.usage.input, input);
+        assert_eq!(response.usage.cache_read, read);
+        assert_eq!(response.usage.output, output);
+        assert_eq!(response.usage.context, context);
+    }
+}
+
+async fn check_restart(store: &Store, agent_id: AgentId) {
+    let (_, registry) = providers(store.clone());
+    let models = registry();
+    let message = Message {
+        id: 5.into(),
+        origin: MessageOrigin::Client,
+        mode: MessageMode::Queue,
+        content: vec![upload(store, 3, &fs::read("restart.png").unwrap(), "image/png").await],
+    };
+    store
+        .send_message("restart", agent_id, &message)
+        .await
+        .unwrap();
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    let restarted = history(store).await;
+    core::assert_matches!(restarted.as_slice(), [
+        .., EventPayload::Input(id, ..), EventPayload::ModelResponse(response),
+        EventPayload::TurnEnd(TurnEnd::Completed),
+    ] if *id == message.id && response.output == [ModelOutput::Text("RESTARTED".into())]);
+
+    let failure = Message {
+        id: 6.into(),
+        content: vec![ContentBlock::Text("FAIL_MARK".into())],
+        ..message
+    };
+    store
+        .send_message("failure", agent_id, &failure)
+        .await
+        .unwrap();
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    models.shutdown().await;
+    let events = history(store).await;
+    core::assert_matches!(events.as_slice(), [
+        .., EventPayload::Input(id, ..), EventPayload::ModelResponse(call),
+        EventPayload::ToolResult(result), EventPayload::Compaction(_),
+        EventPayload::ModelResponse(sibling), EventPayload::ToolResult(other), EventPayload::Compaction(_),
+    ] if *id == failure.id && call.usage.input == 35 && sibling.usage.input == 0
+        && result.output.is_error && other.output.is_error && result.call_id != other.call_id);
+    assert!(
+        store
+            .agent_state(agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_stalled
+    );
+    assert!(std::path::Path::new("failed").exists());
+}

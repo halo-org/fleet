@@ -28,6 +28,7 @@
 
       pluginNames = [
         "agents"
+        "agy"
         "claude-code"
         "codemode"
         "host"
@@ -184,8 +185,12 @@
           }
         );
 
-      # Claude Code needs a private provider workspace before it can ship.
-      wasmComponents = lib.genAttrs' (lib.remove "claude-code" pluginNames) (
+      # Native models need private provider workspaces before they can ship.
+      nativeModels = [
+        "agy"
+        "claude-code"
+      ];
+      wasmComponents = lib.genAttrs' (lib.subtractLists nativeModels pluginNames) (
         name: lib.nameValuePair "fleet-plugin-${name}" (component "fleet-plugin-${name}")
       );
 
@@ -231,6 +236,7 @@
       };
 
       checks.${system} = ci.lib.outputChecks self system // {
+        agy = component "fleet-plugin-agy";
         claude-code = component "fleet-plugin-claude-code";
 
         fmt = craneLib.cargoFmt (common // { cargoExtraArgs = "--all"; });

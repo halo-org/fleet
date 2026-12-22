@@ -1,0 +1,316 @@
+# agy models
+
+Fleet wraps **one whole stock Antigravity CLI task**, not a model endpoint. agy owns
+inference, its internal loop, native conversation and compaction. Fleet supplies the
+UI, role and tools. This is a `Models` component, not a tool, nested tool executor,
+agent driver or inference proxy. The adapter uses `agy acp` on stdio, command hooks
+and stdio MCP. It never reads model traffic, patches agy or edits native history.
+
+**Not deployable on today's server.** Model lookup needs no privileges. Generation
+requires an explicitly approved private provider workspace. Fleet currently binds
+workspace access for tools, not models. Do not bind this to the calling agent, its
+workspace resolver or a role workspace grant. There is no setup grant, login,
+new API or server policy here. The build includes agy but OCI publication does not.
+
+Native slash commands are handled by agy. Fleet ignores native title updates.
+agy may send the prompt and attachments, including images, to a separate model
+for a title. That extra request is not included in reported prompt usage.
+
+## Provisioning prerequisites
+
+- Build `cargo plugins --locked` with the `wasm32-unknown-unknown` target. The
+  component is `target/wasm32-unknown-unknown/release/fleet_plugin_agy.wasm`.
+  The component embeds its JavaScript modules directly. They use only Node's
+  standard library. No npm, package cache, scripts or supervisor to provision.
+  Nothing is downloaded or installed on first use. Node and the official CLI
+  are **not** bundled.
+  Rebuild host and plugins together: `yield` extends the response stream and
+  `turn-end` extends model input in `fleet:providers@0.0.0`. Rust exhaustive
+  matches also need updating. No new event or migration. Older readers cannot
+  read [compactions retaining turn ends](../fleet/README.md#turn-boundaries-in-model-input).
+  Drain old workers before upgrading. Do not reuse an older draft's checkpoints
+  that may have lost turn boundaries.
+- Grant the existing `blobs` capability for attachments. Only the Wasm model
+  instance needs read access, not the worker. No blob writes or agent workspace.
+- Grant Fleet private `workers` and bind `workspace-access` for **both** the
+  model and its worker to the same fixed private environment for one trusted
+  provider/account. Isolate it from agent tools, other providers,
+  host homes, credentials and ambient configuration. Use only mutually trusted
+  roles and callers. A separate directory or a different workspace ID alone is
+  not isolation. Restrict network access, protect sockets, enforce quotas and
+  own retention, cleanup, revocation and draining of the entire process tree.
+- Supply Node 24+ (`node`) and the verified, unmodified Linux x64 1.6.1 CLI
+  (`agy` or `antigravity`) on a trusted absolute `PATH`. Keep both immutable.
+  Allow `node --input-type=module -e` with the component's bootstrap and relay
+  programs in the same writable private root. Do not inherit Node options,
+  preload scripts or host secrets. This is code execution, not a sandbox. Use a
+  short, executable workspace path without `:` for Unix sockets and local
+  durable storage with atomic directory creation, rename and fsync. Node's
+  resolved path must fit a Linux shebang (at most 250 bytes, no whitespace).
+- The backend **must** kill the whole command process group on leader exit,
+  cancellation, timeout, provider loss or revocation, including loss during
+  spawn. A backend that kills only the direct child (including the default host
+  workspace) is insufficient. The isolated test uses Fleet's group spawn for
+  the owner. There is no production binding.
+- Provide authorized native authentication **separately**. The worker uses clean
+  per-agent homes, a minimal environment, updates disabled and no
+  inherited credentials. No credential discovery, auth transport or sign-in is
+  implemented. How to provision and refresh an authorized native account in
+  this environment is open. Review the applicable account, usage and integration
+  terms before deployment. No subscription, native login or live service was tested.
+- Treat the runtime and the private environment as trusted with all prompts,
+  tool descriptions and results, session state and account material. Never
+  prepopulate the home or cwd with plugins, MCP servers, hooks, instructions or
+  settings. The adapter owns and replaces the CLI settings file at launch.
+  The profile excludes default components, has an empty tool list,
+  disables customization inheritance, subagent eligibility and shell
+  automation. The worker denies command, file and URL operations, disables MCP
+  inheritance and allows only listed Fleet calls. `manage_task` and resource
+  helpers can still be declared by stock agy. `PreToolUse` denies other tools
+  and unexpected activity fails the job. **Hooks can fail open.** Do not rely on
+  the profile, tool list or output parsing as a security boundary.
+
+Example provider config (not a grant):
+
+```json
+{
+  "provider_id": "personal",
+  "models": [
+    {
+      "name": "gemini-3.1-pro",
+      "context_window": 200000,
+      "compaction_threshold": 150000
+    }
+  ]
+}
+```
+
+Choose native ACP `model` values and limits for the account. Use a distinct
+stable `provider_id` per provider and change it when changing accounts. A role
+selects e.g. `personal:gemini-3.1-pro` with model config `{"thought_level":"high"}`
+or `{}` for the native thinking default. These are session options, not flags.
+
+## Worker lifecycle
+
+The first generation connects to one provider-private Wasm worker. It starts a
+workspace child, sends the embedded sources over stdin and keeps the pipe open.
+The bootstrap exclusively creates the directory `agy.lock` before staging.
+It publishes a private `fleet-agy-<sha256>` directory by rename and checks
+its exact contents, owner, modes and file types before import, including on
+reuse. The directory holds only replaceable code. Journals and native homes
+stay in the root across upgrades.
+Do not allow other writers. Verification is not protection against a concurrent
+attacker. After draining, stale or damaged code directories can be removed.
+
+The stock CLI launches command hooks via `sh -c`. Its private `PATH` contains
+only the staged directory. The one executable there, `sh`, is a Node entrypoint
+for exactly `-c fleet-hook`. It rejects other commands. It is not a shell and
+never evaluates command text. MCP uses Node directly. The Node shebang is
+part of the checked bundle and its digest.
+
+Only after the Node worker is listening does the Wasm worker hand out its
+random socket name to generations. A new incarnation gets a different name.
+Another operator or version cannot take over a locked root. The lock is local,
+not a distributed lease. Fence old processes before moving or restoring state.
+
+Use graceful provider shutdown. Closing stdin stops admission and closes the
+owner's connections. It kills and waits for agy before removing the lock. The
+bundled MCP and hook relays exit on socket EOF. No subprocess is detached.
+Drain before replacement or the 30-day owner command deadline. Losing a live
+callback requires reconciliation, not automatic replay.
+
+**After a crash the lock stays in place.** There is no expiry, PID probe or
+stale-lock takeover. Disable all launches, fence the old environment and verify
+that every owner and descendant has stopped. Only then remove the empty
+`agy.lock` directory and reopen the root. An existing regular lock file also
+blocks startup. Retire old versions before removing it. Keep journals and homes
+intact. Changes in numeric formatting in a schema may cause a context mismatch
+on upgrade. Clearing the lock restores admission, not a held RPC or permission
+to repeat an uncertain delivery.
+
+## Generation boundaries
+
+`Yield` ends the stream, not the turn. It requests ordinary reconciliation
+with `ends_turn = false`. Synchronous calls still block, async calls do not.
+Steering, interrupts, compaction and role changes can intervene. There is no
+new yield budget. A non-progressing provider can starve queued input.
+
+1. Each `generate` spawns one bounded relay through workspace children. It sends
+   one request and streams newline-delimited frames. A successful exit and a
+   complete terminal frame are both required. The worker outlives the relay and
+   generation instance. It initializes protocol 1 with empty client capabilities,
+   opens `session/new` or `session/resume`, then reapplies and verifies the
+   model and optional thinking level with `session/set_config_option`.
+   It grants no ACP permission requests. **Before the first `session/prompt`**, it saves the
+   conversation ID and pending input. Fleet receives a `Yield` with the actual
+   session ID as opaque output and a fresh continuation. This makes the new
+   session recoverable even with no tool calls. An empty delta can now start
+   the task. A lost unsubmitted job can resume that same session.
+   Failed launches before prompt delivery can retry. A changed first request
+   with no token can supersede an unsubmitted `ready` and gets a new session.
+   Once prompt or result delivery begins, even a CLI error may leave effects.
+2. Only visible synchronous tools from `ModelContext` are advertised. Names use
+   Fleet alias and `kit__alias` rules. Each session supplies one stdio MCP
+   server when tools are available and sets `eagerMcpServers: ["fleet"]`.
+   The worker waits until it replies to `tools/list`. ACP does not confirm
+   that agy has installed the declarations. Each schema becomes a function
+   `mcp_fleet_<name>`, not a second copy in the prompt. agy reserves the
+   top-level string `toolSummary`; conflicting schemas are rejected. The
+   wildcard `PreToolUse` hook and ACP announcement must agree on native ID,
+   name and input. Hook model labels can differ from ACP model IDs, so
+   require the selected family and the same root label throughout. The
+   actual MCP `tools/call` must match the root session,
+   allowlist and arguments after agy removes only that summary. The adapter
+   **holds the RPC** and yields a `ToolCall` with a unique Fleet ID. The
+   runtime appends, prepares, executes and stores its output. No callback can
+   directly execute a Fleet tool.
+3. Only a new generation with the matching token and committed result can answer
+   the pending RPC. Text, inline images and `isError` stay in the MCP result.
+   Empty or image-only content also gets structured JSON when available.
+   No provisional responses or success on transport failure. A detach can
+   fill the slot once. A late result cannot be delivered to agy. After
+   reconciling effects, switch providers to continue. Async tools are not
+   exposed: a generation may precede their results, waiting inside it can
+   deadlock, and agy needs an actual RPC reply.
+   The native outcome must match the result's error flag. MCP has no shared
+   native call ID. Multiple calls from one inference work when agy dispatches
+   them serially. Overlapping calls can stall even after an earlier commit.
+4. Reasoning and text stream as separate Fleet blocks. The final response or
+   yield commits only this segment. Usage is the difference between cumulative
+   ACP prompt snapshots, not the sum of snapshots and the terminal total.
+   Input includes cache reads and writes, output includes thinking. Context is
+   the last turn gauge. Missing counters default to zero. Timing relative to
+   tool announcements can affect attribution. This is not a billing ledger.
+5. One outstanding prompt per process. Require `end_turn`, clean exit and a
+   matching idle root `Stop` hook with `terminationReason: NO_TOOL_CALL`.
+   `ERROR` stalls even after metered output. Missing or conflicting evidence
+   also stalls. agy can stream warnings as ordinary text. Neither text nor
+   usage determines success. A normal Stop can complete without text and
+   cannot prove a complete upstream stream or distinguish discarded attempts.
+
+## Media
+
+Only typed attachments trigger bounded blob reads. Filenames and bare URIs
+are never fetched. The adapter checks type, size, actual read length and ACP
+capabilities. It keeps `fleet://blob/<id>` markers in the joined text and sends
+media in order after it. agy groups text ahead of media. `image/*` resolves
+from metadata. PNG, JPEG, GIF and WebP use ACP `image`, WAV, MP3 and M4A use
+`audio`, and MP4 video uses an embedded `resource` with the blob URI as label.
+Fleet events retain references. The private ready journal contains base64 until
+submission and agy can persist uploads, include private paths in metadata and
+send media again with history.
+
+- Limit: 10 MiB decoded per prompt, counting repeats, within a 16 MiB encoded
+  request. Stock 1.6.1 rejected over 20 MiB per item or 30 MiB combined in
+  probes. Admission does not guarantee delivery. agy can resize or re-encode
+  images, truncate text and omit media during native compaction.
+- Successful tool results can carry one image up to 10 KiB on the held MCP
+  reply. Larger images reached MCP but silently disappeared from inference
+  in 1.6.1 probes. Reject them, unsupported types, inaccessible or mismatched
+  data, media in tool errors and live media steering rather than falling back
+  to paths or references. An unsupported **committed** tool result stalls
+  the agent. Retrying cannot shrink it. Reconcile the call and switch to a
+  compatible provider rather than re-executing the tool.
+
+## Steering and recovery
+
+Only the ordered, committed suffix after the checkpoint matters. The adapter
+never reads the queue or infers interruption from the text or status of a tool
+result. The first turn end closes the checkpoint's turn. Only client input
+after the last turn end belongs to the new prompt.
+
+- **No boundary:** client text after a `ready` checkpoint or a matching held
+  result automatically steers the active turn. The next root `PreInvocation`
+  gets the messages in order as `injectSteps` with `userMessage`. No second
+  prompt races inference. This checks local handoff, not obedience or
+  exactly-once delivery. No steering during an in-flight inference.
+- **Completed:** the previous prompt finished. Resume its session for a new
+  `session/prompt`, including across worker restarts. Queued messages wait
+  for Fleet to consume them.
+- **Interrupted:** on the next generation, check the checkpoint and any held
+  call ID, retire the old job without submitting its pending prompt or
+  answering the callback, and checkpoint a fresh `session/new` before
+  submitting the new prompt. Even a successful tool result before the
+  boundary stays in Fleet. The replacement session does **not** inherit
+  earlier native conversation history. This does not undo tool effects.
+  The worker receives no immediate cancellation signal: without another
+  generation a job may remain until shutdown or its deadline. If a held RPC
+  has already been lost by then, even an interrupt cannot bypass reconciliation.
+  Before delivery, a changed request can supersede an unsubmitted replacement
+  only for the same interrupted token and call.
+- The per-agent/provider journal contains sensitive data. It records intent
+  before delivery and caches only the last exact response. Checkpoints require
+  matching provider, agent, model, system prompt, role extensions, supported tool
+  catalog, thinking option and current token.
+  A repeat also needs the same request digest. A held
+  call requires the same live RPC. Stale, conflicting or uncertain
+  work stalls (`Other`, `Recovery::Never`). A lost response is not a rollback.
+  Keep the private home and journal together. Losing both before the first Fleet
+  commit cannot be distinguished from a new session.
+- On lost callbacks or an in-flight journal, **do not replay**. A cold native
+  session may say canceled even after a successful write. Fence the worker,
+  inspect Fleet events, native status and tool-side receipts and reconcile the
+  effects and undelivered input. Resume
+  only with a verified compatible owner or explicitly interrupt and switch to a
+  provider that can rebuild from Fleet history. No automatic repair of a lost
+  RPC, transcript rewriting or resubmission of tool data as a user request.
+  Transport retries can reconnect; dropping a stream does not cancel a job.
+  Jobs are bounded to 30 minutes, a generation to nine minutes in the worker,
+  the relay to ten minutes and 32 MiB per output pipe. Worker input lines are
+  limited to 16 MiB. JSON numbers outside JavaScript's safe integer range
+  are rejected, including in tool schemas and native events. There is no
+  exactly-once billing or effect guarantee.
+- A turn end does not resolve uncertain delivery, a cached response ahead of
+  Fleet, a lost callback or a divergent retry. Keep the journal and native
+  home intact. Do not delete files to force another attempt. An accidental
+  context change can be reverted before resuming. For a permanent change or
+  an unsupported late result, switch to a provider that can rebuild from
+  Fleet history after reconciling effects.
+- agy owns native context management. Fleet compaction can replace a compatible
+  prefix with its opaque session checkpoint plus the entire remaining suffix,
+  including results and turn boundaries in order. This
+  shortens Fleet input, **not** the CLI context. It does not implement custom
+  summarization. Foreign continuations and checkpoints request rebuild. Other
+  providers can use Fleet history, but this adapter cannot safely import arbitrary
+  assistant/tool history, changed contexts or tool-origin messages and will stall
+  rather than flatten them into user instructions. Stored history is unchanged.
+
+## Offline verification
+
+Run `cargo test --locked -p fleet-plugin-agy` and
+`node --test fleet-plugin-agy/tests/native.mjs`. For the ignored integration test,
+use a disposable Linux x64 VM with user, mount, PID and network namespaces,
+iproute2, util-linux, Bash, Node 24+, Python 3.11+ for the external fixture and
+a merged `/usr`. Only dependency setup and download require networking.
+From the repository root:
+
+```sh
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+env -i PATH=/usr/bin:/bin curl -q -fsSL https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz -o "$d/agy.tar.gz"
+echo "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0  $d/agy.tar.gz" | sha512sum -c -
+tar -xzf "$d/agy.tar.gz" -C "$d" antigravity
+fleet-plugin-agy/tests/isolated.sh "$d/antigravity"
+```
+
+Only use the launcher. It checks the executable digest, clears the environment,
+uses loopback only and disposable homes and work directories. The workspace
+`PATH` contains only Node and the stock CLI. No staged runtime files or running
+worker are provided. A test-only Node preload injects dummy-key Gemini settings
+at subprocess launch. The fixture observes mock SSE requests. It runs
+`fleet_core::run`, the file store and both Wasm plugins with a fixed test binding,
+not a deployment sandbox. It checks clean staging, owner contention, concurrent
+startup, rejected symlinks, shutdown with an open relay, process-group cleanup
+on abrupt owner loss, refusal to steal a crash lock, fenced restart, launch retry,
+hook denial, replacement of an unsubmitted checkpoint, committed calls, exact
+and divergent retries, automatic steering before submission and at a held call,
+interrupts at both checkpoints, retry and replacement before prompt delivery,
+queue exclusion, compaction,
+error results, usage, new turns, reopening Fleet, recovery before first
+submission and loss of a held callback. The fake provider compares media bytes,
+location and multiplicity on the title request, in the native tool loop and
+after process and worker restarts. It checks eager schemas, native `/plan`,
+thinking budget, reasoning, an unmetered answer, two serial calls from one
+inference and an HTTP error after usage.
+It does not test live inference, login, billing or production isolation.

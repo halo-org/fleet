@@ -27,6 +27,9 @@ use wasmtime::component::{Access, Accessor, HasSelf, Resource};
 
 #[cfg(test)]
 #[cfg(target_os = "linux")]
+mod agy;
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod claude_code;
 
 // === Access ===

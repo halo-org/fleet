@@ -1,0 +1,297 @@
+"""Offline test only. Run with isolated.sh, not directly."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import tempfile
+import traceback
+import zlib
+from pathlib import Path
+
+LAB = Path("/run/lab")
+assert Path.cwd() == LAB and os.getpid() > 0
+assert socket.if_nameindex() == [(1, "lo")]
+
+
+def chunk(name, data):
+    return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+
+def png():
+    header = struct.pack(">IIBBBBB", 384, 256, 8, 2, 0, 0, 0)
+    rows = b"".join(b"\0" + hashlib.shake_256(bytes([i])).digest(384 * 3) for i in range(256))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+IMAGE = (LAB / "image.png").read_bytes()
+AUDIO = (LAB / "audio.wav").read_bytes()
+VIDEO = (LAB / "video.mp4").read_bytes()
+MEDIA = [("image/png", IMAGE), ("audio/wav", AUDIO), ("video/mp4", VIDEO)]
+
+
+def tool_image(size):
+    pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+    comment = b"Comment\0".ljust(size - len(pixel) - 12, b"x")
+    return pixel[:-12] + chunk(b"tEXt", comment) + pixel[-12:]
+
+
+TOOL = tool_image(10240)
+RESTART = png()
+
+
+def packet(value):
+    return (json.dumps(value) + "\n").encode()
+
+
+async def drained():
+    for _ in range(200):
+        running = []
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if proc.samefile("/proc/self") or not (proc / "ns/pid").samefile("/proc/self/ns/pid"):
+                    continue
+                name = (proc / "cmdline").read_bytes().split(b"\0")[0]
+                if name and name not in (b"timeout", b"/run/lab/test"):
+                    running.append(name)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        if not running:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"left running: {running}")
+
+
+async def check(test, home, cold):
+    root = home / "private"
+    for action in (["connect", "tamper", "restore", "crash", "restart"] if cold else ["deny"]):
+        marker = home / action
+        while test.returncode is None and not marker.exists():
+            await asyncio.sleep(0.01)
+        assert test.returncode is None
+        bundle, = root.glob("fleet-agy-*")
+        script = bundle / "native.mjs"
+        if action == "deny":
+            invalid = await asyncio.create_subprocess_exec(bundle / "sh", "-c", "exit 0")
+            assert await invalid.wait() == 1
+            job, = root.glob("?" * 16 + ".sock")
+            reader, writer = await asyncio.open_unix_connection(job)
+            writer.write(packet({"hookEventName": "PreToolUse", "conversationId": "wrong",
+                                 "rootConversationId": "wrong", "toolCall": {"name": "run_command"}}))
+            assert json.loads(await reader.readline())["decision"] == "deny"
+            writer.close()
+            async with asyncio.timeout(2):
+                while job.exists():
+                    await asyncio.sleep(0.01)
+        elif action == "connect":
+            owner, = root.glob("?" * 32 + ".sock")
+            _, abandoned = await asyncio.open_unix_connection(owner)
+            abandoned.write(b"{")
+            await abandoned.drain()
+        elif action == "tamper":
+            await drained()
+            assert not list(root.glob("*.sock")), "owner was killed instead of shutting down"
+            abandoned.close()
+            script.rename(home / "saved")
+            script.symlink_to(home / "saved")
+        elif action == "restore":
+            (home / "saved").replace(script)
+        elif action == "crash":
+            owner = int((home / "owner").read_text())
+            assert os.getpgid(int((home / "child").read_text())) == owner
+            os.kill(owner, signal.SIGKILL)
+            await drained()
+            assert (root / "agy.lock").is_dir()
+        else:
+            await drained()
+            (root / "agy.lock").rmdir()
+        marker.unlink()
+
+
+def check_media(request, expected, restart=False):
+    parts = [part for item in request["contents"] for part in item["parts"]]
+    found = []
+    for part in parts:
+        for block in [part, *part.get("functionResponse", {}).get("parts", [])]:
+            if "inlineData" in block:
+                image = block["inlineData"]
+                data = base64.b64decode(image["data"], validate=True)
+                found.append((image["mimeType"], data))
+    print("Inline:", [(mime, len(data), hashlib.sha256(data).hexdigest()[:12]) for mime, data in found])
+    body = json.dumps(request)
+    assert body.count('"inlineData"') == len(found)
+    for _, data in found:
+        assert body.count(base64.b64encode(data).decode()) == 1
+    if restart:
+        mime, data = found.pop()
+        assert mime == "image/jpeg"
+        assert hashlib.sha256(data).hexdigest() == "bd7ddfa655fac49b8e6786e2c7db9b167fa8568608ccd15a737c9d263beef7ef"
+        assert base64.b64encode(RESTART).decode() not in body
+    assert found == expected
+
+
+def infer(number, request, case):
+    fresh = case in ("ready", "replace") or (case == "held" and number == 2)
+    media = MEDIA if number == 1 else MEDIA + [("image/png", TOOL)]
+    check_media(request, [] if fresh else media, restart=number >= 5)
+    tools = {f["name"]: f for t in request["tools"] for f in t["functionDeclarations"]}
+    assert tools.keys() <= {"mcp_fleet_square", "list_resources", "read_resource", "manage_task"}, tools.keys()
+    square = tools["mcp_fleet_square"]
+    assert square["description"].endswith("Square an integer")
+    schema = square["parametersJsonSchema"]
+    assert schema["properties"]["n"]["type"] == "integer"
+    assert set(schema["required"]) == {"n", "toolSummary"}
+    assert "SYSTEM_MARK" in str(request["systemInstruction"])
+    assert "square" not in str(request["systemInstruction"]).lower()
+    assert request["generationConfig"]["thinkingConfig"]["thinkingBudget"] == -1
+    users, results = [], []
+    for item in request["contents"]:
+        for part in item["parts"]:
+            if "<USER_REQUEST>" in part.get("text", ""):
+                assert item["role"] == "user"
+                users.append(part["text"].split("<USER_REQUEST>")[1].split("</USER_REQUEST>")[0].strip())
+            if "functionResponse" in part:
+                result = part["functionResponse"]
+                assert result["name"] == "mcp_fleet_square"
+                assert result["id"] == f"gem-{len(results) + 1}"
+                assert len(result.get("parts", [])) == (1 if not results else 0)
+                results.append(result["response"])
+    print(f"Gemini #{number}: {users}, {len(results)} results")
+    if fresh:
+        expected = "FIRST_MARK\n\nSECOND_MARK" if case == "held" else "FIRST_MARK"
+        assert users == [expected] and not results and "START_MARK" not in str(request)
+        return {"text": "FRESH"}
+    assert re.fullmatch(r"/plan START_MARK\n(Attachment: fleet://blob/\d+\n){3}END_MARK", users[0])
+    if case == "steer":
+        assert users[1:] == ["FIRST_MARK"] and not results
+        return {"text": "FRESH"}
+    assert "<PLAN>" in str(request)
+    if number >= 6:
+        assert users.pop() == "FAIL_MARK"
+    if number >= 5:
+        assert re.fullmatch(r"Attachment: fleet://blob/\d+", users.pop())
+    assert users[1:] == ["FIRST_MARK", "SECOND_MARK", "QUEUE_MARK"][:[0, 0, 2, 2, 3, 3, 3, 3][number]]
+    if number < 4:
+        assert "QUEUE_MARK" not in str(request)
+    if number in (1, 2, 6):
+        n = 7 if number == 1 else json.loads(results[0]["output"].splitlines()[1])["square"]
+        return {"functionCall": {
+            "name": "mcp_fleet_square", "id": f"gem-{len(results) + 1}",
+            "args": {"n": n, "toolSummary": "Square it"},
+        }}
+    assert results[-1]["error"].endswith("Too large")
+    if number == 7:
+        assert len(results) == 4
+        return None
+    return {"text": {3: "ANSWER", 4: "NEXT", 5: "RESTARTED"}[number]}
+
+
+async def run(case):
+    count = titles = 0
+
+    async def gemini(reader, writer):
+        nonlocal count, titles
+        try:
+            lines = (await reader.readuntil(b"\r\n\r\n")).decode().lower().split("\r\n")
+            headers = dict(line.split(": ", 1) for line in lines[1:] if line)
+            assert ":streamgeneratecontent?alt=sse" in lines[0]
+            assert headers["x-goog-api-key"] == "offline_dummy"
+            request = json.loads(await reader.readexactly(int(headers["content-length"])))
+            print("Native destination:", lines[0])
+            if request.get("tools"):
+                assert "gemini-3.1-pro-preview:" in lines[0]
+                count += 1
+                part = infer(count, request, case)
+                if case == "forbidden":
+                    assert count == 1
+                    part = {"functionCall": {"name": "list_resources", "id": "denied", "args": {}}}
+                if part is None:
+                    error = {"code": 429, "message": "UPSTREAM_MARK", "status": "RESOURCE_EXHAUSTED"}
+                    writer.write(b"HTTP/1.0 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n")
+                    writer.write(packet({"error": error}))
+                    await writer.drain()
+                    writer.close()
+                    return
+                n = count + 1
+            else:
+                assert "gemini-3.1-flash-lite:" in lines[0]
+                assert "conversation title generator" in str(request["systemInstruction"])
+                if "START_MARK" in str(request["contents"]):
+                    check_media(request, MEDIA[:2])
+                else:
+                    assert case in ("held", "ready", "replace") and "FIRST_MARK" in str(request["contents"])
+                    check_media(request, [])
+                titles += 1
+                part = {"text": "Offline title"}
+                n = 11
+            body = {
+                "candidates": [{
+                    "content": {"role": "model", "parts": [part]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 5 * n, "cachedContentTokenCount": n,
+                    "candidatesTokenCount": n + 1, "thoughtsTokenCount": 4, "totalTokenCount": 6 * n + 5,
+                },
+            }
+            if n == 7:
+                body["candidates"][0]["content"]["parts"].append({"functionCall": {
+                    "name": "mcp_fleet_square", "id": "gem-4",
+                    "args": {"n": 49, "toolSummary": "Square another"},
+                }})
+            if n == 4:
+                body["candidates"][0]["content"]["parts"].insert(0, {"thought": True, "text": "THOUGHT_MARK"})
+            if n == 6:
+                del body["usageMetadata"]
+            writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            writer.write(b"data: " + packet(body) + b"\n")
+            await writer.drain()
+            writer.close()
+        except Exception:
+            traceback.print_exc()
+            os._exit(1)
+
+    home = Path(tempfile.mkdtemp())
+    root = home / "private"
+    (home / "tool.png").write_bytes(TOOL)
+    (home / "oversize.png").write_bytes(tool_image(10241))
+    (home / "restart.png").write_bytes(RESTART)
+    root.mkdir()
+    (home / "state").mkdir()
+    assert set(os.listdir(LAB / "bin")) == {"node", "agy"}
+    env = {"HOME": str(home), "PATH": "/run/lab/bin", "FLEET_TEST_WASM": str(LAB)}
+    env["CASE"] = case
+    async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
+        test = await asyncio.create_subprocess_exec(
+            str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_process::agy::held_callback",
+            cwd=home, env=env,
+        )
+        if case in ("turns", "cold"):
+            await check(test, home, case == "cold")
+        assert await test.wait() == 0
+        prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
+        sessions = 2 if case == "held" else 1
+        assert len({session for session, _ in prompts}) == sessions
+        expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
+        if case in ("ready", "replace"):
+            expected = [[]]
+        if case == "held":
+            expected.append([])
+        if case == "turns":
+            expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])
+        assert [media for _, media in prompts] == expected
+        print("ACP prompt media hashes:", expected)
+        print("Titles:", titles)
+        assert titles == sessions
+        assert count == (7 if case == "turns" else sessions)
+        await drained()
+
+
+for case in ("ready", "replace", "steer", "held", "turns", "cold", "forbidden"):
+    asyncio.run(run(case))
