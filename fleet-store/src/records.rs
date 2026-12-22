@@ -317,6 +317,26 @@ impl<T: ReadableTable<&'static [u8], &'static [u8]>> Records<T> {
 }
 
 impl Records<Table<'_, &'static [u8], &'static [u8]>> {
+    /// Binds a new handle, exclusive among the agent's unresolved calls.
+    #[cfg(any(feature = "subagents", feature = "tool-calls"))]
+    pub fn bind_task(
+        &mut self,
+        agent: u128,
+        mut call: ToolCallRecord,
+        handle: String,
+    ) -> Result<(), StoreError> {
+        for id in self.prefix::<String>(&key(PENDING_TOOL, agent, &[]))? {
+            let other = self
+                .get::<ToolCallRecord>(&key(TOOL_CALL, agent, id?.as_bytes()))?
+                .ok_or(StoreError::UnsupportedFormat)?;
+            if other.task_handles.contains(&handle) {
+                return Err(StoreError::TaskHandleInUse);
+            }
+        }
+        call.task_handles.insert(handle);
+        self.put(&key(TOOL_CALL, agent, call.call.id.as_bytes()), &call)
+    }
+
     /// Stores a client request receipt and indexes it by the agent it applies to.
     pub fn put_request(
         &mut self,

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    roles: Option<Vec<String>>,
+    pub roles: Option<Vec<String>>,
 }
 
 impl Config {
@@ -32,13 +32,7 @@ impl Config {
 
     /// Returns whether agents may be created with the role.
     pub fn allows(&self, name: &str) -> bool {
-        self.roles.as_ref().is_none_or(|patterns| {
-            patterns.iter().any(|pattern| {
-                pattern
-                    .strip_suffix('*')
-                    .map_or_else(|| pattern == name, |prefix| name.starts_with(prefix))
-            })
-        })
+        fleet_kit::role_allowed(self.roles.as_deref(), name)
     }
 }
 
@@ -61,7 +55,7 @@ fn schema() -> Value {
             "roles": {
                 "type": ["array", "null"],
                 "title": "Roles",
-                "description": "Role names agents may be created with. A trailing * matches a prefix. Tool config overrides this list, and no list allows every role.",
+                "description": "Role names allowed when creating or messaging agents. A trailing * matches a prefix. Tool config overrides this list, and no list allows every role.",
                 "items": { "type": "string" },
             },
         },
@@ -82,6 +76,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         roles: RoleAccess::Read,
         skills: SkillAccess::None,
         agents: true,
+        agent_tasks: true,
         tool_calls: false,
         tool_access: false,
         registry: RegistryAccess::None,
@@ -127,9 +122,9 @@ mod tests {
     }
 
     #[test]
-    fn requirements_name_agents_blobs_and_role_reads() {
+    fn requirements_include_agent_tasks_without_tool_call_access() {
         let access = requirements(r#"{ "roles": ["reviewer"] }"#).unwrap();
-        assert!(access.agents && access.blobs && !access.tool_calls);
+        assert!(access.agents && access.agent_tasks && access.blobs && !access.tool_calls);
         assert_eq!(access.roles, RoleAccess::Read);
         assert!(!access.workspaces && access.http.is_empty());
 

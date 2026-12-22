@@ -7,7 +7,9 @@ use fleet_core::{
     AgentId, Compaction, Configured, ContentBlock, Event, EventCursor, EventPayload, JsonObject,
     MessageId, RoleName, ToolCallId, ToolResult, TurnEnd,
 };
-use fleet_kit::{Agents, AgentsErrorKind, EventDirection, EventQuery, TurnEndEvent};
+use fleet_kit::{
+    AgentScope, AgentTasks, Agents, AgentsErrorKind, EventDirection, EventQuery, TurnEndEvent,
+};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf};
@@ -17,6 +19,62 @@ use wasmtime::component::{Accessor, HasSelf};
 pub struct WasmAgents {
     factory: Arc<AgentsFactory>,
     access: Option<Arc<dyn AgentsObject>>,
+    task_factory: Option<Arc<TaskFactory>>,
+    tasks: Option<Arc<dyn TasksObject>>,
+}
+
+type TaskFactory = dyn Fn(AgentId, ToolCallId) -> Arc<dyn TasksObject> + Send + Sync;
+
+trait TasksObject: Send + Sync {
+    fn spawn(
+        &self,
+        key: String,
+        task: String,
+        role: Configured<RoleName>,
+        extensions: JsonObject,
+    ) -> BoxFuture<'_, Result<agents::AgentScope, agents::AgentsError>>;
+    fn message(
+        &self,
+        key: String,
+        task: String,
+        roles: Option<Vec<String>>,
+        content: Vec<ContentBlock>,
+    ) -> BoxFuture<'_, Result<(types::AgentId, agents::MessageId), agents::AgentsError>>;
+}
+
+impl<T: AgentTasks + Send + Sync> TasksObject for T {
+    fn spawn(
+        &self,
+        key: String,
+        task: String,
+        role: Configured<RoleName>,
+        extensions: JsonObject,
+    ) -> BoxFuture<'_, Result<agents::AgentScope, agents::AgentsError>> {
+        Box::pin(async move {
+            AgentTasks::spawn(self, &key, &task, &role, &extensions)
+                .await
+                .map(|scope| match scope {
+                    AgentScope::Task => agents::AgentScope::Task,
+                    AgentScope::Local => agents::AgentScope::Local,
+                })
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn message(
+        &self,
+        key: String,
+        task: String,
+        roles: Option<Vec<String>>,
+        content: Vec<ContentBlock>,
+    ) -> BoxFuture<'_, Result<(types::AgentId, agents::MessageId), agents::AgentsError>> {
+        Box::pin(async move {
+            AgentTasks::message(self, &key, &task, roles.as_deref(), &content)
+                .await
+                .map(|(id, message)| (id.into(), message.into()))
+                .map_err(|source| error(&source))
+        })
+    }
 }
 
 type AgentsFactory = dyn Fn(AgentId, Option<ToolCallId>) -> Arc<dyn AgentsObject> + Send + Sync;
@@ -67,19 +125,38 @@ impl WasmAgents {
         Self {
             factory: Arc::new(move |agent, call| Arc::new(factory(agent, call))),
             access: None,
+            task_factory: None,
+            tasks: None,
         }
+    }
+
+    /// Also grants publication and messaging of named children during tool execution.
+    #[must_use]
+    pub fn with_tasks<T: AgentTasks + Send + Sync + 'static>(
+        mut self,
+        factory: impl Fn(AgentId, ToolCallId) -> T + Send + Sync + 'static,
+    ) -> Self {
+        self.task_factory = Some(Arc::new(move |agent, call| Arc::new(factory(agent, call))));
+        self
     }
 
     pub(crate) fn for_agent(&self, agent: AgentId) -> Self {
         Self {
             factory: self.factory.clone(),
             access: Some((self.factory)(agent, None)),
+            task_factory: None,
+            tasks: None,
         }
     }
 
     pub(crate) fn for_call(&self, agent: AgentId, call: ToolCallId) -> Self {
         Self {
             factory: self.factory.clone(),
+            tasks: self
+                .task_factory
+                .as_ref()
+                .map(|factory| factory(agent, call.clone())),
+            task_factory: None,
             access: Some((self.factory)(agent, Some(call))),
         }
     }
@@ -240,6 +317,39 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         host.create(key, role, object(&extensions)?).await
     }
 
+    async fn spawn(
+        store: &Accessor<WasmState, Self>,
+        key: String,
+        task: String,
+        role: types::Configured,
+        extensions: String,
+    ) -> Result<agents::AgentScope, agents::AgentsError> {
+        let tasks = task_host(store)?;
+        let role = Configured {
+            name: role.name.into(),
+            config: object(&role.config)?,
+        };
+        tasks.spawn(key, task, role, object(&extensions)?).await
+    }
+
+    async fn message(
+        store: &Accessor<WasmState, Self>,
+        key: String,
+        task: String,
+        roles: Option<Vec<String>>,
+        content: Vec<types::ContentBlock>,
+    ) -> Result<(types::AgentId, agents::MessageId), agents::AgentsError> {
+        message_host(store, &content)?;
+        task_host(store)?
+            .message(
+                key,
+                task,
+                roles,
+                content.into_iter().map(Into::into).collect(),
+            )
+            .await
+    }
+
     async fn send(
         store: &Accessor<WasmState, Self>,
         key: String,
@@ -284,6 +394,19 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
     ) -> Result<bool, agents::AgentsError> {
         host(store)?.consumed(message.into()).await
     }
+}
+
+fn task_host(
+    store: &Accessor<WasmState, HasSelf<WasmState>>,
+) -> Result<Arc<dyn TasksObject>, agents::AgentsError> {
+    store
+        .with(|mut access| access.get().agents().and_then(|host| host.tasks))
+        .ok_or_else(|| agents::AgentsError {
+            kind: agents::AgentsErrorKind::AccessDenied,
+            message:
+                "publishing and messaging named children requires agents and agent_tasks access"
+                    .into(),
+        })
 }
 
 fn message_host(

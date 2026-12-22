@@ -106,19 +106,8 @@ impl ToolCallAccess {
                 if record.task_handles.contains(&task_handle) {
                     return Ok(());
                 }
-                let pending = records::key(records::PENDING_TOOL, agent_id, &[]);
-                let key = records::key(records::TOOL_CALL, agent_id, call.as_bytes());
                 worker.mutate(agent_id, |records, _| {
-                    for id in records.prefix::<String>(&pending)? {
-                        let other = tool_call(records, agent_id, &id?)?
-                            .ok_or(StoreError::UnsupportedFormat)?;
-                        if other.task_handles.contains(&task_handle) {
-                            return Err(StoreError::TaskHandleInUse);
-                        }
-                    }
-                    let mut record = record;
-                    record.task_handles.insert(task_handle);
-                    records.put(&key, &record)
+                    records.bind_task(agent_id, record, task_handle)
                 })
             })
             .await

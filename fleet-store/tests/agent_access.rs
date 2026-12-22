@@ -3,6 +3,9 @@
 #![cfg(test)]
 #![cfg(feature = "subagents")]
 
+#[path = "agent_access/tasks.rs"]
+mod tasks;
+
 use core::{
     assert_matches,
     num::NonZeroUsize,

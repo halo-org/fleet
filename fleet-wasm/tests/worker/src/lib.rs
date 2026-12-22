@@ -557,6 +557,7 @@ mod component {
                 roles: RoleAccess::None,
                 skills: SkillAccess::None,
                 agents: false,
+                agent_tasks: false,
                 tool_calls: false,
                 tool_access: false,
                 registry: if requirements == Some("registry") {

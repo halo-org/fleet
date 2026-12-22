@@ -22,7 +22,7 @@ mod workspace_access;
 mod workspaces;
 
 pub use self::{
-    agent_access::{Agents, AgentsErrorKind},
+    agent_access::{AgentScope, AgentTasks, Agents, AgentsErrorKind, role_allowed},
     agents::{
         AgentCollection, AgentKind, AgentParent, AgentPosition, AgentSection, AgentSummary,
         AgentsFilter, AgentsPage, AgentsQuery, AgentsScope, AgentsUpdates, ChildFilter, ChildState,
