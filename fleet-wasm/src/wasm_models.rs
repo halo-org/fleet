@@ -230,3 +230,7 @@ impl Drop for ResponseConsumer {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod agy;
