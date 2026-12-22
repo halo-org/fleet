@@ -223,7 +223,7 @@ fn responses_keep_background_work_until_the_driving_call_ends() {
         assert_eq!(end.payload, TurnEnd::Completed);
         let remaining = store.reconcile_agent_scopes().await.unwrap();
         let state = store.agent_state(child).await.unwrap().unwrap();
-        assert_eq!(remaining, 1);
+        assert_eq!(remaining, 0);
         assert!(!state.interrupt_intent);
 
         let second = access

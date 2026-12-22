@@ -13,10 +13,10 @@ use fleet_kit::{
     TurnEndEvent,
 };
 use futures_util::future;
-use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+use redb::{ReadableDatabase as _, ReadableTable as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Agent access scoped to a caller and, optionally, its driving tool call.
 #[derive(Clone)]
@@ -72,7 +72,7 @@ impl Store {
         self.listeners().listen(Topic::AgentScopes)
     }
 
-    /// Stops execution whose driving call has ended. Returns the number of remaining scopes.
+    /// Stops execution whose driving call has ended. Returns the number still closing.
     ///
     /// Run after changes and on startup. Pending input is withdrawn before interruption. A scope
     /// remains closed until its agent settles, which ends the agent and schedules the release of
@@ -92,19 +92,9 @@ impl Store {
                 let remaining = {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     let mut scopes = transaction.open_table(SCOPES)?;
-                    let entries = scopes
-                        .iter()?
-                        .map(|entry| {
-                            let (id, value) = entry?;
-                            Ok((id.value(), serde_json::from_slice::<Scope>(value.value())?))
-                        })
-                        .collect::<Result<Vec<_>, StoreError>>()?;
-                    for (id, mut scope) in entries {
-                        if !scope.closing
-                            && open_scope(&records, &scopes, scope.agent, &scope.call)?.is_some()
-                        {
-                            continue;
-                        }
+                    let closing = closing_scopes(&records, &scopes)?;
+                    let mut remaining = 0_u64;
+                    for (id, mut scope) in closing {
                         let closed = !core::mem::replace(&mut scope.closing, true);
                         let mut agent = records.agent(id)?;
                         let interrupt = !(agent.interrupt_intent
@@ -143,9 +133,10 @@ impl Store {
                         } else {
                             summaries |= crate::agents::sync_agent(&mut records, &agent, now)?;
                             scopes.insert(id, serde_json::to_vec(&scope)?.as_slice())?;
+                            remaining = remaining.checked_add(1).expect("scope count fits in u64");
                         }
                     }
-                    scopes.len()?
+                    remaining
                 };
                 transaction.commit()?;
                 if summaries {
@@ -596,17 +587,50 @@ fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     }
 }
 
+fn closing_scopes<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
+) -> Result<Vec<(u128, Scope)>, StoreError> {
+    let mut parents = BTreeMap::new();
+    let mut closing = Vec::new();
+    for entry in scopes.iter()? {
+        let (id, value) = entry?;
+        let scope: Scope = serde_json::from_slice(value.value())?;
+        if scope.closing
+            || read_scope(records, scopes, scope.agent, &scope.call, &mut parents)?.is_none()
+        {
+            closing.push((id.value(), scope));
+        }
+    }
+    Ok(closing)
+}
+
 /// Returns the driving call's state and the agents keeping its scope open, or none if closed.
 fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
+    agent: u128,
+    call: &str,
+) -> Result<Option<OpenScope>, StoreError> {
+    read_scope(records, scopes, agent, call, &mut BTreeMap::new())
+}
+
+fn read_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
     mut agent: u128,
     call: &str,
+    parents: &mut BTreeMap<u128, AgentRecord>,
 ) -> Result<Option<OpenScope>, StoreError> {
     let mut call = call.to_owned();
     let mut open = OpenScope::default();
     loop {
-        let record = records.agent(agent)?;
+        let record = match parents.entry(agent) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(records.agent(agent)?)
+            }
+        };
         let Some(call_record) = records
             .get::<ToolCallRecord>(&records::key(records::TOOL_CALL, agent, call.as_bytes()))?
             .filter(|record| record.resolved_at.is_none())
