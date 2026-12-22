@@ -45,7 +45,7 @@ pub async fn request(
     let mut history = Vec::with_capacity(input.len());
     let mut budget = 8 * 1024 * 1024;
     for item in input.iter().rev() {
-        history.push(project(item, &mut budget).await?);
+        history.extend(project(item, &mut budget).await?);
     }
     history.reverse();
     Ok(json!({
@@ -100,8 +100,9 @@ fn aliases(key: &ToolKey) -> Value {
     }
 }
 
-async fn project(item: &ModelInput, budget: &mut u64) -> Result<Value, ModelsError> {
-    Ok(match item {
+async fn project(item: &ModelInput, budget: &mut u64) -> Result<Option<Value>, ModelsError> {
+    Ok(Some(match item {
+        ModelInput::TurnEnd(_) => return Ok(None),
         ModelInput::User((origin, blocks)) => {
             let from = match origin {
                 MessageOrigin::Client => None,
@@ -139,7 +140,7 @@ async fn project(item: &ModelInput, budget: &mut u64) -> Result<Value, ModelsErr
                 })?;
             json!({"kind": "summary", "summary": summary})
         }
-    })
+    }))
 }
 
 fn visible(block: &ModelOutput) -> Option<Value> {

@@ -3,7 +3,7 @@ use fleet_core::{
     AgentId, BlobId, Configured, ContentBlock, JsonObject, MessageOrigin, Model, ModelCompaction,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
     ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
-    ModelTool, ModelUsage, ToolCall, ToolKey, ToolOutput, ToolResult,
+    ModelTool, ModelUsage, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 
 fn json(value: &JsonObject) -> String {
@@ -232,6 +232,24 @@ impl From<ToolResult> for types::ToolResult {
     }
 }
 
+impl From<types::TurnEnd> for TurnEnd {
+    fn from(value: types::TurnEnd) -> Self {
+        match value {
+            types::TurnEnd::Completed => Self::Completed,
+            types::TurnEnd::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+impl From<TurnEnd> for types::TurnEnd {
+    fn from(value: TurnEnd) -> Self {
+        match value {
+            TurnEnd::Completed => Self::Completed,
+            TurnEnd::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
 impl TryFrom<types::ModelInput> for ModelInput {
     type Error = serde_json::Error;
 
@@ -254,6 +272,7 @@ impl TryFrom<types::ModelInput> for ModelInput {
             types::ModelInput::Compaction((source, value)) => {
                 Self::Compaction(source.into(), value.into())
             }
+            types::ModelInput::TurnEnd(end) => Self::TurnEnd(end.into()),
         })
     }
 }
@@ -272,6 +291,7 @@ impl From<ModelInput> for types::ModelInput {
             ModelInput::Compaction(source, value) => {
                 Self::Compaction((source.into(), value.into()))
             }
+            ModelInput::TurnEnd(end) => Self::TurnEnd(end.into()),
         }
     }
 }

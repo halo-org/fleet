@@ -131,6 +131,7 @@ pub enum ModelInput {
     ToolCallDetached(ToolResult),
     ToolResult(ToolResult),
     Compaction(ModelProvenance, ModelCompaction),
+    TurnEnd(TurnEnd),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +648,7 @@ impl From<fleet_core::ModelInput> for ModelInput {
                 Self::ToolCallDetached(value_0.into())
             }
             fleet_core::ModelInput::ToolResult(value_0) => Self::ToolResult(value_0.into()),
+            fleet_core::ModelInput::TurnEnd(value_0) => Self::TurnEnd(value_0.into()),
             fleet_core::ModelInput::Compaction(value_0, value_1) => {
                 Self::Compaction(value_0.into(), value_1.into())
             }
@@ -671,6 +673,7 @@ impl From<ModelInput> for fleet_core::ModelInput {
             ),
             ModelInput::ToolCallDetached(value_0) => Self::ToolCallDetached(value_0.into()),
             ModelInput::ToolResult(value_0) => Self::ToolResult(value_0.into()),
+            ModelInput::TurnEnd(value_0) => Self::TurnEnd(value_0.into()),
             ModelInput::Compaction(value_0, value_1) => {
                 Self::Compaction(value_0.into(), value_1.into())
             }

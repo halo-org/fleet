@@ -142,7 +142,8 @@ pub fn position(input: &[ModelInput]) -> Option<Position> {
             }
             ModelInput::User((MessageOrigin::ToolCall(_), _))
             | ModelInput::ToolCallDetached(_)
-            | ModelInput::ToolResult(_) => {}
+            | ModelInput::ToolResult(_)
+            | ModelInput::TurnEnd(_) => {}
         }
     }
     None

@@ -1397,6 +1397,24 @@ this input unchanged, except that a late result it keeps without its detach beco
 from the call. A summary or opaque state that a compaction returns keeps what the model was
 shown.
 
+## Turn boundaries in model input
+
+Model providers receive turn ends in order with the other inputs, including in the delta
+after a continuation. They mark where a turn completed or was interrupted. They are not
+messages and do not add text to the prompt. A provider holding a tool call can distinguish
+same-turn steering from a new request after an interruption, even when the tool result is
+identical.
+
+A compaction's `input` array may retain a boundary in the same form as a turn end event's
+payload: `{ "type": "turn_end", "reason": "completed" }` or
+`{ "type": "turn_end", "reason": "interrupted" }`. This is not another turn end event.
+Summaries, older compactions and reduced history need not contain every boundary. Fleet
+does not infer missing boundaries. Providers that depend on them should preserve the
+suffix they need when compacting.
+
+Rebuild the host and plugins together for the new `model-input` case in the WIT files.
+Existing records remain readable. Older readers cannot read compactions containing this case.
+
 ## Pending messages
 
 `GET /agents/1/messages` lists agent `1`'s pending messages in queue order. Each reports its

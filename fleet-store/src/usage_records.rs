@@ -108,7 +108,8 @@ fn compaction_model(input: &[data::ModelInput]) -> Option<&data::ModelProvenance
         | data::ModelInput::UserFromToolCall(..)
         | data::ModelInput::Assistant(..)
         | data::ModelInput::ToolCallDetached(_)
-        | data::ModelInput::ToolResult(_) => None,
+        | data::ModelInput::ToolResult(_)
+        | data::ModelInput::TurnEnd(_) => None,
     });
     let model = models.next()?;
     models.all(|other| other == model).then_some(model)

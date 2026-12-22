@@ -4,7 +4,7 @@ use fleet_core::{
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
     ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
     ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall,
-    ToolContext, ToolKey, ToolOutput, ToolResult,
+    ToolContext, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     OutputChannel, ProcessEvent, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
@@ -86,6 +86,24 @@ impl From<&ModelTool> for types::ModelTool {
     }
 }
 
+impl From<TurnEnd> for types::TurnEnd {
+    fn from(value: TurnEnd) -> Self {
+        match value {
+            TurnEnd::Completed => Self::Completed,
+            TurnEnd::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+impl From<types::TurnEnd> for TurnEnd {
+    fn from(value: types::TurnEnd) -> Self {
+        match value {
+            types::TurnEnd::Completed => Self::Completed,
+            types::TurnEnd::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
 impl From<&ModelInput> for types::ModelInput {
     fn from(value: &ModelInput) -> Self {
         match value {
@@ -97,6 +115,7 @@ impl From<&ModelInput> for types::ModelInput {
             }
             ModelInput::ToolCallDetached(result) => Self::ToolCallDetached(result.into()),
             ModelInput::ToolResult(result) => Self::ToolResult(result.into()),
+            ModelInput::TurnEnd(end) => Self::TurnEnd((*end).into()),
             ModelInput::Compaction(provenance, compaction) => {
                 Self::Compaction((provenance.into(), compaction.into()))
             }
@@ -123,6 +142,7 @@ impl TryFrom<types::ModelInput> for ModelInput {
                 Self::ToolCallDetached(result.try_into()?)
             }
             types::ModelInput::ToolResult(result) => Self::ToolResult(result.try_into()?),
+            types::ModelInput::TurnEnd(end) => Self::TurnEnd(end.into()),
             types::ModelInput::Compaction((provenance, compaction)) => {
                 Self::Compaction(provenance.into(), compaction.into())
             }

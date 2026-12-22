@@ -30,6 +30,9 @@ pub trait Roles {
 // === Models ===
 
 /// Provides access to models.
+///
+/// Generation and compaction receive input in chronological order after any continuation.
+/// Turn ends mark boundaries between turns, not messages to send to the model.
 pub trait Models {
     /// The error type returned by this provider.
     ///
