@@ -495,6 +495,40 @@ async fn check_retries(models: &WasmRegistry, context: &ModelContext, prefix: &[
 
 #[tokio::test]
 #[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
+async fn native_tool() {
+    let store = Store::open("events.redb").unwrap();
+    let (context, input) = setup(&store).await;
+    let (_, registry) = providers();
+    let models = registry();
+    let chunks = models
+        .generate(&context, None, &[input])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let [ModelResponseChunk::Yield(ready)] = chunks.as_slice() else {
+        panic!("unexpected checkpoint {chunks:?}")
+    };
+    let previous = ModelContinuation {
+        token: ready.continuation_token.clone().unwrap(),
+        provenance: ready.provenance.clone(),
+    };
+    let error = models
+        .generate(&context, Some(&previous), &[])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    println!("Native tool: {error}");
+    assert!(
+        error.to_string().contains("unexpected native tool")
+            || error
+                .to_string()
+                .contains("agy callback, hook or output failure")
+    );
+    models.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
 async fn held_callback() {
     let store = Store::open("events.redb").unwrap();
     let cold = env::var_os("COLD").is_some();
@@ -576,10 +610,16 @@ async fn held_callback() {
     assert!(error.output.is_error);
     assert_eq!(answer.output, [ModelOutput::Text("ANSWER".into())]);
     assert_eq!(next.output, [ModelOutput::Text("NEXT".into())]);
-    for response in [first, second, answer, next] {
-        assert_eq!(response.usage.input, 10);
-        assert_eq!(response.usage.cache_read, 2);
-        assert_eq!(response.usage.output, 7);
-        assert_eq!(response.usage.context, 17);
+    for (response, n) in [first, second, answer, next].into_iter().zip(2..) {
+        let usage = response.usage;
+        println!(
+            "Fleet input={} read={} output={} context={}",
+            usage.input, usage.cache_read, usage.output, usage.context
+        );
+        assert_eq!(usage.input, 5 * n);
+        assert_eq!(usage.cache_read, n);
+        assert_eq!(usage.cache_write, 0);
+        assert_eq!(usage.output, 5 + n);
+        assert_eq!(usage.context, 6 * n + 5);
     }
 }

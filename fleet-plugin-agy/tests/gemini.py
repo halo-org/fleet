@@ -72,25 +72,45 @@ async def check(test, home, cold):
         marker.unlink()
 
 
-def infer(number, request):
+def infer(number, request, deny):
     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
     assert "call_mcp_tool" in names
     assert names <= {"call_mcp_tool", "list_resources", "read_resource", "manage_task"}, names
     assert "SYSTEM_MARK" in str(request["systemInstruction"])
     assert "Square an integer" in str(request), request["systemInstruction"]
-    users, results = [], []
+    if number == 1:
+        print("Declared:", sorted(names))
+    order, results = [], []
     for item in request["contents"]:
         for part in item["parts"]:
-            if "<USER_REQUEST>" in part.get("text", ""):
+            text = part.get("text", "")
+            if "<USER_REQUEST>" in text:
                 assert item["role"] == "user"
-                users.append(part["text"].split("<USER_REQUEST>")[1].split("</USER_REQUEST>")[0].strip())
-            if "functionResponse" in part:
+                order.append(text.split("<USER_REQUEST>")[1].split("</USER_REQUEST>")[0].strip())
+            elif item["role"] == "model" and text:
+                order.append(text)
+            elif "functionCall" in part:
+                call = part["functionCall"]
+                assert item["role"] == "model" and call["name"] == "call_mcp_tool"
+                assert call["args"] == {
+                    "ServerName": "fleet", "ToolName": "square", "Arguments": {"n": [7, 49][len(results)]},
+                }
+                order.append(call["id"])
+            elif "functionResponse" in part:
                 result = part["functionResponse"]
                 assert result["name"] == "call_mcp_tool"
                 assert result["id"] == f"gem-{len(results) + 1}"
                 results.append(result["response"])
-    print(f"Gemini #{number}: {users}, {results}")
-    assert users == ["START_MARK", "FIRST_MARK", "SECOND_MARK", "QUEUE_MARK"][:[0, 1, 3, 3, 4][number]]
+                order.append(result["response"])
+    print(f"Gemini #{number}: {order}")
+    expected = [
+        "START_MARK", "gem-1", {"output": '{"square":49}'}, "FIRST_MARK", "SECOND_MARK",
+        "gem-2", {"error": "Encountered error in tool execution: Too large"}, "ANSWER", "QUEUE_MARK",
+    ]
+    assert order == expected[:[0, 1, 5, 7, 9][number]]
+    if deny:
+        assert number == 1 and "list_resources" in names
+        return {"functionCall": {"name": "list_resources", "id": "denied", "args": {}}}
     if number < 4:
         assert "QUEUE_MARK" not in str(request)
     if number <= 2:
@@ -103,7 +123,7 @@ def infer(number, request):
     return {"text": "ANSWER" if number == 3 else "NEXT"}
 
 
-async def run(cold):
+async def run(cold=False, deny=False):
     count = 0
 
     async def gemini(reader, writer):
@@ -115,14 +135,16 @@ async def run(cold):
             assert headers["x-goog-api-key"] == "offline_dummy"
             request = json.loads(await reader.readexactly(int(headers["content-length"])))
             count += 1
+            part = infer(count, request, deny)
+            n = count + 1
             body = {
                 "candidates": [{
-                    "content": {"role": "model", "parts": [infer(count, request)]},
+                    "content": {"role": "model", "parts": [part]},
                     "finishReason": "STOP",
                 }],
                 "usageMetadata": {
-                    "promptTokenCount": 10, "cachedContentTokenCount": 2,
-                    "candidatesTokenCount": 3, "thoughtsTokenCount": 4, "totalTokenCount": 17,
+                    "promptTokenCount": 5 * n, "cachedContentTokenCount": n,
+                    "candidatesTokenCount": 1 + n, "thoughtsTokenCount": 4, "totalTokenCount": 6 * n + 5,
                 },
             }
             writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
@@ -141,15 +163,18 @@ async def run(cold):
     if cold:
         env["COLD"] = "1"
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
+        case = "native_tool" if deny else "held_callback"
         test = await asyncio.create_subprocess_exec(
-            str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_models::agy::held_callback",
+            str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_models::agy::" + case,
             cwd=home, env=env,
         )
-        await check(test, home, cold)
+        if not deny:
+            await check(test, home, cold)
         assert await test.wait() == 0
-        assert count == (1 if cold else 4)
+        assert count == (1 if cold or deny else 4)
         await drained()
 
 
-asyncio.run(run(False))
-asyncio.run(run(True))
+asyncio.run(run())
+asyncio.run(run(cold=True))
+asyncio.run(run(deny=True))
