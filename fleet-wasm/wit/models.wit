@@ -38,10 +38,14 @@ interface models {
 
     /// Streams a response to the provided input.
     ///
-    /// A successful stream emits exactly one response-end as its final item.
-    /// Ending without it means an incomplete response. An error ends the stream.
+    /// A successful stream ends with exactly one response-end or yield. Ending without
+    /// either means an incomplete response. An error ends the stream.
     ///
-    /// Provider tool calls must finish before response-end. They may succeed or fail. Any
+    /// Yield only at a resumable boundary, never to poll. Fleet runs tools and checks
+    /// for steering as usual. The next input may be empty with a continuation or end
+    /// in assistant output on replay. A generation may repeat if it did not commit.
+    ///
+    /// Provider tool calls must finish before either terminal. They may succeed or fail. Any
     /// requests needed to finish them must be handled internally.
     generate: async func(
         context: model-context,

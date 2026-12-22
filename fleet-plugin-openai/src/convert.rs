@@ -342,6 +342,7 @@ impl From<ModelResponseChunk> for types::ModelResponseChunk {
             ModelResponseChunk::ReasoningDelta(index, text) => Self::ReasoningDelta((index, text)),
             ModelResponseChunk::ToolInputDelta(index, text) => Self::ToolInputDelta((index, text)),
             ModelResponseChunk::OutputEnd(index, output) => Self::OutputEnd((index, output.into())),
+            ModelResponseChunk::Yield(response) => Self::Yield(response.into()),
             ModelResponseChunk::ResponseEnd(response) => Self::ResponseEnd(response.into()),
         }
     }

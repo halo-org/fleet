@@ -95,7 +95,10 @@ enum ReconcileAction {
 }
 
 enum ModelResult {
-    Response(ModelResponse),
+    Response {
+        response: ModelResponse,
+        ends_turn: bool,
+    },
     Compaction(ModelCompactionResponse),
 }
 
@@ -1036,7 +1039,6 @@ where
                     model_request.input(),
                 )
                 .await
-                .map(ModelResult::Response)
             };
 
             let error = match result {
@@ -1065,7 +1067,7 @@ where
         context: &ModelContext,
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
-    ) -> Result<ModelResponse, OperationError<S::Error, R::Error, M::Error, T::Error>> {
+    ) -> Result<ModelResult, OperationError<S::Error, R::Error, M::Error, T::Error>> {
         let mut stream = pin!(self.models.generate(context, continuation, input));
         let mut chunk_sequence = Some(0);
 
@@ -1101,8 +1103,23 @@ where
                 }
             }
 
-            if let ModelResponseChunk::ResponseEnd(response) = chunk {
-                return Ok(response);
+            match chunk {
+                ModelResponseChunk::Yield(response) => {
+                    return Ok(ModelResult::Response {
+                        response,
+                        ends_turn: false,
+                    });
+                }
+                ModelResponseChunk::ResponseEnd(response) => {
+                    let ends_turn = !response.output.iter().any(
+                        |output| matches!(output, ModelOutput::ToolCall(call) if !call.is_async),
+                    );
+                    return Ok(ModelResult::Response {
+                        response,
+                        ends_turn,
+                    });
+                }
+                _ => {}
             }
         }
 
@@ -1157,20 +1174,17 @@ where
         let agent_id = agent_role.agent.id;
 
         let result = match model_result {
-            ModelResult::Response(response) => {
-                let ends_turn = !response
-                    .output
-                    .iter()
-                    .any(|output| matches!(output, ModelOutput::ToolCall(call) if !call.is_async));
-
-                self.store
-                    .append_model_response(agent_id, latest_event, ends_turn, &response)
-                    .await
-                    .map_err(|source| OperationError::AppendModelResponse {
-                        model: agent_role.role.model.name.clone(),
-                        source,
-                    })
-            }
+            ModelResult::Response {
+                response,
+                ends_turn,
+            } => self
+                .store
+                .append_model_response(agent_id, latest_event, ends_turn, &response)
+                .await
+                .map_err(|source| OperationError::AppendModelResponse {
+                    model: agent_role.role.model.name.clone(),
+                    source,
+                }),
             ModelResult::Compaction(response) => {
                 let compaction = Compaction {
                     last_event: latest_event,

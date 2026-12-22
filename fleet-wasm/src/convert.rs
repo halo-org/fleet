@@ -183,6 +183,7 @@ impl TryFrom<types::ModelResponseChunk> for ModelResponseChunk {
             types::ModelResponseChunk::OutputEnd((index, output)) => {
                 Self::OutputEnd(index, output.try_into()?)
             }
+            types::ModelResponseChunk::Yield(response) => Self::Yield(response.try_into()?),
             types::ModelResponseChunk::ResponseEnd(response) => {
                 Self::ResponseEnd(response.try_into()?)
             }

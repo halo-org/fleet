@@ -1,5 +1,8 @@
 //! Tests for the runtime with simulated providers.
 
+#[path = "runtime/yielding.rs"]
+mod yielding;
+
 use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
