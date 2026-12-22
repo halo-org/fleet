@@ -115,7 +115,7 @@ impl PreviewState {
                 };
                 (*index, content)
             }
-            ModelResponseChunk::ResponseEnd(response) => {
+            ModelResponseChunk::Yield(response) | ModelResponseChunk::ResponseEnd(response) => {
                 let replacement = (0..)
                     .zip(&response.output)
                     .filter_map(|(index, block)| Some((index, PreviewContent::visible(block)?)))
