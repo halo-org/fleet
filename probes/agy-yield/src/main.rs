@@ -1,19 +1,25 @@
-//! Run only via run.sh. Real Fleet scheduling, simulated storage, one synchronous lookup.
+//! Run only via run.sh. Real Fleet scheduling and storage, one synchronous tool.
 
 mod native;
 mod provider;
 
 use core::convert::Infallible;
 use fleet_core::{
-    Agent, AgentId, ClientStore as _, Configured, ContentBlock, EventPayload, JsonObject, Message,
-    MessageMode, MessageOrigin, ModelInput, ModelOutput, Role, RoleTool, Tool, ToolCall,
-    ToolContext, ToolEvent, ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools, TurnEnd,
+    Agent, AgentId, ClientStore as _, Configured, ContentBlock, Event, EventPayload, JsonObject,
+    Message, MessageMode, MessageOrigin, ModelInput, ModelOutput, Role, RoleTool,
+    RuntimeStore as _, Tool, ToolCall, ToolContext, ToolEvent, ToolKey, ToolName, ToolOutput,
+    Toolkit, ToolkitName, Tools, TurnEnd,
 };
-use fleet_simulator::{AgentSnapshot, Scheduler, Simulator, StoreSimulator};
-use futures_util::{Stream, stream};
+use fleet_simulator::{Scheduler, Simulator};
+use fleet_store::Store;
+use futures_util::{Stream, TryStreamExt as _, stream};
 use provider::{Agy, Host, Request};
 use serde_json::json;
-use std::sync::Mutex;
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+};
 use tokio::sync::mpsc;
 
 fn configured<N: From<&'static str>>(name: &'static str) -> Configured<N> {
@@ -32,23 +38,39 @@ fn message(id: u128, mode: MessageMode, text: &str) -> Message {
     }
 }
 
-struct Inventory<'s> {
-    store: &'s StoreSimulator<'s>,
+struct Inventory {
+    store: Store,
     case: String,
-    queries: Mutex<Vec<String>>,
 }
 
-impl Inventory<'_> {
-    fn snapshot(&self) -> AgentSnapshot {
-        self.store.snapshot().remove(&1.into()).unwrap()
+impl Inventory {
+    async fn events(&self) -> Vec<Event> {
+        let id = 1.into();
+        let state = self.store.agent_state(id).await.unwrap().unwrap();
+        let mut events: Vec<_> = self
+            .store
+            .events(id, state.latest_event.unwrap(), None)
+            .try_collect()
+            .await
+            .unwrap();
+        events.reverse();
+        events
     }
 
-    fn steer(&self) -> bool {
-        matches!(self.case.as_str(), "steer" | "restart" | "lost")
+    fn cold(&self) -> bool {
+        matches!(self.case.as_str(), "cold" | "post" | "repeat")
+    }
+
+    fn steer_at(&self) -> Option<usize> {
+        match self.case.as_str() {
+            "steer" | "restart" | "lost" => Some(1),
+            _ if self.cold() => Some(2),
+            _ => None,
+        }
     }
 }
 
-impl Tools for Inventory<'_> {
+impl Tools for Inventory {
     type Error = Infallible;
 
     async fn load(
@@ -64,7 +86,14 @@ impl Tools for Inventory<'_> {
         Ok((
             vec![Tool {
                 name: "inventory".into(),
-                description: Some("Part to SKU or SKU to stock".into()),
+                description: Some(
+                    if self.cold() {
+                        "Part to SKU or reserve one unit by SKU"
+                    } else {
+                        "Part to SKU or SKU to stock"
+                    }
+                    .into(),
+                ),
                 input_schema: schema.as_object().unwrap().clone(),
                 is_async: false,
                 output_schema: None,
@@ -82,8 +111,8 @@ impl Tools for Inventory<'_> {
     ) -> impl Stream<Item = Result<ToolEvent, Infallible>> + Send {
         stream::once(async move {
             assert!(!retry);
-            let log = self.snapshot();
-            let EventPayload::ModelResponse(response) = &log.events.last().unwrap().payload else {
+            let events = self.events().await;
+            let EventPayload::ModelResponse(response) = &events.last().unwrap().payload else {
                 panic!()
             };
             let [ModelOutput::ToolCall(call)] = &response.output[..] else {
@@ -93,42 +122,57 @@ impl Tools for Inventory<'_> {
             assert_eq!(call.tool, ToolKey::Tool("stock".into()));
             assert_eq!(&call.input, input);
             assert!(!call.is_async);
-            assert_eq!(
-                response.continuation_token.as_deref(),
-                Some(call.id.as_ref())
-            );
-            assert!(log.unresolved_tool_calls[&call.id].has_been_prepared);
+            let token = response.continuation_token.as_ref().unwrap();
+            assert_eq!(token.split_once('/').unwrap().1, call.id.as_ref());
             let query = input["query"].as_str().unwrap();
             println!(
                 "Fleet committed and prepared {} -> execute {query}",
                 call.id
             );
-            self.queries.lock().unwrap().push(query.into());
-            let text = if query == "gasket" {
+            let count = events
+                .iter()
+                .filter(|e| matches!(e.payload, EventPayload::ModelResponse(_)))
+                .count();
+            if count == 1 {
+                assert_eq!(query, "gasket");
                 let queue = message(2, MessageMode::Queue, "QUEUE_MARK");
                 self.store
                     .send_message("queue", context.agent_id, &queue)
                     .await
                     .unwrap();
-                if self.steer() {
-                    let steer = message(3, MessageMode::Steer, "STEER_MARK");
-                    self.store
-                        .send_message("steer", context.agent_id, &steer)
-                        .await
-                        .unwrap();
-                }
-                println!("Fleet pending: {:?}", self.snapshot().pending_messages);
-                if self.case == "error" {
-                    "No such part".to_string()
-                } else {
-                    let mut bytes = [0; 4];
-                    getrandom::fill(&mut bytes).unwrap();
-                    format!("SKU-{:08x}", u32::from_le_bytes(bytes))
-                }
             } else {
-                assert!(query.starts_with("SKU-"));
+                assert!(count == 2 || (self.case == "repeat" && count == 3));
+                let EventPayload::ToolResult(first) = &events[2].payload else {
+                    panic!()
+                };
+                assert_eq!(first.output.content, [ContentBlock::Text(query.into())]);
+            }
+            if self.steer_at() == Some(count) {
+                let steer = message(3, MessageMode::Steer, "STEER_MARK");
+                self.store
+                    .send_message("steer", context.agent_id, &steer)
+                    .await
+                    .unwrap();
+            }
+            let mut bytes = [0; 4];
+            getrandom::fill(&mut bytes).unwrap();
+            let number = u32::from_le_bytes(bytes);
+            let text = if self.case == "error" {
+                "No such part".to_string()
+            } else if count == 1 {
+                format!("SKU-{number:08x}")
+            } else if self.cold() {
+                format!("Reserved one {query}, receipt {number:08x}")
+            } else {
                 format!("17 available for {query}")
             };
+            let mut journal = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("journal")
+                .unwrap();
+            writeln!(journal, "{}", json!([call.id.as_ref(), query, text])).unwrap();
+            journal.sync_all().unwrap();
             Ok(ToolEvent::Output(ToolOutput {
                 content: vec![ContentBlock::Text(text)],
                 structured_content: None,
@@ -150,19 +194,24 @@ impl Tools for Inventory<'_> {
     }
 }
 
-fn check_resume(inventory: &Inventory, request: &Request, log: &AgentSnapshot) {
+fn check_resume(inventory: &Inventory, request: &Request, events: &[Event]) -> usize {
     let [ModelInput::ToolResult(result), delta @ ..] = &request.input[..] else {
         panic!()
     };
     let cursor = request.continuation.as_ref().unwrap();
-    assert_eq!(cursor.token, result.call_id.as_ref());
-    assert!(log.unresolved_tool_calls.is_empty());
-    assert_eq!(
-        log.pending_messages,
-        [message(2, MessageMode::Queue, "QUEUE_MARK")]
-    );
-    let count = inventory.queries.lock().unwrap().len();
-    if inventory.steer() && count == 1 {
+    let count = events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::ToolResult(_)))
+        .count();
+    if inventory.steer_at() == Some(count) {
+        assert_eq!(
+            events.last().unwrap().payload,
+            EventPayload::Input(
+                3.into(),
+                MessageOrigin::Client,
+                vec![ContentBlock::Text("STEER_MARK".into())]
+            )
+        );
         assert_eq!(
             delta,
             [ModelInput::User(
@@ -173,19 +222,24 @@ fn check_resume(inventory: &Inventory, request: &Request, log: &AgentSnapshot) {
     } else {
         assert!(delta.is_empty());
     }
-    let index = log.events.len() - 1 - delta.len();
+    let index = events.len() - 1 - delta.len();
+    let EventPayload::ModelResponse(response) = &events[index - 1].payload else {
+        panic!()
+    };
+    assert_eq!(response.continuation_token.as_ref(), Some(&cursor.token));
     assert_eq!(
-        log.events[index].payload,
+        events[index].payload,
         EventPayload::ToolResult(result.clone())
     );
     println!(
         "Fleet persisted result; generate token={} delta={:?}",
         cursor.token, request.input
     );
+    count
 }
 
-fn check_end(inventory: &Inventory, log: &AgentSnapshot) {
-    let [.., answer, end, queue] = &log.events[..] else {
+fn check_end(inventory: &Inventory, events: &[Event]) {
+    let [.., answer, end, queue] = events else {
         panic!()
     };
     assert_eq!(end.payload, EventPayload::TurnEnd(TurnEnd::Completed));
@@ -201,26 +255,43 @@ fn check_end(inventory: &Inventory, log: &AgentSnapshot) {
         panic!()
     };
     assert_eq!(response.continuation_token, None);
-    let queries = inventory.queries.lock().unwrap();
-    assert_eq!(queries[0], "gasket");
+    let count = match inventory.case.as_str() {
+        "error" => 1,
+        "repeat" => 3,
+        _ => 2,
+    };
+    let journal = fs::read_to_string("journal").unwrap();
+    println!("Execution journal:\n{journal}");
+    let entries: Vec<[String; 3]> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), count);
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), count);
+    for (result, [id, _, text]) in results.iter().zip(&entries) {
+        assert_eq!(result.call_id.as_ref(), id);
+        assert_eq!(result.output.content, [ContentBlock::Text(text.clone())]);
+    }
+    if inventory.case == "repeat" {
+        assert_ne!(entries[1][0], entries[2][0]);
+        assert_eq!(entries[1][1], entries[2][1]);
+    }
     let expected = if inventory.case == "error" {
-        assert_eq!(queries.len(), 1);
         "Lookup failed: No such part".to_string()
     } else {
-        assert_eq!(queries.len(), 2);
-        let EventPayload::ToolResult(first) = &log.events[2].payload else {
-            panic!()
-        };
-        assert_eq!(
-            first.output.content,
-            [ContentBlock::Text(queries[1].clone())]
-        );
-        format!("Answer: 17 available for {}", queries[1])
+        format!("Answer: {}", entries.last().unwrap()[2])
     };
     assert_eq!(response.output, [ModelOutput::Text(expected)]);
     assert_eq!(
-        log.events.len(),
-        4 + 2 * queries.len() + usize::from(inventory.steer())
+        events.len(),
+        4 + 2 * count + usize::from(inventory.steer_at().is_some())
     );
     println!("Fleet committed answer, Completed, then QUEUE_MARK (stopping before next job)");
 }
@@ -229,16 +300,17 @@ fn check_end(inventory: &Inventory, log: &AgentSnapshot) {
 enum Stop {
     BeforeResume,
     AfterResume,
+    Crash,
+    Unapproved,
     NextTurn,
 }
 
-async fn drive(sim: &Simulator<'_>, inventory: &Inventory<'_>, host: &mut Host, stop: Stop) {
-    let partition = sim.store.add_partition();
+async fn drive(sim: &Simulator<'_>, inventory: &Inventory, host: &mut Host, stop: Stop) {
     let (sender, mut receiver) = mpsc::channel(1);
     let runtime = fleet_core::run(
         &sim.idle_handler,
         &sim.error_handler,
-        sim.store.partition(partition),
+        &inventory.store,
         &sim.roles,
         Agy(sender),
         inventory,
@@ -246,12 +318,11 @@ async fn drive(sim: &Simulator<'_>, inventory: &Inventory<'_>, host: &mut Host, 
     tokio::pin!(runtime);
     loop {
         let generation = tokio::select! {
-            () = &mut runtime => panic!("runtime stopped: {:?}", inventory.snapshot()),
+            () = &mut runtime => panic!("runtime stopped"),
             request = receiver.recv() => request.unwrap(),
         };
-        let log = inventory.snapshot();
+        let log = inventory.events().await;
         if log
-            .events
             .iter()
             .any(|e| matches!(e.payload, EventPayload::TurnEnd(_)))
         {
@@ -259,8 +330,8 @@ async fn drive(sim: &Simulator<'_>, inventory: &Inventory<'_>, host: &mut Host, 
             check_end(inventory, &log);
             break;
         }
-        if generation.request.continuation.is_some() {
-            check_resume(inventory, &generation.request, &log);
+        if let Some(cursor) = &generation.request.continuation {
+            let count = check_resume(inventory, &generation.request, &log);
             match stop {
                 Stop::BeforeResume => {
                     println!("Drop runtime and Models client before answering MCP");
@@ -271,12 +342,33 @@ async fn drive(sim: &Simulator<'_>, inventory: &Inventory<'_>, host: &mut Host, 
                     println!("Drop runtime and unread reply before Fleet commits next call");
                     break;
                 }
-                Stop::NextTurn => {}
+                Stop::Unapproved => {
+                    assert_eq!(count, 2);
+                    host.serve(generation);
+                    runtime.await;
+                    let state = inventory
+                        .store
+                        .agent_state(1.into())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(state.is_stalled && state.has_pending_messages);
+                    assert_eq!(inventory.events().await, log);
+                    println!("Fleet stalled without approval; event log unchanged");
+                    break;
+                }
+                Stop::Crash if count == 2 => {
+                    let mut gate = UnixStream::connect("crash.sock").unwrap();
+                    writeln!(gate, "{}", json!([host.held_pid(), cursor.token])).unwrap();
+                    let mut ack = [0];
+                    gate.read_exact(&mut ack).unwrap();
+                    assert_eq!(ack, *b"+");
+                }
+                _ => {}
             }
         }
         host.serve(generation);
     }
-    sim.store.remove_partition(partition);
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -285,6 +377,11 @@ async fn main() {
     scheduler.disable_suspensions();
     scheduler.disable_faults();
     let mut sim = Simulator::new(&scheduler, 0);
+    let mut args = std::env::args().skip(1);
+    let inventory = Inventory {
+        store: Store::open("fleet.redb").unwrap(),
+        case: args.next().unwrap(),
+    };
     let agent = Agent {
         id: 1.into(),
         role: configured("role"),
@@ -293,7 +390,12 @@ async fn main() {
     sim.roles.insert(Role {
         name: agent.role.name.clone(),
         model: configured(provider::MODEL),
-        system_prompt: "SYSTEM_MARK: Check gasket availability.".into(),
+        system_prompt: if inventory.cold() {
+            "SYSTEM_MARK: Look up gasket and reserve one unit."
+        } else {
+            "SYSTEM_MARK: Check gasket availability."
+        }
+        .into(),
         tools: [(
             "stock".into(),
             RoleTool {
@@ -307,18 +409,29 @@ async fn main() {
         compaction: None,
         extensions: JsonObject::new(),
     });
+    if let Some(option) = args.next() {
+        if option == "--restart" {
+            return drive(&sim, &inventory, &mut Host::default(), Stop::Unapproved).await;
+        }
+        assert_eq!(option, "--resume");
+        let mut host = Host::recover(args.next().unwrap().into());
+        inventory
+            .store
+            .resume_agent("resume", agent.id)
+            .await
+            .unwrap();
+        drive(&sim, &inventory, &mut host, Stop::NextTurn).await;
+        return;
+    }
     let start = message(1, MessageMode::Queue, "START_MARK");
-    sim.store
+    inventory
+        .store
         .create_agent("create", &agent, Some(&start))
         .await
         .unwrap();
-    let inventory = Inventory {
-        store: &sim.store,
-        case: std::env::args().nth(1).unwrap(),
-        queries: Mutex::default(),
-    };
     let mut host = Host::default();
     match inventory.case.as_str() {
+        _ if inventory.cold() => return drive(&sim, &inventory, &mut host, Stop::Crash).await,
         "restart" => drive(&sim, &inventory, &mut host, Stop::BeforeResume).await,
         "lost" => drive(&sim, &inventory, &mut host, Stop::AfterResume).await,
         _ => {}

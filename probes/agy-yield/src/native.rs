@@ -6,17 +6,17 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Take, Write},
     os::unix::net::{UnixListener, UnixStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
-use tempfile::TempDir;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 const LIMIT: u64 = 64 * 1024;
 
 pub struct Job {
     pub context: ModelContext,
-    home: TempDir,
+    home: PathBuf,
+    conversation: Option<String>,
     child: Child,
     mcp: BufReader<Take<UnixStream>>,
     nonce: u128,
@@ -59,22 +59,78 @@ Use call_mcp_tool with ServerName fleet and ToolName stock. Arguments: query (st
     });
     fs::write(cli.join("settings.json"), settings.to_string())?;
     let hook = json!({"type": "command", "command": "/usr/bin/python3 -I /probe/hook.py"});
+    let mut hooks = json!({"PreInvocation": [hook]});
+    if Path::new("crash.sock").try_exists()? {
+        hooks["PostToolUse"] = json!([{"matcher": "*", "hooks": [hook]}]);
+    }
     fs::write(
         config.join("hooks.json"),
-        json!({"fleet": {"PreInvocation": [hook]}}).to_string(),
+        json!({"fleet": hooks}).to_string(),
     )?;
     Ok(())
 }
 
+fn valid_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 impl Job {
     pub fn start(context: &ModelContext, task: &str) -> Result<Self, Failure> {
-        let home = tempfile::tempdir()?;
-        configure(home.path(), &context.system_prompt)?;
-        let socket = UnixListener::bind(home.path().join("mcp.sock"))?;
+        let home = std::env::current_dir()?.join("home");
+        configure(&home, &context.system_prompt)?;
+        Self::launch(context, home, task, None)
+    }
+
+    pub fn recover(
+        context: &ModelContext,
+        conversation: &str,
+        call_id: &str,
+        text: &str,
+        steer: &[&str],
+    ) -> Result<Self, Failure> {
+        if !valid_id(conversation) {
+            return Err("invalid conversation id".into());
+        }
+        let home = std::env::current_dir()?.join("home");
+        let mail = home.join("steer.json");
+        if mail.try_exists()? {
+            if fs::read(&mail)? != serde_json::to_vec(steer)? {
+                return Err("unreconciled steering".into());
+            }
+            fs::remove_file(mail)?;
+        }
+        fs::remove_file(home.join("mcp.sock"))?;
+        let mut task = format!(
+            "Fleet: task interrupted. Stock call {call_id} completed: {text}\n\
+             Do not repeat this call, even if marked canceled. Continue from this result."
+        );
+        for message in steer {
+            task.push_str("\nUser update: ");
+            task.push_str(message);
+        }
+        println!("agy --resume {conversation} with new user request: {task}");
+        Self::launch(context, home, &task, Some(conversation))
+    }
+
+    fn launch(
+        context: &ModelContext,
+        home: PathBuf,
+        task: &str,
+        conversation: Option<&str>,
+    ) -> Result<Self, Failure> {
+        let mut command = Command::new("/probe/antigravity");
+        if let Some(id) = conversation {
+            command.args(["--resume", id]);
+        }
+        let socket = UnixListener::bind(home.join("mcp.sock"))?;
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
         let nonce = u128::from_le_bytes(bytes);
-        let child = Command::new("/probe/antigravity")
+        let child = command
             .args([
                 "--no-server",
                 "--agent",
@@ -84,20 +140,21 @@ impl Job {
                 "json",
             ])
             .arg(format!("--print={task}"))
-            .current_dir(home.path().join("work"))
+            .current_dir(home.join("work"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", home.path())
+            .env("HOME", &home)
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("GEMINI_API_KEY", "offline_dummy")
             .env("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:39192")
             .stdin(Stdio::null())
-            .stdout(fs::File::create(home.path().join("answer.json"))?)
+            .stdout(fs::File::create(home.join("answer.json"))?)
             .spawn()?;
         println!("agy pid={} started", child.id());
         let stream = socket.accept()?.0;
         Ok(Self {
             context: context.clone(),
+            conversation: conversation.map(str::to_owned),
             home,
             child,
             mcp: BufReader::new(stream.take(LIMIT)),
@@ -107,8 +164,16 @@ impl Job {
         })
     }
 
-    pub fn token(&self) -> String {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn call_id(&self) -> String {
         format!("{:032x}/{}", self.nonce, self.calls)
+    }
+
+    pub fn token(&self) -> String {
+        format!("{}/{}", self.conversation.as_ref().unwrap(), self.call_id())
     }
 
     fn send(&mut self, reply: Value) -> Result<(), Failure> {
@@ -121,10 +186,7 @@ impl Job {
             return Err("agy exited while MCP held".into());
         }
         if !steer.is_empty() {
-            fs::write(
-                self.home.path().join("steer.json"),
-                serde_json::to_vec(steer)?,
-            )?;
+            fs::write(self.home.join("steer.json"), serde_json::to_vec(steer)?)?;
         }
         let result = json!({"content": [{"type": "text", "text": text}], "isError": is_error});
         println!(
@@ -171,16 +233,28 @@ impl Job {
                     if input.len() != 1 || !params["arguments"]["query"].is_string() {
                         return Err("expected query only".into());
                     }
+                    let conversation = params["_meta"]["antigravity.google/conversation_id"]
+                        .as_str()
+                        .ok_or("missing conversation id")?;
+                    if !valid_id(conversation)
+                        || self
+                            .conversation
+                            .as_deref()
+                            .is_some_and(|id| id != conversation)
+                    {
+                        return Err("invalid or changed conversation id".into());
+                    }
+                    self.conversation = Some(conversation.to_owned());
                     self.rpc_id = id.clone();
                     println!(
                         "agy pid={} conversation={} hold MCP #{id} stock({}) -> {}",
                         self.child.id(),
-                        params["_meta"]["antigravity.google/conversation_id"],
+                        conversation,
                         params["arguments"],
                         self.token()
                     );
                     return Ok(ModelOutput::ToolCall(ToolCall {
-                        id: self.token().into(),
+                        id: self.call_id().into(),
                         tool: tool.key.clone(),
                         is_async: false,
                         input: input.clone(),
@@ -201,20 +275,29 @@ impl Job {
             return Err("agy failed".into());
         }
         let mut bytes = Vec::new();
-        let mut stdout = fs::File::open(self.home.path().join("answer.json"))?.take(LIMIT);
+        let mut stdout = fs::File::open(self.home.join("answer.json"))?.take(LIMIT);
         stdout.read_to_end(&mut bytes)?;
         if stdout.limit() == 0 {
             return Err("agy output limit".into());
         }
         let result: Value = serde_json::from_slice(&bytes)?;
+        if let Some(id) = &self.conversation
+            && result["conversation_id"] != *id
+        {
+            return Err("wrong conversation in print result".into());
+        }
         let answer = result["response"].as_str().unwrap_or_default().trim();
         if result["status"] != "SUCCESS"
             || answer.is_empty()
-            || self.home.path().join("steer.json").try_exists()?
+            || self.home.join("steer.json").try_exists()?
         {
             return Err("no successful answer or uncollected steering".into());
         }
-        println!("agy pid={} SUCCESS {answer}", self.child.id());
+        println!(
+            "agy pid={} conversation={} SUCCESS {answer}",
+            self.child.id(),
+            result["conversation_id"]
+        );
         Ok(ModelOutput::Text(answer.into()))
     }
 }

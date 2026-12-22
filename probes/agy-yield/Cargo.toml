@@ -9,8 +9,8 @@ publish = false
 [dependencies]
 fleet-core = { path = "../../fleet-core" }
 fleet-simulator = { path = "../../fleet-simulator" }
+fleet-store = { path = "../../fleet-store" }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", features = ["std"] }
 serde_json = "1"
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }

@@ -4,7 +4,7 @@ use crate::native::Job;
 use fleet_core::{
     ContentBlock, JsonObject, MessageOrigin, Model, ModelCompactionResponse, ModelContext,
     ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance, ModelResponse,
-    ModelResponseChunk, ModelUsage, Models, ModelsErrorKind, Recovery, ToolKey,
+    ModelResponseChunk, ModelUsage, Models, ModelsErrorKind, Recovery, ToolCallId, ToolKey,
 };
 use futures_util::{Stream, stream};
 use std::fmt;
@@ -84,11 +84,23 @@ impl Models for Agy {
 
 #[derive(Default)]
 pub struct Host {
+    approved: Option<ToolCallId>,
     held: Option<Job>,
     last_resume: Option<(Request, ModelResponse)>,
 }
 
 impl Host {
+    pub fn recover(call_id: ToolCallId) -> Self {
+        Self {
+            approved: Some(call_id),
+            ..Self::default()
+        }
+    }
+
+    pub fn held_pid(&self) -> u32 {
+        self.held.as_ref().unwrap().pid()
+    }
+
     pub fn serve(&mut self, Generation { request, reply }: Generation) {
         let result = if let Some((previous, response)) = &self.last_resume
             && *previous == request
@@ -117,16 +129,25 @@ impl Host {
             provider_id: "scratch.agy-yield".into(),
             model_id: MODEL.into(),
         };
+        let [tool] = &context.tools[..] else {
+            return Err(Error::Unsupported("expected one tool"));
+        };
+        if context.model.name.as_ref() != MODEL
+            || !context.model.config.is_empty()
+            || tool.is_async
+            || tool.key != ToolKey::Tool("stock".into())
+        {
+            return Err(Error::Unsupported("unexpected model or tool"));
+        }
         let mut job = if let Some(cursor) = &request.continuation {
             let [ModelInput::ToolResult(result), delta @ ..] = &request.input[..] else {
                 return Err(Error::InvalidContinuation);
             };
-            let job = self.held.as_ref().ok_or(Error::InvalidContinuation)?;
-            if cursor.provenance != provenance
-                || cursor.token != result.call_id.as_ref()
-                || job.token() != cursor.token
-                || &job.context != context
-            {
+            let (conversation, call_id) = cursor
+                .token
+                .split_once('/')
+                .ok_or(Error::InvalidContinuation)?;
+            if cursor.provenance != provenance || call_id != result.call_id.as_ref() {
                 return Err(Error::InvalidContinuation);
             }
             let steer = delta.iter().map(user).collect::<Result<Vec<_>, _>>()?;
@@ -138,28 +159,34 @@ impl Host {
                 return Err(Error::Unsupported("structured result"));
             }
             self.last_resume = None;
-            let mut job = self.held.take().unwrap();
-            job.resume(text, output.is_error, &steer)
-                .map_err(Error::Native)?;
-            job
+            if let Some(job) = &self.held {
+                if job.token() != cursor.token || &job.context != context {
+                    return Err(Error::InvalidContinuation);
+                }
+                let mut job = self.held.take().unwrap();
+                job.resume(text, output.is_error, &steer)
+                    .map_err(Error::Native)?;
+                job
+            } else if self.approved.as_ref() == Some(&result.call_id) && !output.is_error {
+                self.approved = None;
+                Job::recover(context, conversation, call_id, text, &steer).map_err(Error::Native)?
+            } else {
+                return Err(Error::Unsupported("interrupted job needs explicit resume"));
+            }
         } else {
-            let ([item], [tool]) = (&request.input[..], &context.tools[..]) else {
-                return Err(Error::Unsupported("expected fresh prompt and one tool"));
+            let [item] = &request.input[..] else {
+                return Err(Error::Unsupported("expected fresh prompt"));
             };
-            if self.held.is_some()
-                || context.model.name.as_ref() != MODEL
-                || !context.model.config.is_empty()
-                || tool.is_async
-                || tool.key != ToolKey::Tool("stock".into())
-            {
-                return Err(Error::Unsupported("unexpected job or tool"));
+            if self.held.is_some() || self.approved.is_some() {
+                return Err(Error::Unsupported("not a fresh job"));
             }
             Job::start(context, user(item)?).map_err(Error::Native)?
         };
         let block = job.next().map_err(Error::Native)?;
-        let continuation_token = if let ModelOutput::ToolCall(call) = &block {
+        let continuation_token = if matches!(block, ModelOutput::ToolCall(_)) {
+            let token = job.token();
             self.held = Some(job);
-            Some(call.id.to_string())
+            Some(token)
         } else {
             None
         };
