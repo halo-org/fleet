@@ -24,7 +24,7 @@ impl GuestChild for children::Child {
 pub fn spawn(cwd: String, command: WorkspaceCommand) -> Result<Child, WorkspacesError> {
     process::spawn(&process::Command {
         pipe_stdin: command.pipe_stdin,
-        timeout_ms: Some(command.timeout_ms),
+        timeout_ms: command.timeout_ms,
         output_limit: command.output_limit,
         program: command.program,
         args: command.args,

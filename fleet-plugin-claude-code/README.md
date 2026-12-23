@@ -24,10 +24,10 @@ builds locally with `cargo plugins` but is excluded from OCI publication.
   It also checks the initialization message. Keep executables immutable. No npm,
   package cache, workspace scripts, service or special image is required.
 - Use a clean environment, writable private workspace and persistent private `HOME`.
-  Only trusted provider processes may write there. The backend must enforce command
-  deadlines and kill the whole process group on leader exit, command cancellation,
-  client loss or revocation, including a lost spawn response. A backend that only
-  kills the direct child on drop is insufficient. Drain workers before disposal.
+  Only trusted provider processes may write there. The backend must support commands
+  without a deadline and kill the whole process group on leader exit, cancellation,
+  client loss or revocation, including a lost spawn response. Killing only the
+  direct child on drop is insufficient. Drain workers before disposal.
   Limit disk, memory, processes and network access. Forks copy history. Agent
   directories separate sessions but are not a security boundary.
 - Provide authorized native authentication only where permitted. Claude Code uses
@@ -101,20 +101,20 @@ or socket is involved. Each connection carries one request (up to 64 MiB) and
 streams previews. Node reads one JSON line at a time and terminates each sequence
 of response lines with NUL. The Wasm guest requires a complete response and
 successful transport before `ResponseEnd`. Responses are limited to 32 MiB.
-A worker serializes its agent's steps, retires after 30 idle seconds and drops
-and cancels the command on shutdown, transport failure, in-flight disconnect or
-a nine-minute step timeout. After 50 minutes it also tries to retire between
-steps. The one-hour command deadline can still interrupt a step. Loss of a child
-can fail a request. Fleet handles retries, not the transport. Cancellation does
-not prove remote inference stopped.
+A worker serializes its agent's steps and retires after 30 idle seconds. It drops
+and cancels the command on retirement, shutdown, transport failure or in-flight
+disconnect. Fleet sets no worker lifetime or step deadline. A stuck query can
+wait indefinitely. Native, service and transport limits still apply. Fleet handles
+retries, not the transport. Cancellation does not prove remote inference stopped.
 
 The adapter disables built-in tools, ambient settings and MCP discovery, hooks from
 settings, memory, automatic compaction, tool search and slash commands. It uses
 verbatim composed input and a custom system prompt. These are not security boundaries.
 Managed policy and CLI reminders, including environment details, may still apply.
-The turn limit and reduced retries do **not** guarantee a single HTTP request or
-bound charges. The adapter rejects extra visible model streams, but cannot undo
-inference. Incomplete, truncated or unexpected stops are errors, not completed
+Only compaction sets `maxTurns` (one). Normal queries have no Fleet turn cap.
+Reduced retries do **not** guarantee a single HTTP request or bound charges.
+The adapter rejects extra visible model streams, but cannot undo inference.
+Incomplete, truncated or unexpected stops are errors, not completed
 Fleet turns. Usage comes from the current streamed message, including cache reads
 and writes, not the cumulative query result.
 
@@ -145,9 +145,12 @@ A text-only response also requires the SDK's successful end-turn result.
   after end-turn or for a complete batch of short, successful single-text results
   (including structured JSON rendered as text). This conservative cutoff of 8,000
   characters avoids relying on native MCP rendering of large, multipart or error
-  results. Discard the live query on cancellation, expiry or after 64 steps.
-  The short lease is deliberately below the native MCP timeout. If a client loses
-  the response, an identical request with a continuation can replay the last
+  results. Discard the live query on cancellation or after 30 seconds parked.
+  The lease does not run during generation. The adapter sets no MCP callback
+  timeout. Claude Code can send progress heartbeats for a Fleet call while
+  still streaming sibling calls. These do not complete or cancel the step.
+  Native cancellation still closes the query. If a client loses the
+  response, an identical request with a continuation can replay the last
   parked step without reopening the gate. There is no durable generation ID.
   Without a parent token, identical input need not
   identify the same step. Those requests, and retries after expiry or restart,
@@ -191,7 +194,8 @@ workspace, a cleared environment, only Node and Claude on `PATH` and a dummy key
 A synthetic Messages endpoint checks the requests. Only the ignored tests bind a
 fixed workspace using the host plugin for files and Fleet's process group runner
 for commands. The fixture kills Node after Fleet commits a batch, checks that its
-CLI dies too and inspects the restored request. It also checks warm reuse, stale
-bundle replacement, cancellation, expiry, queue, role changes, usage, compaction
-and streaming. Further checks drive the staged module directly. This same-user
+CLI dies too and inspects the restored request. It also checks a step longer than
+the idle lease, warm reuse beyond 64 calls, stale bundle replacement,
+cancellation, expiry, queue, role changes, usage, compaction and streaming.
+Further checks drive the staged module directly. This same-user
 fixture is **not** a deployment backend. No live inference, sign-in or cloud is tested.

@@ -182,7 +182,6 @@ export class Job {
   }
 
   async close() {
-    clearTimeout(this.timer);
     this.disconnect?.();
     this.events.destroy();
     this.kill();

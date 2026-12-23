@@ -593,7 +593,7 @@ mod tests {
             env: Vec::new(),
             cwd: None,
             pipe_stdin: false,
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
             output_limit: Some(1),
         };
         run(async |accessor| {

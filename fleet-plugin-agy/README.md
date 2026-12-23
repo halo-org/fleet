@@ -47,11 +47,12 @@ for a title. That extra request is not included in reported prompt usage.
   short, executable workspace path without `:` for Unix sockets and local
   durable storage with atomic directory creation, rename and fsync. Node's
   resolved path must fit a Linux shebang (at most 250 bytes, no whitespace).
-- The backend **must** kill the whole command process group on leader exit,
-  cancellation, timeout, provider loss or revocation, including loss during
-  spawn. A backend that kills only the direct child (including the default host
-  workspace) is insufficient. The isolated test uses Fleet's group spawn for
-  the owner. There is no production binding.
+- The backend **must** support commands without a deadline and kill the
+  whole command process group on leader exit, cancellation, timeout, provider
+  loss or revocation, including loss during spawn. A backend that kills only
+  the direct child (including the default host workspace) is insufficient.
+  The isolated test uses Fleet's group spawn for the owner. There is no
+  production binding.
 - Provide authorized native authentication **separately**. The worker uses clean
   per-agent homes, a minimal environment, updates disabled and no
   inherited credentials. No credential discovery, auth transport or sign-in is
@@ -116,7 +117,7 @@ not a distributed lease. Fence old processes before moving or restoring state.
 Use graceful provider shutdown. Closing stdin stops admission and closes the
 owner's connections. It kills and waits for agy before removing the lock. The
 bundled MCP and hook relays exit on socket EOF. No subprocess is detached.
-Drain before replacement or the 30-day owner command deadline. Losing a live
+Drain before replacement. The owner has no scheduled expiry. Losing a live
 callback requires reconciliation, not automatic replay.
 
 **After a crash the lock stays in place.** There is no expiry, PID probe or
@@ -135,7 +136,7 @@ with `ends_turn = false`. Synchronous calls still block, async calls do not.
 Steering, interrupts, compaction and role changes can intervene. There is no
 new yield budget. A non-progressing provider can starve queued input.
 
-1. Each `generate` spawns one bounded relay through workspace children. It sends
+1. Each `generate` spawns one relay through workspace children. It sends
    one request and streams newline-delimited frames. A successful exit and a
    complete terminal frame are both required. The worker outlives the relay and
    generation instance. It initializes protocol 1 with empty client capabilities,
@@ -234,7 +235,7 @@ after the last turn end belongs to the new prompt.
   boundary stays in Fleet. The replacement session does **not** inherit
   earlier native conversation history. This does not undo tool effects.
   The worker receives no immediate cancellation signal: without another
-  generation a job may remain until shutdown or its deadline. If a held RPC
+  generation a job may remain until shutdown. If a held RPC
   has already been lost by then, even an interrupt cannot bypass reconciliation.
   Before delivery, a changed request can supersede an unsubmitted replacement
   only for the same interrupted token and call.
@@ -255,11 +256,14 @@ after the last turn end belongs to the new prompt.
   provider that can rebuild from Fleet history. No automatic repair of a lost
   RPC, transcript rewriting or resubmission of tool data as a user request.
   Transport retries can reconnect; dropping a stream does not cancel a job.
-  Jobs are bounded to 30 minutes, a generation to nine minutes in the worker,
-  the relay to ten minutes and 32 MiB per output pipe. Worker input lines are
-  limited to 16 MiB. JSON numbers outside JavaScript's safe integer range
-  are rejected, including in tool schemas and native events. There is no
-  exactly-once billing or effect guarantee.
+  The worker allows 30 seconds to receive the request and 60 seconds for native
+  startup. Fleet sets no deadline for a job, generation or relay. A hung step
+  can block even a replacement after an interrupt: requests for the same agent
+  run serially. An abandoned callback can keep the CLI alive until shutdown.
+  Native, service and transport limits still apply. Relay output is limited to 32 MiB
+  per pipe and worker input lines to 16 MiB. JSON numbers outside JavaScript's
+  safe integer range are rejected, including in tool schemas and native events.
+  There is no exactly-once billing or effect guarantee.
 - A turn end does not resolve uncertain delivery, a cached response ahead of
   Fleet, a lost callback or a divergent retry. Keep the journal and native
   home intact. Do not delete files to force another attempt. An accidental

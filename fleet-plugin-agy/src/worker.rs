@@ -37,7 +37,6 @@ impl Guest for Agy {
     async fn run(_: Vec<u8>, incoming: Listener) -> Result<(), String> {
         let binding = workspace_access::open().await.map_err(|e| e.message)?;
         let mut command = crate::child::command(include_str!("../runtime/bootstrap.mjs"));
-        command.timeout_ms = 30 * 24 * 60 * 60 * 1000;
         command.output_limit = Some(64 * 1024);
         let id = command.id.clone();
         let child = workspace_access::spawn(binding.clone(), false, command)

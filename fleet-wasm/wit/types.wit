@@ -481,7 +481,8 @@ interface types {
         /// Whether to keep stdin open for writes. Otherwise the child starts at EOF.
         pipe-stdin: bool,
         /// Execution deadline in milliseconds from launch, independent of reads.
-        timeout-ms: u64,
+        /// None requests no deadline. Backend limits may still apply.
+        timeout-ms: option<u64>,
         /// Maximum bytes per pipe, or none for lossless output.
         /// Retain the first ceil(limit/2) and last floor(limit/2) bytes.
         output-limit: option<u64>,

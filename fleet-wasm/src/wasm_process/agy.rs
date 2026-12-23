@@ -59,6 +59,7 @@ impl WorkspaceAccess for Fixed {
         assert_eq!(binding, &self.binding);
         assert!(!retry && command.pipe_stdin && command.cwd.is_none());
         assert_eq!(command.program, "node");
+        assert_eq!(command.timeout_ms, None);
         if !command.env.is_empty() {
             return self.host.spawn(&self.binding.context, retry, command).await;
         }
@@ -75,7 +76,7 @@ impl WorkspaceAccess for Fixed {
             inherit_env: true,
             env: Vec::new(),
             pipe_stdin: true,
-            timeout_ms: Some(command.timeout_ms),
+            timeout_ms: command.timeout_ms,
             output_limit: command.output_limit,
         })
         .unwrap();

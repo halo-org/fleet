@@ -41,7 +41,10 @@ export async function consume(session, previous, emit) {
   while (true) {
     const { value: m, done } = await query.next();
     check(!done, 'Incomplete Claude query');
-    check(!m.parent_tool_use_id && !m.aborted && !m.supersedes?.length && !m.abandoned_blocks &&
+    const heartbeat = m.type === 'tool_progress' && m.heartbeat === true && m.session_id === session.id &&
+      !m.subagent_type && !m.subagent_retry && [...calls, ...(previous?.calls ?? [])].some(call =>
+        call.id === m.parent_tool_use_id && call.name === m.tool_name);
+    check((!m.parent_tool_use_id || heartbeat) && !m.aborted && !m.supersedes?.length && !m.abandoned_blocks &&
       !['compact_boundary', 'model_refusal_fallback'].includes(m.subtype), 'Unexpected Claude stream');
     if (m.type === 'system' && m.subtype === 'init') {
       check(!message && m.claude_code_version === CLAUDE_CODE_VERSION &&

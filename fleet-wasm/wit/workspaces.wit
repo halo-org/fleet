@@ -49,7 +49,7 @@ interface workspaces {
     ///
     /// is-retry indicates that this execution may have been attempted before. An earlier attempt
     /// may still be running or may have completed. Reuse the command ID when retrying.
-    /// Enforce timeout from launch even if the caller is idle. Timeout and nonzero exit
+    /// Enforce any requested timeout from launch even if the caller is idle. Timeout and nonzero exit
     /// are terminal child events, not provider failures.
     /// Cancelling the call does not guarantee that the program stops.
     /// A retry that could repeat effects returns unsafe-to-retry.

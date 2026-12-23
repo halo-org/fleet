@@ -289,7 +289,7 @@ fn references_load_each_roles_parameters_and_compose_views() {
             env: BTreeMap::new(),
             cwd: None,
             pipe_stdin: false,
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
             output_limit: None,
         };
         access.spawn(&second, false, &command).await.unwrap();

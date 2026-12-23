@@ -62,7 +62,7 @@ fn command(name: &str) -> WorkspaceCommand {
         env: BTreeMap::new(),
         cwd: None,
         pipe_stdin: false,
-        timeout_ms: 5000,
+        timeout_ms: Some(5000),
         output_limit: None,
     }
 }
@@ -206,7 +206,7 @@ async fn idle_timeout(registry: &WasmRegistry, context: &WorkspaceContext) {
         "-c".into(),
         "printf abcdefghi; sleep 0.6; echo late >> ran".into(),
     ];
-    cmd.timeout_ms = 250;
+    cmd.timeout_ms = Some(250);
     cmd.output_limit = Some(5);
     let child = registry.spawn(context, false, &cmd).await.unwrap();
     tokio::time::sleep(core::time::Duration::from_millis(800)).await;
@@ -250,6 +250,7 @@ async fn interactive(registry: &WasmRegistry, context: &WorkspaceContext) {
     drop(fixed);
 
     cmd.id = "interactive".into();
+    cmd.timeout_ms = None;
     let child = registry.spawn(context, false, &cmd).await.unwrap();
     child.send(Some(Vec::new())).await.unwrap();
     child.send(Some(b"world\n".to_vec())).await.unwrap();

@@ -185,9 +185,6 @@ impl Sprite {
     }
 
     /// Returns the request running a command through the wrapper.
-    ///
-    /// Sprites 2 ends an exec after its `timeout_ms`, so this lowers the command's timeout to
-    /// leave the wrapper time to report it.
     fn exec_request(&self, mut command: Command, cwd: &str) -> Result<Request, WorkspacesError> {
         command.timeout_ms = self.timeout(command.timeout_ms);
         let timeout = command.timeout_ms;
@@ -195,20 +192,26 @@ impl Sprite {
         Ok(self.script(&["bash", "-c"], crate::exec::SCRIPT, &body, timeout))
     }
 
-    fn timeout(&self, timeout_ms: u64) -> u64 {
+    /// Leave the wrapper time to report the timeout before Sprites 2 ends the exec.
+    fn timeout(&self, timeout_ms: Option<u64>) -> Option<u64> {
         if self.api_beta.is_some() {
-            timeout_ms.min(EXEC_TIMEOUT_MS.saturating_sub(REPORT_MS))
+            let limit = EXEC_TIMEOUT_MS.saturating_sub(REPORT_MS);
+            Some(timeout_ms.map_or(limit, |ms| ms.min(limit)))
         } else {
             timeout_ms
         }
     }
 
-    fn script(&self, interpreter: &[&str], script: &str, input: &[u8], timeout_ms: u64) -> Request {
+    fn script(
+        &self,
+        interpreter: &[&str],
+        script: &str,
+        input: &[u8],
+        timeout_ms: Option<u64>,
+    ) -> Request {
         let parameter = if self.api_beta.is_some() {
-            format!(
-                "&timeout_ms={}",
-                timeout_ms.saturating_add(REPORT_MS).min(EXEC_TIMEOUT_MS)
-            )
+            let timeout = timeout_ms.map_or(EXEC_TIMEOUT_MS, |ms| ms.saturating_add(REPORT_MS));
+            format!("&timeout_ms={}", timeout.min(EXEC_TIMEOUT_MS))
         } else {
             String::new()
         };
@@ -219,6 +222,7 @@ impl Sprite {
         );
         let timeouts = Timeouts {
             first_byte: timeout_ms
+                .unwrap_or_default()
                 .saturating_mul(1_000_000)
                 .saturating_add(60 * SECOND),
             between_bytes: 60 * SECOND,
@@ -397,7 +401,7 @@ fn command(program: &str, args: &[&str]) -> Command {
         args: args.iter().map(|&arg| arg.to_owned()).collect(),
         env: vec![("LC_ALL".into(), "C".into())],
         stdin: Vec::new(),
-        timeout_ms: FILE_TIMEOUT_MS,
+        timeout_ms: Some(FILE_TIMEOUT_MS),
         output_limit: u64::MAX,
     }
 }
@@ -661,10 +665,19 @@ mod tests {
     }
 
     #[test]
+    fn only_sprites_2_limits_commands_without_a_deadline() {
+        let original = Sprite::new("dev".into(), None);
+        let beta = Sprite::new("dev".into(), Some("2026-12-01".into()));
+
+        assert_eq!(original.timeout(None), None);
+        assert_eq!(beta.timeout(None), Some(590_000));
+    }
+
+    #[test]
     fn exec_requests_keep_sprites_1_timeouts() {
         let sprite = Sprite::new("dev".into(), None);
         let command = Command {
-            timeout_ms: 1_800_000,
+            timeout_ms: Some(1_800_000),
             ..command("true", &[])
         };
 
@@ -695,7 +708,7 @@ mod tests {
 
         for (timeout_ms, parameter, timeout, first_byte_ms) in cases {
             let command = Command {
-                timeout_ms,
+                timeout_ms: Some(timeout_ms),
                 ..command("true", &[])
             };
 

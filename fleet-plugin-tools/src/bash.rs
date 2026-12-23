@@ -197,7 +197,7 @@ pub async fn execute(
         env: Vec::new(),
         cwd: input.cwd,
         pipe_stdin: false,
-        timeout_ms: timeout,
+        timeout_ms: Some(timeout),
         output_limit: Some(config.output_limit.unwrap_or(65_536)),
     };
     if needs_checkpoint {

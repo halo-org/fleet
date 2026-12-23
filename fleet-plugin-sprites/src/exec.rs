@@ -8,7 +8,7 @@ pub struct Command {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub stdin: Vec<u8>,
-    pub timeout_ms: u64,
+    pub timeout_ms: Option<u64>,
     pub output_limit: u64,
 }
 
@@ -65,7 +65,10 @@ else
 fi
 x() { unset -v -- a e "${@%%=*}"; [ "$#" = 0 ] || export -- "$@"; }
 (set -- "${a[@]}"; x "${e[@]}" 2>/dev/null || { echo 'could not set environment variables' >&2; exit 125; }; exec env -- "$@") <&0 9>&- >"$d/1" 2>"$d/2" & p=$!
-(if [ -n "$id" ]; then
+(if [ -z "$t" ]; then
+    [ -n "$id" ] || exit 0
+    IFS= read -r <&9
+elif [ -n "$id" ]; then
     IFS= read -r -t "$t" <&9 || : >"$d/t"
 else
     sleep "$t"; : >"$d/t"
@@ -76,7 +79,8 @@ kill -0 "$$" || rm -rf -- "$d") >/dev/null 2>&1 & w=$!
 trap 'rm -f -- "$d/1" "$d/2" "$d/t"' EXIT
 wait "$p"; s=$?
 trap 'rm -rf -- "$d"' EXIT
-kill -- -"$w" -"$k" 2>/dev/null; wait
+if [ -n "$t$id" ]; then kill -- -"$w" 2>/dev/null; fi
+kill -- -"$k" 2>/dev/null; wait
 if [ -e "$d/t" ]; then echo timeout; else echo "exit $s"; fi
 for f in "$d/1" "$d/2"; do
 z=$(stat -c %s -- "$f"); echo "$z"; h=$((z>l?l-l/2:z)); r=$((z>l?l/2:0))
@@ -114,11 +118,9 @@ pub fn body(command: Command, cwd: &str) -> Result<Vec<u8>, WorkspacesError> {
             format!("environment variable names must be shell variable names: {name}"),
         ));
     }
-    let timeout = format!(
-        "{}.{:03}",
-        command.timeout_ms.div_euclid(1000),
-        command.timeout_ms.rem_euclid(1000),
-    );
+    let timeout = command.timeout_ms.map_or_else(String::new, |ms| {
+        format!("{}.{:03}", ms.div_euclid(1000), ms.rem_euclid(1000))
+    });
     let mut fields = vec![
         timeout,
         command
@@ -265,7 +267,7 @@ mod tests {
             args: vec!["%s\n".into(), "a b".into()],
             env: vec![("NAME".into(), "a=b".into())],
             stdin: b"input".to_vec(),
-            timeout_ms: 1500,
+            timeout_ms: Some(1500),
             output_limit: 100,
         }
     }
@@ -278,6 +280,35 @@ mod tests {
             body,
             b"1.500\x00100\x00/home/sprite\x001\x00NAME=a=b\x003\x00printf\x00%s\n\x00a b\x001\x00input",
         );
+    }
+
+    #[test]
+    fn body_distinguishes_no_deadline_from_an_immediate_timeout() {
+        let mut cmd = command();
+        cmd.timeout_ms = None;
+        let unbounded = body(cmd, "/").unwrap();
+        let mut cmd = command();
+        cmd.timeout_ms = Some(0);
+        let immediate = body(cmd, "/").unwrap();
+
+        assert!(unbounded.starts_with(b"\0"));
+        assert!(immediate.starts_with(b"0.000\0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wrapper_waits_for_a_command_without_a_deadline() {
+        let command = Command {
+            id: String::new(),
+            program: "sleep".into(),
+            args: vec!["0.1".into()],
+            timeout_ms: None,
+            ..command()
+        };
+
+        let output = parse(&local(command, "/")).unwrap();
+
+        assert!(matches!(output.exit, WorkspaceExit::Code(0)));
     }
 
     #[test]
@@ -374,7 +405,7 @@ mod tests {
                 "-c".into(),
                 "(touch started; sleep 1; touch finished) & wait".into(),
             ],
-            timeout_ms: 5000,
+            timeout_ms: Some(5000),
             ..command()
         };
         let cancel = || {

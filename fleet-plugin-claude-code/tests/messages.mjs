@@ -50,7 +50,8 @@ const server = createServer(async (req, res) => {
       send('content_block_stop', { index });
       continue;
     }
-    if (index && block.id) await new Promise(resolve => setTimeout(resolve, 300));
+    // Hold the first callback past the idle lease and the CLI's first heartbeat.
+    if (index && block.id) await wait(block === three ? 31_000 : 300);
     const plain = typeof block === 'string';
     send('content_block_start', { index, content_block: plain ? { type: 'text', text: '' }
       : { type: 'tool_use', id: block.id, name: block.name, input: {} } });
@@ -259,6 +260,18 @@ const update = blocks(requests.at(-1)).slice(-2);
 assert.equal(update[0].tool_use_id, square.id);
 assert.equal(update[0].content[0].text, 'committed');
 assert.equal(update[1].text, 'steering');
+
+let chain = request;
+let warm;
+for (let i = 0; i < 65; i++) {
+  const call = { ...square, id: `toolu_chain_${i}` };
+  const reply = await step(chain, call);
+  assert(reply.token, JSON.stringify(reply));
+  warm ??= checkpoint(reply).session;
+  assert.equal(checkpoint(reply).session, warm);
+  chain = { ...request, continuation: reply.token, input: [resultOf(call, '289')] };
+}
+assert.equal(checkpoint(await step(chain, 'done')).session, warm);
 child.stdin.end();
 assert.equal((await once(child, 'exit'))[0], 0);
 assert.equal(replies.length, 0);

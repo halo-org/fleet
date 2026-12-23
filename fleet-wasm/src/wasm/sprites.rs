@@ -184,7 +184,7 @@ async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
         cwd: Some("/".into()),
         env: BTreeMap::from([("VAR".into(), "override".into())]),
         pipe_stdin: true,
-        timeout_ms: 5000,
+        timeout_ms: Some(5000),
         output_limit: None,
     };
     let spawn = async |cmd: &WorkspaceCommand| {
@@ -304,7 +304,7 @@ async fn deadlines(
     command.id = "timeout".into();
     command.args = vec!["-c".into(), "printf abcdefghi; sleep 10".into()];
     command.output_limit = Some(5);
-    command.timeout_ms = 250;
+    command.timeout_ms = Some(250);
     let child = spawn(&command).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     for event in [
@@ -317,7 +317,7 @@ async fn deadlines(
     }
 
     command.id = "cancel".into();
-    command.timeout_ms = 5000;
+    command.timeout_ms = None;
     command.output_limit = Some(1);
     let child = spawn(&command).await;
     assert_eq!(
