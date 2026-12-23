@@ -11,17 +11,26 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true, features = ["alloc"] }
 bytes.workspace = true
 fleet-core.workspace = true
 fleet-kit.workspace = true
 futures-channel = { workspace = true, features = ["std", "sink"] }
 futures-util = { workspace = true, features = ["std", "sink"] }
+getrandom.workspace = true
 http = { workspace = true, features = ["std"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+ring.workspace = true
 serde_json = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-websockets = { workspace = true, features = ["client", "getrandom", "ring"] }
 wasmtime = { workspace = true, features = ["anyhow", "async", "component-model", "component-model-async", "cranelift", "parallel-compilation", "pooling-allocator", "runtime", "std"] }
 wasmtime-wasi = { workspace = true, features = ["p3"] }
 wasmtime-wasi-http = { workspace = true, features = ["default-send-request", "p3"] }
+webpki-roots.workspace = true
 wit-component.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -30,8 +39,7 @@ tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 form_urlencoded = { workspace = true, features = ["std"] }
-http-body-util.workspace = true
-hyper.workspace = true
 fleet-store = { workspace = true, features = ["blobs", "roles", "subagents", "tool-calls"] }
 fleet-workspaces.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util", "time"] }
+tokio-websockets = { workspace = true, features = ["server"] }

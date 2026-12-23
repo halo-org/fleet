@@ -73,6 +73,7 @@ fn requirements() -> RequiredAccess {
     RequiredAccess {
         blobs: false,
         http: Vec::new(),
+        websockets: Vec::new(),
         filesystem: vec![Mount {
             guest_path: "/state".into(),
             read_only: false,

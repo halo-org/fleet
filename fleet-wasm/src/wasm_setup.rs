@@ -14,6 +14,8 @@ pub struct WasmRequirements {
     pub blobs: bool,
     /// Origins that outgoing HTTP requests use, as written.
     pub http: Vec<String>,
+    /// Origins that outgoing WebSocket connections use, as written.
+    pub websockets: Vec<String>,
     /// Directories the provider needs.
     pub filesystem: Vec<WasmRequiredMount>,
     /// Programs the provider needs to run.
@@ -90,6 +92,7 @@ impl From<setup::RequiredAccess> for WasmRequirements {
         Self {
             blobs: requirements.blobs,
             http: requirements.http,
+            websockets: requirements.websockets,
             filesystem: requirements
                 .filesystem
                 .into_iter()

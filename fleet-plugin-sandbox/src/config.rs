@@ -59,6 +59,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     Ok(RequiredAccess {
         blobs: false,
         http: Vec::new(),
+        websockets: Vec::new(),
         filesystem: Vec::new(),
         process: ProcessAccess::None,
         workers: true,

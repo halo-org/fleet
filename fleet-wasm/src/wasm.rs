@@ -4,7 +4,7 @@ use crate::{
         agents, blobs, call_state, children, configuration, credentials, media, process, registry,
         roles,
         setup::{SetupProvider, SetupProviderPre},
-        skills, tool_access, tool_calls, workers, workspace_access,
+        skills, tool_access, tool_calls, websockets, workers, workspace_access,
     },
 };
 use core::time::Duration;
@@ -254,6 +254,8 @@ impl Wasm {
         wasmtime_wasi::p3::random::add_to_linker(&mut linker).map_err(WasmError::runtime)?;
         wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker).map_err(WasmError::runtime)?;
         wasmtime_wasi_http::p3::add_to_linker(&mut linker).map_err(WasmError::runtime)?;
+        websockets::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(WasmError::runtime)?;
         workers::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;
         children::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
@@ -314,6 +316,9 @@ impl WasmComponent {
 
 #[cfg(test)]
 mod sprites;
+
+#[cfg(test)]
+mod websocket;
 
 #[cfg(test)]
 mod tests {

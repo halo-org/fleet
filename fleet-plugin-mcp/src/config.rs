@@ -178,6 +178,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     Ok(RequiredAccess {
         blobs: true,
         http: vec![config.origin()],
+        websockets: Vec::new(),
         filesystem: Vec::new(),
         process: ProcessAccess::None,
         workers: false,

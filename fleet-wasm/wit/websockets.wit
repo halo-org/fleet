@@ -1,0 +1,53 @@
+/// Outgoing WebSockets. No redirects, replay or automatic reconnection.
+interface websockets {
+    variant message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    /// The challenge is untrusted response data for credentials.reject. Do not log it.
+    record rejection {
+        status: u16,
+        challenge: option<string>,
+    }
+
+    /// The reason is untrusted peer data, at most 123 bytes. Do not log it.
+    record close-status {
+        code: u16,
+        reason: string,
+    }
+
+    variant fault {
+        denied,
+        invalid-request,
+        rejected(rejection),
+        timeout,
+        busy,
+        too-large,
+        closed(option<close-status>),
+        transport,
+    }
+
+    /// One send and one receive may be pending together. Messages are at most
+    /// 1 MiB each. Drop disconnects. A cancelled receive can lose a message.
+    /// After a cancelled send, keep reading but don't send again. An interrupted
+    /// write may still reach the peer.
+    resource socket {
+        /// Flushes a message, or starts the close handshake for none.
+        /// Success does not acknowledge application delivery.
+        send: async func(data: option<message>) -> result<_, fault>;
+
+        /// Reads a message or reports close with the peer's optional status.
+        /// Keep reading to service control frames, including after sending close.
+        receive: async func() -> result<message, fault>;
+    }
+
+    /// Opens one connection to an approved wss origin. Keep secrets out of URLs.
+    /// Extra headers may supply authorization and an API version, not handshake fields.
+    connect: async func(url: string, headers: list<tuple<string, string>>) -> result<socket, fault>;
+}
+
+/// A host that opens outgoing WebSockets.
+world websocket-host {
+    import websockets;
+}

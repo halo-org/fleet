@@ -3,11 +3,6 @@ use crate::{Wasm, WasmCapabilities, WasmEnvironment, WasmRegistry};
 use core::assert_matches;
 use fleet_core::{Configured, ContentBlock, JsonObject, PromptContext, PromptOutput, Prompts as _};
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-    sync::OnceLock,
-};
 
 fn run(future: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
@@ -19,44 +14,6 @@ fn run(future: impl Future<Output = ()>) {
                 .await
                 .unwrap();
         });
-}
-
-/// Loads the worker from `FLEET_TEST_WASM`, or builds it if that is unset.
-fn component(wasm: &Wasm) -> crate::WasmComponent {
-    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes = BYTES.get_or_init(|| {
-        let directory = std::env::var_os("FLEET_TEST_WASM").map_or_else(build, PathBuf::from);
-        std::fs::read(directory.join("fleet_wasm_test_worker.wasm")).unwrap()
-    });
-    wasm.compile(bytes).unwrap()
-}
-
-fn build() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let target = root.join("target/worker-fixture");
-    let output = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args([
-            "build",
-            "--offline",
-            "--locked",
-            "-p",
-            "fleet-wasm-test-worker",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--config",
-            "profile.dev.opt-level=1",
-        ])
-        .arg("--target-dir")
-        .arg(&target)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    target.join("wasm32-unknown-unknown/debug")
 }
 
 fn provider(wasm: &Wasm, component: &crate::WasmComponent) -> crate::WasmProvider {
@@ -103,7 +60,7 @@ async fn echo(provider: &WasmRegistry, text: &str) -> String {
 #[test]
 fn fresh_calls_share_private_workers_and_stream_with_backpressure() {
     let wasm = Wasm::new().unwrap();
-    let component = component(&wasm);
+    let component = crate::test_worker::component(&wasm);
     let first = provider(&wasm, &component);
     let second = provider(&wasm, &component);
     let alias = registry(first.clone());
@@ -143,7 +100,7 @@ fn fresh_calls_share_private_workers_and_stream_with_backpressure() {
 #[test]
 fn calls_in_flight_finish_on_replaced_providers() {
     let wasm = Wasm::new().unwrap();
-    let component = component(&wasm);
+    let component = crate::test_worker::component(&wasm);
     let provider = registry(provider(&wasm, &component));
 
     run(async {
@@ -169,7 +126,7 @@ fn calls_in_flight_finish_on_replaced_providers() {
 #[test]
 fn providers_without_the_grant_load_but_cannot_connect() {
     let wasm = Wasm::new().unwrap();
-    let component = component(&wasm);
+    let component = crate::test_worker::component(&wasm);
     let denied = wasm
         .provider(&component, &JsonObject::new(), WasmCapabilities::default())
         .unwrap();
@@ -191,7 +148,7 @@ fn providers_without_the_grant_load_but_cannot_connect() {
 #[test]
 fn failed_startup_and_conflicting_initialization_are_reported() {
     let wasm = Wasm::new().unwrap();
-    let component = component(&wasm);
+    let component = crate::test_worker::component(&wasm);
     let provider = registry(provider(&wasm, &component));
 
     run(async {
@@ -246,7 +203,7 @@ fn dropping_a_call_closes_its_connection_and_retirement_is_atomic() {
 #[test]
 fn shutdown_stops_uncooperative_workers_and_prevents_restart() {
     let wasm = Wasm::new().unwrap();
-    let component = component(&wasm);
+    let component = crate::test_worker::component(&wasm);
     let provider = registry(provider(&wasm, &component));
 
     run(async {

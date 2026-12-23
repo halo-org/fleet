@@ -3109,6 +3109,7 @@ fn providers_reaching_outside_fleet_are_rejected() {
             (json!({ "process": true }), "process"),
             (json!({ "process": [{ "program": "true" }] }), "process"),
             (json!({ "http": ["https://example.com"] }), "HTTP"),
+            (json!({ "websockets": ["wss://example.com"] }), "WebSockets"),
             (
                 json!({ "filesystem": [{ "host_path": ".", "guest_path": "/", "read_only": true }] }),
                 "filesystem",
@@ -3205,6 +3206,7 @@ fn providers_are_listed_with_their_config() {
                 "capabilities": {
                     "blobs": false,
                     "http": [],
+                    "websockets": [],
                     "filesystem": [],
                     "process": false,
                     "workers": true,
@@ -3787,6 +3789,13 @@ fn previews_return_requirements_without_changing_anything() {
         let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["requirements"]["registry"], "read");
+        let request = json!({ "plugin": "fixture", "config": { "requirements": "websockets" } });
+        let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["requirements"]["websockets"],
+            json!(["wss://example.com"])
+        );
         let request = json!({ "plugin": "roles", "config": { "write": [] } });
         let (status, body) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
         assert_eq!(status, StatusCode::OK);
@@ -3796,6 +3805,7 @@ fn previews_return_requirements_without_changing_anything() {
                 "requirements": {
                     "blobs": false,
                     "http": [],
+                    "websockets": [],
                     "filesystem": [],
                     "process": false,
                     "workers": false,
@@ -3828,6 +3838,10 @@ fn previews_return_requirements_without_changing_anything() {
             (
                 json!({ "plugin": "fixture", "config": { "requirements": "origin" } }),
                 "plugin fixture returned invalid requirements: invalid HTTP origin \"example.com\"",
+            ),
+            (
+                json!({ "plugin": "fixture", "config": { "requirements": "invalid-websockets" } }),
+                "plugin fixture returned invalid requirements: invalid WebSocket origin",
             ),
             (json!({ "plugin": "missing" }), "unknown plugin missing"),
             (
@@ -4498,6 +4512,7 @@ fn plugin_previews_describe_providers_without_changing_anything() {
                 json!({
                     "blobs": false,
                     "http": [],
+                    "websockets": [],
                     "filesystem": [],
                     "process": false,
                     "workers": workers,
@@ -5857,6 +5872,7 @@ fn worker_imports() -> Value {
         "fleet:providers/call-state@0.0.0",
         "fleet:providers/configuration@0.0.0",
         "fleet:providers/tool-access@0.0.0",
+        "fleet:providers/websockets@0.0.0",
         "fleet:providers/workers@0.0.0",
         "wasi:clocks/monotonic-clock@0.3.0",
     ])

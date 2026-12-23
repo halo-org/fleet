@@ -20,6 +20,7 @@
 //! Clocks and randomness are available. The guest does not inherit environment
 //! variables or standard streams, and raw sockets are unavailable. Outgoing HTTP
 //! requests are denied unless they target an approved [`WasmOrigin`].
+//! Outgoing WebSocket connections require a separate [`WasmWebSocketOrigin`] grant.
 //! The process capability runs host programs outside the WASI sandbox, either any
 //! program or only the exact commands listed in [`WasmProcessAccess`].
 //! Blob imports delegate through [`WasmBlobs`]. Model calls have read-only access by ID.
@@ -105,6 +106,8 @@
 
 mod bindings;
 mod convert;
+#[cfg(test)]
+mod test_worker;
 mod wasm;
 mod wasm_agents;
 mod wasm_blobs;
@@ -128,6 +131,7 @@ mod wasm_tool_access;
 mod wasm_tool_calls;
 mod wasm_tool_list;
 mod wasm_tools;
+mod wasm_websockets;
 mod wasm_worker_connection;
 mod wasm_workers;
 mod wasm_workspace_access;
@@ -156,6 +160,7 @@ pub use self::{
     wasm_tool_access::WasmToolAccess,
     wasm_tool_calls::WasmToolCalls,
     wasm_tool_list::ToolList,
+    wasm_websockets::WasmWebSocketOrigin,
     wasm_workspace_access::WasmWorkspaceAccess,
 };
 

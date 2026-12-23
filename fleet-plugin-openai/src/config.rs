@@ -166,6 +166,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
             .map(|(scheme, authority)| format!("{scheme}://{authority}"))
             .into_iter()
             .collect(),
+        websockets: Vec::new(),
         filesystem: Vec::new(),
         process: ProcessAccess::None,
         workers: false,

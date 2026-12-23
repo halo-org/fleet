@@ -210,6 +210,7 @@ impl setup::Guest for CodeMode {
         Ok(RequiredAccess {
             blobs: true,
             http: Vec::new(),
+            websockets: Vec::new(),
             filesystem: Vec::new(),
             process: ProcessAccess::None,
             workers: false,

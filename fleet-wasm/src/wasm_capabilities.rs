@@ -1,6 +1,7 @@
 use crate::{
     WasmAgents, WasmBlobs, WasmCredentials, WasmError, WasmOrigin, WasmPluginRegistry,
-    WasmProcessAccess, WasmRoles, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
+    WasmProcessAccess, WasmRoles, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWebSocketOrigin,
+    WasmWorkspaceAccess,
 };
 use core::{fmt, mem};
 use std::{path::PathBuf, sync::Arc};
@@ -20,6 +21,8 @@ pub struct WasmCapabilities {
     pub workers: bool,
     /// Origins that outgoing HTTP requests may use.
     pub http: Vec<WasmOrigin>,
+    /// Origins that outgoing WebSocket connections may use. Independent of HTTP.
+    pub websockets: Vec<WasmWebSocketOrigin>,
     /// Directories available to the provider.
     pub filesystem: Vec<WasmMount>,
     /// Programs that can run with host permissions outside the WASI sandbox.

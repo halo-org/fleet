@@ -32,6 +32,7 @@ mod component {
                 Attachment, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse,
                 Tool, ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
             },
+            websockets::{self, Fault, Message},
             workers::{self, Connection, Listener},
         },
         wasi::clocks::monotonic_clock,
@@ -62,9 +63,49 @@ mod component {
         }
     }
 
+    async fn websocket() -> Result<(), Fault> {
+        let socket = websockets::connect(
+            "wss://example.com/chat?q=1".into(),
+            vec![("Authorization".into(), "Bearer offline".into())],
+        )
+        .await?;
+        let (sent, received) = future::join(
+            socket.send(Some(Message::Binary(vec![1; 128 * 1024]))),
+            socket.receive(),
+        )
+        .await;
+        sent?;
+        assert!(matches!(received?, Message::Binary(bytes) if bytes == vec![2; 128 * 1024]));
+        assert!(matches!(
+            socket.send(Some(Message::Binary(vec![0; 1_048_577]))).await,
+            Err(Fault::TooLarge)
+        ));
+        socket.send(Some(Message::Text(String::new()))).await?;
+        assert!(matches!(socket.receive().await?, Message::Text(text) if text == "done"));
+        socket.send(None).await?;
+        assert!(matches!(socket.receive().await, Err(Fault::Closed(None))));
+        Ok(())
+    }
+
     impl prompts::Guest for Component {
-        fn get(_name: String) -> impl Future<Output = Result<Option<Prompt>, String>> {
-            future::ready(Ok(None))
+        async fn get(name: String) -> Result<Option<Prompt>, String> {
+            if name == "websocket" {
+                websocket().await.map_err(|fault| match fault {
+                    Fault::Denied => "denied",
+                    Fault::TooLarge => "too large",
+                    Fault::Transport => "transport",
+                    Fault::Timeout => "timeout",
+                    Fault::Rejected(response) if response.status == 302 => "redirect",
+                    Fault::Rejected(response)
+                        if response.status == 401
+                            && response.challenge.as_deref() == Some("Basic, Bearer") =>
+                    {
+                        "unauthorized"
+                    }
+                    _ => "unexpected WebSocket fault",
+                })?;
+            }
+            Ok(None)
         }
 
         async fn render(context: PromptContext, input: String) -> Result<PromptResponse, String> {
@@ -548,6 +589,11 @@ mod component {
                     vec!["example.com".into()]
                 } else {
                     Vec::new()
+                },
+                websockets: match requirements {
+                    Some("websockets") => vec!["wss://example.com".into()],
+                    Some("invalid-websockets") => vec!["https://example.com".into()],
+                    _ => Vec::new(),
                 },
                 filesystem: Vec::new(),
                 process: ProcessAccess::None,

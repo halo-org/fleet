@@ -168,6 +168,7 @@ optional `name`:
   "requirements": {
     "blobs": true,
     "http": ["https://api.openai.com"],
+    "websockets": [],
     "filesystem": [],
     "process": false,
     "workers": false,
@@ -281,6 +282,7 @@ plugin whose providers to describe:
       "current": {
         "blobs": false,
         "http": [],
+        "websockets": [],
         "filesystem": [],
         "process": false,
         "workers": false,
@@ -297,6 +299,7 @@ plugin whose providers to describe:
       "proposed": {
         "blobs": true,
         "http": [],
+        "websockets": [],
         "filesystem": [],
         "process": false,
         "workers": false,
@@ -451,6 +454,28 @@ A host starting with `*.`, as in `https://*.example.com`, covers subdomains at
 any depth but not the domain itself. Hosts are compared as text, ignoring case.
 Requests to other origins, with userinfo or with hosts that are not domain names
 or IP addresses are denied.
+
+Approve `"websockets": ["wss://api.example.com"]` separately for
+[`fleet:providers/websockets`](../fleet-wasm/wit/websockets.wit). Only `wss` is
+allowed, with the same host and port rules as HTTPS. Neither grant implies the
+other. Use exact origins for secrets. Like HTTP, this checks names, not resolved
+addresses. A provider with credentials access can send keys to any approved origin.
+Keep secrets out of URLs. The host accepts `Authorization`, `API-Version` and
+`<vendor>-API-Version` headers (alphanumeric vendor), at most once each. This
+initial allowlist excludes routing and handshake overrides. The host handles TLS,
+upgrade and framing, not subprotocols, redirects, reconnects, listeners or raw sockets.
+
+Each Wasm store can have 16 connections including pending upgrades. A separate
+call such as cancellation gets its own store. Connect has a 30-second limit.
+Messages are limited to 1 MiB each. Read while writing to avoid backpressure
+and to drive ping and close replies. Drop disconnects without waiting for a
+handshake. It does not cancel remote work. A failed send may have arrived.
+
+When upgrading Fleet, rebuild and deploy plugins exporting `setup` with the new
+`required-access` record, including installed components and pinned hashes. Old
+provider records default to no WebSocket access. Review new requirements before
+updating their grants. Older servers cannot read records with the new field.
+
 Credentials enables access to that provider's saved credentials.
 Filesystem access uses a `filesystem` array of mounts, whose host paths are
 relative to the config directory:
@@ -713,7 +738,7 @@ format and keeps every store in memory, so each start is fresh. Bundled plugins 
 be local, and plugins cannot be installed or previewed from URLs. Providers may use
 only capabilities provided by Fleet: blobs,
 credentials, workers, roles, skills, agents, tool calls, the registry and workspace providers. Providers
-approved for HTTP, filesystem or process access are rejected, whether they are
+approved for HTTP, WebSocket, filesystem or process access are rejected, whether they are
 written through the API or stored on startup. Plugins that only import those
 interfaces still load. Push notifications are unavailable.
 
