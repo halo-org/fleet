@@ -301,7 +301,7 @@ impl<H, C, B> OpenAiModels<H, C, B> {
                 execution: "client",
             });
         }
-        if persistent {
+        if persistent && matches!(self.service, Service::Api) {
             tools.push(api::Tool::Clock { r#type: "clock" });
         }
 

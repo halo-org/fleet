@@ -282,7 +282,7 @@ fn codex_requests_persistent_reasoning_for_compaction_and_generation() {
             request["reasoning"]["experimental"]["persistent"]["deadline"],
             "24h"
         );
-        assert_eq!(request["tools"][1], json!({ "type": "clock" }));
+        assert_eq!(request["tools"], json!([{ "type": "web_search" }]));
     }
 }
 
