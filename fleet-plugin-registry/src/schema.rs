@@ -36,6 +36,9 @@ pub fn capabilities(description: &str) -> Value {
                 "Origins outgoing HTTP requests may use, such as https://api.example.com or \
                  https://*.example.com for its subdomains.",
             ),
+            "websockets": strings(
+                "Origins outgoing WebSockets may use, such as wss://api.example.com. Independent of HTTP.",
+            ),
             "filesystem": {
                 "type": "array",
                 "description": "Host directories visible to the provider.",

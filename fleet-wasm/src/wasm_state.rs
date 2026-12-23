@@ -4,8 +4,10 @@ use crate::{
     bindings::{configuration, credentials, process},
     wasm_roles::WasmAgentRoles,
     wasm_skills::WasmAgentSkills,
+    wasm_websockets::WasmWebSockets,
 };
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use wasmtime::{
     Engine, Store, StoreLimits,
     component::{Accessor, HasSelf, ResourceTable},
@@ -19,6 +21,7 @@ pub struct WasmEnvironment {
     pub config: Arc<str>,
     pub filesystem: WasiFilesystemCtx,
     pub origins: WasmOrigins,
+    pub websockets: WasmWebSockets,
     pub process: Arc<WasmProcessAccess>,
     pub credentials: Option<WasmCredentials>,
     pub agents: Option<WasmAgents>,
@@ -45,6 +48,8 @@ pub struct WasmState {
     wasi: WasiCtx,
     http: WasiHttpCtx,
     origins: WasmOrigins,
+    websockets: WasmWebSockets,
+    socket_slots: Arc<Semaphore>,
     process: Arc<WasmProcessAccess>,
     granted: Arc<[WasmCapability]>,
     table: ResourceTable,
@@ -56,6 +61,7 @@ impl WasmState {
             config,
             filesystem,
             origins,
+            websockets,
             process,
             credentials,
             agents,
@@ -84,6 +90,8 @@ impl WasmState {
             wasi,
             http: WasiHttpCtx::new(),
             origins,
+            websockets,
+            socket_slots: Arc::new(Semaphore::new(16)),
             process,
             granted,
             table: ResourceTable::new(),
@@ -96,6 +104,10 @@ impl WasmState {
         store.set_epoch_deadline(1);
         store.epoch_deadline_async_yield_and_update(1);
         store
+    }
+
+    pub fn websockets(&self) -> (WasmWebSockets, Arc<Semaphore>) {
+        (self.websockets.clone(), self.socket_slots.clone())
     }
 
     pub fn workers(&self) -> Option<WasmWorkers> {

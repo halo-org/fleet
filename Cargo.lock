@@ -835,6 +835,7 @@ dependencies = [
 name = "fleet-wasm"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "fleet-core",
  "fleet-kit",
@@ -843,15 +844,21 @@ dependencies = [
  "form_urlencoded",
  "futures-channel",
  "futures-util",
+ "getrandom 0.4.3",
  "http",
  "http-body-util",
  "hyper",
+ "hyper-util",
+ "ring",
  "rustix",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tokio-websockets",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
+ "webpki-roots",
  "wit-component 0.262.0",
 ]
 
@@ -2465,6 +2472,25 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tokio-websockets"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "getrandom 0.4.3",
+ "http",
+ "httparse",
+ "ring",
+ "simdutf8",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

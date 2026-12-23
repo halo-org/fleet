@@ -72,6 +72,8 @@ interface setup {
         blobs: bool,
         /// Origins that outgoing HTTP requests use, in the grammar of the HTTP grant.
         http: list<string>,
+        /// Origins that outgoing WebSockets use, in the grammar of the WebSocket grant.
+        websockets: list<string>,
         /// Directories the provider needs.
         filesystem: list<mount>,
         /// Programs the provider needs to run.

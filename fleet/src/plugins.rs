@@ -8,7 +8,8 @@ use fleet_wasm::{
     Wasm, WasmAgents, WasmBlobs, WasmCallState, WasmCapabilities, WasmCommand, WasmComponent,
     WasmCredentials, WasmError, WasmMount, WasmOrigin, WasmPluginRegistry, WasmProcessAccess,
     WasmProvider, WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles,
-    WasmSkillAccess, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWorkspaceAccess,
+    WasmSkillAccess, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWebSocketOrigin,
+    WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -80,6 +81,8 @@ pub struct ProviderCapabilities {
     blobs: bool,
     #[serde(default)]
     http: Vec<String>,
+    #[serde(default)]
+    websockets: Vec<String>,
     #[serde(default)]
     filesystem: Vec<PluginMount>,
     #[serde(default)]
@@ -176,6 +179,7 @@ enum RegistryPermission {
 pub struct ProviderRequirements {
     blobs: bool,
     http: Vec<String>,
+    websockets: Vec<String>,
     filesystem: Vec<RequiredMount>,
     process: ProcessCapability,
     workers: bool,
@@ -626,11 +630,6 @@ pub fn capabilities_for(
     if capabilities.agent_tasks && !capabilities.agents {
         return Err("agent_tasks requires agents".into());
     }
-    let http = capabilities
-        .http
-        .iter()
-        .map(|origin| origin.parse::<WasmOrigin>())
-        .collect::<Result<_, _>>()?;
     let workspace_access = (!capabilities.workspaces.is_empty()).then(|| {
         let store = fleet.blob_store().clone();
         let locks = fleet.workspace_locks().clone();
@@ -663,7 +662,16 @@ pub fn capabilities_for(
                 ))
                 .with_agents(move |id, _| blob_store.agent_blobs(id))
         }),
-        http,
+        http: capabilities
+            .http
+            .iter()
+            .map(|origin| origin.parse::<WasmOrigin>())
+            .collect::<Result<_, _>>()?,
+        websockets: capabilities
+            .websockets
+            .iter()
+            .map(|origin| origin.parse::<WasmWebSocketOrigin>())
+            .collect::<Result<_, _>>()?,
         filesystem: capabilities
             .filesystem
             .iter()
@@ -739,6 +747,9 @@ impl ProviderRequirements {
         for origin in &requirements.http {
             origin.parse::<WasmOrigin>()?;
         }
+        for origin in &requirements.websockets {
+            origin.parse::<WasmWebSocketOrigin>()?;
+        }
         let process = match requirements.process {
             WasmProcessAccess::None => ProcessCapability::Enabled(false),
             WasmProcessAccess::Any => ProcessCapability::Enabled(true),
@@ -761,6 +772,7 @@ impl ProviderRequirements {
         Ok(Self {
             blobs: requirements.blobs,
             http: requirements.http,
+            websockets: requirements.websockets,
             filesystem: requirements
                 .filesystem
                 .into_iter()
@@ -833,6 +845,8 @@ impl ProviderConfig {
     pub const fn outside_access(&self) -> Option<&'static str> {
         if !self.capabilities.http.is_empty() {
             Some("HTTP")
+        } else if !self.capabilities.websockets.is_empty() {
+            Some("WebSockets")
         } else if !self.capabilities.filesystem.is_empty() {
             Some("filesystem")
         } else if self.capabilities.process.grants() {

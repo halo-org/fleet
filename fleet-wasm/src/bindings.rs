@@ -118,6 +118,17 @@ pub mod process_host {
 
 pub use process_host::fleet::providers::{children, process};
 
+pub mod websocket_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "websocket-host",
+        imports: { default: store | trappable },
+        with: { "fleet:providers/websockets.socket": crate::wasm_websockets::WasmSocket },
+    });
+}
+
+pub use websocket_host::fleet::providers::websockets;
+
 pub mod worker_host {
     wasmtime::component::bindgen!({
         path: "wit",

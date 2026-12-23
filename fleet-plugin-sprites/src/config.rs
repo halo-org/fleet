@@ -155,6 +155,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     Ok(RequiredAccess {
         blobs: false,
         http: vec![format!("https://{}", crate::sprites::AUTHORITY)],
+        websockets: Vec::new(),
         filesystem: Vec::new(),
         process: ProcessAccess::None,
         workers: false,
