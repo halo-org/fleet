@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { check, frames, LIMIT, listen, packet } from './io.mjs';
+import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
+
+const metadataUpdates = ['available_commands_update', 'session_info_update', 'config_option_update'];
 
 const profile = `---
 name: fleet
@@ -26,6 +28,16 @@ function executable() {
   const path = ['agy', 'antigravity'].flatMap(name => dirs.map(dir => join(dir, name))).find(existsSync);
   if (!path) throw new Error('agy not installed on trusted PATH');
   return realpathSync(path);
+}
+
+function keyring() {
+  if (process.env.FLEET_AGY_KEYRING === undefined) return {};
+  check(process.env.FLEET_AGY_KEYRING === '1', 'invalid FLEET_AGY_KEYRING');
+  const dir = lstatSync('/run/fleet-agy', { throwIfNoEntry: false });
+  check(dir?.uid === process.geteuid() && dir.mode === 0o40700, 'expected private agy keyring directory');
+  const socket = lstatSync('/run/fleet-agy/bus', { throwIfNoEntry: false });
+  check(socket?.uid === process.geteuid() && socket.isSocket(), 'expected private agy keyring bus');
+  return { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/fleet-agy/bus' };
 }
 
 function configure(home, { system, tools }) {
@@ -59,7 +71,10 @@ function counters(tokens) {
 
 function reply(event, id) {
   check(event.jsonrpc === '2.0' && event.id === id, 'wrong agy ACP reply');
-  check(!event.error, `agy ACP request ${id} failed: ${event.error?.code}`);
+  if ('error' in event) {
+    check(Number.isSafeInteger(event.error?.code), 'invalid agy ACP error');
+    throw new Stall(`agy ACP request ${id} failed: ${event.error.code}`);
+  }
   return event.result;
 }
 
@@ -91,6 +106,7 @@ export class Job {
       cwd: join(this.home, 'work'), stdio: ['pipe', 'pipe', 'ignore'],
       env: {
         HOME: this.home, PATH: import.meta.dirname, FLEET_AGY_HOOK: this.socket,
+        ...keyring(),
         AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_MODEL_API_MAX_RETRIES: '0',
       },
     });
@@ -114,12 +130,21 @@ export class Job {
         const { value: event, done } = await output.next();
         if (done) throw new Error('agy exited before initialization');
         if (!('method' in event)) return reply(event, id);
-        this.update(event);
+        this.setupUpdate(event);
       }
     };
     const init = await setup(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
-    check(init.protocolVersion === 1 && init.agentInfo.version === '1.6.1', 'unsupported agy ACP version');
-    this.capabilities = init.agentCapabilities.promptCapabilities;
+    check(init?.protocolVersion === 1 && init.agentInfo?.name === 'Antigravity ACP Server',
+      'unsupported agy ACP server');
+    const capabilities = init.agentCapabilities;
+    const resumeSession = capabilities?.sessionCapabilities?.resume;
+    check(resumeSession && typeof resumeSession === 'object' && !Array.isArray(resumeSession) &&
+      capabilities._meta?.antigravity?.turnUsage === true, 'unsupported agy ACP capabilities');
+    if (process.env.FLEET_AGY_KEYRING === '1') {
+      check(Array.isArray(init.authMethods) && init.authMethods.some(method => method?.id === 'oauth-personal'),
+        'unsupported agy native login');
+    }
+    this.capabilities = capabilities.promptCapabilities;
     this.session = resume;
     const params = { cwd: join(this.home, 'work'), mcpServers: [] };
     if (this.tools.size) {
@@ -130,8 +155,8 @@ export class Job {
     if (resume) params.sessionId = resume;
     const opened = await setup(2, resume ? 'session/resume' : 'session/new', params);
     const session = opened.sessionId;
-    check(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(session) && (!resume || resume === session),
-      'wrong agy session');
+    check(typeof session === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(session) &&
+      (!resume || resume === session), 'wrong agy session');
     this.session = session;
     if (this.tools.size) {
       check(await Promise.race([this.listed.promise, this.exited]) === true, 'agy did not list Fleet tools');
@@ -142,7 +167,8 @@ export class Job {
     if (thoughtLevel != null) options = await select(4, 'thought_level', thoughtLevel);
     const current = id => options.configOptions.find(option => option.id === id)?.currentValue;
     const level = current('thought_level');
-    check(current('model') === model && (thoughtLevel == null || level === thoughtLevel), 'wrong agy options');
+    check(current('model') === model && typeof level === 'string' && level &&
+      (thoughtLevel == null || level === thoughtLevel), 'wrong agy options');
     check(opened.models.availableModels.some(m => m.modelId === `${model}-${level}`), 'unknown agy model');
     this.read(output);
   }
@@ -154,14 +180,20 @@ export class Job {
   update(event) {
     check(event.jsonrpc === '2.0' && event.method === 'session/update' && !('id' in event),
       'unexpected agy ACP request or notification');
-    check(this.session && event.params.sessionId === this.session, 'wrong agy update session');
+    check(this.session && event.params?.sessionId === this.session, 'wrong agy update session');
     return event.params.update;
+  }
+
+  setupUpdate(event) {
+    const kind = this.update(event)?.sessionUpdate;
+    check(kind === 'usage_update' || metadataUpdates.includes(kind), 'unexpected agy setup update');
   }
 
   async read(output) {
     try {
       for await (const event of output) {
-        if (!this.events.write({ event })) await once(this.events, 'drain');
+        if (!this.prompted) this.setupUpdate(event);
+        else if (!this.events.write({ event })) await once(this.events, 'drain');
       }
     } catch (error) {
       this.fail(error);
@@ -311,12 +343,12 @@ export class Job {
         }
         break;
       default:
-        check(['available_commands_update', 'session_info_update', 'config_option_update']
-          .includes(update.sessionUpdate), 'unexpected agy update');
+        check(metadataUpdates.includes(update.sessionUpdate), 'unexpected agy update');
     }
   }
 
   async advance(result, messages, preview) {
+    if (this.failed) throw this.failed;
     if (!result) {
       const text = messages.map(message => message.text).join('\n\n');
       const prompt = [{ type: 'text', text }, ...messages.flatMap(message => message.media)];

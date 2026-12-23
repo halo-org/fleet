@@ -4,10 +4,19 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Job } from '../runtime/native.mjs';
 
-test('a rejected update cannot block teardown behind unread stdout', { timeout: 5000 }, async () => {
+const init = {
+  protocolVersion: 1,
+  agentInfo: { name: 'Antigravity ACP Server', version: '1.6.99' },
+  authMethods: [{ id: 'oauth-personal' }],
+  agentCapabilities: {
+    sessionCapabilities: { resume: {} },
+    _meta: { antigravity: { turnUsage: true } },
+  },
+};
+
+function server(hello, earlyText) {
   const sessionId = randomUUID();
-  const job = new Job('.', { tools: [], model: 'test' });
-  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+  return spawn(process.execPath, ['--input-type=module', '-e', `
     import { createInterface } from 'node:readline';
     const sessionId = '${sessionId}';
     for await (const line of createInterface({ input: process.stdin })) {
@@ -18,14 +27,76 @@ test('a rejected update cannot block teardown behind unread stdout', { timeout: 
         process.stdout.write((update + '\\n').repeat(20000));
         break;
       }
-      const result = {
-        sessionId, agentInfo: { version: '1.6.1' }, agentCapabilities: {}, protocolVersion: 1,
+      const result = method === 'initialize' ? ${JSON.stringify(hello)} : {
+        sessionId,
         models: { availableModels: [{ modelId: 'test-low' }] },
         configOptions: [{ id: 'model', currentValue: 'test' }, { id: 'thought_level', currentValue: 'low' }],
       };
-      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      const reply = JSON.stringify({ jsonrpc: '2.0', id, result });
+      const timing = ${JSON.stringify(earlyText)};
+      if (timing && method === 'session/set_config_option') {
+        const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'early' } };
+        const event = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+        console.log((timing === 'before' ? [event, reply] : [reply, event]).join('\\n'));
+        break;
+      }
+      console.log(reply);
     }
-  `]);
+  `], { env: {} });
+}
+
+async function rejectSetup(hello, reason) {
+  const job = new Job('.', { tools: [], model: 'test' });
+  try {
+    await assert.rejects(job.initialize(server(hello), null), reason);
+  } finally {
+    await job.close();
+  }
+}
+
+test('reject incompatible ACP servers before opening a session', async () => {
+  for (const hello of [
+    { ...init, protocolVersion: 2 },
+    { ...init, agentInfo: { name: 'other', version: '1.6.3' } },
+    { ...init, agentCapabilities: { ...init.agentCapabilities, sessionCapabilities: {} } },
+    { ...init, agentCapabilities: { ...init.agentCapabilities, _meta: {} } },
+  ]) {
+    await rejectSetup(hello, /unsupported agy ACP/);
+  }
+});
+
+test('keyring access requires native personal login support', async () => {
+  const previous = process.env.FLEET_AGY_KEYRING;
+  process.env.FLEET_AGY_KEYRING = '1';
+  try {
+    for (const authMethods of [[{ id: 'gemini-api-key' }], {}, [null]]) {
+      await rejectSetup({ ...init, authMethods }, /unsupported agy native login/);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.FLEET_AGY_KEYRING;
+    else process.env.FLEET_AGY_KEYRING = previous;
+  }
+});
+
+test('reject unsolicited text on either side of the final setup reply', { timeout: 5000 }, async () => {
+  for (const timing of ['before', 'after']) {
+    const job = new Job('.', { tools: [], model: 'test' });
+    try {
+      await assert.rejects(async () => {
+        await job.initialize(server(init, timing), null);
+        await job.exited;
+        await job.advance(null, [{ text: 'start', media: [] }]);
+      }, /unexpected agy setup update/);
+      assert.ok(!job.prompted);
+    } finally {
+      await job.close();
+    }
+  }
+});
+
+test('a rejected update cannot block teardown behind unread stdout', { timeout: 5000 }, async () => {
+  const job = new Job('.', { tools: [], model: 'test' });
+  const child = server(init);
   try {
     await job.initialize(child, null);
     await assert.rejects(job.advance(null, [{ text: 'start', media: [] }]), /unexpected agy update/);

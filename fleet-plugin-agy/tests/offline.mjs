@@ -13,6 +13,9 @@ const spawn = childProcess.spawn;
 childProcess.spawn = (cli, args, options) => {
   assert.equal(cli, '/run/lab/bin/agy');
   assert.deepEqual(args, ['acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet']);
+  assert.deepEqual(Object.keys(options.env).sort(), [
+    'AGY_CLI_DISABLE_AUTO_UPDATE', 'AGY_CLI_MODEL_API_MAX_RETRIES', 'FLEET_AGY_HOOK', 'HOME', 'PATH',
+  ]);
   assert.match(options.env.HOME, /^\/tmp\/[^/]+\/private\/[0-9a-f]{64}$/);
   assert.equal(options.cwd, options.env.HOME + '/work');
   assert.equal(options.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
