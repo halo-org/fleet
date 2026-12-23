@@ -39,8 +39,10 @@ for a title. That extra request is not included in reported prompt usage.
   roles and callers. A separate directory or a different workspace ID alone is
   not isolation. Restrict network access, protect sockets, enforce quotas and
   own retention, cleanup, revocation and draining of the entire process tree.
-- Supply Node 24+ (`node`) and the verified, unmodified Linux x64 1.6.1 CLI
-  (`agy` or `antigravity`) on a trusted absolute `PATH`. Keep both immutable.
+- Supply Node 24+ (`node`) and a verified, unmodified Linux x64 CLI (`agy` or
+  `antigravity`) on a trusted absolute `PATH`. Keep both immutable. Stock
+  1.6.1 and 1.6.3 are tested below. Verify a new build before rollout. The
+  runtime checks the protocol and behavior, not a CLI version string.
   Allow `node --input-type=module -e` with the component's bootstrap and relay
   programs in the same writable private root. Do not inherit Node options,
   preload scripts or host secrets. This is code execution, not a sandbox. Use a
@@ -53,12 +55,10 @@ for a title. That extra request is not included in reported prompt usage.
   the direct child (including the default host workspace) is insufficient.
   The isolated test uses Fleet's group spawn for the owner. Check the chosen
   backend before deployment.
-- Provide authorized native authentication **separately**. The worker uses clean
-  per-agent homes, a minimal environment, updates disabled and no
-  inherited credentials. No credential discovery, auth transport or sign-in is
-  implemented. How to provision and refresh an authorized native account in
-  this environment is open. Review the applicable account, usage and integration
-  terms before deployment. No subscription, native login or live service was tested.
+- Provide authorized [native authentication](#native-authentication) separately.
+  The worker uses per-agent homes, a minimal environment, updates disabled
+  and no inherited credentials. Review the applicable account, usage and
+  integration terms before deployment.
 - Treat the runtime and the private environment as trusted with all prompts,
   tool descriptions and results, session state and account material. Never
   prepopulate the home or cwd with plugins, MCP servers, hooks, instructions or
@@ -90,6 +90,38 @@ Choose native ACP `model` values and limits for the account. Use a distinct
 stable `provider_id` per provider and change it when changing accounts. A role
 selects e.g. `personal:gemini-3.1-pro` with model config `{"thought_level":"high"}`
 or `{}` for the native thinking default. These are session options, not flags.
+Set `thought_level` explicitly for stable behavior. The offline Gemini fixture
+starts with `gemini-3.1-pro` / `low` on 1.6.1 and `gemini-4-neon` / `high` on
+1.6.3. Both accept the configured `gemini-3.1-pro` / `high`.
+
+## Native authentication
+
+Google documents [silent CLI sign-in via Linux Secret Service on D-Bus](https://antigravity.google/docs/install/#local-silent-keyring-sign-in)
+and [reuse of cached credentials by ACP](https://antigravity.google/docs/cli/acp/#quick-start).
+To let stock agy look up an **existing authorized personal login**:
+
+1. Provide a dedicated private Linux environment for one provider and one
+   account. The operator must already have provisioned that login in a private,
+   unlocked Secret Service keyring. Make **only** that service available on a
+   dedicated session bus at `/run/fleet-agy/bus`. Require a trusted `/run`, a
+   `0700` directory `fleet-agy` and a Unix socket, both owned by the worker UID.
+   No symlinks. Never forward a desktop or host bus, share a home or config,
+   mount a credential file or pass tokens to Fleet.
+2. Set `FLEET_AGY_KEYRING=1` in the trusted provider worker environment, not
+   in the model config. The worker checks the directory and socket, sets only
+   the fixed `DBUS_SESSION_BUS_ADDRESS` for agy and requires ACP to advertise
+   `oauth-personal`. It never forwards the caller's bus address. With the
+   switch unset it passes no address. Agent homes, settings, work directories
+   and journals stay separate. No login flow or credential handling in Fleet.
+
+**Bus access is account access.** Filesystem checks cannot establish the bus
+policy or account identity. Restrict the whole process tree and the bus to the
+trusted provider. The operator owns authorization, refresh and revocation.
+Do not enable this on a shared machine or if the login requires file-backed
+state outside the agent home. Without a usable native login, session creation
+can fail before prompt delivery. Neither successful sign-in from a fresh home
+nor account entitlements have been tested. Do not work around a failed login
+by importing state.
 
 ## Worker lifecycle
 
@@ -139,8 +171,9 @@ new yield budget. A non-progressing provider can starve queued input.
 1. Each `generate` spawns one relay through workspace children. It sends
    one request and streams newline-delimited frames. A successful exit and a
    complete terminal frame are both required. The worker outlives the relay and
-   generation instance. It initializes protocol 1 with empty client capabilities,
-   opens `session/new` or `session/resume`, then reapplies and verifies the
+   generation instance. It requires the Antigravity ACP server, protocol 1,
+   session resume and Antigravity turn usage. With empty client capabilities,
+   it opens `session/new` or `session/resume`, then reapplies and verifies the
    model and optional thinking level with `session/set_config_option`.
    It grants no ACP permission requests. **Before the first `session/prompt`**, it saves the
    conversation ID and pending input. Fleet receives a `Yield` with the actual
@@ -292,14 +325,21 @@ From the repository root:
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-env -i PATH=/usr/bin:/bin curl -q -fsSL https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz -o "$d/agy.tar.gz"
-echo "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0  $d/agy.tar.gz" | sha512sum -c -
-tar -xzf "$d/agy.tar.gz" -C "$d" antigravity
-fleet-plugin-agy/tests/isolated.sh "$d/antigravity"
+verify() {
+  env -i PATH=/usr/bin:/bin curl -q -fsSL "https://storage.googleapis.com/antigravity-public/antigravity-cli/$1/linux-x64/cli_linux_x64.tar.gz" -o "$d/agy.tar.gz"
+  echo "$2  $d/agy.tar.gz" | sha512sum -c -
+  tar -xzf "$d/agy.tar.gz" -C "$d" antigravity
+  fleet-plugin-agy/tests/isolated.sh "$d/antigravity"
+}
+verify 1.6.1-5833254750781440 30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
+verify 1.6.3-6436761342181376 f54007ef7aaafea36535459780c4450f86bf37c402503a87d880363645400eab63fda19fcf2deb55e451bbf901968ece1590e648a91e43be3ac072314ce1104f
 ```
 
 Only use the launcher. It checks the executable digest, clears the environment,
-uses loopback only and disposable homes and work directories. The workspace
+uses loopback only and disposable homes and work directories. The native login
+probe rejects a symlink, checks that only explicit opt-in reaches a refusing
+Unix socket and requires unauthenticated `session/new` to fail. The socket
+reads no data. There is no real keyring or account. The workspace
 `PATH` contains only Node and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings
 at subprocess launch. The fixture observes mock SSE requests. It runs

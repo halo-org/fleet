@@ -133,6 +133,7 @@ async function step(key, request, preview) {
       job.exited.then(() => schedule(key, () => close(key, job)));
       state.session = job.session;
     }
+    if (job.failed) throw job.failed;
     for (const message of initial ?? messages) {
       for (const block of message.media) {
         const capability = block.type === 'resource' ? 'embeddedContext' : block.type;
