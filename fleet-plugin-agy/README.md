@@ -33,11 +33,10 @@ for a title. That extra request is not included in reported prompt usage.
 - Grant the existing `blobs` capability for attachments. Only the Wasm model
   instance needs read access, not the worker. No blob writes or agent workspace.
 - Grant Fleet private `workers` and bind `workspace-access` for **both** the
-  model and its worker to the same fixed private environment for one trusted
-  provider/account. Isolate it from agent tools, other providers,
-  host homes, credentials and ambient configuration. Use only mutually trusted
-  roles and callers. A separate directory or a different workspace ID alone is
-  not isolation. Restrict network access, protect sockets, enforce quotas and
+  model and its worker to the same fixed trusted environment. Isolate it from
+  agent tools, unrelated credentials and untrusted providers. Use only mutually
+  trusted roles and callers. A directory or workspace ID alone is not isolation.
+  Restrict network access, protect sockets, enforce quotas and
   own retention, cleanup, revocation and draining of the entire process tree.
 - Supply Node 24+ (`node`) and a verified, unmodified Linux x64 CLI (`agy` or
   `antigravity`) on a trusted absolute `PATH`. Keep both immutable. Stock
@@ -56,13 +55,12 @@ for a title. That extra request is not included in reported prompt usage.
   The isolated test uses Fleet's group spawn for the owner. Check the chosen
   backend before deployment.
 - Provide authorized [native authentication](#native-authentication) separately.
-  The worker uses per-agent homes, a minimal environment, updates disabled
-  and no inherited credentials. Review the applicable account, usage and
-  integration terms before deployment.
+  The worker passes a minimal environment with updates disabled. Review the
+  applicable account, usage and integration terms before deployment.
 - Treat the runtime and the private environment as trusted with all prompts,
   tool descriptions and results, session state and account material. Never
-  prepopulate the home or cwd with plugins, MCP servers, hooks, instructions or
-  settings. The adapter owns and replaces the CLI settings file at launch.
+  prepopulate agent directories or install ambient plugins, MCP servers,
+  hooks or instructions. Fleet writes only its own per-agent configuration.
   The profile excludes default components, has an empty tool list,
   disables customization inheritance, subagent eligibility and shell
   automation. The worker denies command, file and URL operations, disables MCP
@@ -96,32 +94,25 @@ starts with `gemini-3.1-pro` / `low` on 1.6.1 and `gemini-4-neon` / `high` on
 
 ## Native authentication
 
-Google documents [silent CLI sign-in via Linux Secret Service on D-Bus](https://antigravity.google/docs/install/#local-silent-keyring-sign-in)
-and [reuse of cached credentials by ACP](https://antigravity.google/docs/cli/acp/#quick-start).
-To let stock agy look up an **existing authorized personal login**:
+`agy acp` uses the provider worker's normal absolute `HOME`. Bind the provider
+workspace to a trusted environment where [ACP can already use the native login](https://antigravity.google/docs/cli/acp/#quick-start).
+No Fleet login configuration is needed. Fleet requires ACP to advertise
+`oauth-personal` but does not sign in, read or copy credentials. Without a
+usable login, `session/new` can fail before prompt delivery.
 
-1. Provide a dedicated private Linux environment for one provider and one
-   account. The operator must already have provisioned that login in a private,
-   unlocked Secret Service keyring. Make **only** that service available on a
-   dedicated session bus at `/run/fleet-agy/bus`. Require a trusted `/run`, a
-   `0700` directory `fleet-agy` and a Unix socket, both owned by the worker UID.
-   No symlinks. Never forward a desktop or host bus, share a home or config,
-   mount a credential file or pass tokens to Fleet.
-2. Set `FLEET_AGY_KEYRING=1` in the trusted provider worker environment, not
-   in the model config. The worker checks the directory and socket, sets only
-   the fixed `DBUS_SESSION_BUS_ADDRESS` for agy and requires ACP to advertise
-   `oauth-personal`. It never forwards the caller's bus address. With the
-   switch unset it passes no address. Agent homes, settings, work directories
-   and journals stay separate. No login flow or credential handling in Fleet.
+Fleet passes `--cli_dir_name` relative to `$HOME/.gemini/antigravity-cli` to
+keep settings and logs in each provider/agent directory without moving the
+login. Fleet writes `settings.json` there and puts the role prompt (`fleet.md`)
+and hooks (`guard.json`) in `work/.agents/agents`. The CLI process and ACP
+session use that agent's `work` directory. Fleet keeps separate session IDs
+and journals and does not edit personal settings or profiles.
 
-**Bus access is account access.** Filesystem checks cannot establish the bus
-policy or account identity. Restrict the whole process tree and the bus to the
-trusted provider. The operator owns authorization, refresh and revocation.
-Do not enable this on a shared machine or if the login requires file-backed
-state outside the agent home. Without a usable native login, session creation
-can fail before prompt delivery. Neither successful sign-in from a fresh home
-nor account entitlements have been tested. Do not work around a failed login
-by importing state.
+Trust all processes and callers in this environment with the account and all
+conversations. Use one agy worker root and an initialized home without
+conflicting customizations. Stock agy owns login refresh, conversations,
+indexes and other shared state. Fleet does not coordinate account writes.
+Drain workers before changing the CLI or account. Native history stays in
+the original home. Fleet does not migrate sessions from another home.
 
 ## Worker lifecycle
 
@@ -130,8 +121,8 @@ workspace child, sends the embedded sources over stdin and keeps the pipe open.
 The bootstrap exclusively creates the directory `agy.lock` before staging.
 It publishes a private `fleet-agy-<sha256>` directory by rename and checks
 its exact contents, owner, modes and file types before import, including on
-reuse. The directory holds only replaceable code. Journals and native homes
-stay in the root across upgrades.
+reuse. The directory holds only replaceable code. Journals and per-agent
+directories stay in the root across upgrades.
 Do not allow other writers. Verification is not protection against a concurrent
 attacker. After draining, stale or damaged code directories can be removed.
 
@@ -156,10 +147,10 @@ callback requires reconciliation, not automatic replay.
 stale-lock takeover. Disable all launches, fence the old environment and verify
 that every owner and descendant has stopped. Only then remove the empty
 `agy.lock` directory and reopen the root. An existing regular lock file also
-blocks startup. Retire old versions before removing it. Keep journals and homes
-intact. Changes in numeric formatting in a schema may cause a context mismatch
-on upgrade. Clearing the lock restores admission, not a held RPC or permission
-to repeat an uncertain delivery.
+blocks startup. Retire old versions before removing it. Keep the provider home
+and agent journals intact. Changes in numeric formatting in a schema may cause
+a context mismatch on upgrade. Clearing the lock restores admission, not a held
+RPC or permission to repeat an uncertain delivery.
 
 ## Generation boundaries
 
@@ -279,8 +270,9 @@ after the last turn end belongs to the new prompt.
   A repeat also needs the same request digest. A held
   call requires the same live RPC. Stale, conflicting or uncertain
   work stalls (`Other`, `Recovery::Never`). A lost response is not a rollback.
-  Keep the private home and journal together. Losing both before the first Fleet
-  commit cannot be distinguished from a new session.
+  Keep the native home, agent directory and journal together. Losing the agent
+  directory and journal before the first Fleet commit cannot be distinguished
+  from a new session.
 - On lost callbacks or an in-flight journal, **do not replay**. A cold native
   session may say canceled even after a successful write. Fence the worker,
   inspect Fleet events, native status and tool-side receipts and reconcile the
@@ -337,9 +329,11 @@ verify 1.6.3-6436761342181376 f54007ef7aaafea36535459780c4450f86bf37c402503a87d8
 
 Only use the launcher. It checks the executable digest, clears the environment,
 uses loopback only and disposable homes and work directories. The native login
-probe rejects a symlink, checks that only explicit opt-in reaches a refusing
-Unix socket and requires unauthenticated `session/new` to fail. The socket
-reads no data. There is no real keyring or account. The workspace
+probe checks that concurrent launches use one unauthenticated home, keep
+separate profiles and logs and fail at `session/new`. The Wasm cases supply
+conflicting personal settings and a personal `fleet` profile. They check that
+the personal files survive unchanged and the model sees Fleet's system prompt
+and tool set. No real account is used. The workspace
 `PATH` contains only Node and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings
 at subprocess launch. The fixture observes mock SSE requests. It runs

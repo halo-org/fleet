@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
@@ -30,26 +30,15 @@ function executable() {
   return realpathSync(path);
 }
 
-function keyring() {
-  if (process.env.FLEET_AGY_KEYRING === undefined) return {};
-  check(process.env.FLEET_AGY_KEYRING === '1', 'invalid FLEET_AGY_KEYRING');
-  const dir = lstatSync('/run/fleet-agy', { throwIfNoEntry: false });
-  check(dir?.uid === process.geteuid() && dir.mode === 0o40700, 'expected private agy keyring directory');
-  const socket = lstatSync('/run/fleet-agy/bus', { throwIfNoEntry: false });
-  check(socket?.uid === process.geteuid() && socket.isSocket(), 'expected private agy keyring bus');
-  return { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/fleet-agy/bus' };
-}
-
-function configure(home, { system, tools }) {
-  const agents = join(home, '.gemini/config/agents');
+function configure(root, { system, tools }) {
+  const agents = join(root, 'work/.agents/agents');
   mkdirSync(agents, { recursive: true });
-  mkdirSync(join(home, 'work'), { recursive: true });
   writeFileSync(join(agents, 'fleet.md'), profile + system + '\n');
   const hook = { type: 'command', command: 'fleet-hook' };
   const fleet = { PreInvocation: [hook], PreToolUse: [{ matcher: '*', hooks: [hook] }], Stop: [hook] };
   writeFileSync(join(agents, 'guard.json'), packet({ fleet }));
   const enabledTools = tools.map(tool => tool.mcp.name);
-  const config = join(home, '.gemini/antigravity-cli');
+  const config = join(root, '.gemini/antigravity-cli');
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, 'settings.json'), packet({
     allowNonWorkspaceAccess: false,
@@ -58,6 +47,7 @@ function configure(home, { system, tools }) {
       deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)'],
     },
   }));
+  return config;
 }
 
 function counters(tokens) {
@@ -88,25 +78,27 @@ export class Job {
   usage = counters({});
   used = 0;
 
-  constructor(home, context) {
-    this.home = home;
+  constructor(root, context) {
+    this.root = root;
+    this.cwd = join(root, 'work');
     this.context = context;
     this.tools = new Map(context.tools.map(tool => [tool.mcp.name, tool]));
   }
 
   async start(resume) {
     check(!import.meta.dirname.includes(':'), 'invalid agy hook directory');
-    configure(this.home, this.context);
+    const home = process.env.HOME;
+    check(home && isAbsolute(home) && resolve(home) !== this.root, 'expected separate absolute agy HOME');
+    const config = configure(this.root, this.context);
     this.disconnect = await listen(this.socket, socket => this.peer(socket));
     check(!this.failed, 'agy launch interrupted');
-    const args = [
+    const child = spawn(executable(), [
       'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet',
-    ];
-    const child = spawn(executable(), args, {
-      cwd: join(this.home, 'work'), stdio: ['pipe', 'pipe', 'ignore'],
+      '--cli_dir_name', relative(join(home, '.gemini/antigravity-cli'), config),
+    ], {
+      cwd: this.cwd, stdio: ['pipe', 'pipe', 'ignore'],
       env: {
-        HOME: this.home, PATH: import.meta.dirname, FLEET_AGY_HOOK: this.socket,
-        ...keyring(),
+        HOME: home, PATH: import.meta.dirname, FLEET_AGY_HOOK: this.socket,
         AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_MODEL_API_MAX_RETRIES: '0',
       },
     });
@@ -140,13 +132,11 @@ export class Job {
     const resumeSession = capabilities?.sessionCapabilities?.resume;
     check(resumeSession && typeof resumeSession === 'object' && !Array.isArray(resumeSession) &&
       capabilities._meta?.antigravity?.turnUsage === true, 'unsupported agy ACP capabilities');
-    if (process.env.FLEET_AGY_KEYRING === '1') {
-      check(Array.isArray(init.authMethods) && init.authMethods.some(method => method?.id === 'oauth-personal'),
-        'unsupported agy native login');
-    }
+    check(Array.isArray(init.authMethods) && init.authMethods.some(method => method?.id === 'oauth-personal'),
+      'unsupported agy native login');
     this.capabilities = capabilities.promptCapabilities;
     this.session = resume;
-    const params = { cwd: join(this.home, 'work'), mcpServers: [] };
+    const params = { cwd: this.cwd, mcpServers: [] };
     if (this.tools.size) {
       const args = [join(import.meta.dirname, 'relay.mjs'), this.socket];
       params.mcpServers.push({ name: 'fleet', command: process.execPath, args, env: [] });

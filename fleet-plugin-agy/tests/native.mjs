@@ -65,16 +65,9 @@ test('reject incompatible ACP servers before opening a session', async () => {
   }
 });
 
-test('keyring access requires native personal login support', async () => {
-  const previous = process.env.FLEET_AGY_KEYRING;
-  process.env.FLEET_AGY_KEYRING = '1';
-  try {
-    for (const authMethods of [[{ id: 'gemini-api-key' }], {}, [null]]) {
-      await rejectSetup({ ...init, authMethods }, /unsupported agy native login/);
-    }
-  } finally {
-    if (previous === undefined) delete process.env.FLEET_AGY_KEYRING;
-    else process.env.FLEET_AGY_KEYRING = previous;
+test('native login requires personal auth support', async () => {
+  for (const authMethods of [[{ id: 'gemini-api-key' }], {}, [null]]) {
+    await rejectSetup({ ...init, authMethods }, /unsupported agy native login/);
   }
 });
 
