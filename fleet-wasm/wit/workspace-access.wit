@@ -22,7 +22,7 @@ interface workspace-resolvers {
         -> result<workspace-resolution, workspaces-error>;
 }
 
-/// Workspace access scoped to an acting agent.
+/// Access to a role workspace for tools or a fixed provider workspace for models and workers.
 interface workspace-access {
     use children.{child};
     use types.{
@@ -35,7 +35,7 @@ interface workspace-access {
         directory: option<string>,
     }
 
-    /// Loads the agent's current role and workspace, resolves references and opens the environment.
+    /// Opens the authorized environment. Only tool calls follow the agent's role and resolvers.
     /// Retain this binding throughout an operation, including read-modify-write.
     open: async func() -> result<workspace-binding, workspaces-error>;
 

@@ -30,7 +30,9 @@ process, filesystem or HTTP access. It declares two
   keep their stored values, and `null` removes one. A provider that fails to load
   changes nothing.
 - `remove_provider` deletes a provider and its saved credentials when the
-  required `version` matches.
+  required `version` matches. It releases a [provider workspace](../fleet/README.md#provider-workspaces)
+  first. A release failure leaves the provider unavailable until recovery.
+  Registry write access includes granting these environments and deleting them.
 
 Results are compact JSON or a short confirmation. Versions are decimal strings
 from the listings. Requests Fleet rejects, such as a provider that fails to

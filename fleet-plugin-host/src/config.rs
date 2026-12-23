@@ -81,6 +81,7 @@ fn requirements() -> RequiredAccess {
         process: ProcessAccess::Any,
         workers: false,
         credentials: false,
+        workspace: false,
         workspaces: false,
         roles: RoleAccess::None,
         skills: SkillAccess::None,

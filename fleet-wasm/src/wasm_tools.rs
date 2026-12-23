@@ -259,7 +259,7 @@ impl WasmTools {
             self.environment
                 .workspace_access
                 .as_ref()
-                .map(|access| access.for_agent(context.agent_id)),
+                .and_then(|access| access.bind(Some(context.agent_id))),
         );
         store.data_mut().set_checkpoint(
             self.call_state

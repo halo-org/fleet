@@ -9,6 +9,9 @@ mod tests;
 #[cfg(target_arch = "wasm32")]
 mod worker;
 
+use self::bindings::exports::fleet::providers::setup::{
+    self, ProcessAccess, RegistryAccess, RequiredAccess, RoleAccess, SkillAccess,
+};
 use self::bindings::{
     exports::fleet::providers::models::{Guest, ModelsError, ModelsErrorKind},
     fleet::providers::{
@@ -44,6 +47,57 @@ struct Entry {
     compaction_threshold: u32,
     #[serde(default)]
     extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+#[expect(clippy::unused_async_trait_impl, reason = "matches the WIT exports")]
+impl setup::Guest for ClaudeCode {
+    async fn schema() -> String {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "provider_id": {"type": "string", "title": "Stable provider ID", "minLength": 1},
+                "models": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "context_window": {"type": "integer", "minimum": 1},
+                            "compaction_threshold": {"type": "integer", "minimum": 1},
+                            "extensions": {"type": "object"},
+                        },
+                        "required": ["name", "context_window", "compaction_threshold"],
+                        "additionalProperties": false,
+                    },
+                },
+            },
+            "required": ["provider_id", "models"],
+            "additionalProperties": false,
+        })
+        .to_string()
+    }
+
+    async fn requirements() -> Result<RequiredAccess, String> {
+        Config::load(&configuration::get()).map_err(|error| error.message)?;
+        Ok(RequiredAccess {
+            blobs: true,
+            http: Vec::new(),
+            websockets: Vec::new(),
+            filesystem: Vec::new(),
+            process: ProcessAccess::None,
+            workers: true,
+            credentials: false,
+            workspace: true,
+            workspaces: false,
+            roles: RoleAccess::None,
+            skills: SkillAccess::None,
+            agents: false,
+            agent_tasks: false,
+            tool_calls: false,
+            tool_access: false,
+            registry: RegistryAccess::None,
+        })
+    }
 }
 
 impl Config {

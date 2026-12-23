@@ -70,6 +70,9 @@ impl WasmState {
             tool_access,
             granted,
         } = environment;
+        let workspace_access = workspace_access.and_then(|access| access.bind(None));
+        let workers =
+            workers.filter(|workers| !workers.uses_workspace() || workspace_access.is_some());
         let mut wasi = WasiCtx::default();
         *wasi.filesystem() = filesystem;
 

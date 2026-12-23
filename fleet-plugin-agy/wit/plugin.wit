@@ -7,6 +7,7 @@ world plugin {
     import fleet:providers/workspace-access@0.0.0;
     import fleet:providers/workers@0.0.0;
     import wasi:random/random@0.3.0;
+    export fleet:providers/setup@0.0.0;
     export fleet:providers/models@0.0.0;
     export fleet:providers/worker@0.0.0;
 }

@@ -64,9 +64,21 @@ pub struct ProviderConfig {
     /// The configuration passed to the plugin.
     #[serde(default)]
     pub config: JsonObject,
+    /// The host allocation, stored separately from the API request.
+    #[serde(skip)]
+    pub workspace_id: Option<fleet_kit::WorkspaceId>,
     /// The approved capabilities.
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
+}
+
+/// A concrete workspace selected by the administrator.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWorkspace {
+    pub name: fleet_kit::WorkspaceName,
+    #[serde(default)]
+    pub config: JsonObject,
 }
 
 /// Access approved for a provider.
@@ -91,6 +103,8 @@ pub struct ProviderCapabilities {
     workers: bool,
     #[serde(default)]
     credentials: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<ProviderWorkspace>,
     #[serde(default)]
     workspaces: Vec<String>,
     #[serde(default)]
@@ -184,6 +198,7 @@ pub struct ProviderRequirements {
     process: ProcessCapability,
     workers: bool,
     credentials: bool,
+    workspace: bool,
     workspaces: bool,
     roles: RoleCapability,
     skills: SkillCapability,
@@ -630,28 +645,6 @@ pub fn capabilities_for(
     if capabilities.agent_tasks && !capabilities.agents {
         return Err("agent_tasks requires agents".into());
     }
-    let workspace_access = (!capabilities.workspaces.is_empty()).then(|| {
-        let store = fleet.blob_store().clone();
-        let locks = fleet.workspace_locks().clone();
-        let names = capabilities.workspaces.clone();
-        let registry = Arc::downgrade(registry);
-        WasmWorkspaceAccess::new(move |agent| {
-            let workspaces = WasmRegistry::new();
-            for name in &names {
-                if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name)) {
-                    workspaces
-                        .insert(name, provider)
-                        .expect("registered namespaces are valid");
-                }
-            }
-            fleet_workspaces::AgentWorkspaces::new(
-                agent,
-                store.agent_access(agent),
-                store.clone(),
-                locks.wrap(workspaces),
-            )
-        })
-    });
     let blob_store = fleet.blob_store().clone();
     Ok(WasmCapabilities {
         blobs: capabilities.blobs.then(|| {
@@ -686,7 +679,8 @@ pub fn capabilities_for(
         credentials: capabilities
             .credentials
             .then(|| WasmCredentials::new(credentials.clone())),
-        workspace_access,
+        workspace: None,
+        workspace_access: tool_workspaces(&capabilities.workspaces, registry, fleet),
         roles: match capabilities.roles {
             RoleCapability::Enabled(false) => None,
             RoleCapability::Enabled(true) => Some(roles(fleet, name)),
@@ -784,6 +778,7 @@ impl ProviderRequirements {
             process,
             workers: requirements.workers,
             credentials: requirements.credentials,
+            workspace: requirements.workspace,
             workspaces: requirements.workspaces,
             roles: match requirements.roles {
                 WasmRoleAccess::None => RoleCapability::Enabled(false),
@@ -840,7 +835,66 @@ fn is_secret(schema: &JsonObject, name: &str) -> bool {
         == Some(&true.into())
 }
 
+fn tool_workspaces(
+    names: &[String],
+    registry: &Arc<WasmRegistry>,
+    fleet: &Fleet,
+) -> Option<WasmWorkspaceAccess> {
+    (!names.is_empty()).then(|| {
+        let store = fleet.blob_store().clone();
+        let locks = fleet.workspace_locks().clone();
+        let names = names.to_vec();
+        let registry = Arc::downgrade(registry);
+        WasmWorkspaceAccess::new(move |agent| {
+            let workspaces = WasmRegistry::new();
+            for name in &names {
+                if let Some(provider) = registry.upgrade().and_then(|registry| registry.get(name)) {
+                    workspaces
+                        .insert(name, provider)
+                        .expect("registered namespaces are valid");
+                }
+            }
+            fleet_workspaces::AgentWorkspaces::new(
+                agent,
+                store.agent_access(agent),
+                store.clone(),
+                locks.wrap(workspaces),
+            )
+        })
+    })
+}
+
 impl ProviderConfig {
+    pub const fn workspace(&self) -> Option<&ProviderWorkspace> {
+        self.capabilities.workspace.as_ref()
+    }
+
+    pub fn allocate_workspace(&mut self) -> Result<(), crate::ProvidersError> {
+        if self.capabilities.workspace.is_some() && self.workspace_id.is_none() {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|error| crate::ProvidersError::Load(error.to_string().into()))?;
+            self.workspace_id = Some(u128::from_le_bytes(bytes).into());
+        }
+        Ok(())
+    }
+
+    pub fn backend(&self) -> Option<&str> {
+        self.capabilities
+            .workspace
+            .as_ref()?
+            .name
+            .as_ref()
+            .split_once(':')
+            .map(|(name, _)| name)
+    }
+
+    pub fn same_backend(&self, other: &Self) -> bool {
+        self.plugin == other.plugin
+            && self.config == other.config
+            && self.capabilities.filesystem == other.capabilities.filesystem
+    }
+
     /// Returns access beyond Fleet that the provider is approved for, if any.
     pub const fn outside_access(&self) -> Option<&'static str> {
         if !self.capabilities.http.is_empty() {

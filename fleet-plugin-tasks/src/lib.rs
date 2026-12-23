@@ -405,6 +405,7 @@ const fn requirements() -> RequiredAccess {
         process: ProcessAccess::None,
         workers: false,
         credentials: false,
+        workspace: false,
         workspaces: false,
         roles: RoleAccess::None,
         skills: SkillAccess::None,

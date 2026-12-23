@@ -116,6 +116,7 @@ impl Guest for Sprites {
                         "setup": {
                             "type": "string",
                             "title": "Setup script",
+                            "contentMediaType": "text/plain",
                             "description": "Runs with bash when a sprite is first opened.",
                         },
                         "repos": {

@@ -10,12 +10,14 @@ use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
-/// Role-driven workspace access available to WebAssembly tool calls.
+/// Workspace access bound separately for each tool, model or worker instance.
 #[derive(Clone)]
 pub struct WasmWorkspaceAccess {
-    factory: Arc<dyn Fn(AgentId) -> Arc<dyn AccessObject> + Send + Sync>,
+    factory: Arc<Factory>,
     access: Option<Arc<dyn AccessObject>>,
 }
+
+type Factory = dyn Fn(Option<AgentId>) -> Option<Arc<dyn AccessObject>> + Send + Sync;
 
 trait AccessObject: Send + Sync {
     fn open(
@@ -51,16 +53,31 @@ impl WasmWorkspaceAccess {
         factory: impl Fn(AgentId) -> W + Send + Sync + 'static,
     ) -> Self {
         Self {
-            factory: Arc::new(move |agent| Arc::new(factory(agent))),
+            factory: Arc::new(move |agent| Some(Arc::new(factory(agent?)))),
             access: None,
         }
     }
 
-    pub(crate) fn for_agent(&self, agent: AgentId) -> Self {
+    /// Supplies a fixed workspace for each model call and private worker, without an agent.
+    pub fn provider<W: WorkspaceAccess + Send + Sync + 'static>(
+        factory: impl Fn() -> Option<W> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            factory: self.factory.clone(),
-            access: Some((self.factory)(agent)),
+            factory: Arc::new(move |agent| {
+                if agent.is_some() {
+                    return None;
+                }
+                Some(Arc::new(factory()?))
+            }),
+            access: None,
         }
+    }
+
+    pub(crate) fn bind(&self, agent: Option<AgentId>) -> Option<Self> {
+        Some(Self {
+            factory: self.factory.clone(),
+            access: Some((self.factory)(agent)?),
+        })
     }
 }
 

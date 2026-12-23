@@ -215,6 +215,7 @@ impl setup::Guest for CodeMode {
             process: ProcessAccess::None,
             workers: false,
             credentials: false,
+            workspace: false,
             workspaces: false,
             roles: RoleAccess::None,
             skills: SkillAccess::None,

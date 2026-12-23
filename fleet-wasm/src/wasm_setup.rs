@@ -24,6 +24,8 @@ pub struct WasmRequirements {
     pub workers: bool,
     /// Whether the provider needs its saved credentials.
     pub credentials: bool,
+    /// Whether models and workers need a provider workspace.
+    pub workspace: bool,
     /// Whether tool calls need workspace access.
     pub workspaces: bool,
     /// Role access tool calls need.
@@ -119,6 +121,7 @@ impl From<setup::RequiredAccess> for WasmRequirements {
             },
             workers: requirements.workers,
             credentials: requirements.credentials,
+            workspace: requirements.workspace,
             workspaces: requirements.workspaces,
             roles: match requirements.roles {
                 setup::RoleAccess::None => WasmRoleAccess::None,

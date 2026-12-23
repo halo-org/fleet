@@ -64,6 +64,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         process: ProcessAccess::None,
         workers: true,
         credentials: true,
+        workspace: false,
         workspaces: false,
         roles: RoleAccess::None,
         skills: SkillAccess::None,

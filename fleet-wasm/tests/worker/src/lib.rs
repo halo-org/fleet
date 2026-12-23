@@ -41,6 +41,8 @@ mod component {
     use serde_json::{Map, Value, json};
     use wit_bindgen::{StreamReader, StreamResult};
 
+    mod models;
+
     struct Component;
 
     const IMAGE: &[u8] = include_bytes!("../../../../fleet-store/tests/fixtures/image.png");
@@ -171,7 +173,11 @@ mod component {
 
     /// Returns how many times the tools have been listed, counted by the `tools` worker.
     async fn list_count() -> Result<u64, String> {
-        let connection = workers::connect("tools".into(), Vec::new()).await?;
+        count("tools", Vec::new()).await
+    }
+
+    async fn count(key: &str, initialization: Vec<u8>) -> Result<u64, String> {
+        let connection = workers::connect(key.into(), initialization).await?;
         let output = connection.read()?;
         let (writer, reader) = bindings::wit_stream::new();
         let written = connection.write(reader)?;
@@ -544,6 +550,9 @@ mod component {
 
     impl worker::Guest for Component {
         async fn run(initialization: Vec<u8>, incoming: Listener) -> Result<(), String> {
+            if let Some(expected) = initialization.strip_prefix(b"workspace:") {
+                assert_eq!(models::probe().await?.as_bytes(), expected);
+            }
             if initialization == b"{\"fail\":true}" {
                 return Err("fixture startup failure".into());
             }
@@ -599,6 +608,7 @@ mod component {
                 process: ProcessAccess::None,
                 workers: true,
                 credentials: config.contains_key("token"),
+                workspace: requirements == Some("workspace"),
                 workspaces: false,
                 roles: RoleAccess::None,
                 skills: SkillAccess::None,

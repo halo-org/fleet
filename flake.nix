@@ -185,19 +185,14 @@
           }
         );
 
-      # Native models need private provider workspaces before they can ship.
-      nativeModels = [
-        "agy"
-        "claude-code"
-      ];
-      wasmComponents = lib.genAttrs' (lib.subtractLists nativeModels pluginNames) (
+      pluginComponents = lib.genAttrs' pluginNames (
         name: lib.nameValuePair "fleet-plugin-${name}" (component "fleet-plugin-${name}")
       );
 
-      # The shipped components and the test worker, which the tests load instead of building.
+      # All plugins and the test worker, which the tests load instead of building.
       testComponents = pkgs.linkFarm "fleet-test-components" (
         lib.mapAttrs' (package: lib.nameValuePair (wasmFile package)) (
-          wasmComponents // { fleet-wasm-test-worker = component "fleet-wasm-test-worker"; }
+          pluginComponents // { fleet-wasm-test-worker = component "fleet-wasm-test-worker"; }
         )
       );
 
@@ -222,7 +217,11 @@
 
       ociImages.${system}.fleet = image;
 
-      wasmComponents.${system} = wasmComponents;
+      # Build and test native models without publishing them to OCI.
+      wasmComponents.${system} = builtins.removeAttrs pluginComponents [
+        "fleet-plugin-agy"
+        "fleet-plugin-claude-code"
+      ];
 
       devShells.${system}.default = craneLib.devShell {
         inherit (common) CC_wasm32_unknown_unknown AR_wasm32_unknown_unknown;
@@ -236,8 +235,8 @@
       };
 
       checks.${system} = ci.lib.outputChecks self system // {
-        agy = component "fleet-plugin-agy";
-        claude-code = component "fleet-plugin-claude-code";
+        agy = pluginComponents.fleet-plugin-agy;
+        claude-code = pluginComponents.fleet-plugin-claude-code;
 
         fmt = craneLib.cargoFmt (common // { cargoExtraArgs = "--all"; });
 

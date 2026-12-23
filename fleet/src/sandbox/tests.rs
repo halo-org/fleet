@@ -34,6 +34,7 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
 mod agent_tasks;
+mod provider_workspaces;
 
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";
 
@@ -3810,6 +3811,7 @@ fn previews_return_requirements_without_changing_anything() {
                     "process": false,
                     "workers": false,
                     "credentials": false,
+                    "workspace": false,
                     "workspaces": false,
                     "roles": "read",
                     "skills": false,
@@ -4124,6 +4126,7 @@ fn providers_are_created_from_previews() {
         let preview = json!({ "plugin": "roles", "config": config });
         let (_, preview) = call(fleet, "POST", "/provider-previews", Some(&preview)).await;
         let mut capabilities = preview["requirements"].clone();
+        capabilities.as_object_mut().unwrap().remove("workspace");
         capabilities["workspaces"] = json!([]);
 
         let provider = json!({ "plugin": "roles", "config": config, "capabilities": capabilities });
@@ -4517,6 +4520,7 @@ fn plugin_previews_describe_providers_without_changing_anything() {
                     "process": false,
                     "workers": workers,
                     "credentials": credentials,
+                    "workspace": false,
                     "workspaces": false,
                     "roles": roles,
                     "skills": false,
@@ -5630,10 +5634,15 @@ fn registry_tools_have_precise_input_schemas() {
         );
         let capabilities = &schemas["write_provider"]["properties"]["capabilities"];
         let sandbox = provider(fleet, "sandbox").await.unwrap();
+        assert_eq!(
+            capabilities["properties"]["workspace"]["required"],
+            json!(["name"])
+        );
         let properties: Vec<_> = capabilities["properties"]
             .as_object()
             .unwrap()
             .keys()
+            .filter(|key| *key != "workspace")
             .collect();
         let granted: Vec<_> = sandbox["capabilities"]
             .as_object()
@@ -5874,6 +5883,7 @@ fn worker_imports() -> Value {
         "fleet:providers/tool-access@0.0.0",
         "fleet:providers/websockets@0.0.0",
         "fleet:providers/workers@0.0.0",
+        "fleet:providers/workspace-access@0.0.0",
         "wasi:clocks/monotonic-clock@0.3.0",
     ])
 }

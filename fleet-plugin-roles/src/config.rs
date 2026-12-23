@@ -78,6 +78,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         process: ProcessAccess::None,
         workers: false,
         credentials: false,
+        workspace: false,
         workspaces: false,
         roles: if config.write.as_ref().is_some_and(Vec::is_empty) {
             RoleAccess::Read

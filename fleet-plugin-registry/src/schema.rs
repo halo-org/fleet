@@ -87,6 +87,7 @@ pub fn capabilities(description: &str) -> Value {
             },
             "workers": boolean("Whether the provider can keep private workers between calls."),
             "credentials": boolean("Whether the provider can read its saved credentials."),
+            "workspace": workspace(),
             "workspaces": strings("Workspace providers its tool calls can use."),
             "roles": read_or_write(
                 "true lets tool calls read, write and delete roles, and \"read\" only read them.",
@@ -103,6 +104,19 @@ pub fn capabilities(description: &str) -> Value {
                  and preview providers.",
             ),
         },
+        "additionalProperties": false,
+    })
+}
+
+fn workspace() -> Value {
+    json!({
+        "type": "object",
+        "description": "A concrete workspace for models and workers. Allows running commands and accessing files and credentials there. Fixed until deletion.",
+        "properties": {
+            "name": { "type": "string", "description": "A provider:workspace name, not a resolver." },
+            "config": { "type": "object" },
+        },
+        "required": ["name"],
         "additionalProperties": false,
     })
 }

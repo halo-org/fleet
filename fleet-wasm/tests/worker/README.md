@@ -4,6 +4,9 @@ This fixture exports an ordinary prompt provider and a private worker from the
 same component. Fresh prompt calls exchange bytes with a persistent echo worker.
 It also exercises startup failure and shutdown of a CPU-bound worker.
 
+The model and worker probe a fixed provider workspace. They check that the host
+rejects changes to the binding and that generation and the worker see the same ID.
+
 Its tools export lists the names in the config's `tools` array and the toolkits
 in its `toolkits` object, which maps each toolkit's name to its aliases and tool
 names. Each tool's description counts the lists so far, which the `tools` worker

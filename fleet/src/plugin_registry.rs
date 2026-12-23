@@ -118,7 +118,13 @@ impl Registry for PluginRegistry {
     }
 
     async fn delete_provider(&self, name: &str, expected: u128) -> Result<(), PluginRegistryError> {
-        crate::registry::delete_provider(&self.providers()?, name, expected).await?;
+        crate::registry::delete_provider(
+            &self.providers()?,
+            name,
+            expected,
+            crate::WorkspaceCleanup::Release,
+        )
+        .await?;
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! Test-only wiring. No agent workspace resolver or production model grant.
+//! Test-only workspace with process group cleanup.
 #![expect(
     clippy::unused_async_trait_impl,
     reason = "test doubles for the isolated agy fixture"
@@ -160,10 +160,7 @@ fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
             directory: None,
         },
     };
-    let access = WasmWorkspaceAccess::new(move |id| {
-        assert_eq!(id, principal);
-        fixed.clone()
-    });
+    let access = WasmWorkspaceAccess::provider(move || Some(fixed.clone()));
     let component = compile("fleet_plugin_agy");
     let config = json!({
         "provider_id": "fixture",
@@ -176,7 +173,7 @@ fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
     let registry = move |workspace_access, blobs| {
         let registry = WasmRegistry::new();
         let capabilities = WasmCapabilities {
-            workspace_access,
+            workspace: workspace_access,
             blobs,
             workers: true,
             ..WasmCapabilities::default()
@@ -187,11 +184,8 @@ fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
         registry.insert("probe", provider).unwrap();
         registry
     };
-    (registry(Some(access.clone()), None), move || {
-        registry(
-            Some(access.for_agent(principal)),
-            Some(WasmBlobs::new(store.clone())),
-        )
+    (registry(None, None), move || {
+        registry(Some(access.clone()), Some(WasmBlobs::new(store.clone())))
     })
 }
 
@@ -482,11 +476,7 @@ async fn startup(
         .try_collect::<Vec<_>>()
         .await
         .unwrap_err();
-    assert!(
-        denied
-            .to_string()
-            .contains("workspace access is not available")
-    );
+    assert!(denied.to_string().contains("not granted workspace access"));
     let mut mismatch = input.clone();
     let ModelInput::User(_, blocks) = &mut mismatch[0] else {
         unreachable!()

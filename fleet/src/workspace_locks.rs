@@ -77,6 +77,28 @@ impl WorkspaceLocks {
         }
     }
 
+    /// Holds a provider's environment for one model call or worker unless release has begun.
+    pub fn try_wrap<W>(
+        &self,
+        workspaces: W,
+        context: &WorkspaceContext,
+    ) -> Option<LockingWorkspaces<W>> {
+        let environment = (context.workspace.name.clone(), context.id);
+        let acquired = self.0.send_if_modified(|locks| {
+            let lock = locks.environments.entry(environment.clone()).or_default();
+            if lock.releasing {
+                return false;
+            }
+            lock.uses = lock.uses.checked_add(1).expect("uses do not overflow");
+            true
+        });
+        acquired.then(|| LockingWorkspaces {
+            locks: self.clone(),
+            used: Mutex::new(BTreeSet::from([environment])),
+            workspaces,
+        })
+    }
+
     async fn use_environment(&self, environment: &Environment, agent: AgentId) {
         let available = |locks: &Locks| {
             !locks.deleted.contains(&agent)

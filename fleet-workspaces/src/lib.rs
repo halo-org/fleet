@@ -17,6 +17,31 @@ pub struct AgentWorkspaces<A, R, W> {
     workspaces: W,
 }
 
+/// Access to one host-selected environment without role resolution or a directory view.
+pub struct FixedWorkspace<W> {
+    context: WorkspaceContext,
+    workspaces: W,
+}
+
+impl<W> FixedWorkspace<W> {
+    /// Binds all operations to the supplied environment.
+    pub const fn new(context: WorkspaceContext, workspaces: W) -> Self {
+        Self {
+            context,
+            workspaces,
+        }
+    }
+
+    fn check(&self, binding: &WorkspaceBinding) -> Result<(), WorkspaceError> {
+        if binding.context != self.context || binding.directory.is_some() {
+            return Err(invalid(
+                "workspace binding does not match the provider workspace",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A workspace resolution or access error.
 #[derive(Debug)]
 pub struct WorkspaceError {
@@ -251,6 +276,67 @@ where
         self.check(binding)?;
         self.workspaces
             .cancel(&binding.context, id)
+            .await
+            .map_err(|source| provider_error("could not cancel workspace command", source))
+    }
+}
+
+impl<W: Workspaces<Error: Send> + Sync> WorkspaceAccess for FixedWorkspace<W> {
+    type Error = WorkspaceError;
+
+    async fn open(&self) -> Result<WorkspaceBinding, WorkspaceError> {
+        self.workspaces
+            .open(&self.context)
+            .await
+            .map_err(|source| provider_error("could not open workspace", source))?;
+        Ok(WorkspaceBinding {
+            context: self.context.clone(),
+            directory: None,
+        })
+    }
+
+    async fn read(
+        &self,
+        binding: &WorkspaceBinding,
+        path: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        self.check(binding)?;
+        self.workspaces
+            .read(&self.context, path, limit)
+            .await
+            .map_err(|source| provider_error("could not read workspace file", source))
+    }
+
+    async fn write(
+        &self,
+        binding: &WorkspaceBinding,
+        file: &WorkspaceWrite,
+    ) -> Result<(), WorkspaceError> {
+        self.check(binding)?;
+        self.workspaces
+            .write(&self.context, file)
+            .await
+            .map_err(|source| provider_error("could not write workspace file", source))
+    }
+
+    async fn spawn(
+        &self,
+        binding: &WorkspaceBinding,
+        is_retry: bool,
+        command: &WorkspaceCommand,
+    ) -> Result<Box<dyn WorkspaceProcess>, WorkspaceError> {
+        self.check(binding)?;
+        self.workspaces
+            .spawn(&self.context, is_retry, command)
+            .await
+            .map_err(|source| provider_error("could not execute workspace command", source))
+    }
+
+    async fn cancel(&self, binding: &WorkspaceBinding, id: &str) -> Result<(), WorkspaceError> {
+        self.check(binding)?;
+        self.workspaces
+            .cancel(&self.context, id)
             .await
             .map_err(|source| provider_error("could not cancel workspace command", source))
     }
