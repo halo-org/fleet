@@ -180,10 +180,11 @@ experimental. The backend may reject the request, and deadline handling across
 Codex checkpoints is unverified.
 
 OpenAI gives the model a 24-hour window, not a minimum runtime. Waiting for
-Fleet tools counts against the deadline. Fleet adds OpenAI's hosted clock and
-replays timing items in order. Returning tool results, steering the agent and
-compacting context do not request more time. A new user turn after a final
-answer starts another window. Fleet does not automatically renew deadlines.
+Fleet tools counts against the deadline. Fleet replays timing items in order
+on both services but adds the hosted `clock` tool only on the OpenAI API.
+Returning tool results, steering the agent and compacting context do not
+request more time. A new user turn after a final answer starts another
+window. Fleet does not automatically renew deadlines.
 
 An explicit `reasoning_deadline_exceeded` stalls the agent without ending the
 turn. To continue, switch to a fixed effort or another model and resume. Fleet
