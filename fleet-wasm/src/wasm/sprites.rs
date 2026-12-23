@@ -1,4 +1,4 @@
-//! Runs the Sprites component's HTTP exec requests locally without a network.
+//! Runs the Sprites component's exec requests locally without a network.
 
 #![cfg(target_os = "linux")]
 
@@ -31,7 +31,11 @@ use tokio::{
 };
 use wasmtime_wasi_http::WasiBody;
 
+mod websocket;
+
 struct Offline;
+
+static REJECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 impl Credentials for Offline {
     type Error = Infallible;
@@ -44,11 +48,15 @@ impl Credentials for Offline {
     }
     fn reject(
         &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
+        name: &str,
+        token: Option<&str>,
+        challenge: Option<&str>,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        ready(Ok(false))
+        assert_eq!(name, "sprites");
+        assert_eq!(token, Some("offline"));
+        assert_eq!(challenge, Some("Basic, Bearer"));
+        REJECTIONS.fetch_add(1, Ordering::Relaxed);
+        ready(Ok(true))
     }
 }
 
@@ -141,10 +149,9 @@ async fn sprites_children() {
     let component = wasm
         .compile(&std::fs::read(directory.join("fleet_plugin_sprites.wasm")).unwrap())
         .unwrap();
-    for config in ["{}", r#"{"api_beta":"2026-12-01"}"#] {
+    {
         let instance = wasm.linker.instantiate_pre(&component.component).unwrap();
         let mut origins = WasmOrigins::new(vec!["https://api.sprites.dev".parse().unwrap()]);
-        REQUESTS.store(0, Ordering::Relaxed);
         origins.mock(|request| {
             let buffered = REQUESTS.fetch_add(1, Ordering::Relaxed) == 0;
             Box::new(
@@ -152,19 +159,28 @@ async fn sprites_children() {
             )
         });
         let environment = WasmEnvironment {
-            config: config.into(),
+            config: "{}".into(),
             origins,
             credentials: Some(WasmCredentials::new(Offline)),
             ..WasmEnvironment::default()
         };
         let provider = WasmWorkspaces::new(instance, environment, None).unwrap();
-        tokio::time::timeout(Duration::from_secs(20), exchange(&provider, &REQUESTS))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            exchange(&provider, Some(&REQUESTS)),
+        )
+        .await
+        .unwrap();
     }
+    tokio::time::timeout(
+        Duration::from_secs(180),
+        websocket::children(&wasm, &component),
+    )
+    .await
+    .unwrap();
 }
 
-async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
+async fn exchange(provider: &WasmWorkspaces, http: Option<&AtomicUsize>) {
     let context = WorkspaceContext {
         workspace: Configured {
             name: "sprites:default".into(),
@@ -219,10 +235,14 @@ async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
         child.next().await.unwrap(),
         ProcessEvent::Exit(WorkspaceExit::Code(0))
     );
-    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    if let Some(requests) = http {
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
 
     let child = spawn(&command).await;
-    abandon_write();
+    if http.is_some() {
+        abandon_write();
+    }
     child.send(Some(b"hello\n".to_vec())).await.unwrap();
     assert_eq!(
         child.next().await.unwrap(),

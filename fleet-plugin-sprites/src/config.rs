@@ -23,7 +23,7 @@ pub struct ProviderConfig {
     /// API key connections offered in addition to Sprites.
     #[serde(default)]
     pub connections: BTreeMap<String, ConnectionConfig>,
-    /// The beta API version sent in the `Sprites-Api-Beta` header.
+    /// The Sprites API version. Omit for Sprites 1.
     #[serde(default)]
     pub api_beta: Option<String>,
 }
@@ -151,11 +151,15 @@ fn schema() -> Value {
 }
 
 fn requirements(config: &str) -> Result<RequiredAccess, String> {
-    ProviderConfig::parse(config)?;
+    let config = ProviderConfig::parse(config)?;
     Ok(RequiredAccess {
         blobs: false,
         http: vec![format!("https://{}", crate::sprites::AUTHORITY)],
-        websockets: Vec::new(),
+        websockets: if config.api_beta.is_some() {
+            vec![format!("wss://{}", crate::sprites::AUTHORITY)]
+        } else {
+            Vec::new()
+        },
         filesystem: Vec::new(),
         process: ProcessAccess::None,
         workers: false,
@@ -479,6 +483,11 @@ mod tests {
         let access = requirements(r#"{"connections": {"github": {"title": "GitHub"}}}"#).unwrap();
         assert_eq!(access.http, ["https://api.sprites.dev"]);
         assert!(access.credentials && !access.blobs);
+        assert_eq!(access.websockets, [] as [String; 0]);
+
+        let beta = requirements(r#"{"api_beta": "2026-12-01"}"#).unwrap();
+        assert_eq!(beta.http, access.http);
+        assert_eq!(beta.websockets, ["wss://api.sprites.dev"]);
 
         let error =
             requirements(r#"{"connections": {"sprites": {"title": "Sprites"}}}"#).unwrap_err();

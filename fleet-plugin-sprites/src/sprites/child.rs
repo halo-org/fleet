@@ -1,4 +1,6 @@
-use super::{Command, EXEC_LIMIT, Response, Sprite, other};
+mod websocket;
+
+use super::{Command, Response, Sprite, other};
 use crate::{
     Sprites, WorkspaceCommand, WorkspaceExit, WorkspacesError, WorkspacesErrorKind,
     bindings::{
@@ -28,10 +30,19 @@ impl Guest for Sprites {
 }
 
 pub struct Session {
+    transport: Transport,
+    writable: Cell<bool>,
+}
+
+enum Transport {
+    Http(Http),
+    WebSocket(websocket::Exec),
+}
+
+struct Http {
     sprite: Sprite,
     key: String,
     timeout_ms: Option<u64>,
-    writable: Cell<bool>,
     output: Cell<Option<Reader>>,
 }
 
@@ -42,7 +53,7 @@ impl Sprite {
         cwd: &str,
     ) -> Result<Child, WorkspacesError> {
         let key = command.id;
-        let timeout_ms = self.timeout(command.timeout_ms);
+        let timeout_ms = command.timeout_ms;
         let mut header = crate::exec::body(
             Command {
                 id: key.clone(),
@@ -60,10 +71,16 @@ impl Sprite {
         } else {
             b"closed"
         });
-        let request = self.script(PYTHON, LAUNCH, &header, timeout_ms);
-        if self.api_beta.is_some() && request.body.len() > EXEC_LIMIT {
-            return Err(other("command exceeds the 10 MiB exec limit".into()));
+        if let Some(version) = &self.api_beta {
+            let exec = self
+                .launch_session(version, &header, command.pipe_stdin)
+                .await?;
+            return Ok(Child::new(Session {
+                transport: Transport::WebSocket(exec),
+                writable: Cell::new(command.pipe_stdin),
+            }));
         }
+        let request = self.script(PYTHON, LAUNCH, &header, timeout_ms);
         let response = self.send(&request).await?;
         match response.status {
             200 => (),
@@ -80,11 +97,13 @@ impl Sprite {
             None => false,
         };
         Ok(Child::new(Session {
-            sprite: self,
-            key,
-            timeout_ms,
             writable: Cell::new(writable),
-            output: Cell::new(Some(reader)),
+            transport: Transport::Http(Http {
+                sprite: self,
+                key,
+                timeout_ms,
+                output: Cell::new(Some(reader)),
+            }),
         }))
     }
 }
@@ -93,7 +112,21 @@ impl Sprite {
     clippy::future_not_send,
     reason = "the Wasm guest runs both directions on one thread"
 )]
-impl Session {
+impl Http {
+    async fn next(&self) -> Result<ProcessEvent, String> {
+        let mut reader = self.output.take().ok_or("output closed or busy")?;
+        let Some(line) = reader.line().await? else {
+            return reader.service_exit().await;
+        };
+        let event = parse(&line)?;
+        if matches!(event, ProcessEvent::Exit(_)) {
+            reader.finish().await?;
+        } else {
+            self.output.set(Some(reader));
+        }
+        Ok(event)
+    }
+
     async fn write(&self, kind: u8, bytes: &[u8]) -> Result<(), String> {
         let data = [self.key.as_bytes(), &[b'\n', kind], bytes].concat();
         let request = self.sprite.script(PYTHON, SEND, &data, self.timeout_ms);
@@ -121,29 +154,24 @@ impl GuestChild for Session {
         if !self.writable.replace(false) {
             return Err("stdin closed or busy".into());
         }
-        if let Some(bytes) = data {
-            for chunk in bytes.chunks(1024 * 1024) {
-                self.write(b'd', chunk).await?;
+        match (&self.transport, &data) {
+            (Transport::WebSocket(exec), _) => exec.send(data.as_deref()).await?,
+            (Transport::Http(http), Some(bytes)) => {
+                for chunk in bytes.chunks(1024 * 1024) {
+                    http.write(b'd', chunk).await?;
+                }
             }
-            self.writable.set(true);
-        } else {
-            self.write(b'e', &[]).await?;
+            (Transport::Http(http), None) => http.write(b'e', &[]).await?,
         }
+        self.writable.set(data.is_some());
         Ok(())
     }
 
     async fn next(&self) -> Result<ProcessEvent, String> {
-        let mut reader = self.output.take().ok_or("output closed or busy")?;
-        let Some(line) = reader.line().await? else {
-            return reader.service_exit().await;
-        };
-        let event = parse(&line)?;
-        if matches!(event, ProcessEvent::Exit(_)) {
-            reader.finish().await?;
-        } else {
-            self.output.set(Some(reader));
+        match &self.transport {
+            Transport::Http(http) => http.next().await,
+            Transport::WebSocket(exec) => exec.next().await,
         }
-        Ok(event)
     }
 }
 
@@ -161,35 +189,24 @@ impl Reader {
             if self.buffer.first() == Some(&2) {
                 return Ok(None);
             }
-            if let Some(end) = self.buffer.iter().position(|&byte| byte == b'\n') {
-                let mut line = self.buffer.drain(..=end).collect::<Vec<_>>();
-                line.pop();
-                if let Some(reason) = line.strip_prefix(b"error ") {
-                    return Err(format!(
-                        "Sprites launcher failed: {}",
-                        String::from_utf8_lossy(reason)
-                    ));
+            if let Some(line) = record(&mut self.buffer)? {
+                if line == b"." {
+                    continue;
                 }
-                if line != b"." {
-                    return Ok(Some(line));
-                }
-            } else {
-                if self.buffer.len() > 64 * 1024 {
-                    return Err("oversized Sprites record".into());
-                }
-                let (status, bytes) = self.response.body.read(Vec::with_capacity(16 * 1024)).await;
-                if bytes.is_empty() && matches!(status, StreamResult::Dropped) {
-                    return Err("Sprites exec ended before the next record".into());
-                }
-                let end = bytes
-                    .iter()
-                    .position(|&byte| byte == 3)
-                    .unwrap_or(bytes.len());
-                let (output, status) = bytes.split_at(end);
-                self.buffer
-                    .extend(output.iter().copied().filter(|&byte| byte != 1));
-                self.buffer.extend_from_slice(status);
+                return Ok(Some(line));
             }
+            let (status, bytes) = self.response.body.read(Vec::with_capacity(16 * 1024)).await;
+            if bytes.is_empty() && matches!(status, StreamResult::Dropped) {
+                return Err("Sprites exec ended before the next record".into());
+            }
+            let end = bytes
+                .iter()
+                .position(|&byte| byte == 3)
+                .unwrap_or(bytes.len());
+            let (output, status) = bytes.split_at(end);
+            self.buffer
+                .extend(output.iter().copied().filter(|&byte| byte != 1));
+            self.buffer.extend_from_slice(status);
         }
     }
 
@@ -211,6 +228,23 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+fn record(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    let end = buffer.iter().position(|&byte| byte == b'\n');
+    if end.unwrap_or(buffer.len()) > 64 * 1024 {
+        return Err("oversized Sprites record".into());
+    }
+    let Some(end) = end else { return Ok(None) };
+    let mut line = buffer.drain(..=end).collect::<Vec<_>>();
+    line.pop();
+    if let Some(reason) = line.strip_prefix(b"error ") {
+        return Err(format!(
+            "Sprites launcher failed: {}",
+            String::from_utf8_lossy(reason)
+        ));
+    }
+    Ok(Some(line))
 }
 
 fn parse(line: &[u8]) -> Result<ProcessEvent, String> {

@@ -45,10 +45,11 @@ declares more API key connections by name, each with a `title` and an optional
 `description`. Their keys are kept with Fleet's other credentials and can be
 passed to workspaces through `env`. The name `sprites` is reserved.
 The plugin's [setup](../fleet/README.md#setup) schema describes this config. Its requirements
-are `https://api.sprites.dev` and credentials, and an invalid config is rejected.
+are `https://api.sprites.dev` and credentials for Sprites 1. It rejects invalid configs.
 
-The optional `api_beta` field selects a beta API version, which every request sends in the
-`Sprites-Api-Beta` header. Without it, the plugin uses Sprites 1. For
+The optional `api_beta` selects the API version. HTTP requests send it as
+`Sprites-Api-Beta` and WebSocket upgrades as `Sprites-Api-Version`. Without it,
+the plugin uses Sprites 1. For
 [Sprites 2](https://docs.fly.io/sprites/sprites-2/overview), create a second provider such as
 `PUT /providers/sprites2` with the same plugin:
 
@@ -60,10 +61,18 @@ The optional `api_beta` field selects a beta API version, which every request se
   },
   "capabilities": {
     "http": ["https://api.sprites.dev"],
+    "websockets": ["wss://api.sprites.dev"],
     "credentials": true
   }
 }
 ```
+
+To upgrade, deploy Fleet with the [WebSocket host](../fleet-wasm/wit/websockets.wit)
+and matching setup bindings before installing this component, even for Sprites 1.
+For existing `api_beta` providers, review and add the `websockets` grant above.
+HTTP access does not grant it. Without it, commands and cancellation fail rather
+than falling back to HTTP. Allow outbound WSS upgrades and long-lived connections
+to `api.sprites.dev`. Provisioning, management and file operations still use HTTP.
 
 Each provider has its own `sprites` connection, so sign this one in with a key from the Sprites 2
 organization. A role moves between them by changing its workspace provider, as in `sprites2:default`.
@@ -166,38 +175,40 @@ stops on the sprite one byte past its limit.
 ## Commands
 
 [Workspace commands](../fleet/README.md#workspace-commands) require Bash and
-Python 3.8 or newer on the Linux sprite. One HTTP exec runs a supervisor that
-reads the launch script, command and environment from stdin, not the URL. It
-streams tagged output and the final status back in the response. Bounded output
-keeps the head and tail on the sprite, counting the omitted bytes instead of
-shipping or spooling them. Unbounded output applies backpressure. A requested
-deadline runs on the sprite even if Fleet stops reading. On leader exit the supervisor
-collects bytes already queued in the pipes, not later output from descendants.
-The final records wait for the reader, subject to service and HTTP timeouts.
-Losing the stream or a missing final status is an error, not success.
+Python 3.8 or newer on the Linux sprite. A supervisor reads the script, command
+and environment from stdin, not the URL. Arguments and environment are still
+visible inside the sprite. It streams tagged output and the final status. Bounded
+output keeps the head and tail on the sprite, counting omitted bytes instead of
+shipping or spooling them. Unbounded output applies backpressure. On leader exit
+the supervisor collects bytes already queued in the pipes, not later output from
+descendants. A requested deadline runs on the sprite even if Fleet stops reading.
+Without one, the supervisor sets no timer.
 
-Without a requested deadline, Sprites 1 has no supervisor timer. HTTP still has
-60-second first-byte and between-byte timeouts. The supervisor sends heartbeats,
-but buffering or a stalled stdin write can still break the transport. Sprites 2
-always has an exec limit (below). Do not rely on HTTP exec for indefinite workers.
+**Sprites 2** uses one non-TTY [WebSocket exec](https://docs.fly.io/sprites/api/2026-12-01/websockets/open-an-exec-session)
+per command. With `pipe-stdin` false (including Bash), Fleet sends EOF before
+launch. Otherwise writes and explicit EOF use the same session while Fleet reads
+output. A successful write means a transport flush, not application receipt.
+Each send or receive has a 60-second transport limit. The supervisor sends
+keepalives even when the command is silent. A stall is an error, not a command
+timeout. Fleet requires both the command result and a successful wrapper status.
+It never replays a launch or input, reconnects or reattaches after disconnect.
 
-With `pipe-stdin` set to `false`, the supervisor closes the write end of the
-stdin pipe before starting the program. Bash uses this mode. The command needs
-only its launch exec and can finish even if the entire response is buffered.
+**Sprites 1** still runs the supervisor in an HTTP exec. With closed stdin it
+starts the program at EOF. With piped stdin each write uses another HTTP exec
+per MiB or fraction thereof, plus one for EOF. These connect to a private Unix
+socket and wait for the supervisor to accept the input. This needs a spare exec
+slot and incremental forwarding of the launch response. HTTP timeouts still apply.
 
-With `pipe-stdin` set to `true`, each write uses another HTTP exec per MiB or
-fraction thereof, plus one for explicit EOF. It connects to a private Unix
-socket on the sprite and waits for the supervisor to accept the input. Sending
-requires a spare concurrent exec slot and incremental forwarding of the launch
-response. Neither mode needs a streaming request body, WebSockets or new Fleet
-grants. There is no terminal or reattachment. The offline component test runs
-these scripts locally. It does not verify live flushing or session limits.
-
-Timeouts and explicit cancellation signal the command's process group. Cancellation
-leaves an empty stop directory under `/tmp` so a request still in transit cannot
-start the program later. It also supports the old wrapper's cancellation pipe.
-Closing the HTTP connection alone is not a cancellation protocol. Processes that
-leave the group can survive. Exits caused by signals are reported as codes above 128.
+Timeouts and cancellation signal the command's process group. Cancellation uses
+an independent exec and leaves a stop directory under `/tmp` so a late request
+cannot start the program. It needs access and a free exec slot, even after the
+original connection is lost. Each command and cancellation gets its own Wasm
+store, so their sockets do not compete for the same host slots. Disconnect is
+not cancellation: Sprites 2 allows 30 seconds to reattach. The supervisor also
+stops the group if it observes the exec parent die, but service cleanup alone
+is not reliable.
+Processes that leave the group can survive. Signal exits have codes above 128.
+The local component tests do not verify live service limits or buffering.
 
 ## Limitations
 
@@ -221,14 +232,10 @@ leave the group can survive. Exits caused by signals are reported as codes above
 - Sprites 1 returns 404 for both a missing file and a missing sprite, so a missing
   file costs an extra request.
 - With `api_beta`, reads, writes and renames use exec sessions, of which Sprites 2
-  allows 32 per sprite, and time out after a minute. Command input, including the
-  command and its environment, is limited to 10 MiB, so a write fails when its
-  content is near that size.
-- With `api_beta`, Sprites limits each exec to 10 minutes, so even a command without a
-  requested deadline times out after at most 9 minutes 50 seconds. This also limits each
-  setup and repository step. The 10 seconds left let the wrapper report the timeout with
-  the command's output. If Sprites ends a command before the wrapper reports it,
-  an `exec_timeout` diagnostic reports a timeout. Output may
-  be incomplete. Longer work must run in the background and be polled.
-  Background processes do not keep a sprite awake.
+  allows 32 per sprite, and time out after a minute. The HTTP exec input limit
+  of 10 MiB includes the command and environment, so writes near that size fail.
+- The Sprites 2 HTTP exec cap still limits setup and repository steps to 9 minutes
+  50 seconds, with 10 seconds left to report the result. Fleet does not apply
+  that cap to WebSocket commands. Service and network limits can still interrupt
+  them. Background processes do not keep a sprite awake.
 - Only API keys are supported.
