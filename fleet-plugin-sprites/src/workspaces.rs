@@ -300,13 +300,12 @@ impl Guest for Sprites {
     }
 
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
-        let (_, sprite, _) = parse(&context)?;
-        let args = vec![
-            "-c".into(),
-            crate::exec::CANCEL.into(),
-            "bash".into(),
-            execution(&context, &id),
-        ];
+        let (_, sprite, provider) = parse(&context)?;
+        let key = execution(&context, &id);
+        if let Some(version) = provider.api_beta {
+            return sprite.cancel_session(&version, &key).await;
+        }
+        let args = vec!["-c".into(), crate::exec::CANCEL.into(), "bash".into(), key];
         match provision(&sprite, &[], "cancel command", args).await {
             Err(WorkspacesError {
                 kind: WorkspacesErrorKind::NotFound,

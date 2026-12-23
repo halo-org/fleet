@@ -1,4 +1,4 @@
-"""One Sprites HTTP exec owns the process. Other execs deliver stdin."""
+"""One Sprites exec owns the process. WebSocket exec also carries stdin."""
 
 from contextlib import nullcontext, suppress
 import base64
@@ -73,7 +73,7 @@ def supervise(child, deadline, stop, pipes, pending, bounded):
     while child.poll() is None:
         now = time.monotonic()
         expired = deadline is not None and now >= deadline
-        if expired or os.path.lexists(stop):
+        if expired or os.path.lexists(stop) or (OWNER is not None and os.getppid() != OWNER):
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
             if expired:
@@ -103,8 +103,18 @@ def supervise(child, deadline, stop, pipes, pending, bounded):
 
 
 def launch():
-    timeout, mode, cwd, count, *args, key, stdin = sys.stdin.buffer.read().split(b'\0')
+    stream = OWNER is not None
+    if stream:
+        size = int.from_bytes(sys.stdin.buffer.read(4), 'big')
+        header = sys.stdin.buffer.read(size)
+        if len(header) != size:
+            raise EOFError
+    else:
+        header = sys.stdin.buffer.read()
+    timeout, mode, cwd, count, *args, key, stdin = header.split(b'\0')
     if stdin not in (b'closed', b'piped') or not re.fullmatch(b'[0-9a-f]{32}-[0-9a-f]{64}', key):
+        raise ValueError
+    if stream and stdin == b'closed' and sys.stdin.buffer.read(1):
         raise ValueError
     n = int(count)
     env = os.environb.copy()
@@ -123,13 +133,17 @@ def launch():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.lexists(stop):
             raise InterruptedError('command cancelled before launch')
-        with socket.socket(socket.AF_UNIX) if stdin == b'piped' else nullcontext() as server:
-            reader, writer = os.pipe()
-            if server is None:
-                os.close(writer)
+        with socket.socket(socket.AF_UNIX) if not stream and stdin == b'piped' else nullcontext() as server:
+            if stream:
+                # No child data before ready. Leave the pipe itself for the child.
+                reader = 0
             else:
-                server.bind('input')
-                server.listen(1)
+                reader, writer = os.pipe()
+                if server is None:
+                    os.close(writer)
+                else:
+                    server.bind('input')
+                    server.listen(1)
             deadline = time.monotonic() + float(timeout) if timeout else None
             child = subprocess.Popen(['env', '--', *argv], cwd=cwd, env=env,
                                      start_new_session=True, stdin=reader,
@@ -154,27 +168,30 @@ def launch():
 
     # Snapshot queued bytes. Descendants can keep the pipes open indefinitely.
     os.set_blocking(1, True)
-    for pipe, stream in pipes.items():
+    for pipe, output in pipes.items():
         if not pipe.closed:
             size, = struct.unpack('i', fcntl.ioctl(pipe, termios.FIONREAD, bytes(4)))
             while size:
                 data = os.read(pipe.fileno(), min(size, 32768))
                 if not data:
                     raise EOFError
-                stream.capture(data, pending)
+                output.capture(data, pending)
                 size -= len(data)
             pipe.close()
     for line in pending:
         sys.stdout.buffer.write(line)
-    for stream in pipes.values():
-        for line in stream.finish():
+    for output in pipes.values():
+        for line in output.finish():
             sys.stdout.buffer.write(line)
     sys.stdout.buffer.write(b'exit %d\n' % (128 - code if code < 0 else code))
     sys.stdout.buffer.flush()
 
 
+OWNER = os.getpid() if sys.argv[1:] == ['stream'] else None
 pid = os.fork()
 if pid:
+    if OWNER is not None:
+        os.close(0)
     _, status = os.waitpid(pid, 0)
     sys.exit(0 if status == 0 else 1)
 os.setsid()

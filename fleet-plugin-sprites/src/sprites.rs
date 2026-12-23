@@ -27,7 +27,7 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 const SECOND: u64 = 1_000_000_000;
 const FILE_TIMEOUT_MS: u64 = 60 * 1000;
-/// The longest exec Sprites 2 allows.
+/// The longest HTTP exec Sprites 2 allows.
 const EXEC_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// The time the wrapper has to report a timed out command before Sprites 2 ends its exec.
 const REPORT_MS: u64 = 10 * 1000;
@@ -665,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn only_sprites_2_limits_commands_without_a_deadline() {
+    fn only_sprites_2_limits_http_exec_without_a_deadline() {
         let original = Sprite::new("dev".into(), None);
         let beta = Sprite::new("dev".into(), Some("2026-12-01".into()));
 
