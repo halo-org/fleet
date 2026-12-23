@@ -92,12 +92,13 @@ where
         (&Method::POST, ["", "provider-previews"]) => {
             preview_provider(fleet, &parts.headers, body).await
         }
+        (&Method::GET, ["", "workspaces"]) => workspaces(fleet).await,
         (&Method::GET, ["", "providers"]) => Ok(providers(fleet)),
         (&Method::PUT, ["", "providers", name]) => {
             put_provider(fleet, parse_name(name, "provider")?, &parts.headers, body).await
         }
         (&Method::DELETE, ["", "providers", name]) => {
-            delete_provider(fleet, name, &parts.headers).await
+            delete_provider(fleet, name, &parts.headers, parts.uri.query()).await
         }
         (&Method::GET, ["", "providers", name, "tools"]) => provider_tools(fleet, name).await,
         (_, ["", "plugins" | "providers", _]) => Err(ApiError::MethodNotAllowed("PUT, DELETE")),
@@ -218,7 +219,10 @@ where
         (_, ["", "agents", _]) => Err(ApiError::MethodNotAllowed("GET, DELETE")),
         (
             _,
-            ["", "plugins" | "providers" | "roles" | "usage"]
+            [
+                "",
+                "plugins" | "providers" | "workspaces" | "roles" | "usage",
+            ]
             | ["", "providers", _, "tools"]
             | [
                 "",
@@ -308,6 +312,14 @@ where
     Ok(json_response(StatusCode::OK, &preview))
 }
 
+async fn workspaces(fleet: &Fleet) -> Result<Response<ResponseBody>, ApiError> {
+    let providers = fleet.providers().ok_or(ApiError::NotFound)?;
+    let workspaces: Vec<_> = providers.workspaces().await.into_iter().map(|workspace| {
+        serde_json::json!({ "name": workspace.name, "extensions": workspace.extensions })
+    }).collect();
+    Ok(json_response(StatusCode::OK, &workspaces))
+}
+
 fn providers(fleet: &Fleet) -> Response<ResponseBody> {
     let providers = fleet
         .providers()
@@ -345,10 +357,20 @@ async fn delete_provider(
     fleet: &Fleet,
     name: &str,
     headers: &HeaderMap,
+    query: Option<&str>,
 ) -> Result<Response<ResponseBody>, ApiError> {
     let providers = fleet.providers().ok_or(ApiError::NotFound)?;
     let expected = expected_version(headers, "provider")?;
-    crate::registry::delete_provider(providers, name, expected).await?;
+    let cleanup = match query {
+        None | Some("") => crate::WorkspaceCleanup::Release,
+        Some("abandon_workspace=true") => crate::WorkspaceCleanup::Abandon,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "invalid provider deletion query".into(),
+            ));
+        }
+    };
+    crate::registry::delete_provider(providers, name, expected, cleanup).await?;
     Ok(empty_response(StatusCode::NO_CONTENT))
 }
 
@@ -1272,6 +1294,9 @@ impl From<ProvidersError> for ApiError {
                 "Could not load provider: {}",
                 ErrorChain(source.as_ref())
             )),
+            error @ ProvidersError::Release(_) => {
+                Self::ProviderFailed(ErrorChain(&error).to_string())
+            }
             error @ (ProvidersError::Store(..) | ProvidersError::Authentication(_)) => {
                 Self::Providers(error)
             }

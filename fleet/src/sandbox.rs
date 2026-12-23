@@ -95,7 +95,8 @@ async fn seed_providers(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     for path in json_files(directory)? {
         match read_provider(&path) {
-            Ok((name, provider)) => {
+            Ok((name, mut provider)) => {
+                provider.allocate_workspace()?;
                 store.put(name.into(), provider, None).await?;
             }
             Err(error) => eprintln!("Could not load {}: {}", path.display(), ErrorChain(&*error)),

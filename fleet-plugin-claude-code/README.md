@@ -3,11 +3,11 @@
 Runs one Fleet model step using the TypeScript Claude Agent SDK and its unmodified
 Claude Code executable. Fleet owns the conversation, scheduling and tool execution.
 
-**Not deployable on the current Fleet server.** The workspace child transport is
-available, but Fleet only binds workspace access for tools. A role's `workspaces`
-grant does not and must not enable this plugin. Model lookup works without a
-workspace. Generation and compaction require a separate host change. The plugin
-builds locally with `cargo plugins` but is excluded from OCI publication.
+Model lookup needs no workspace. Setup requests `blobs`, private `workers` and
+one [provider workspace](../fleet/README.md#provider-workspaces). Select the
+backend and its config when reviewing access. A role's `workspaces` grant cannot
+enable this. The binding does not install software, isolate a machine or sign in.
+The component builds locally with `cargo plugins` and is not published in OCI.
 
 ## Deployment prerequisites
 
@@ -16,8 +16,7 @@ builds locally with `cargo plugins` but is excluded from OCI publication.
   `generate` and `compact` use it. Approval must cover the exact plugin, backend
   and account. Do not follow the calling agent's workspace, grant host process
   access to the model, or share a machine, home or CLI profile with agent tools.
-  A directory or workspace ID alone is not isolation. The existing setup boolean
-  describes role access, not this approval, so the plugin does not export setup.
+  A directory or workspace ID alone is not isolation.
 - Supply Node 24+ and the official, unmodified native Claude Code **2.1.353**
   executable (`claude`) on a trusted absolute `PATH`. The adapter resolves the
   real path, checks `--version` and passes `pathToClaudeCodeExecutable` to the SDK.
@@ -191,7 +190,7 @@ The build needs registry access or cached dependencies. The integration script
 needs Python 3, `ip`, `timeout` and Linux user, network and PID namespaces. It
 runs the real SDK and CLI with loopback only, a disposable home, an empty
 workspace, a cleared environment, only Node and Claude on `PATH` and a dummy key.
-A synthetic Messages endpoint checks the requests. Only the ignored tests bind a
+A synthetic Messages endpoint checks the requests. The ignored tests bind a
 fixed workspace using the host plugin for files and Fleet's process group runner
 for commands. The fixture kills Node after Fleet commits a batch, checks that its
 CLI dies too and inspects the restored request. It also checks a step longer than

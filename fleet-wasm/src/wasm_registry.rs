@@ -292,13 +292,15 @@ impl WasmProvider {
         let roles = capabilities.roles;
         let skills = capabilities.skills;
         let registry = capabilities.registry;
+        let mut model_environment = environment.clone();
+        model_environment.workspace_access = capabilities.workspace;
         let workers = worker
-            .map(|instance| WasmWorkers::new(instance, environment.clone()))
+            .map(|instance| WasmWorkers::new(instance, model_environment.clone()))
             .transpose()?;
 
         let mut models = component
             .get_export_index(None, "fleet:providers/models@0.0.0")
-            .map(|_| WasmModels::new(instance.clone(), environment.clone(), workers.clone()))
+            .map(|_| WasmModels::new(instance.clone(), model_environment, workers.clone()))
             .transpose()?;
         let mut tools = component
             .get_export_index(None, "fleet:providers/tools@0.0.0")

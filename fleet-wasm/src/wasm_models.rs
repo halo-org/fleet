@@ -54,8 +54,10 @@ impl WasmModels {
     }
 
     pub(crate) async fn get(&self, name: &str) -> Result<Option<Model>, WasmError> {
-        let mut store = WasmState::new(self.environment.clone(), self.workers.clone())
-            .into_store(self.instance.engine());
+        let mut environment = self.environment.clone();
+        environment.workspace_access = None;
+        let mut store =
+            WasmState::new(environment, self.workers.clone()).into_store(self.instance.engine());
         let instance = self
             .instance
             .instantiate_async(&mut store)

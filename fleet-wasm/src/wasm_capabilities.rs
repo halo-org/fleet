@@ -33,6 +33,8 @@ pub struct WasmCapabilities {
     pub roles: Option<WasmRoles>,
     /// Skills available to tool calls.
     pub skills: Option<WasmSkills>,
+    /// The workspace for generation, compaction and their private workers.
+    pub workspace: Option<WasmWorkspaceAccess>,
     /// Role-driven workspaces available to tool calls.
     pub workspace_access: Option<WasmWorkspaceAccess>,
     /// Agents available within tool calls and workspace resolution.
@@ -92,7 +94,9 @@ impl WasmCapabilities {
             WasmCapability::Credentials => self.credentials.is_some(),
             WasmCapability::Roles => self.roles.is_some(),
             WasmCapability::Skills => self.skills.is_some(),
-            WasmCapability::WorkspaceAccess => self.workspace_access.is_some(),
+            WasmCapability::WorkspaceAccess => {
+                self.workspace_access.is_some() || self.workspace.is_some()
+            }
             WasmCapability::Agents => self.agents.is_some(),
             WasmCapability::ToolCalls => match &self.tool_calls {
                 Some(tool_calls) => tool_calls.grants(),

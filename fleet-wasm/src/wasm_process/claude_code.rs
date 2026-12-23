@@ -1,4 +1,4 @@
-//! Test-only wiring. No agent workspace resolver or production model grant.
+//! Test-only workspace with process group cleanup.
 #![expect(
     clippy::unused_async_trait_impl,
     reason = "test doubles for the isolated Claude Code fixture"
@@ -199,10 +199,7 @@ fn providers(store: &Store) -> (WasmRegistry, WasmRegistry, mpsc::UnboundedRecei
             directory: None,
         },
     };
-    let access = WasmWorkspaceAccess::new(move |id| {
-        assert_eq!(id, principal);
-        fixed.clone()
-    });
+    let access = WasmWorkspaceAccess::provider(move || Some(fixed.clone()));
     let component = compile("fleet_plugin_claude_code");
     let config = json!({
         "provider_id": "fixture",
@@ -216,7 +213,7 @@ fn providers(store: &Store) -> (WasmRegistry, WasmRegistry, mpsc::UnboundedRecei
         let registry = WasmRegistry::new();
         let capabilities = WasmCapabilities {
             blobs: Some(WasmBlobs::new(store.clone())),
-            workspace_access,
+            workspace: workspace_access,
             workers: true,
             ..WasmCapabilities::default()
         };
@@ -226,11 +223,7 @@ fn providers(store: &Store) -> (WasmRegistry, WasmRegistry, mpsc::UnboundedRecei
         registry.insert("probe", provider).unwrap();
         registry
     };
-    (
-        registry(Some(access.clone())),
-        registry(Some(access.for_agent(principal))),
-        receiver,
-    )
+    (registry(None), registry(Some(access)), receiver)
 }
 
 struct Square {
@@ -412,9 +405,7 @@ async fn committed_result() {
         .await
         .unwrap_err();
     assert!(
-        denied
-            .to_string()
-            .contains("workspace access is not available"),
+        denied.to_string().contains("not granted workspace access"),
         "{denied}"
     );
     let square = Square { background: None };

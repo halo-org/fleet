@@ -14,6 +14,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+mod workspaces;
+
 /// Why a stored provider or plugin whose record cannot be read is not loaded.
 pub const INVALID_RECORD: &str = "the stored record is not valid for this version of Fleet";
 
@@ -35,6 +37,13 @@ pub struct ProviderEntry {
     pub stored: StoredProvider,
     /// Whether the provider is loaded.
     pub status: ProviderStatus,
+}
+
+/// What to do with an owned workspace on provider deletion.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum WorkspaceCleanup {
+    Release,
+    Abandon,
 }
 
 /// Whether a stored provider is loaded.
@@ -85,6 +94,8 @@ pub enum ProvidersError {
     ProviderChanged(String),
     /// The provider or plugin could not be loaded, described or changed.
     Load(Box<dyn Error + Send + Sync>),
+    /// The workspace backend failed to release the environment.
+    Release(fleet_wasm::WasmError),
     /// The provider store failed.
     Store(&'static str, Box<dyn Error + Send + Sync>),
     /// The provider's connections could not be updated.
@@ -149,8 +160,22 @@ impl Providers {
             writes: tokio::sync::Mutex::new(()),
         }));
         let state = &*providers.0;
-        let stored = state.store.list()?;
-        for (name, stored) in stored {
+        let mut pending = state.store.list()?;
+        while !pending.is_empty() {
+            let name = pending
+                .iter()
+                .find(|(_, stored)| {
+                    stored
+                        .provider
+                        .as_ref()
+                        .and_then(ProviderConfig::backend)
+                        .is_none_or(|backend| !pending.contains_key(backend))
+                })
+                .or_else(|| pending.first_key_value())
+                .expect("nonempty")
+                .0
+                .clone();
+            let stored = pending.remove(&name).expect("pending provider");
             let loaded = match &stored.provider {
                 Some(provider) => match state.plugins.get(&provider.plugin) {
                     Ok(plugin) => providers.load(&name, provider, &plugin).await,
@@ -261,11 +286,16 @@ impl Providers {
     ///
     /// Its workers are stopped, and its connections are removed along with their saved
     /// credentials and client registrations.
-    pub async fn delete(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
+    pub async fn delete(
+        &self,
+        name: String,
+        expected: u128,
+        cleanup: WorkspaceCleanup,
+    ) -> Result<(), ProvidersError> {
         let providers = self.clone();
         self.0
             .fleet
-            .spawn_mutation(async move |_| providers.remove(name, expected).await)
+            .spawn_mutation(async move |_| providers.remove(name, expected, cleanup).await)
             .await
             .map_err(|_| ProvidersError::ShuttingDown)?
     }
@@ -377,6 +407,10 @@ impl Providers {
         {
             crate::plugins::keep_secrets(schema, &stored.config, &mut provider.config);
         }
+        let stored = current
+            .as_ref()
+            .and_then(|entry| entry.stored.provider.as_ref());
+        provider.workspace_id = stored.and_then(|provider| provider.workspace_id);
         let unchanged = current
             .as_ref()
             .filter(|current| current.stored.provider.as_ref() == Some(&provider));
@@ -384,6 +418,7 @@ impl Providers {
         {
             return Err(ProvidersError::PreconditionFailed);
         }
+        provider.prepare_workspace(stored)?;
         let plugin = plugin.map_err(ProvidersError::Load)?;
         state
             .plugins
@@ -424,7 +459,12 @@ impl Providers {
             .map_err(ProvidersError::Authentication)
     }
 
-    async fn remove(&self, name: String, expected: u128) -> Result<(), ProvidersError> {
+    async fn remove(
+        &self,
+        name: String,
+        expected: u128,
+        cleanup: WorkspaceCleanup,
+    ) -> Result<(), ProvidersError> {
         let state = &*self.0;
         let _write = state.writes.lock().await;
         let Some(mut entry) = self.entries().get(&name).cloned() else {
@@ -433,6 +473,20 @@ impl Providers {
         if entry.stored.version != expected {
             return Err(ProvidersError::PreconditionFailed);
         }
+        if cleanup == WorkspaceCleanup::Abandon
+            && (matches!(entry.status, ProviderStatus::Loaded)
+                || entry
+                    .stored
+                    .provider
+                    .as_ref()
+                    .and_then(ProviderConfig::workspace)
+                    .is_none())
+        {
+            return Err(ProvidersError::Load(
+                "only a failed provider's workspace may be abandoned".into(),
+            ));
+        }
+        self.check_backend(&name, None)?;
         let credentials = self.credentials().remove(&name);
         if let Some(credentials) = credentials {
             credentials.retire();
@@ -441,10 +495,16 @@ impl Providers {
             provider.shutdown().await;
         }
         state.authentication.unregister(&name).await;
-        let result = match state.authentication.delete_unregistered(&name).await {
-            Ok(()) => state.store.delete(name.clone(), expected).await,
-            Err(error) => Err(ProvidersError::Authentication(error)),
-        };
+        let result = async {
+            self.release_workspace(&entry, cleanup).await?;
+            state
+                .authentication
+                .delete_unregistered(&name)
+                .await
+                .map_err(ProvidersError::Authentication)?;
+            state.store.delete(name.clone(), expected).await
+        }
+        .await;
         let mut entries = self.entries();
         match &result {
             Ok(()) => entries.remove(&name),
@@ -669,6 +729,18 @@ impl Providers {
                     provider.capabilities = capabilities;
                 }
             }
+            provider.prepare_workspace(Some(stored))?;
+            if stored.workspace().is_none()
+                && provider.backend().is_some_and(|backend| {
+                    entries
+                        .get(backend)
+                        .is_some_and(|entry| entry.uses(plugin_name))
+                })
+            {
+                return Err(ProvidersError::Load(
+                    "bind the workspace separately after upgrading its backend".into(),
+                ));
+            }
             providers.insert(name.clone(), (provider, entry.clone()));
         }
         Ok(providers)
@@ -775,7 +847,8 @@ impl Providers {
             ));
         }
         let credentials = state.authentication.scope(name);
-        let capabilities = crate::plugins::capabilities_for(
+        self.check_backend(name, Some(provider))?;
+        let mut capabilities = crate::plugins::capabilities_for(
             &state.plugins,
             &provider.capabilities,
             &state.registry,
@@ -787,11 +860,16 @@ impl Providers {
             &credentials,
         )
         .map_err(ProvidersError::Load)?;
+        capabilities.workspace = self.workspace_access(name, provider).await?;
         let origins = capabilities.http.clone();
         let provider = state
             .plugins
             .provider(plugin, &provider.config, capabilities)
             .map_err(|error| ProvidersError::Load(error.into()))?;
+        if let Err(error) = self.check_exports(name, &provider).await {
+            provider.shutdown().await;
+            return Err(error);
+        }
         let connections = tokio::time::timeout(
             crate::plugins::DESCRIBE_TIMEOUT,
             provider.connections(state.authentication.host_id()),
@@ -928,6 +1006,7 @@ impl fmt::Display for ProvidersError {
             Self::PreconditionFailed => f.write_str("version does not match"),
             Self::ProviderChanged(name) => write!(f, "version of provider {name} does not match"),
             Self::Load(_) => f.write_str("could not load provider"),
+            Self::Release(_) => f.write_str("could not release provider workspace"),
             Self::Store(context, _) => f.write_str(context),
             Self::Authentication(_) => f.write_str("could not update provider connections"),
         }
@@ -938,6 +1017,7 @@ impl Error for ProvidersError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Load(source) | Self::Store(_, source) => Some(source.as_ref()),
+            Self::Release(source) => Some(source),
             Self::Authentication(source) => Some(source),
             Self::ShuttingDown | Self::PreconditionFailed | Self::ProviderChanged(_) => None,
         }

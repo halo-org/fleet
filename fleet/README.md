@@ -173,6 +173,7 @@ optional `name`:
     "process": false,
     "workers": false,
     "credentials": true,
+    "workspace": false,
     "workspaces": false,
     "roles": false,
     "skills": false,
@@ -186,8 +187,9 @@ optional `name`:
 ```
 
 `requirements` has the shape of `capabilities`, except that `filesystem` mounts have
-only a `guest_path` and `read_only`, and `workspaces` is `true` or `false`. Host paths
-and workspace providers are the administrator's choice. With the `name` of a stored
+only a `guest_path` and `read_only`, and `workspace` and `workspaces` are booleans.
+The administrator chooses the host paths, the [provider workspace](#provider-workspaces)
+for models and workers and the workspace providers available to tools. With the `name` of a stored
 provider of the same plugin, write-only properties the config omits are first taken
 from that provider, as when replacing it. The secrets of a provider of another plugin
 are never used. A config the plugin rejects, an unknown plugin and a plugin that could
@@ -287,6 +289,7 @@ plugin whose providers to describe:
         "process": false,
         "workers": false,
         "credentials": false,
+        "workspace": false,
         "workspaces": false,
         "roles": "read",
         "skills": false,
@@ -304,6 +307,7 @@ plugin whose providers to describe:
         "process": false,
         "workers": false,
         "credentials": false,
+        "workspace": false,
         "workspaces": false,
         "roles": "read",
         "skills": false,
@@ -493,6 +497,10 @@ workers between calls. The component must import `fleet:providers/workers@0.0.0`
 and export `fleet:providers/worker@0.0.0` alongside its normal provider interfaces.
 Workers belong to a provider, not to the compiled plugin or another
 namespace. Other plugins continue to use its normal interfaces.
+
+A worker with a [provider workspace](#provider-workspaces) is available only
+from model generation and compaction. Other exports, including model lookup,
+cannot use it as a path to the environment.
 
 Workers receive their provider's static capabilities, but no blob access or
 ability to start nested workers. They have no automatic idle timeout; plugins may
@@ -1146,12 +1154,75 @@ Failures are retried with backoff, separately for each agent. A release whose ro
 or workspace config is rejected as invalid, for example because the role was
 deleted, is logged and dropped.
 
+### Provider workspaces
+
+`capabilities.workspace` grants model generation, compaction and private workers
+one concrete workspace. It is independent of `capabilities.workspaces`, the list
+of providers a tool may use when following an agent's role. Neither implies the
+other. A plugin can request `workspace: true` in setup, not choose the destination.
+Rebuild setup exporters with Fleet: the new required-access field changes the ABI.
+
+`GET /workspaces` returns an array of `{name, extensions}` for loaded backends'
+concrete `default` workspaces without opening them. Fleet logs and skips failed
+lookups. Use `extensions["fleet.schema"]` for the configuration fields. Other qualified concrete names work too. Fleet
+checks the name with the backend, not a role or resolver. The backend interprets
+and validates its config when used. Discovery is not a provisioning test.
+
+For example, configure and authorize a [Sprites backend](../fleet-plugin-sprites)
+called `sprites` first. Add a model provider, configure its models, review the
+requested access and choose `sprites:default`. Enter the setup script in the
+workspace configuration, not the model config. A grant might be:
+
+```json
+{
+  "workers": true,
+  "blobs": true,
+  "workspace": {
+    "name": "sprites:default",
+    "config": { "setup": "set -eu\nnode --version" }
+  }
+}
+```
+
+Only `name` and optional `config` are accepted. Fleet stores a fresh random ID
+with the provider and uses it for both IDs in the backend context, not the calling
+agent. It opens on demand, not at startup. Every call using a binding must match
+the entire approved context and directory. All callers of this provider share
+its environment across agent settlement and deletion, provider edits, plugin
+upgrades and server restarts. No role or agent record is needed.
+
+Delete the model provider to change its plugin or workspace, including setup.
+Deletion stops workers and calls the backend's release before removing the record.
+If the workspace is busy or release fails, the provider stays unavailable. Resolve
+the error and retry deletion. Recreating the same name gets a new ID. A managed
+Sprite is deleted on release; a named shared Sprite is not. While referenced,
+the backend cannot be removed or change plugin. A working backend's config and
+filesystem mounts are fixed too. If the backend fails to load, repair its config
+or mounts with the same plugin, pointing to the original resources. Save failed
+dependents again to reload them. When upgrading the backend plugin, bind any new
+dependents of that same plugin separately. Review upgrades and credential changes
+on both sides: Fleet does not pin an account or freeze the implementation.
+
+If recovery is impossible, an administrator can explicitly delete a **failed**
+provider with `DELETE /providers/{name}?abandon_workspace=true` and its current
+`If-Match`. This skips release, logs the allocation for manual cleanup and may
+leave files, credentials, processes or billable resources behind. It is not a
+force stop. Active uses still block deletion. Normal deletes, including the
+registry tool, never abandon a workspace.
+
+**This grants code execution.** Trust the model plugin with the files, network
+and credentials available there. An ID is not machine, process or account
+isolation. Do not share a host, home or named machine with untrusted tools or
+callers. Workspace config is visible, not secret storage. Provision CLI software,
+login and process cleanup separately. See [agy](../fleet-plugin-agy) and
+[Claude Code](../fleet-plugin-claude-code) for their requirements.
+
 ### Workspace commands
 
 Call `workspace-access.open` once for an operation. Keep the resolved binding for
 file access, `spawn` and `cancel`, including across retries. Its directory supplies
 the default working directory and the base for relative paths. This is still a
-concrete record, not an unforgeable handle. Grant workspace access only to trusted
+concrete record, not an unforgeable handle. Grant role-following access only to trusted
 plugins. Bash checkpoints the binding before dispatch so that a later interruption
 can target the original environment even if the role has changed. An opaque handle
 local to a component instance would not survive a restart. Replacing the record

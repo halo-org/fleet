@@ -82,6 +82,8 @@ interface setup {
         workers: bool,
         /// Whether the provider needs its saved credentials.
         credentials: bool,
+        /// Whether models and their workers need a provider workspace.
+        workspace: bool,
         /// Whether tool calls need workspace access.
         workspaces: bool,
         /// Role access tool calls need.

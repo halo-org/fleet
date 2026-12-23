@@ -14,6 +14,18 @@ const LATEST_VERSION: &str = "latest";
 #[derive(Clone)]
 pub struct ProviderStore(Arc<redb::Database>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderRecord {
+    plugin: String,
+    #[serde(default)]
+    config: fleet_core::JsonObject,
+    #[serde(default)]
+    capabilities: crate::plugins::ProviderCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<fleet_kit::WorkspaceId>,
+}
+
 /// A stored provider and its version.
 #[derive(Clone)]
 pub struct StoredProvider {
@@ -252,8 +264,13 @@ fn insert_provider(
     provider: &ProviderConfig,
     version: u128,
 ) -> Result<(), ProvidersError> {
-    let record = serde_json::to_vec(provider)
-        .map_err(|error| ProvidersError::store("could not encode provider", error))?;
+    let record = serde_json::to_vec(&ProviderRecord {
+        plugin: provider.plugin.clone(),
+        config: provider.config.clone(),
+        capabilities: provider.capabilities.clone(),
+        workspace_id: provider.workspace_id,
+    })
+    .map_err(|error| ProvidersError::store("could not encode provider", error))?;
     providers
         .insert(name, (version, record.as_slice()))
         .map_err(save)?;
@@ -261,7 +278,14 @@ fn insert_provider(
 }
 
 fn decode((version, provider): (u128, &[u8])) -> StoredProvider {
-    let provider = serde_json::from_slice(provider).ok();
+    let provider = serde_json::from_slice::<ProviderRecord>(provider)
+        .ok()
+        .map(|record| ProviderConfig {
+            plugin: record.plugin,
+            config: record.config,
+            capabilities: record.capabilities,
+            workspace_id: record.workspace_id,
+        });
     StoredProvider { provider, version }
 }
 
@@ -308,6 +332,12 @@ mod tests {
             r#"{{ "plugin": "{plugin}", "config": {{ "ratio": 0.13889468037959326866 }} }}"#
         );
         serde_json::from_str(&provider).unwrap()
+    }
+
+    #[test]
+    fn provider_records_reject_unknown_fields() {
+        let stored = decode((1, br#"{ "plugin": "x", "bogus": 1 }"#));
+        assert!(stored.provider.is_none());
     }
 
     #[test]

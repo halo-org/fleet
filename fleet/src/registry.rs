@@ -154,9 +154,10 @@ pub async fn delete_provider(
     providers: &Providers,
     name: &str,
     expected: u128,
+    cleanup: crate::WorkspaceCleanup,
 ) -> Result<(), ApiError> {
     providers
-        .delete(name.into(), expected)
+        .delete(name.into(), expected, cleanup)
         .await
         .map_err(ApiError::from)
 }

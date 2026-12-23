@@ -104,6 +104,10 @@ impl WasmWorkers {
         })))
     }
 
+    pub(crate) fn uses_workspace(&self) -> bool {
+        self.0.factory.environment.workspace_access.is_some()
+    }
+
     async fn connect(
         &self,
         key: String,

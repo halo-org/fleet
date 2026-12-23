@@ -79,7 +79,7 @@ pub(crate) use self::{
     provider_store::{ProviderStore, StoredPlugin, StoredProvider},
     providers::{
         PluginPreview, ProviderEntry, ProviderReplacement, ProviderStatus, Providers,
-        ProvidersError, WeakProviders,
+        ProvidersError, WeakProviders, WorkspaceCleanup,
     },
     roles::RoleDefinition,
     sandbox_oauth::SandboxOAuth,

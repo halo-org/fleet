@@ -6,11 +6,11 @@ UI, role and tools. This is a `Models` component, not a tool, nested tool execut
 agent driver or inference proxy. The adapter uses `agy acp` on stdio, command hooks
 and stdio MCP. It never reads model traffic, patches agy or edits native history.
 
-**Not deployable on today's server.** Model lookup needs no privileges. Generation
-requires an explicitly approved private provider workspace. Fleet currently binds
-workspace access for tools, not models. Do not bind this to the calling agent, its
-workspace resolver or a role workspace grant. There is no setup grant, login,
-new API or server policy here. The build includes agy but OCI publication does not.
+Model lookup needs no workspace. Setup requests `blobs`, private `workers` and
+one [provider workspace](../fleet/README.md#provider-workspaces). Select the
+backend and its config when reviewing access. A role's `workspaces` grant cannot
+enable this. The binding does not install software, isolate a machine or sign in.
+The component builds locally with `cargo plugins` and is not published in OCI.
 
 Native slash commands are handled by agy. Fleet ignores native title updates.
 agy may send the prompt and attachments, including images, to a separate model
@@ -51,8 +51,8 @@ for a title. That extra request is not included in reported prompt usage.
   whole command process group on leader exit, cancellation, timeout, provider
   loss or revocation, including loss during spawn. A backend that kills only
   the direct child (including the default host workspace) is insufficient.
-  The isolated test uses Fleet's group spawn for the owner. There is no
-  production binding.
+  The isolated test uses Fleet's group spawn for the owner. Check the chosen
+  backend before deployment.
 - Provide authorized native authentication **separately**. The worker uses clean
   per-agent homes, a minimal environment, updates disabled and no
   inherited credentials. No credential discovery, auth transport or sign-in is
