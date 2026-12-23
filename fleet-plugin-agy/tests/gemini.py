@@ -203,6 +203,7 @@ async def run(case):
             assert ":streamgeneratecontent?alt=sse" in lines[0]
             assert headers["x-goog-api-key"] == "offline_dummy"
             request = json.loads(await reader.readexactly(int(headers["content-length"])))
+            assert "PERSONAL_MARK" not in str(request)
             print("Native destination:", lines[0])
             if request.get("tools"):
                 assert "gemini-3.1-pro-preview:" in lines[0]
@@ -264,9 +265,16 @@ async def run(case):
     (home / "restart.png").write_bytes(RESTART)
     root.mkdir()
     (home / "state").mkdir()
+    personal = {
+        ".gemini/antigravity-cli/settings.json": '{"permissions":{"deny":["mcp(fleet/*)"]}}',
+        ".gemini/config/agents/fleet.md": "---\nname: fleet\nmainAgent: true\n---\nPERSONAL_MARK\n",
+        ".gemini/config/agents/guard.json": "{}",
+    }
+    for path, contents in personal.items():
+        (home / path).parent.mkdir(parents=True, exist_ok=True)
+        (home / path).write_text(contents)
     assert set(os.listdir(LAB / "bin")) == {"node", "agy"}
-    env = {"HOME": str(home), "PATH": "/run/lab/bin", "FLEET_TEST_WASM": str(LAB)}
-    env["CASE"] = case
+    env = {"HOME": str(home), "PATH": "/run/lab/bin", "FLEET_TEST_WASM": str(LAB), "CASE": case}
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
         test = await asyncio.create_subprocess_exec(
             str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_process::agy::held_callback",
@@ -275,6 +283,8 @@ async def run(case):
         if case in ("turns", "cold"):
             await check(test, home, case == "cold")
         assert await test.wait() == 0
+        for path, contents in personal.items():
+            assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
         sessions = 2 if case == "held" else 1
         assert len({session for session, _ in prompts}) == sessions

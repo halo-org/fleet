@@ -56,7 +56,7 @@ async function step(key, request, preview) {
   check(!stopping, 'agy worker stopping');
   const { context, token, turnEnd, messages, result } = request;
   const path = `${key}.json`;
-  const home = resolve(key);
+  const root = resolve(key);
   const scope = digest(['acp', context]);
   const id = digest(request);
   for (const { text } of messages) {
@@ -70,7 +70,7 @@ async function step(key, request, preview) {
     check(statSync(path).size <= 2 * LIMIT, 'agy journal too large');
     state = parse(readFileSync(path), 'agy journal');
   } else {
-    check(!existsSync(home), 'missing agy journal');
+    check(!existsSync(root), 'missing agy journal');
   }
   const previous = state?.response;
   const replaces = token !== null && turnEnd?.reason === 'interrupted' ? { token, call: turnEnd.call } : null;
@@ -119,7 +119,7 @@ async function step(key, request, preview) {
   try {
     if (!job) {
       check(!stopping, 'agy worker stopping');
-      job = new Job(home, context);
+      job = new Job(root, context);
       live.set(key, job);
       const launch = setTimeout(() => job.fail(), 60_000);
       try {
