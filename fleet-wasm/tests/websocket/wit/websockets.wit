@@ -1,0 +1,43 @@
+package fleet:providers@0.0.0;
+
+/// Outgoing WebSocket messages, not frames or byte streams.
+interface websockets {
+    record request {
+        url: string,
+        headers: list<tuple<string, string>>,
+        /// Optional response header to read after upgrade.
+        inspect: option<string>,
+    }
+
+    variant message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    variant fault {
+        denied,
+        invalid-request,
+        http(u16),
+        timeout,
+        busy,
+        too-large,
+        /// Peer close frame, with its status code if present. Not an application result.
+        closed(option<u16>),
+        transport,
+    }
+
+    /// Allow one outstanding call per direction. Read while sending.
+    /// After cancellation or transport failure discard the socket. Drop disconnects.
+    /// Neither drop nor close rolls back any external work.
+    resource socket {
+        /// Flush one message, or initiate close for none. Not a delivery acknowledgement.
+        /// A failed or cancelled send might have reached the peer. Never replay blindly.
+        send: async func(data: option<message>) -> result<_, fault>;
+
+        /// Receive one message. Keep reading to service ping and observe peer close.
+        receive: async func() -> result<message, fault>;
+    }
+
+    /// Upgrade once without redirects. Messages are limited to 1 MiB each way.
+    connect: async func(target: request) -> result<tuple<socket, option<string>>, fault>;
+}

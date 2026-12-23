@@ -29,6 +29,8 @@ pub struct WasmEnvironment {
 }
 
 pub struct WasmState {
+    #[cfg(test)]
+    websockets: Option<crate::wasm::websocket::Grant>,
     checkpoint: Option<crate::wasm_call_state::Checkpoint>,
     agents: Option<WasmAgents>,
     workspace_access: Option<WasmWorkspaceAccess>,
@@ -68,6 +70,8 @@ impl WasmState {
         *wasi.filesystem() = filesystem;
 
         Self {
+            #[cfg(test)]
+            websockets: None,
             checkpoint: None,
             agents,
             workspace_access,
@@ -199,6 +203,11 @@ impl WasmState {
     pub fn unavailable(&self, capability: WasmCapability, message: &str) -> String {
         self.require(capability)
             .map_or_else(|denial| denial, |()| message.into())
+    }
+
+    #[cfg(test)]
+    pub const fn websockets(&mut self) -> &mut Option<crate::wasm::websocket::Grant> {
+        &mut self.websockets
     }
 
     pub const fn table(&mut self) -> &mut ResourceTable {

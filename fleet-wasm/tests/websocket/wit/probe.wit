@@ -1,0 +1,22 @@
+/// Alternative with the same message and close semantics.
+interface websocket-streams {
+    use websockets.{request, message, fault};
+
+    record connection {
+        incoming: stream<result<message, fault>>,
+        written: future<result<_, fault>>,
+        header: option<string>,
+    }
+
+    /// End the outgoing stream to release its half. Send none for a close frame.
+    /// Check written for errors, even after a successful stream write.
+    connect: async func(target: request, outgoing: stream<option<message>>)
+        -> result<connection, fault>;
+}
+
+world probe {
+    import websockets;
+    import websocket-streams;
+    use websockets.{fault};
+    export run: async func(url: string, case-name: string) -> result<_, fault>;
+}

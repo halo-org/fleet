@@ -34,4 +34,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 fleet-store = { workspace = true, features = ["blobs", "roles", "subagents", "tool-calls"] }
 fleet-workspaces.workspace = true
-tokio = { workspace = true, features = ["rt", "test-util", "time"] }
+log.workspace = true
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+tokio = { workspace = true, features = ["net", "rt", "test-util", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }

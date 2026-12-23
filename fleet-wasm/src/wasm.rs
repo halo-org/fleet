@@ -314,6 +314,8 @@ impl WasmComponent {
 
 #[cfg(test)]
 mod sprites;
+#[cfg(test)]
+pub mod websocket;
 
 #[cfg(test)]
 mod tests {
