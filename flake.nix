@@ -217,11 +217,7 @@
 
       ociImages.${system}.fleet = image;
 
-      # Build and test native models without publishing them to OCI.
-      wasmComponents.${system} = builtins.removeAttrs pluginComponents [
-        "fleet-plugin-agy"
-        "fleet-plugin-claude-code"
-      ];
+      wasmComponents.${system} = pluginComponents;
 
       devShells.${system}.default = craneLib.devShell {
         inherit (common) CC_wasm32_unknown_unknown AR_wasm32_unknown_unknown;
@@ -235,9 +231,6 @@
       };
 
       checks.${system} = ci.lib.outputChecks self system // {
-        agy = pluginComponents.fleet-plugin-agy;
-        claude-code = pluginComponents.fleet-plugin-claude-code;
-
         fmt = craneLib.cargoFmt (common // { cargoExtraArgs = "--all"; });
 
         nix-fmt = pkgs.runCommand "fleet-nix-fmt" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''

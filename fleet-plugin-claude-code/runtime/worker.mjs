@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { digest, InvalidContinuation, load, prompt } from './history.mjs';
 import { check, StepError } from './proposals.mjs';
 import { ContextTooLong } from './response.mjs';
+import { loadSdk } from './sdk.mjs';
 import { Session } from './session.mjs';
 
 function executable() {
@@ -99,7 +100,10 @@ for await (const bytes of process.stdin) {
   parts = [];
   try {
     check(process.env.HOME?.startsWith('/'), 'Claude requires a private absolute HOME');
-    cli ??= executable();
+    if (!cli) {
+      await loadSdk();
+      cli = executable();
+    }
     await generate(request, cli);
   } catch (error) {
     process.stdout.write(JSON.stringify(failure(error)) + '\n');

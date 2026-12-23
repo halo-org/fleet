@@ -1,7 +1,7 @@
-import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
+import { sdk } from './sdk.mjs';
 
 export class InvalidContinuation extends Error {}
 
@@ -20,7 +20,7 @@ function prefix(messages) {
 export async function save(dir, request, previous, blocks, checkpoint) {
   for (const delay of [0, 25, 50, 100, 200, 400, 800]) {
     if (delay) await wait(delay);
-    const messages = await getSessionMessages(checkpoint.session, { dir, includeSystemMessages: true });
+    const messages = await sdk.getSessionMessages(checkpoint.session, { dir, includeSystemMessages: true });
     if (messages.at(-1)?.uuid !== checkpoint.cursor) continue;
     if (previous && prefix(messages.slice(0, previous.length)) !== previous.prefix) return null;
     const tail = messages.slice(-blocks.length);
@@ -41,7 +41,7 @@ export async function load(dir, request) {
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(checkpoint.session)) {
       throw new InvalidContinuation();
     }
-    const messages = await getSessionMessages(checkpoint.session, { dir, includeSystemMessages: true });
+    const messages = await sdk.getSessionMessages(checkpoint.session, { dir, includeSystemMessages: true });
     const index = messages.findIndex(m => m.type === 'assistant' && m.uuid === checkpoint.cursor);
     const history = messages.slice(0, index + 1);
     if (index < 0 || hash !== fingerprint(request, checkpoint, history)) throw new InvalidContinuation();
