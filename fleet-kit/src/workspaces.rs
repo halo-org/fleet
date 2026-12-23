@@ -84,8 +84,9 @@ pub struct WorkspaceCommand {
     pub cwd: Option<String>,
     /// Whether to keep stdin open for writes. Otherwise the child starts at EOF.
     pub pipe_stdin: bool,
-    /// Maximum execution time from launch in milliseconds, independent of reads.
-    pub timeout_ms: u64,
+    /// Execution deadline in milliseconds from launch, independent of reads.
+    /// `None` requests no deadline. Backend limits may still apply.
+    pub timeout_ms: Option<u64>,
     /// Maximum bytes to retain per output pipe, or `None` for lossless output.
     ///
     /// Keep the first ceil(limit/2) and last floor(limit/2) bytes, in order.

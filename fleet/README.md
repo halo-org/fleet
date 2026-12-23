@@ -1147,9 +1147,11 @@ Writes to closed stdin fail. Drain `next` concurrently with writes. Allow at
 most one call outstanding per direction. A failed send may
 have delivered a prefix. Keep reading for the outcome rather than replaying the
 write. A read error ends observation. After abandoning an operation discard the
-child. Terminal `exit` follows output and releases blocked sends. Timeouts run
-from launch, even when not reading. Nonzero exits and timeouts are outcomes, not
-provider errors.
+child. Terminal `exit` follows output and releases blocked sends.
+
+Set `timeout-ms` to `some(ms)` for a deadline from launch, even when not reading.
+`none` requests no deadline. Backend and transport limits still apply. Nonzero
+exits and timeouts are outcomes, not provider errors. Bash still sets a deadline.
 
 Without `output-limit`, stdout and stderr are byte streams with backpressure.
 With a limit, the provider drains each pipe and returns at most that many bytes
@@ -1160,10 +1162,12 @@ between pipes are not guaranteed.
 
 ### Upgrading the child interfaces
 
-The previous buffered workspace `exec` and separate process pipe interfaces are
-not ABI compatible. Drain running commands before upgrading. Rebuild the server
-and plugins together from the same revision. The full plugin build requires
-Node 24+, npm and registry access or cached dependencies:
+Making `workspace-command.timeout-ms` optional breaks ABI compatibility for
+`workspaces` and `workspace-access`. Direct `process` commands already had
+optional deadlines. The older buffered workspace `exec` and separate process
+pipe interfaces are also incompatible. Drain running commands before upgrading.
+Rebuild the server and plugins together from the same revision. The full plugin
+build requires Node 24+, npm and registry access or cached dependencies:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -1172,7 +1176,9 @@ cargo build --release --locked -p fleet
 ```
 
 Replace local Wasm files for Host, Sandbox, Sprites, Tools and Skills and rebuild
-custom workspace providers and importers of `process` or `workspace-access`.
+custom workspace providers and importers of `workspace-access`. Rebuild `process`
+importers if upgrading from the separate pipe interfaces. Rebuild Claude Code
+and agy if using them in private tests.
 Update remote pins and run `fleet lock` for bundled plugins. For installed plugins,
 [upgrade each component](#upgrading-plugins) against the new server before resuming
 work. Check plugin and provider status. No database migration or additional grants

@@ -42,7 +42,7 @@ export function proposals(tools, abort) {
     signal.removeEventListener('abort', abort);
     return { content: result.content };
   });
-  const fleet = { type: 'sdk', name: 'fleet', instance, timeout: 1_200_000 };
+  const fleet = { type: 'sdk', name: 'fleet', instance };
   return {
     options: { allowedTools, mcpServers: tools.length ? { fleet } : {} },
     index(name) {

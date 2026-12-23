@@ -40,11 +40,7 @@ impl Guest for ClaudeCode {
 
 async fn serve(incoming: &Listener, command: &mut Option<Command>) -> Result<(), String> {
     let mut adapter = None;
-    let retire_at = monotonic_clock::now().saturating_add(3_000_000_000_000);
     loop {
-        if monotonic_clock::now() >= retire_at && incoming.try_retire() {
-            return Ok(());
-        }
         let connection = select_biased! {
             next = incoming.accept().fuse() => match next {
                 Some(connection) => connection,
@@ -74,7 +70,6 @@ async fn serve(incoming: &Listener, command: &mut Option<Command>) -> Result<(),
         let result = select_biased! {
             () = incoming.closed().fuse() => return Ok(()),
             closed = connection.closed().fuse() => return closed,
-            () = monotonic_clock::wait_for(540_000_000_000).fuse() => Err("Claude step timed out".into()),
             result = step.fuse() => result,
         };
         if let Err(message) = &result {
@@ -114,7 +109,7 @@ impl Adapter {
             cwd: None,
             env: Vec::new(),
             pipe_stdin: true,
-            timeout_ms: 3_600_000,
+            timeout_ms: None,
             output_limit: None,
         };
         *cleanup = Some(Command {

@@ -116,7 +116,6 @@ async function step(key, request, preview) {
   }
 
   state = { scope, session, request: id };
-  const deadline = setTimeout(() => job.fail(), 540_000);
   try {
     if (!job) {
       check(!stopping, 'agy worker stopping');
@@ -131,7 +130,6 @@ async function step(key, request, preview) {
       } finally {
         clearTimeout(launch);
       }
-      job.timer = setTimeout(() => job.fail(), 1_800_000);
       job.exited.then(() => schedule(key, () => close(key, job)));
       state.session = job.session;
     }
@@ -161,8 +159,6 @@ async function step(key, request, preview) {
   } catch (error) {
     if (job) await close(key, job);
     throw error;
-  } finally {
-    clearTimeout(deadline);
   }
 }
 

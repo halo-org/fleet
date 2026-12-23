@@ -121,7 +121,7 @@ pub fn command(script: &str) -> WorkspaceCommand {
         cwd: None,
         env: Vec::new(),
         pipe_stdin: true,
-        timeout_ms: 600_000,
+        timeout_ms: None,
         output_limit: Some(32 * 1024 * 1024),
     }
 }

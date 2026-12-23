@@ -384,7 +384,7 @@ async fn provision(
         args,
         env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
         stdin: Vec::new(),
-        timeout_ms: PROVISION_TIMEOUT_MS,
+        timeout_ms: Some(PROVISION_TIMEOUT_MS),
         output_limit: PROVISION_OUTPUT_LIMIT,
     };
     command.env.splice(0..0, env.iter().cloned());

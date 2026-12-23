@@ -72,16 +72,18 @@ def supervise(child, deadline, stop, pipes, pending, bounded):
     heartbeat = time.monotonic() + 10
     while child.poll() is None:
         now = time.monotonic()
-        if now >= deadline or os.path.lexists(stop):
+        expired = deadline is not None and now >= deadline
+        if expired or os.path.lexists(stop):
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
-            if now >= deadline:
+            if expired:
                 return 256
             break
         if now >= heartbeat and not pending:
             pending.append(b'.\n')
+        wait = min(.05, deadline - now) if deadline is not None else .05
         ready, writable, _ = select.select(opened if bounded or not pending else [],
-                                           [1] if pending else [], [], min(.05, deadline - now))
+                                           [1] if pending else [], [], wait)
         if writable:
             line = pending[0]
             written = os.write(1, line)
@@ -128,7 +130,7 @@ def launch():
             else:
                 server.bind('input')
                 server.listen(1)
-            deadline = time.monotonic() + float(timeout)
+            deadline = time.monotonic() + float(timeout) if timeout else None
             child = subprocess.Popen(['env', '--', *argv], cwd=cwd, env=env,
                                      start_new_session=True, stdin=reader,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)

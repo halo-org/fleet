@@ -95,6 +95,7 @@ impl WorkspaceAccess for Fixed {
         assert_eq!(binding, &self.binding);
         assert!(!retry && command.pipe_stdin && command.env.is_empty() && command.cwd.is_none());
         assert_eq!(command.program, "node");
+        assert_eq!(command.timeout_ms, None);
         let [file] = command.args.as_slice() else {
             panic!("expected one bundle")
         };
@@ -106,7 +107,7 @@ impl WorkspaceAccess for Fixed {
             inherit_env: true,
             env: Vec::new(),
             pipe_stdin: true,
-            timeout_ms: Some(command.timeout_ms),
+            timeout_ms: command.timeout_ms,
             output_limit: command.output_limit,
         })
         .unwrap();

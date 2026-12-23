@@ -30,7 +30,6 @@ const settings = {
 export class Session {
   id = randomUUID();
   prompts = new PassThrough({ objectMode: true });
-  steps = 0;
   initialized = false;
   closed = false;
 
@@ -43,7 +42,7 @@ export class Session {
       cwd, model, sessionId: this.id, persistSession: !compact,
       ...(previous && { resume: previous.session, resumeSessionAt: previous.cursor, forkSession: true }),
       pathToClaudeCodeExecutable: cli,
-      maxTurns: compact ? 1 : 64,
+      ...(compact && { maxTurns: 1 }),
       spawnClaudeCodeProcess: ({ command, args, cwd, env, signal }) => {
         this.child = spawn(command, args, { cwd, env, signal, stdio: ['pipe', 'pipe', 'ignore'] });
         this.child.once('exit', () => this.close());
@@ -84,7 +83,7 @@ export class Session {
   }
 
   accepts(previous, input) {
-    if (!previous.latest || this.closed || this.steps >= 64) return false;
+    if (!previous.latest || this.closed) return false;
     if (!previous.calls.length) return true;
     if (!this.gate.held || input.length !== previous.calls.length) return false;
     const open = new Set(previous.calls.map(call => call.id));
@@ -94,7 +93,7 @@ export class Session {
   }
 
   async generate(request, previous, content, emit) {
-    if (this.steps && content[0]?.type === 'tool_result') {
+    if (this.initialized && content[0]?.type === 'tool_result') {
       this.gate.resume(content);
     } else {
       this.prompts.write({
@@ -102,7 +101,6 @@ export class Session {
         message: { role: 'user', content },
       });
     }
-    this.steps++;
     const { calls, blocks, model, usage } = await consume(this, previous, emit);
     check(!calls.some(call => previous?.ids.has(call.id)), 'Reused Claude tool ID');
     const token = request.instructions !== null || model !== request.model ? null :

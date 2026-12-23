@@ -161,7 +161,7 @@ impl Task {
             cwd: None,
             env: Vec::new(),
             pipe_stdin: false,
-            timeout_ms: 30_000,
+            timeout_ms: Some(30_000),
             output_limit: Some(limit.max(32)),
         }
     }

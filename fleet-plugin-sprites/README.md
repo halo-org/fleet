@@ -170,11 +170,16 @@ Python 3.8 or newer on the Linux sprite. One HTTP exec runs a supervisor that
 reads the launch script, command and environment from stdin, not the URL. It
 streams tagged output and the final status back in the response. Bounded output
 keeps the head and tail on the sprite, counting the omitted bytes instead of
-shipping or spooling them. Unbounded output applies backpressure. The deadline
-runs on the sprite even if Fleet stops reading. On leader exit the supervisor
+shipping or spooling them. Unbounded output applies backpressure. A requested
+deadline runs on the sprite even if Fleet stops reading. On leader exit the supervisor
 collects bytes already queued in the pipes, not later output from descendants.
 The final records wait for the reader, subject to service and HTTP timeouts.
 Losing the stream or a missing final status is an error, not success.
+
+Without a requested deadline, Sprites 1 has no supervisor timer. HTTP still has
+60-second first-byte and between-byte timeouts. The supervisor sends heartbeats,
+but buffering or a stalled stdin write can still break the transport. Sprites 2
+always has an exec limit (below). Do not rely on HTTP exec for indefinite workers.
 
 With `pipe-stdin` set to `false`, the supervisor closes the write end of the
 stdin pipe before starting the program. Bash uses this mode. The command needs
@@ -219,10 +224,11 @@ leave the group can survive. Exits caused by signals are reported as codes above
   allows 32 per sprite, and time out after a minute. Command input, including the
   command and its environment, is limited to 10 MiB, so a write fails when its
   content is near that size.
-- With `api_beta`, Sprites limits each exec to 10 minutes, so a command, including each setup
-  and repository step, times out after at most 9 minutes 50 seconds. The 10 seconds left let
-  the wrapper report the timeout with the command's output. If Sprites ends a command before the
-  wrapper reports it, an `exec_timeout` diagnostic reports a timeout. Output may
+- With `api_beta`, Sprites limits each exec to 10 minutes, so even a command without a
+  requested deadline times out after at most 9 minutes 50 seconds. This also limits each
+  setup and repository step. The 10 seconds left let the wrapper report the timeout with
+  the command's output. If Sprites ends a command before the wrapper reports it,
+  an `exec_timeout` diagnostic reports a timeout. Output may
   be incomplete. Longer work must run in the background and be polled.
   Background processes do not keep a sprite awake.
 - Only API keys are supported.

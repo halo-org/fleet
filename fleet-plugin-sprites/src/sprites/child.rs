@@ -30,7 +30,7 @@ impl Guest for Sprites {
 pub struct Session {
     sprite: Sprite,
     key: String,
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     writable: Cell<bool>,
     output: Cell<Option<Reader>>,
 }
