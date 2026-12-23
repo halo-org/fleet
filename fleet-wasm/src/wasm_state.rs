@@ -13,9 +13,17 @@ use wasmtime::{
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView, filesystem::WasiFilesystemCtx};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
+#[cfg(test)]
+type WebSocket = (
+    crate::WasmOrigin,
+    tokio::sync::mpsc::Sender<tokio::io::DuplexStream>,
+);
+
 /// Static capabilities shared by a provider's instances.
 #[derive(Clone, Default)]
 pub struct WasmEnvironment {
+    #[cfg(test)]
+    pub websocket: Option<WebSocket>,
     pub config: Arc<str>,
     pub filesystem: WasiFilesystemCtx,
     pub origins: WasmOrigins,
@@ -29,6 +37,8 @@ pub struct WasmEnvironment {
 }
 
 pub struct WasmState {
+    #[cfg(test)]
+    websocket: Option<WebSocket>,
     checkpoint: Option<crate::wasm_call_state::Checkpoint>,
     agents: Option<WasmAgents>,
     workspace_access: Option<WasmWorkspaceAccess>,
@@ -53,6 +63,8 @@ pub struct WasmState {
 impl WasmState {
     pub fn new(environment: WasmEnvironment, workers: Option<WasmWorkers>) -> Self {
         let WasmEnvironment {
+            #[cfg(test)]
+            websocket,
             config,
             filesystem,
             origins,
@@ -68,6 +80,8 @@ impl WasmState {
         *wasi.filesystem() = filesystem;
 
         Self {
+            #[cfg(test)]
+            websocket,
             checkpoint: None,
             agents,
             workspace_access,
@@ -199,6 +213,11 @@ impl WasmState {
     pub fn unavailable(&self, capability: WasmCapability, message: &str) -> String {
         self.require(capability)
             .map_or_else(|denial| denial, |()| message.into())
+    }
+
+    #[cfg(test)]
+    pub fn websocket(&self) -> Option<WebSocket> {
+        self.websocket.clone()
     }
 
     pub const fn table(&mut self) -> &mut ResourceTable {

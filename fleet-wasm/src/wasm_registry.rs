@@ -279,6 +279,8 @@ impl WasmProvider {
             config: serde_json::to_string(config)?.into(),
             filesystem: capabilities.open_filesystem()?,
             origins: WasmOrigins::new(capabilities.http),
+            #[cfg(test)]
+            websocket: None,
             process: capabilities.process.into(),
             credentials: capabilities.credentials,
             agents: capabilities.agents,

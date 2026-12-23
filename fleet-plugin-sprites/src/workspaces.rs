@@ -299,6 +299,13 @@ impl Guest for Sprites {
         sprite.spawn(command, &cwd).await
     }
 
+    #[cfg(feature = "ws-probe")]
+    async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
+        let (_, sprite, _) = parse(&context)?;
+        sprite.cancel(&execution(&context, &id)).await
+    }
+
+    #[cfg(not(feature = "ws-probe"))]
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {
         let (_, sprite, _) = parse(&context)?;
         let args = vec![

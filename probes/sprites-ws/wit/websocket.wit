@@ -1,0 +1,23 @@
+package fleet:probe;
+
+/// WSS only. Drop disconnects. No retries or redirects.
+interface websocket {
+    variant message { text(string), binary(list<u8>) }
+
+    /// One operation per direction. Complete messages up to 1 MiB.
+    /// Discard after cancellation. Send does not acknowledge peer delivery.
+    resource socket {
+        send: async func(data: message) -> result<_, string>;
+        receive: async func() -> result<message, string>;
+    }
+
+    /// Rejection carries HTTP status and WWW-Authenticate, not the response body.
+    variant connect-error { rejected(tuple<u16, option<string>>), failure(string) }
+
+    /// Only granted origins and header names.
+    connect: async func(url: string, headers: list<tuple<string, string>>) -> result<socket, connect-error>;
+}
+
+world transport {
+    import websocket;
+}

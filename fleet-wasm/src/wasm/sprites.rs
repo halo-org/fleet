@@ -1,6 +1,9 @@
-//! Runs the Sprites component's HTTP exec requests locally without a network.
+//! Runs the Sprites component's exec requests locally without a network.
 
 #![cfg(target_os = "linux")]
+
+#[path = "../../../probes/sprites-ws/fixture.rs"]
+mod websocket;
 
 use super::Wasm;
 use crate::{WasmCredentials, WasmEnvironment, WasmOrigins, WasmWorkspaces};
@@ -31,6 +34,8 @@ use tokio::{
 };
 use wasmtime_wasi_http::WasiBody;
 
+static REJECTIONS: AtomicUsize = AtomicUsize::new(0);
+
 struct Offline;
 
 impl Credentials for Offline {
@@ -44,10 +49,14 @@ impl Credentials for Offline {
     }
     fn reject(
         &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
+        name: &str,
+        token: Option<&str>,
+        challenge: Option<&str>,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        assert_eq!(name, "sprites");
+        assert_eq!(token, Some("offline"));
+        assert_eq!(challenge, Some("Bearer"));
+        REJECTIONS.fetch_add(1, Ordering::Relaxed);
         ready(Ok(false))
     }
 }
@@ -158,13 +167,17 @@ async fn sprites_children() {
             ..WasmEnvironment::default()
         };
         let provider = WasmWorkspaces::new(instance, environment, None).unwrap();
-        tokio::time::timeout(Duration::from_secs(20), exchange(&provider, &REQUESTS))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            exchange(&provider, Some(&REQUESTS)),
+        )
+        .await
+        .unwrap();
     }
 }
 
-async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
+async fn exchange(provider: &WasmWorkspaces, http_requests: Option<&AtomicUsize>) {
+    let workspace = u128::from(std::process::id()) | (u128::from(http_requests.is_none()) << 64);
     let context = WorkspaceContext {
         workspace: Configured {
             name: "sprites:default".into(),
@@ -172,7 +185,7 @@ async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
                 .unwrap(),
         },
         agent_id: 1.into(),
-        id: u128::from(std::process::id()).into(),
+        id: workspace.into(),
     };
     let command = WorkspaceCommand {
         id: "interactive".into(),
@@ -219,10 +232,14 @@ async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
         child.next().await.unwrap(),
         ProcessEvent::Exit(WorkspaceExit::Code(0))
     );
-    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    if let Some(requests) = http_requests {
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
 
     let child = spawn(&command).await;
-    abandon_write();
+    if http_requests.is_some() {
+        abandon_write();
+    }
     child.send(Some(b"hello\n".to_vec())).await.unwrap();
     assert_eq!(
         child.next().await.unwrap(),
@@ -247,6 +264,9 @@ async fn exchange(provider: &WasmWorkspaces, requests: &AtomicUsize) {
         assert_eq!(output, data);
     };
     future::join(write, read).await;
+    if let Some(requests) = http_requests {
+        assert_eq!(requests.load(Ordering::Relaxed), 5);
+    }
 
     deadlines(provider, &context, command).await;
 }
@@ -345,9 +365,6 @@ async fn deadlines(
         .unwrap();
     assert!(fenced.to_string().contains("cancelled before launch"));
     let key = "2374d91794b79f4fb4ec9587d2cf00aecc4f9953fab3ed1dd12ab147a0b721f9";
-    std::fs::remove_dir(format!(
-        "/tmp/fleet-exec-{:032x}-{key}.stop",
-        std::process::id()
-    ))
-    .unwrap();
+    let workspace = u128::from(context.id);
+    std::fs::remove_dir(format!("/tmp/fleet-exec-{workspace:032x}-{key}.stop")).unwrap();
 }
