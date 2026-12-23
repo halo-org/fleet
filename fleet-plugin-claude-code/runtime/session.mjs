@@ -1,4 +1,3 @@
-import { BUILTIN_TOOL_NAMES, query } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
@@ -6,6 +5,7 @@ import { PassThrough } from 'node:stream';
 import { save } from './history.mjs';
 import { check, proposals } from './proposals.mjs';
 import { consume } from './response.mjs';
+import { sdk } from './sdk.mjs';
 
 const settings = {
   enabledPlugins: Object.fromEntries([
@@ -58,7 +58,7 @@ export class Session {
       tools: [],
       permissionMode: 'dontAsk',
       permissionPrompts: 'none',
-      disallowedTools: [...BUILTIN_TOOL_NAMES, 'Task'],
+      disallowedTools: [...sdk.BUILTIN_TOOL_NAMES, 'Task'],
       promptSuggestions: false,
       settingSources: [],
       settingsDelivery: 'initialize',
@@ -79,7 +79,7 @@ export class Session {
         ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
       },
     };
-    this.query = query({ prompt: this.prompts, options });
+    this.query = sdk.query({ prompt: this.prompts, options });
   }
 
   accepts(previous, input) {

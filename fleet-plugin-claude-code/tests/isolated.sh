@@ -14,6 +14,8 @@ for item in map(json.loads, sys.stdin):
 home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 mkdir "$home/bin" "$home/private" "$home/state"
+cp "$plugin"/runtime/package{,-lock}.json "$home/private/"
+npm ci --prefix "$home/private" --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
 ln -s "$(node -p process.execPath)" "$home/bin/node"
 ln -s "${CLAUDE_BIN:-$(command -v claude)}" "$home/bin/claude"
 env -i HOME="$home" PATH=/usr/sbin:/usr/bin:/bin \

@@ -7,7 +7,8 @@ Model lookup needs no workspace. Setup requests `blobs`, private `workers` and
 one [provider workspace](../fleet/README.md#provider-workspaces). Select the
 backend and its config when reviewing access. A role's `workspaces` grant cannot
 enable this. The binding does not install software, isolate a machine or sign in.
-The component builds locally with `cargo plugins` and is not published in OCI.
+Use `oci://ghcr.io/halo-org/fleet-plugin-claude-code:<commit>` with the full `main`
+commit hash matching Fleet, or [build locally](#build).
 
 ## Deployment prerequisites
 
@@ -20,8 +21,9 @@ The component builds locally with `cargo plugins` and is not published in OCI.
 - Supply Node 24+ and the official, unmodified native Claude Code **2.1.353**
   executable (`claude`) on a trusted absolute `PATH`. The adapter resolves the
   real path, checks `--version` and passes `pathToClaudeCodeExecutable` to the SDK.
-  It also checks the initialization message. Keep executables immutable. No npm,
-  package cache, workspace scripts, service or special image is required.
+  It also checks the initialization message. Keep executables immutable.
+- Install Claude Agent SDK **0.3.353** in the [provider workspace](#provider-workspace-setup).
+  The component does not bundle the SDK, Node or the CLI.
 - Use a clean environment, writable private workspace and persistent private `HOME`.
   Only trusted provider processes may write there. The backend must support commands
   without a deadline and kill the whole process group on leader exit, cancellation,
@@ -37,6 +39,23 @@ The component builds locally with `cargo plugins` and is not published in OCI.
   account acceptance and credential refresh are unverified. Review authorization
   separately. Factual outputs may be inaccurate and should be independently checked.
 
+## Provider workspace setup
+
+Before starting workers, copy `runtime/package.json` and `runtime/package-lock.json`
+from the same revision into the dedicated private workspace root. Run there:
+
+```sh
+npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
+```
+
+This installs the SDK and its peers without the optional native binaries. See the
+[SDK license](https://github.com/anthropics/claude-agent-sdk-typescript/blob/v0.3.353/LICENSE.md)
+and [Anthropic Commercial Terms](https://www.anthropic.com/legal/commercial-terms).
+Keep `node_modules` beside the staged adapter, not in the calling agent's
+workspace. The worker checks the SDK version and its declared Claude Code version
+before loading it. Nothing is installed or fetched on first use. The worker does
+not need npm.
+
 ## Build
 
 From the repository root with Node, npm and the `wasm32-unknown-unknown` target:
@@ -45,23 +64,16 @@ From the repository root with Node, npm and the `wasm32-unknown-unknown` target:
 cargo build --locked --release --target wasm32-unknown-unknown -p fleet-plugin-claude-code
 ```
 
-Install only `target/wasm32-unknown-unknown/release/fleet_plugin_claude_code.wasm`.
-Fleet accepts this output directly. `cargo plugins --locked` builds the same
-plugin. The flake's `checks.x86_64-linux.claude-code` builds the wrapped component.
+Fleet accepts `target/wasm32-unknown-unknown/release/fleet_plugin_claude_code.wasm`
+directly. `cargo plugins --locked` builds the same plugin. The flake's
+`wasmComponents.x86_64-linux.fleet-plugin-claude-code` builds the wrapped component.
 The guest build runs `npm ci` in Cargo's output directory from `runtime/package-lock.json`
 without lifecycle scripts or optional native binaries. Nix supplies integrity-pinned
 local tarballs for offline builds. Locked `esbuild-wasm` bundles the adapter,
-Claude Agent SDK 0.3.353, MCP SDK 1.32.3 and their required JS dependencies into
-one embedded ES module. Nothing is installed or fetched on first use.
-
-**Do not publish the binary pending redistribution review.** The plugin source
-license does not cover the bundled dependencies. The build checks external imports
-and package licenses and embeds license texts and notices at the head of the
-staged module. The [SDK](https://github.com/anthropics/claude-agent-sdk-typescript/blob/v0.3.353/LICENSE.md)
-is proprietary. Its package includes prebundled code. Review that code and the
-[Commercial Terms](https://www.anthropic.com/legal/commercial-terms) and confirm
-permission with Anthropic before redistributing. The build's explicit SDK exception
-is not a redistribution grant. Neither Node nor the CLI is included.
+MCP SDK 1.32.3 and its required JS dependencies into one embedded ES module.
+The build checks that the Claude Agent SDK stays external, checks package
+licenses and embeds the bundled dependencies' license texts and notices at the
+head of the staged module.
 
 Example provider **config only**, not a grant:
 
@@ -188,8 +200,9 @@ CLAUDE_BIN=/absolute/path/to/claude fleet-plugin-claude-code/tests/isolated.sh
 
 The build needs registry access or cached dependencies. The integration script
 needs Python 3, `ip`, `timeout` and Linux user, network and PID namespaces. It
-runs the real SDK and CLI with loopback only, a disposable home, an empty
-workspace, a cleared environment, only Node and Claude on `PATH` and a dummy key.
+provisions the locked SDK in a disposable private workspace, then runs the real
+SDK and CLI with loopback only, a disposable home, a cleared environment, only
+Node and Claude on `PATH` and a dummy key.
 A synthetic Messages endpoint checks the requests. The ignored tests bind a
 fixed workspace using the host plugin for files and Fleet's process group runner
 for commands. The fixture kills Node after Fleet commits a batch, checks that its

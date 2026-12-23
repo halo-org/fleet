@@ -69,7 +69,7 @@ server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${server.address().port}`;
 process.env.ANTHROPIC_API_KEY = 'dummy';
-assert.deepEqual(readdirSync('private'), []);
+assert.deepEqual(readdirSync('private').sort(), ['node_modules', 'package-lock.json', 'package.json']);
 assert.deepEqual(readdirSync(process.env.PATH).sort(), ['claude', 'node']);
 assert.equal(execFileSync('claude', ['--version'], { encoding: 'utf8' }).trim(), '2.1.353 (Claude Code)');
 
@@ -197,6 +197,11 @@ for (const body of requests.slice(-2)) {
 
 const checkpoint = frame => JSON.parse(frame.token).checkpoint;
 const resultOf = (call, output) => ({ kind: 'result', id: call.id, is_error: false, content: say(output).content });
+const manifest = 'private/node_modules/@anthropic-ai/claude-agent-sdk/package.json';
+const metadata = readFileSync(manifest);
+writeFileSync(manifest, JSON.stringify({ ...JSON.parse(metadata), version: '0.3.352' }));
+assert.match((await step(request)).message, /Expected Claude Agent SDK 0\.3\.353/);
+writeFileSync(manifest, metadata);
 const batch = await step(request, square, two);
 assert.equal(batch.type, 'end', JSON.stringify(batch));
 assert(batch.token);

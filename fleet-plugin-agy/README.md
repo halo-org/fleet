@@ -10,7 +10,9 @@ Model lookup needs no workspace. Setup requests `blobs`, private `workers` and
 one [provider workspace](../fleet/README.md#provider-workspaces). Select the
 backend and its config when reviewing access. A role's `workspaces` grant cannot
 enable this. The binding does not install software, isolate a machine or sign in.
-The component builds locally with `cargo plugins` and is not published in OCI.
+Use `oci://ghcr.io/halo-org/fleet-plugin-agy:<commit>` with the full `main` commit
+hash matching Fleet. For a local build, `cargo plugins --locked` produces
+`target/wasm32-unknown-unknown/release/fleet_plugin_agy.wasm`.
 
 Native slash commands are handled by agy. Fleet ignores native title updates.
 agy may send the prompt and attachments, including images, to a separate model
@@ -18,13 +20,11 @@ for a title. That extra request is not included in reported prompt usage.
 
 ## Provisioning prerequisites
 
-- Build `cargo plugins --locked` with the `wasm32-unknown-unknown` target. The
-  component is `target/wasm32-unknown-unknown/release/fleet_plugin_agy.wasm`.
-  The component embeds its JavaScript modules directly. They use only Node's
+- The component embeds its JavaScript modules directly. They use only Node's
   standard library. No npm, package cache, scripts or supervisor to provision.
   Nothing is downloaded or installed on first use. Node and the official CLI
   are **not** bundled.
-  Rebuild host and plugins together: `yield` extends the response stream and
+  Upgrade Fleet and plugins together: `yield` extends the response stream and
   `turn-end` extends model input in `fleet:providers@0.0.0`. Rust exhaustive
   matches also need updating. No new event or migration. Older readers cannot
   read [compactions retaining turn ends](../fleet/README.md#turn-boundaries-in-model-input).

@@ -1214,7 +1214,7 @@ registry tool, never abandon a workspace.
 and credentials available there. An ID is not machine, process or account
 isolation. Do not share a host, home or named machine with untrusted tools or
 callers. Workspace config is visible, not secret storage. Provision CLI software,
-login and process cleanup separately. See [agy](../fleet-plugin-agy) and
+SDKs, login and process cleanup separately. See [agy](../fleet-plugin-agy) and
 [Claude Code](../fleet-plugin-claude-code) for their requirements.
 
 ### Workspace commands
@@ -1271,10 +1271,11 @@ cargo plugins --locked
 cargo build --release --locked -p fleet
 ```
 
-Replace local Wasm files for Host, Sandbox, Sprites, Tools and Skills and rebuild
-custom workspace providers and importers of `workspace-access`. Rebuild `process`
-importers if upgrading from the separate pipe interfaces. Rebuild Claude Code
-and agy if using them in private tests.
+Replace local Wasm files for Host, Sandbox, Sprites, Tools, Skills, Claude Code
+and agy. Rebuild custom workspace providers and importers of `workspace-access`.
+Rebuild `process` importers if upgrading from the separate pipe interfaces.
+For Claude Code, [provision the SDK](../fleet-plugin-claude-code#provider-workspace-setup)
+in the private workspace before starting the new worker.
 Update remote pins and run `fleet lock` for bundled plugins. For installed plugins,
 [upgrade each component](#upgrading-plugins) against the new server before resuming
 work. Check plugin and provider status. No database migration or additional grants
