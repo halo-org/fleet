@@ -51,7 +51,9 @@ pub async fn encode(
         crate::history::checkpoint(prefix, provider)?
     };
     let native = matches!(checkpoint, Checkpoint::Native(_));
-    let (end, current) = current_turn(delta, provider, native)?;
+    let callback = native || matches!(checkpoint, Checkpoint::Rebuild);
+    let (end, current) = current_turn(delta, provider, callback)?;
+    let interrupts = crate::history::interrupts(delta);
     let (ended, _) = input.split_at(input.len().saturating_sub(current.len()));
     let legacy = matches!(prefix, [ModelInput::Compaction((source, checkpoint))]
         if source.provider_id == provider && checkpoint.content.is_none() && native);
@@ -70,7 +72,7 @@ pub async fn encode(
                 messages.push(json!({"text": text, "media": media}));
             }
             ModelInput::ToolResult(value) | ModelInput::ToolCallDetached(value)
-                if native && end.is_none() && result.is_none() && messages.is_empty() =>
+                if callback && end.is_none() && result.is_none() && messages.is_empty() =>
             {
                 let output = &value.output;
                 let (mut body, media) = content(&output.content, &mut (10 * 1024)).await?;
@@ -117,6 +119,7 @@ pub async fn encode(
         "context": scope,
         "checkpoint": checkpoint,
         "turnEnd": end,
+        "interrupts": interrupts,
         "messages": messages,
         "result": result,
         "history": history,
@@ -155,7 +158,7 @@ fn scope(context: &ModelContext, provider: &str) -> Result<fleet_core::JsonObjec
 fn current_turn<'a>(
     input: &'a [ModelInput],
     provider: &str,
-    native: bool,
+    callback: bool,
 ) -> Result<(Option<Boundary<'a>>, &'a [ModelInput]), ModelsError> {
     let Some(last) = input
         .iter()
@@ -168,7 +171,7 @@ fn current_turn<'a>(
     let mut call = None;
     for (index, item) in ended.iter().enumerate() {
         match item {
-            ModelInput::ToolResult(_) | ModelInput::ToolCallDetached(_) if !native => {}
+            ModelInput::ToolResult(_) | ModelInput::ToolCallDetached(_) if !callback => {}
             ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) if index == 0 => {
                 call = Some(result.call_id.as_str());
             }

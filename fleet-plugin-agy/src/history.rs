@@ -39,10 +39,23 @@ pub fn split(input: &[ModelInput]) -> (&[ModelInput], &[ModelInput]) {
 pub enum Checkpoint {
     Native(String),
     Earlier(String),
+    Interrupted {
+        anchor: String,
+        completed: bool,
+        call: Option<String>,
+        interrupts: usize,
+    },
     Rebuild,
     Summary,
     EarlierSummary,
     Imported,
+}
+
+pub fn interrupts(input: &[ModelInput]) -> usize {
+    input
+        .iter()
+        .filter(|item| matches!(item, ModelInput::TurnEnd(TurnEnd::Interrupted)))
+        .count()
 }
 
 pub fn checkpoint(prefix: &[ModelInput], provider: &str) -> Result<Checkpoint, ModelsError> {
@@ -76,19 +89,60 @@ pub fn checkpoint(prefix: &[ModelInput], provider: &str) -> Result<Checkpoint, M
             }
             _ => continue,
         };
-        let next = prefix.get(index.saturating_add(1));
-        return Ok(match checkpoint {
-            Checkpoint::Native(token) if next.is_some() => {
-                if !matches!(next, Some(ModelInput::TurnEnd(TurnEnd::Completed))) {
-                    return Err(crate::stall("cannot switch back to unfinished agy work"));
-                }
-                Checkpoint::Earlier(token)
-            }
-            Checkpoint::Summary if next.is_some() => Checkpoint::EarlierSummary,
-            _ => checkpoint,
-        });
+        let (_, later) = prefix.split_at(index.saturating_add(1));
+        return earlier(checkpoint, item, later);
     }
     Ok(Checkpoint::Imported)
+}
+
+fn earlier(
+    mut checkpoint: Checkpoint,
+    item: &ModelInput,
+    later: &[ModelInput],
+) -> Result<Checkpoint, ModelsError> {
+    let Some(next) = later.first() else {
+        return Ok(checkpoint);
+    };
+    let interrupts = interrupts(later);
+    let completed = matches!(checkpoint, Checkpoint::Earlier(_))
+        || matches!(next, ModelInput::TurnEnd(TurnEnd::Completed));
+    let anchor = match checkpoint {
+        Checkpoint::Interrupted {
+            interrupts: ref mut count,
+            ..
+        } => {
+            *count = count.saturating_add(interrupts);
+            return Ok(checkpoint);
+        }
+        Checkpoint::Native(token) | Checkpoint::Earlier(token) if interrupts > 0 => token,
+        Checkpoint::Native(token) if completed => return Ok(Checkpoint::Earlier(token)),
+        Checkpoint::Native(_) => {
+            return Err(crate::stall("cannot switch back to unfinished agy work"));
+        }
+        Checkpoint::Rebuild if interrupts > 0 => {
+            let ModelInput::Assistant((_, output)) = item else {
+                return Err(invalid_compaction());
+            };
+            let Some(ModelOutput::Opaque(session)) = output.last() else {
+                return Ok(Checkpoint::Rebuild);
+            };
+            session.clone()
+        }
+        Checkpoint::Summary => return Ok(Checkpoint::EarlierSummary),
+        _ => return Ok(checkpoint),
+    };
+    let call = match next {
+        ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) if !completed => {
+            Some(result.call_id.clone())
+        }
+        _ => None,
+    };
+    Ok(Checkpoint::Interrupted {
+        anchor,
+        completed,
+        call,
+        interrupts,
+    })
 }
 
 pub fn compact(
@@ -143,12 +197,25 @@ fn excerpt(text: &str) -> String {
     format!("{head}…")
 }
 
+const fn reserve(remaining: &mut usize, line: &str) -> bool {
+    let fits = line.len() <= *remaining;
+    *remaining = remaining.saturating_sub(line.len().saturating_add(1));
+    fits
+}
+
 pub fn transcript(input: &[ModelInput], provider: &str) -> Result<String, ModelsError> {
     let mut lines = Vec::new();
-    let mut remaining = LIMIT.saturating_sub(2);
+    let mut history_budget = LIMIT.saturating_sub(2);
+    let mut task_budget = history_budget;
     let mut visible = false;
-    let mut push = |line: Line| {
-        if remaining == 0 {
+    let mut push = |line: Line, active: bool| {
+        let instruction = active && matches!(line, Line::User(_));
+        let remaining = if instruction {
+            &mut task_budget
+        } else {
+            &mut history_budget
+        };
+        if *remaining == 0 {
             return;
         }
         let text = match &line {
@@ -164,15 +231,18 @@ pub fn transcript(input: &[ModelInput], provider: &str) -> Result<String, Models
             .expect("history lines contain only strings")
             .replace('<', "\\u003c")
             .replace('>', "\\u003e");
-        if encoded.len() > remaining {
-            remaining = 0;
-            return;
+        if reserve(remaining, &encoded) {
+            visible |= text;
+            lines.push((instruction, encoded));
         }
-        visible |= text;
-        remaining = remaining.saturating_sub(encoded.len().saturating_add(1));
-        lines.push(encoded);
     };
+    let mut active = matches!(input.last(), Some(ModelInput::Assistant((source, output)))
+        if source.provider_id == provider && output.iter().any(|block| matches!(block, ModelOutput::ToolCall(_))));
     for item in input.iter().rev() {
+        if matches!(item, ModelInput::TurnEnd(_)) {
+            active = false;
+        }
+        let mut push = |line| push(line, active);
         match item {
             ModelInput::User((MessageOrigin::Client, blocks)) => {
                 for block in blocks.iter().rev() {
@@ -217,6 +287,12 @@ pub fn transcript(input: &[ModelInput], provider: &str) -> Result<String, Models
     if !visible {
         return Ok("[]".into());
     }
-    lines.reverse();
-    Ok(format!("[{}]", lines.join(",")))
+    let mut selected = Vec::new();
+    for (instruction, line) in lines {
+        if instruction || reserve(&mut task_budget, &line) {
+            selected.push(line);
+        }
+    }
+    selected.reverse();
+    Ok(format!("[{}]", selected.join(",")))
 }

@@ -144,6 +144,8 @@ def infer(number, request, case):
     recover = case in ("changed", "missing", "journal")
     fresh = case in ("ready", "replace", "empty") or ((case == "held" or recover) and number == 2)
     media = MEDIA if number == 1 else MEDIA + [("image/png", TOOL)]
+    if case == 'cold' and number == 2:
+        media = [("image/png", TOOL)]
     check_media(request, [] if fresh else media, restart=number >= 5)
     tools = {f["name"]: f for t in request["tools"] for f in t["functionDeclarations"]}
     if case == "changed" and fresh:
@@ -170,6 +172,14 @@ def infer(number, request, case):
                 assert len(result.get("parts", [])) == (1 if not results else 0)
                 results.append(result["response"])
     print(f"Gemini #{number}: {users}, {len(results)} results")
+    if case == 'cold' and number == 2:
+        user, = users
+        assert user.startswith('Continue the current Fleet task') and user.count('START_MARK') == 1
+        assert not results and 'Do not repeat' in user
+        receipt = json.loads(next(line.split(': ', 1)[1] for line in user.splitlines() if line.startswith('Latest tool')))
+        assert receipt['tool'] == 'square' and json.loads(receipt['input']) == {'n': 7}
+        assert not receipt['error'] and json.loads(receipt['output'].splitlines()[1]) == {'square': 49}
+        return {"text": "RECOVERED"}
     if fresh:
         expected = "FIRST_MARK\n\nSECOND_MARK" if case == "held" else "FIRST_MARK"
         user, = users
@@ -287,7 +297,8 @@ async def run(case):
                         assert count == 2
                         check_media(request, [])
                         body = str(request["contents"])
-                        assert "disallowed native tool" in body and "PRIVATE_MARK" not in body
+                        assert "disallowed native tool" not in body and "PRIVATE_MARK" not in body
+                        assert "interrupted" in body and '"assistant":' not in body
                         assert "Lossy Fleet conversation history" in body and body.count("START_MARK") == 1
                         assert body.count("FIRST_MARK") == 1 and "functionResponse" not in body
                         part = {"text": "FRESH"}
@@ -304,7 +315,9 @@ async def run(case):
             else:
                 assert "gemini-3.1-flash-lite:" in lines[0]
                 assert "conversation title generator" in str(request["systemInstruction"])
-                if "FIRST_MARK" not in str(request["contents"]):
+                if case == 'cold' and 'Continue the current Fleet task' in str(request["contents"]):
+                    check_media(request, [("image/png", TOOL)])
+                elif "FIRST_MARK" not in str(request["contents"]):
                     check_media(request, MEDIA[:2])
                 else:
                     assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal", "denied", "forbidden")
@@ -371,12 +384,14 @@ async def run(case):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
-        sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "forbidden") else 1
+        sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "forbidden", "cold") else 1
         assert len({session for session, _ in prompts}) == sessions
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
         if case in ("ready", "replace", "empty"):
             expected = [[]]
-        if sessions == 2 or case in ("search", "parallel"):
+        if case == "cold":
+            expected.append([hashlib.sha256(TOOL).hexdigest()])
+        elif sessions == 2 or case in ("search", "parallel"):
             expected.append([])
         if case == "turns":
             expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])

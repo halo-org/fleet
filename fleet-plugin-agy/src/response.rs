@@ -17,11 +17,8 @@ enum Frame {
     Ready {
         token: String,
         session: String,
-        #[serde(default)]
-        recovered: bool,
     },
     Reset {
-        token: String,
         reason: Option<String>,
     },
     Segment {
@@ -127,41 +124,20 @@ impl Response {
             Frame::Retry { message } => return Err(crate::error(message)),
             Frame::Stall { message } => return Err(crate::stall(message)),
             Frame::Delta { index, block } => return Ok(self.delta(index, block)),
-            Frame::Reset { token, reason } => {
-                if !token.starts_with("agy:") {
-                    return Err(crate::stall("invalid agy reset"));
-                }
-                let reason = reason.unwrap_or_else(|| "lost context".into());
-                let notice = format!(
-                    "I stopped because I can't safely continue ({reason}). Prior actions may have \
-                    taken effect. I won't retry them. Please tell me what to do next."
-                );
-                let output = vec![
-                    ModelOutput::Text(notice),
-                    ModelOutput::Opaque(token.clone()),
-                ];
-                self.terminal = Some(Chunk::ResponseEnd(response(
-                    token,
-                    output,
-                    crate::empty_usage(),
-                )));
+            Frame::Reset { reason } => {
+                return Err(crate::stall(
+                    reason.unwrap_or_else(|| "lost agy context".into()),
+                ));
             }
-            Frame::Ready {
-                token,
-                session,
-                recovered,
-            } => {
+            Frame::Ready { token, session } => {
                 if self.preview.is_some() || token.is_empty() || session.is_empty() {
                     return Err(crate::stall("invalid agy session checkpoint"));
                 }
-                let mut output = Vec::new();
-                if recovered {
-                    let notice = "I'm starting a new agy session. Some or all prior context is missing. \
-                        Previous tool actions may still have taken effect.";
-                    output.push(ModelOutput::Text(notice.into()));
-                }
-                output.push(ModelOutput::Opaque(session));
-                self.terminal = Some(Chunk::Yield(response(token, output, crate::empty_usage())));
+                self.terminal = Some(Chunk::Yield(response(
+                    token,
+                    vec![ModelOutput::Opaque(session)],
+                    crate::empty_usage(),
+                )));
             }
             Frame::Segment {
                 token,
