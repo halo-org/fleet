@@ -228,6 +228,17 @@ pub struct ModelResponse {
     pub continuation_token: Option<String>,
 }
 
+/// A provider's refusal to generate a response.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ModelRefusal {
+    /// Why the provider refused the request.
+    pub message: String,
+    /// The provider and model that refused the request.
+    pub provenance: ModelProvenance,
+    /// Token usage, if reported by the provider.
+    pub usage: Option<ModelUsage>,
+}
+
 /// A chunk of a streamed model response.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ModelResponseChunk {
@@ -254,6 +265,8 @@ pub enum ModelResponseChunk {
     Yield(ModelResponse),
     /// The end of the response. Completes the turn unless it calls a synchronous tool.
     ResponseEnd(ModelResponse),
+    /// Ends the turn without committing any output from this generation.
+    Refused(ModelRefusal),
 }
 
 /// A model output.
@@ -670,12 +683,14 @@ pub struct Compaction {
 // === Turns ===
 
 /// The end of a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TurnEnd {
     /// The agent finished responding.
     Completed,
     /// The turn was interrupted.
     Interrupted,
+    /// The model provider refused to generate a response.
+    Refused(ModelRefusal),
 }
 
 // === Stalls ===

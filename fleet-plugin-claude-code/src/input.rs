@@ -4,7 +4,7 @@ use crate::{
         blobs::{self, BlobsErrorKind},
         types::{
             Attachment, ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput,
-            ModelOutput, ModelTool, ToolKey,
+            ModelOutput, ModelTool, ToolKey, TurnEnd,
         },
     },
 };
@@ -112,6 +112,7 @@ fn aliases(key: &ToolKey) -> Value {
 
 async fn project(item: &ModelInput, budget: &mut u64) -> Result<Option<Value>, ModelsError> {
     Ok(Some(match item {
+        ModelInput::TurnEnd(TurnEnd::Refused(_)) => json!({"kind": "refused"}),
         ModelInput::TurnEnd(_) => return Ok(None),
         ModelInput::User((origin, blocks)) => {
             let from = match origin {

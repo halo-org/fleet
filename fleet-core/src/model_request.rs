@@ -284,7 +284,7 @@ where
                         input.clone_from(&compaction.input);
                     }
                 }
-                EventPayload::TurnEnd(end) => input_buffer.push(ModelInput::TurnEnd(*end)),
+                EventPayload::TurnEnd(end) => input_buffer.push(ModelInput::TurnEnd(end.clone())),
             }
         }
 
@@ -362,7 +362,8 @@ mod tests {
     use super::*;
     use crate::{
         Compaction, Configured, JsonObject, ModelCompaction, ModelProvenance,
-        ModelProviderToolCall, ModelResponse, ModelUsage, ToolCall, ToolKey, ToolOutput, TurnEnd,
+        ModelProviderToolCall, ModelRefusal, ModelResponse, ModelUsage, ToolCall, ToolKey,
+        ToolOutput, TurnEnd,
     };
     use alloc::vec;
     use core::fmt;
@@ -516,10 +517,20 @@ mod tests {
 
     #[test]
     fn turn_ends_distinguish_new_input_from_steering() {
-        for end in [None, Some(TurnEnd::Completed), Some(TurnEnd::Interrupted)] {
+        let refused = TurnEnd::Refused(ModelRefusal {
+            message: "Request declined.".into(),
+            provenance: provenance(),
+            usage: None,
+        });
+        for end in [
+            None,
+            Some(TurnEnd::Completed),
+            Some(TurnEnd::Interrupted),
+            Some(refused),
+        ] {
             let events = [
                 Some(input(4, "next")),
-                end.map(|end| Event {
+                end.clone().map(|end| Event {
                     cursor: 3.into(),
                     payload: EventPayload::TurnEnd(end),
                 }),

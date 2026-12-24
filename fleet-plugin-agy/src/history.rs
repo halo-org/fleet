@@ -208,7 +208,7 @@ pub fn transcript(input: &[ModelInput], provider: &str) -> Result<String, Models
                 }
             }
             ModelInput::TurnEnd(TurnEnd::Interrupted) => push(Line::Interrupted),
-            ModelInput::TurnEnd(TurnEnd::Completed)
+            ModelInput::TurnEnd(TurnEnd::Completed | TurnEnd::Refused(_))
             | ModelInput::ToolResult(_)
             | ModelInput::ToolCallDetached(_)
             | ModelInput::User((MessageOrigin::ToolCall(_), _)) => {}

@@ -68,8 +68,10 @@ The agent finishes when the call ends, and only that call can message it.
 
 Both tools wait for the first turn end **after the queued message is consumed**.
 An earlier unsolicited response does not satisfy the wait. An interruption is
-returned as an error result, not skipped in favor of a later response. A final
-turn without text is reported explicitly. Async tools do not delay turn completion.
+returned as an error result, not skipped in favor of a later response. A provider refusal
+returns the refusal message as a tool error. For `message_agent` this ends only the
+exchange, not the spawned agent. A final turn without text is reported explicitly.
+Async tools do not delay turn completion.
 `oneshot_agent_async` is an async tool, so its caller can continue while it waits.
 Neither tool steers the child.
 

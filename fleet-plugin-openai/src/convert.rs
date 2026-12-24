@@ -2,8 +2,8 @@ use crate::bindings::fleet::providers::types;
 use fleet_core::{
     AgentId, BlobId, Configured, ContentBlock, JsonObject, MessageOrigin, Model, ModelCompaction,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
-    ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
-    ModelTool, ModelUsage, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelRefusal, ModelResponse,
+    ModelResponseChunk, ModelTool, ModelUsage, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 
 fn json(value: &JsonObject) -> String {
@@ -92,6 +92,18 @@ impl From<ModelReasoning> for types::ModelReasoning {
             content: value.content,
             redacted_content: value.redacted_content,
             attestation: value.attestation,
+        }
+    }
+}
+
+impl From<types::ModelUsage> for ModelUsage {
+    fn from(value: types::ModelUsage) -> Self {
+        Self {
+            input: value.input,
+            output: value.output,
+            cache_read: value.cache_read,
+            cache_write: value.cache_write,
+            context: value.context,
         }
     }
 }
@@ -232,11 +244,32 @@ impl From<ToolResult> for types::ToolResult {
     }
 }
 
+impl From<types::ModelRefusal> for ModelRefusal {
+    fn from(value: types::ModelRefusal) -> Self {
+        Self {
+            message: value.message,
+            provenance: value.provenance.into(),
+            usage: value.usage.map(Into::into),
+        }
+    }
+}
+
+impl From<ModelRefusal> for types::ModelRefusal {
+    fn from(value: ModelRefusal) -> Self {
+        Self {
+            message: value.message,
+            provenance: value.provenance.into(),
+            usage: value.usage.map(Into::into),
+        }
+    }
+}
+
 impl From<types::TurnEnd> for TurnEnd {
     fn from(value: types::TurnEnd) -> Self {
         match value {
             types::TurnEnd::Completed => Self::Completed,
             types::TurnEnd::Interrupted => Self::Interrupted,
+            types::TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }
     }
 }
@@ -246,6 +279,7 @@ impl From<TurnEnd> for types::TurnEnd {
         match value {
             TurnEnd::Completed => Self::Completed,
             TurnEnd::Interrupted => Self::Interrupted,
+            TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }
     }
 }
@@ -363,6 +397,7 @@ impl From<ModelResponseChunk> for types::ModelResponseChunk {
             ModelResponseChunk::ToolInputDelta(index, text) => Self::ToolInputDelta((index, text)),
             ModelResponseChunk::OutputEnd(index, output) => Self::OutputEnd((index, output.into())),
             ModelResponseChunk::Yield(response) => Self::Yield(response.into()),
+            ModelResponseChunk::Refused(refusal) => Self::Refused(refusal.into()),
             ModelResponseChunk::ResponseEnd(response) => Self::ResponseEnd(response.into()),
         }
     }

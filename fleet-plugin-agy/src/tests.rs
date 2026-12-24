@@ -3,8 +3,8 @@ use crate::{
     Recovery,
     bindings::fleet::providers::types::{
         AgentId, Attachment, BlobId, Configured, ContentBlock, MessageOrigin, ModelCompaction,
-        ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelTool, ToolCall,
-        ToolKey, ToolOutput, ToolResult, TurnEnd,
+        ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelRefusal,
+        ModelTool, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
     },
     response::Response,
 };
@@ -295,6 +295,55 @@ fn text_is_not_a_blob_capability() {
 
 fn user(text: &str) -> ModelInput {
     ModelInput::User((MessageOrigin::Client, vec![ContentBlock::Text(text.into())]))
+}
+
+#[test]
+fn imported_results_before_a_refusal_are_not_native_callbacks() {
+    let source = ModelProvenance {
+        provider_id: "other".into(),
+        model_id: "foreign".into(),
+    };
+    let result = |id: &str| {
+        ModelInput::ToolResult(ToolResult {
+            call_id: id.into(),
+            output: ToolOutput {
+                content: vec![],
+                structured_content: None,
+                is_error: false,
+            },
+        })
+    };
+    let call = |id: &str| {
+        ModelOutput::ToolCall(ToolCall {
+            id: id.into(),
+            tool: ToolKey::Tool("search".into()),
+            input: "{}".into(),
+            is_async: false,
+        })
+    };
+    for ids in [&["one"][..], &["one", "two"]] {
+        let output = ids.iter().map(|id| call(id)).collect();
+        let mut input = vec![
+            user("previous"),
+            ModelInput::Assistant((source.clone(), output)),
+        ];
+        input.extend(ids.iter().map(|id| result(id)));
+        input.push(ModelInput::TurnEnd(TurnEnd::Refused(ModelRefusal {
+            message: "declined".into(),
+            provenance: source.clone(),
+            usage: None,
+        })));
+        input.push(user("next"));
+
+        let request = encode(&context(), &input).unwrap();
+        assert_eq!(request["checkpoint"], "imported");
+        assert_eq!(
+            request["turnEnd"],
+            json!({"reason": "interrupted", "call": null})
+        );
+        assert_eq!(request["messages"], json!([{"text": "next", "media": []}]));
+        assert!(request["result"].is_null());
+    }
 }
 
 #[test]

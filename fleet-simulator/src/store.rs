@@ -6,9 +6,9 @@ use core::{
 use fastrand::Rng;
 use fleet_core::{
     Agent, AgentId, AgentState, ClientStore, ClientStoreErrorKind, Compaction, Event, EventCursor,
-    EventPayload, Message, MessageId, MessageMode, MessageOrigin, ModelOutput, ModelResponse,
-    ModelResponseChunk, RuntimeStore, RuntimeStoreErrorKind, StallReason, StallToken, Timestamp,
-    ToolCallId, ToolOutput, ToolResult, TurnEnd, Wake,
+    EventPayload, Message, MessageId, MessageMode, MessageOrigin, ModelOutput, ModelRefusal,
+    ModelResponse, ModelResponseChunk, RuntimeStore, RuntimeStoreErrorKind, StallReason,
+    StallToken, Timestamp, ToolCallId, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use futures_util::{Stream, StreamExt as _, future, stream};
 use std::{
@@ -688,6 +688,33 @@ impl RuntimeStore for StorePartition<'_, '_> {
             .await
     }
 
+    async fn append_model_refusal(
+        &self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        refusal: &ModelRefusal,
+    ) -> Result<(), Self::Error> {
+        self.store
+            .scheduler
+            .wrap(
+                &self.store.config.append_model_response,
+                StoreSimulatorError::random,
+                async {
+                    self.store.mutate(|state| {
+                        let agent = state.model_input_agent(agent_id, expected_latest_event)?;
+                        agent
+                            .append_event(EventPayload::TurnEnd(TurnEnd::Refused(refusal.clone())));
+                        agent.response_stream = Some(ResponseStreamState {
+                            cursor: expected_latest_event,
+                            status: ResponseStreamStatus::Superseded,
+                        });
+                        Ok(())
+                    })
+                },
+            )
+            .await
+    }
+
     async fn append_compaction(
         &self,
         agent_id: AgentId,
@@ -1217,13 +1244,11 @@ impl State {
         Ok(())
     }
 
-    fn append_model_response(
+    fn model_input_agent(
         &mut self,
         agent_id: AgentId,
         expected_latest_event: EventCursor,
-        ends_turn: bool,
-        response: &ModelResponse,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<&mut AgentRecord, RuntimeError> {
         let agent = self
             .agents
             .get_mut(&agent_id)
@@ -1247,6 +1272,17 @@ impl State {
             ));
         }
 
+        Ok(agent)
+    }
+
+    fn append_model_response(
+        &mut self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        ends_turn: bool,
+        response: &ModelResponse,
+    ) -> Result<(), RuntimeError> {
+        let agent = self.model_input_agent(agent_id, expected_latest_event)?;
         let mut call_ids = BTreeSet::new();
 
         for output in &response.output {

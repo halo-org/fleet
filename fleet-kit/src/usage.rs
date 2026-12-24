@@ -54,7 +54,7 @@ pub enum UsageModel {
 /// The kind of model call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UsageKind {
-    /// A model response.
+    /// A model generation, including refusals with reported usage.
     ModelResponse,
     /// A compaction.
     Compaction,

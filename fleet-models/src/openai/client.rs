@@ -18,7 +18,14 @@ pub struct Client<H, C> {
 }
 
 #[derive(Clone, Copy)]
+pub enum Operation {
+    Generate,
+    Compact,
+}
+
+#[derive(Clone, Copy)]
 pub struct RequestScope {
+    pub operation: Operation,
     pub codex_session: Option<AgentId>,
     pub continuation: bool,
     pub compaction: bool,
@@ -100,15 +107,24 @@ where
             });
         let events = events.map(move |result| {
             result.and_then(|event| {
-                let detail = match event {
-                    api::Event::Error { detail, error } => error.unwrap_or(detail),
-                    api::Event::Failed { response } => response.error.unwrap_or_default(),
+                let (detail, usage) = match event {
+                    api::Event::Error { detail, error } => (error.unwrap_or(detail), None),
+                    api::Event::Failed { response } => {
+                        (response.error.unwrap_or_default(), response.usage)
+                    }
                     event => return Ok(event),
                 };
                 let recovery = detail
                     .recovery(None, None, clock.map(|now| now()))
                     .unwrap_or(Recovery::Unknown);
-                Err(api_error(detail, None, request_id.clone(), scope, recovery))
+                Err(api_error(
+                    detail,
+                    None,
+                    request_id.clone(),
+                    usage,
+                    scope,
+                    recovery,
+                ))
             })
         });
         Ok(Box::pin(events))
@@ -208,10 +224,13 @@ where
                             self.clock.map(|now| now()),
                         )
                         .unwrap_or(recovery);
-                    api_error(detail, Some(status), request_id, scope, recovery)
+                    api_error(detail, Some(status), request_id, None, scope, recovery)
                 }
                 Err(error) => error.with_recovery(recovery),
             };
+            if matches!(scope.operation, Operation::Generate) && error.refusal().is_some() {
+                return Err(error);
+            }
             if rejected(status, challenge.as_deref())
                 && !refreshed
                 && self
@@ -249,6 +268,7 @@ fn api_error(
     detail: api::ApiError,
     status: Option<StatusCode>,
     request_id: Option<String>,
+    usage: Option<api::Usage>,
     scope: RequestScope,
     recovery: Recovery,
 ) -> OpenAiError {
@@ -258,6 +278,7 @@ fn api_error(
         detail.code,
         detail.message,
         request_id,
+        usage.map(Into::into),
         kind,
         recovery,
     )

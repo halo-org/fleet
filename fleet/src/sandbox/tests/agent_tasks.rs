@@ -49,6 +49,44 @@ async fn children(fleet: &Fleet, state: &str, count: usize) -> Vec<Value> {
 }
 
 #[test]
+fn a_refusal_fails_the_message_but_keeps_the_child_available() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let prompt = json!({ "refusal": "Request declined." }).to_string();
+        let script = json!({ "tool_calls": [spawn(), ask(&prompt)] });
+        let end = start(fleet, "coder", &script).await;
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let parent = events(fleet, "1").await;
+        let result = parent
+            .iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(result["output"]["is_error"], true);
+        assert_eq!(result["output"]["content"][0]["text"], "Request declined.");
+
+        let child = &children(fleet, "idle", 1).await[0];
+        let id = child["id"].as_str().unwrap();
+        send(fleet, 2, &json!({ "tool_calls": [ask("next")] })).await;
+        let history = events(fleet, id).await;
+        assert_eq!(
+            event_types(&history),
+            ["input", "turn_end", "input", "model_response", "turn_end"]
+        );
+        assert_eq!(
+            history[1],
+            json!({
+                "type": "turn_end",
+                "reason": "refused",
+                "message": "Request declined.",
+                "provenance": { "provider_id": "sandbox", "model_id": "scripted" },
+                "usage": null,
+            })
+        );
+        assert_eq!(history[4]["reason"], "completed");
+    });
+}
+
+#[test]
 fn scripts_message_a_detached_child_until_cancellation() {
     run_config(codemode_config(), async |fleet, _| {
         setup(fleet).await;

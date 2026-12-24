@@ -38,6 +38,10 @@ pub enum OperationError<S, R, M, T> {
         model: ModelName,
         source: S,
     },
+    AppendModelRefusal {
+        model: ModelName,
+        source: S,
+    },
     AppendCompaction {
         model: ModelName,
         source: S,
@@ -229,6 +233,7 @@ where
             | Self::SuspendToolCall { .. }
             | Self::AppendToolResult { .. }
             | Self::AppendModelResponse { .. }
+            | Self::AppendModelRefusal { .. }
             | Self::AppendCompaction { .. }
             | Self::PublishModelResponseChunk { .. }
             | Self::PublishCompactionStarted { .. }
@@ -292,6 +297,9 @@ impl<S, R, M, T> fmt::Display for OperationError<S, R, M, T> {
             }
             Self::AppendModelResponse { model, source: _ } => {
                 write!(f, r#"could not append response from model "{model}""#)
+            }
+            Self::AppendModelRefusal { model, source: _ } => {
+                write!(f, r#"could not append refusal from model "{model}""#)
             }
             Self::AppendCompaction { model, source: _ } => {
                 write!(f, r#"could not append compaction from model "{model}""#)
@@ -469,6 +477,7 @@ where
             | Self::SuspendToolCall { source, .. }
             | Self::AppendToolResult { source, .. }
             | Self::AppendModelResponse { source, .. }
+            | Self::AppendModelRefusal { source, .. }
             | Self::AppendCompaction { source, .. }
             | Self::PublishModelResponseChunk { source, .. }
             | Self::PublishCompactionStarted { source, .. } => Some(source),

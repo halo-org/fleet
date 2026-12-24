@@ -140,9 +140,12 @@ impl WasmModels {
                 .await
                 .unwrap_or_else(|| Err(WasmError::incomplete_response()));
             let output = match &chunk {
-                Ok(ModelResponseChunk::ResponseEnd(_) | ModelResponseChunk::Yield(_)) | Err(_) => {
-                    None
-                }
+                Ok(
+                    ModelResponseChunk::ResponseEnd(_)
+                    | ModelResponseChunk::Yield(_)
+                    | ModelResponseChunk::Refused(_),
+                )
+                | Err(_) => None,
                 Ok(_) => Some(output),
             };
             Some((chunk, output))
@@ -214,7 +217,10 @@ impl StreamConsumer<WasmState> for ResponseConsumer {
                 .and_then(TryInto::try_into);
             let finished = matches!(
                 &chunk,
-                Ok(ModelResponseChunk::ResponseEnd(_) | ModelResponseChunk::Yield(_)) | Err(_)
+                Ok(ModelResponseChunk::ResponseEnd(_)
+                    | ModelResponseChunk::Yield(_)
+                    | ModelResponseChunk::Refused(_))
+                    | Err(_)
             );
             if Pin::new(&mut this.sender).start_send(chunk).is_err() || finished {
                 return Poll::Ready(Ok(StreamResult::Dropped));

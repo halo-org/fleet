@@ -1,5 +1,5 @@
 use core::fmt;
-use fleet_core::{BlobId, ModelsErrorKind, Recovery};
+use fleet_core::{BlobId, ModelUsage, ModelsErrorKind, Recovery};
 use http::StatusCode;
 
 /// An error from an [`OpenAiModels`](crate::OpenAiModels) provider.
@@ -20,9 +20,10 @@ enum Detail {
     },
     Api {
         status: Option<StatusCode>,
-        code: Option<String>,
-        message: Option<String>,
-        request_id: Option<String>,
+        code: Option<Box<str>>,
+        message: Option<Box<str>>,
+        request_id: Option<Box<str>>,
+        usage: Option<ModelUsage>,
     },
 }
 
@@ -72,11 +73,12 @@ impl OpenAiError {
         }
     }
 
-    pub(crate) const fn api(
+    pub(crate) fn api(
         status: Option<StatusCode>,
         code: Option<String>,
         message: Option<String>,
         request_id: Option<String>,
+        usage: Option<ModelUsage>,
         kind: ModelsErrorKind,
         recovery: Recovery,
     ) -> Self {
@@ -85,10 +87,21 @@ impl OpenAiError {
             recovery,
             detail: Detail::Api {
                 status,
-                code,
-                message,
-                request_id,
+                code: code.map(String::into_boxed_str),
+                message: message.map(String::into_boxed_str),
+                request_id: request_id.map(String::into_boxed_str),
+                usage,
             },
+        }
+    }
+
+    pub(crate) fn refusal(&self) -> Option<(&'static str, Option<ModelUsage>)> {
+        match &self.detail {
+            Detail::Api { code, usage, .. } if code.as_deref() == Some("cyber_policy") => Some((
+                "OpenAI declined this request due to possible cybersecurity risk (cyber_policy).",
+                *usage,
+            )),
+            _ => None,
         }
     }
 
@@ -107,6 +120,7 @@ impl fmt::Display for OpenAiError {
                 code,
                 message,
                 request_id,
+                ..
             } => {
                 f.write_str("OpenAI request failed")?;
                 if let Some(status) = status {

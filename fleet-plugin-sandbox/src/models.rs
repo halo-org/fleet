@@ -8,7 +8,7 @@ use crate::{
             credentials::{self, Credential},
             types::{
                 Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelReasoning,
-                ModelResponse, ModelResponseChunk, ModelUsage, ToolCall, ToolKey,
+                ModelRefusal, ModelResponse, ModelResponseChunk, ModelUsage, ToolCall, ToolKey,
             },
         },
         wasi::{clocks::monotonic_clock, random::random},
@@ -66,6 +66,15 @@ impl Guest for Sandbox {
             pause(step.delay_ms).await;
             if let Some(failure) = step.error {
                 drop(writer.write_one(Err(failure.into())).await);
+                return;
+            }
+            if let Some(message) = step.refusal {
+                let refusal = ModelRefusal {
+                    message,
+                    provenance: provenance(&context),
+                    usage: None,
+                };
+                send(&mut writer, ModelResponseChunk::Refused(refusal)).await;
                 return;
             }
             respond(&context, &names, &input, step, &mut writer).await;

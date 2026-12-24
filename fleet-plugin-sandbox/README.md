@@ -32,6 +32,7 @@ step can be sent without `steps`. Steps accept:
 - `credential`, which appends a description of the `account` connection's credential.
 - `refresh`, which first rejects the current OAuth token so Fleet refreshes it, then
   describes the credential.
+- `refusal`, a message that ends the turn as refused instead of producing a response.
 - `error`, with a `message` and an optional `kind` of `invalid_continuation`,
   `invalid_compaction`, `context_too_long`, `rejected`, or `other`. Scripts are stateless, so
   retries fail again until the agent is interrupted or steered with another script. A

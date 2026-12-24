@@ -43,7 +43,7 @@ pub use self::{
         ContentBlock, Event, EventCursor, EventPayload, JsonObject, JsonValue, Message, MessageId,
         MessageMode, MessageOrigin, Model, ModelCompaction, ModelCompactionResponse, ModelContext,
         ModelContinuation, ModelInput, ModelName, ModelOutput, ModelProvenance,
-        ModelProviderToolCall, ModelProviderToolName, ModelReasoning, ModelResponse,
+        ModelProviderToolCall, ModelProviderToolName, ModelReasoning, ModelRefusal, ModelResponse,
         ModelResponseChunk, ModelTool, ModelUsage, Prompt, PromptContext, PromptName, PromptOutput,
         PromptResponse, Role, RoleCompaction, RoleName, RoleParameter, RoleParameterName,
         RoleParameterTarget, RoleTool, RoleToolkit, StallReason, StallToken, Timestamp, Tool,

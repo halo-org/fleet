@@ -3,7 +3,7 @@ use crate::{
     records::{self, AgentRecord, EventRecord, Records, Request, ToolCallRecord},
 };
 use fleet_core::{
-    Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message,
+    Agent, AgentId, AgentState, ClientStore, Compaction, Event, EventCursor, Message, ModelRefusal,
     ModelResponse, ModelResponseChunk, RuntimeStore, StallReason, StallToken, Timestamp,
     ToolCallId, ToolOutput, ToolResult, Wake,
 };
@@ -944,15 +944,7 @@ impl RuntimeStore for Store {
         self.worker()
             .call(move |worker| {
                 let notified = worker.mutate_in(agent_id.into(), |tx, records, agent| {
-                    agent.check_latest_event(Some(expected_latest_event.into()))?;
-                    if agent.parked_at == agent.latest_event {
-                        return Err(StoreError::Conflict("agent is parked at the input cursor"));
-                    }
-                    if agent.synchronous_tool_calls != 0 {
-                        return Err(StoreError::Conflict(
-                            "agent has unresolved synchronous tool calls",
-                        ));
-                    }
+                    agent.check_model_input(expected_latest_event.into())?;
                     let mut ids = BTreeSet::new();
                     let mut tool_calls = Vec::new();
                     for output in &response.output {
@@ -975,7 +967,12 @@ impl RuntimeStore for Store {
                             }
                         }
                     }
-                    crate::usage_records::record_response(tx, agent, &response)?;
+                    crate::usage_records::record_response(
+                        tx,
+                        agent,
+                        &response.provenance,
+                        &response.usage,
+                    )?;
                     let cursor =
                         records.append_event(agent, data::EventPayload::ModelResponse(response))?;
                     for call in tool_calls {
@@ -1034,6 +1031,35 @@ impl RuntimeStore for Store {
                     worker.listeners.notify(Topic::Notifications);
                 }
                 Ok(())
+            })
+            .await
+    }
+
+    async fn append_model_refusal(
+        &self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        refusal: &ModelRefusal,
+    ) -> Result<(), StoreError> {
+        let refusal = data::ModelRefusal::from(refusal.clone());
+        self.worker()
+            .call(move |worker| {
+                worker.mutate_in(agent_id.into(), |tx, records, agent| {
+                    agent.check_model_input(expected_latest_event.into())?;
+                    if let Some(usage) = &refusal.usage {
+                        crate::usage_records::record_response(
+                            tx,
+                            agent,
+                            &refusal.provenance,
+                            usage,
+                        )?;
+                    }
+                    records.append_event(
+                        agent,
+                        data::EventPayload::TurnEnd(data::TurnEnd::Refused(refusal)),
+                    )?;
+                    Ok(())
+                })
             })
             .await
     }

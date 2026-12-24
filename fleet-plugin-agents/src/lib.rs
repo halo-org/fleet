@@ -369,6 +369,7 @@ async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutp
         TurnEnd::Interrupted => {
             return Ok(error_output("The agent was interrupted before finishing."));
         }
+        TurnEnd::Refused(refusal) => return Ok(error_output(refusal.message)),
     };
     Ok(ToolOutput {
         content: vec![ContentBlock::Text(text)],

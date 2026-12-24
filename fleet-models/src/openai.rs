@@ -8,7 +8,7 @@ mod input;
 mod video;
 
 use self::{
-    client::{Client, Events, RequestScope},
+    client::{Client, Events, Operation, RequestScope},
     decoder::{Decoder, Step},
 };
 use crate::{Credentials, Http, OpenAiError, ToolNameRules, ToolNames};
@@ -190,11 +190,13 @@ impl<H, C, B> OpenAiModels<H, C, B> {
 
     fn scope(
         &self,
+        operation: Operation,
         context: &ModelContext,
         continuation: Option<&ModelContinuation>,
         input: &[ModelInput],
     ) -> RequestScope {
         RequestScope {
+            operation,
             codex_session: match self.service {
                 Service::Api => None,
                 Service::Codex => Some(context.agent_id),
@@ -354,7 +356,7 @@ where
             Err(error) => return Either::Right(stream::iter([Err(error)])),
         };
         let state = ResponseStream {
-            scope: self.scope(context, continuation, input),
+            scope: self.scope(Operation::Generate, context, continuation, input),
             decoder: Decoder::new(
                 &context.tools,
                 names,
@@ -383,8 +385,14 @@ where
                 }
                 state.prepared = true;
             }
-            let result = state.next(&self.client, self.media.as_deref()).await;
-            state.done = matches!(result, Err(_) | Ok(ModelResponseChunk::ResponseEnd(_)));
+            let result = state
+                .next(&self.client, self.media.as_deref())
+                .await
+                .or_else(|error| state.decoder.refusal(error));
+            state.done = matches!(
+                result,
+                Err(_) | Ok(ModelResponseChunk::ResponseEnd(_) | ModelResponseChunk::Refused(_))
+            );
             Some((result, state))
         }))
     }
@@ -402,7 +410,7 @@ where
             context,
             request,
             instructions,
-            self.scope(context, continuation, input),
+            self.scope(Operation::Compact, context, continuation, input),
         )
         .await
     }
@@ -1843,6 +1851,93 @@ mod tests {
         let request: Value = serde_json::from_slice(requests[1].body()).unwrap();
         assert_eq!(request["previous_response_id"], "resp_test");
         assert_eq!(request["instructions"], "Be helpful.");
+    }
+
+    #[test]
+    fn generate_reports_cyber_policy_refusals() {
+        let detail = json!({
+            "code": "cyber_policy",
+            "message": "This content was flagged for possible cybersecurity risk.",
+        });
+        let mut challenged = json_response(StatusCode::FORBIDDEN, &json!({ "error": detail }));
+        challenged
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        for response in [
+            challenged,
+            json_response(StatusCode::BAD_REQUEST, &json!({ "error": detail })),
+            sse(&[json!({ "type": "error", "error": detail })]),
+            sse(&[json!({ "type": "error", "code": "cyber_policy" })]),
+        ] {
+            let credentials = RefreshingCredentials::new(true);
+            let models = OpenAiModels::new(
+                TestHttp::new([response]),
+                &credentials,
+                OpenAiConfig::default(),
+            )
+            .unwrap();
+            let chunks = futures_executor::block_on(
+                models
+                    .generate(&context(), None, &[])
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+            assert_eq!(credentials.challenges(), []);
+            let [ModelResponseChunk::Refused(refusal)] = chunks.as_slice() else {
+                panic!("expected a single refusal");
+            };
+            assert!(refusal.message.contains("cyber_policy"));
+            assert_eq!(refusal.provenance, models.provenance(&context()));
+            assert_eq!(refusal.usage, None);
+        }
+    }
+
+    #[test]
+    fn cyber_policy_refusal_discards_partial_output_but_keeps_usage() {
+        let call = json!({
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "run",
+            "arguments": "{",
+            "status": "incomplete",
+        });
+        let models = models(TestHttp::new([
+            response(&[message("Checking.", Some("commentary"))], false),
+            sse(&[
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": call,
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": call,
+                }),
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "error": { "code": "cyber_policy" },
+                        "usage": { "input_tokens": 12, "output_tokens": 2 },
+                    },
+                }),
+            ]),
+        ]));
+        let chunks = futures_executor::block_on(
+            models
+                .generate(&context(), None, &[])
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let ModelResponseChunk::Refused(refusal) = chunks.last().unwrap() else {
+            panic!("expected refusal");
+        };
+        let usage = refusal.usage.unwrap();
+        assert_eq!(usage.input, 20);
+        assert_eq!(usage.output, 5);
+        assert_eq!(usage.context, 14);
     }
 
     #[test]

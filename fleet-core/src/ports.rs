@@ -1,9 +1,9 @@
 use crate::{
     Agent, AgentId, AgentState, Compaction, Event, EventCursor, JsonObject, Message, Model,
-    ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelResponse,
-    ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role, RoleName,
-    StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent,
-    ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
+    ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelName, ModelRefusal,
+    ModelResponse, ModelResponseChunk, Prompt, PromptContext, PromptName, PromptResponse, Role,
+    RoleName, StallReason, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext,
+    ToolEvent, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Wake,
 };
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::fmt;
@@ -53,8 +53,13 @@ pub trait Models {
 
     /// Streams a response to the provided input.
     ///
-    /// A successful stream ends with exactly one [`ResponseEnd`](ModelResponseChunk::ResponseEnd)
-    /// or [`Yield`](ModelResponseChunk::Yield). Ending without either means an incomplete response.
+    /// A stream ends with an error or exactly one [`ResponseEnd`](ModelResponseChunk::ResponseEnd),
+    /// [`Yield`](ModelResponseChunk::Yield) or [`Refused`](ModelResponseChunk::Refused).
+    /// Otherwise the response is incomplete.
+    ///
+    /// Use `Refused` only when the provider explicitly declines to generate a response. The
+    /// runtime ends the turn without running tools from this generation. A response declining
+    /// the user's request in text is still a response.
     ///
     /// Yield at a resumable boundary. The runtime appends the response, runs tools and checks
     /// for steering as usual before generating again. Yielding requests more work immediately.
@@ -516,6 +521,21 @@ pub trait RuntimeStore {
         expected_latest_event: EventCursor,
         ends_turn: bool,
         response: &ModelResponse,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Ends the turn with a [`Refused`](crate::TurnEnd::Refused) event instead of a model
+    /// response. The event supersedes any live preview for `expected_latest_event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Conflict`](RuntimeStoreErrorKind::Conflict) if the agent does not exist, its
+    /// latest event differs from `expected_latest_event`, it is parked there or it has unresolved
+    /// synchronous tool calls. Returns [`Other`](RuntimeStoreErrorKind::Other) for other failures.
+    fn append_model_refusal(
+        &self,
+        agent_id: AgentId,
+        expected_latest_event: EventCursor,
+        refusal: &ModelRefusal,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends a compaction to the agent's event log.
@@ -1069,6 +1089,15 @@ macro_rules! impl_runtime_store_for_pointer {
                 response: &ModelResponse,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
                 (**self).append_model_response(agent_id, expected_latest_event, ends_turn, response)
+            }
+
+            fn append_model_refusal(
+                &self,
+                agent_id: AgentId,
+                expected_latest_event: EventCursor,
+                refusal: &ModelRefusal,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                (**self).append_model_refusal(agent_id, expected_latest_event, refusal)
             }
 
             fn append_compaction(

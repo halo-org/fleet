@@ -188,7 +188,7 @@ pub enum PreviewContent {
 // === Turns ===
 
 /// An event marking the end of a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TurnEndEvent {
     /// The cursor of the event that ended the turn.
     pub cursor: EventCursor,

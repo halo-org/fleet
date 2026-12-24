@@ -4,8 +4,8 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, EventPayload,
     JsonObject, Message, MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance,
-    ModelProviderToolCall, ModelReasoning, ModelResponse, ModelUsage, RuntimeStore as _,
-    StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
+    ModelProviderToolCall, ModelReasoning, ModelRefusal, ModelResponse, ModelUsage,
+    RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use fleet_store::{Store, StoreError};
 use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _};
@@ -161,15 +161,22 @@ fn open_preserves_message_origins_and_compacted_turn_ends() {
         origin: origin.clone(),
         ..message(1, MessageMode::Queue)
     };
+    let response = response(vec![]);
     let compaction = Compaction {
         last_event: 0.into(),
         input: vec![
             ModelInput::TurnEnd(TurnEnd::Completed),
             ModelInput::User(origin.clone(), message.content.clone()),
+            ModelInput::TurnEnd(TurnEnd::Refused(ModelRefusal {
+                message: "Request declined.".into(),
+                provenance: response.provenance,
+                usage: Some(response.usage),
+            })),
+            ModelInput::User(MessageOrigin::Client, message.content.clone()),
             ModelInput::TurnEnd(TurnEnd::Interrupted),
         ],
         pending_tool_calls: vec![],
-        usage: response(vec![]).usage,
+        usage: response.usage,
     };
 
     futures_executor::block_on(async {

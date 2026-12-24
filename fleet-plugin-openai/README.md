@@ -153,6 +153,11 @@ later result follows as a user message. A message from one of the agent's tool
 calls is also a user message. Fleet
 [names the call's tasks](../fleet/README.md#message-origins) in both.
 
+If OpenAI declines generation with `cyber_policy`, Fleet ends the turn as `refused`
+instead of retrying the same request. It does not commit a model response or run
+any tool calls from that generation. A refusal in an otherwise successful text
+response is still a regular reply.
+
 If a ChatGPT plan's usage limit gives a later reset time, it stalls the agent until
 then. Otherwise, a request answered with HTTP 429 or 503 and a `Retry-After` header
 naming a later time stalls it until then. Fleet resumes the agent when the time
