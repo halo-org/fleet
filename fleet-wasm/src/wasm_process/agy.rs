@@ -241,7 +241,20 @@ impl Tools for Square {
             assert_eq!(input.len(), 1);
             let n = input["n"].as_u64().unwrap();
             let output = if n == 7 {
-                let interrupt = env::var("CASE").unwrap() == "held";
+                let case = env::var("CASE").unwrap();
+                let interrupt = case == "held";
+                if matches!(case.as_str(), "held" | "turns") {
+                    let message = Message {
+                        id: 10.into(),
+                        origin: MessageOrigin::ToolCall(context.call_id.clone()),
+                        mode: MessageMode::Queue,
+                        content: vec![ContentBlock::Text("TOOL_MARK".into())],
+                    };
+                    self.0
+                        .send_message("tool message", context.agent_id, &message)
+                        .await
+                        .unwrap();
+                }
                 for (id, mode, text) in [
                     (2, MessageMode::Queue, "QUEUE_MARK"),
                     (3, MessageMode::Steer, "FIRST_MARK"),
@@ -801,10 +814,12 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     assert_ne!(original.output, replacement.output);
     core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Opaque(_)]);
     if case == "held" {
-        core::assert_matches!(middle, [EventPayload::ModelResponse(_), EventPayload::ToolResult(result),
+        core::assert_matches!(middle, [EventPayload::ModelResponse(_),
+            EventPayload::Input(_, MessageOrigin::ToolCall(id), _), EventPayload::ToolResult(result),
             EventPayload::TurnEnd(TurnEnd::Interrupted), EventPayload::Compaction(checkpoint),
-            EventPayload::Input(..), EventPayload::Input(..)] if !result.output.is_error &&
-            matches!(checkpoint.input.as_slice(), [ModelInput::Compaction(..), ModelInput::ToolResult(saved),
+            EventPayload::Input(..), EventPayload::Input(..)] if *id == result.call_id && !result.output.is_error &&
+            matches!(checkpoint.input.as_slice(), [ModelInput::Compaction(..),
+                ModelInput::User(MessageOrigin::ToolCall(_), _), ModelInput::ToolResult(saved),
                 ModelInput::TurnEnd(TurnEnd::Interrupted)] if saved == result));
     } else {
         core::assert_matches!(
@@ -1036,6 +1051,7 @@ fn check_turns(events: &[EventPayload]) {
         EventPayload::Input(..),
         EventPayload::ModelResponse(_),
         EventPayload::ModelResponse(first),
+        EventPayload::Input(_, MessageOrigin::ToolCall(sender), _),
         EventPayload::ToolResult(result),
         EventPayload::Compaction(_),
         EventPayload::Input(..),
@@ -1063,6 +1079,7 @@ fn check_turns(events: &[EventPayload]) {
     assert!(!format!("{events:?}").contains("Offline title"));
     assert_eq!(*id, 2.into());
     assert_ne!(first.continuation_token, second.continuation_token);
+    assert_eq!(*sender, result.call_id);
     assert_ne!(result.call_id, error.call_id);
     assert_eq!(
         result.output.structured_content,

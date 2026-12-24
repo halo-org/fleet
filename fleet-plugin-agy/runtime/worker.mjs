@@ -195,10 +195,21 @@ async function step(key, request, preview, unavailable = false) {
     : token === null && !turnEnd?.call;
   const changed = state?.scope !== scope;
   const active = !turnEnd && (token || (history && checkpoint !== 'summary'));
-  const supersede = previous?.type === 'ready' && !state.resultRequest && state.request !== id && canOpen && !active;
+  const abandonedReady = interrupted && !interrupted.completed && interrupted.call === null &&
+    turnEnd?.reason === 'interrupted' && turnEnd.call === null && interrupts > 0 && history && messages.length &&
+    validSession(token) && token === state?.session && token === previous?.session && state.initial?.length &&
+    previous.token && !previous.call && (!job || job.session === token);
+  const supersede = previous?.type === 'ready' && !state.resultRequest && state.request !== id && !active &&
+    (canOpen || abandonedReady);
   if (interrupted) {
     check(turnEnd && !result && (interrupted.completed || previous?.type === 'reset' || previous?.type === 'ready'),
       'cannot switch back to unfinished agy work');
+  }
+  // A continuation can hide an older async call whose result arrived before the interrupt.
+  if (!history && turnEnd?.reason === 'interrupted' && turnEnd.call && interrupts > 0 && token &&
+      ((previous?.type === 'reset' && required?.token === token && required.call === null) ||
+       (previous?.type === 'ready' && previous.token === token))) {
+    return { type: legacy ? 'invalid_compaction' : 'invalid_continuation' };
   }
   if (!previous) {
     if (state && !state.opening) {

@@ -171,6 +171,11 @@ def infer(number, request, case):
                 assert result["id"] == f"gem-{len(results) + 1}"
                 assert len(result.get("parts", [])) == (1 if not results else 0)
                 results.append(result["response"])
+    if case == "turns" and number >= 2:
+        assert all("TOOL_MARK" not in user for user in users)
+        assert results[0]["output"].count("TOOL_MARK") == 1
+    else:
+        assert "TOOL_MARK" not in str(request)
     print(f"Gemini #{number}: {users}, {len(results)} results")
     if case == 'cold' and number == 2:
         user, = users

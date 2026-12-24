@@ -289,10 +289,9 @@ new yield budget. A non-progressing provider can starve queued input.
    the pending RPC. Text, inline images and `isError` stay in the MCP result.
    Empty or image-only content also gets structured JSON when available.
    No provisional responses or success on transport failure. A detach can
-   fill the slot once. A late result cannot be delivered to agy. After
-   reconciling effects, switch providers to continue. Async tools are not
-   exposed: a generation may precede their results, waiting inside it can
-   deadlock, and agy needs an actual RPC reply.
+   fill the slot once. A late result cannot be delivered to that slot again.
+   Async tools are not exposed: a generation may precede their results,
+   waiting inside it can deadlock, and agy needs an actual RPC reply.
    The native outcome must match the result's error flag. MCP has no shared
    native call ID. Multiple calls from one inference work when agy dispatches
    them serially. An overlapping Fleet call can stop the task even after an
@@ -341,6 +340,15 @@ never reads the queue or infers interruption from the text or status of a tool
 result. The first turn end closes the checkpoint's turn. Only client input
 after the last turn end belongs to the new prompt.
 
+Fleet commits a call's pending messages immediately before its final result,
+including when settling an interrupt. For a live callback, agy appends text
+messages from that call to its MCP result as untrusted JSON, never as client
+steering. Tool messages with attachments, messages without a matching live
+result and late results stall rather than starting a prompt or answering a
+second time. To use that data, reconcile effects and switch to a provider
+that supports it. To abandon the turn, [interrupt and give a new client
+prompt](#when-recovery-stalls).
+
 - **No boundary:** client text after a `ready` checkpoint or a matching held
   result automatically steers the active turn. The next root `PreInvocation`
   gets the messages in order as `injectSteps` with `userMessage`. No second
@@ -355,6 +363,10 @@ after the last turn end belongs to the new prompt.
   submitting the new prompt. Even a successful tool result before the
   boundary stays in Fleet. The replacement gets a bounded Fleet transcript,
   not native history. This does not undo tool effects.
+  Only the checkpoint turn can identify its held call. A final result after
+  a visible detach is not another callback. Tool messages and results from
+  intervening interrupted turns are omitted, even after multiple interrupts.
+  Ambiguous results still stall.
   The worker receives no immediate cancellation signal: without another
   generation a job may remain until shutdown. If a held RPC
   has already been lost by then, even an interrupt cannot bypass reconciliation.
@@ -425,7 +437,13 @@ title model too.
 New segments also record their checkpoint as opaque output. For compaction,
 `InvalidContinuation` asks Fleet for history including this output. Keep the
 checkpoint and a readable bounded transcript, leaving the subsequent results,
-boundaries and other input intact. This shortens Fleet input, not native
+boundaries and other input intact. If a late result in that suffix needs
+an earlier detach or async call for identification, compact only up to a
+response before that evidence. A late result may also cause Fleet to omit
+the latest continuation. For an unsubmitted `ready` or a reset at `ready`,
+the interrupted session ID can then identify the checkpoint in the journal.
+If a prior compaction makes results ambiguous, ask Fleet to rebuild before
+recompacting. This shortens Fleet input, not native
 context. No custom summarization or changes to stored messages. When switching
 back from another provider, a matching earlier completed agy checkpoint can
 verify the journal, but the new session must include the intervening Fleet
