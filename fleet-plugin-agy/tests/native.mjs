@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { LIMIT } from '../runtime/io.mjs';
 import { Job, ResumeRejected } from '../runtime/native.mjs';
 
 const init = {
@@ -148,7 +149,7 @@ function searchJob(webSearch) {
   job.prompted = true;
   const root = { conversationId: session, rootConversationId: session, modelName: 'test-low' };
   job.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
-  const guard = (name, args) => job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { name, args, id: 'one' } });
+  const guard = (name, args, id = 'one') => job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { name, args, id } });
   const params = { name: 'search_web', _meta: {
     'antigravity.google/conversation_id': session,
     'antigravity.google/root_conversation_id': session,
@@ -162,13 +163,13 @@ test('native search requires a matching hook and cannot authorize a same-name Fl
   const name = 'search_web';
   const args = { query: 'squares', domain: 'example.org' };
   for (const other of ['read_url', 'run_command', 'read_file', 'manage_task', 'mcp_fleet_other']) {
-    assert.throws(() => guard(other, { toolSummary: 'Test' }), /unexpected native tool/);
+    assert.throws(() => guard(other, { toolSummary: 'Test' }), /disallowed native tool at PreToolUse/);
   }
   assert.throws(() => guard(name, { ...args, url: 'example.org' }), /unexpected agy search input/);
   const update = { name, rawInput: args, toolCallId: 'one' };
   job.observe({ ...update, sessionUpdate: 'tool_call' });
   const done = { ...update, sessionUpdate: 'tool_call_update', status: 'completed' };
-  assert.throws(() => job.observe(done), /mismatched agy/);
+  assert.throws(() => job.observe(done), /missing agy search PreToolUse/);
   assert.throws(() => guard(name, { query: 'other' }), /mismatched agy/);
   guard(name, args);
   assert.throws(() => call(args), /unexpected MCP/);
@@ -176,14 +177,72 @@ test('native search requires a matching hook and cannot authorize a same-name Fl
   guard('mcp_fleet_search_web', { toolSummary: 'Test' });
 });
 
+test('concurrent searches require their own hook, announcement and outcome', () => {
+  const { job, guard } = searchJob(true);
+  const name = 'search_web';
+  const first = { sessionUpdate: 'tool_call', name, toolCallId: 'one', rawInput: { query: 'first' } };
+  const second = { ...first, toolCallId: 'two', rawInput: { query: 'second' } };
+  const end = call => job.observe({ ...call, sessionUpdate: 'tool_call_update', status: 'completed' });
+  job.observe(first);
+  guard(name, second.rawInput, 'two');
+  job.observe(second);
+  assert.throws(() => job.observe(first), /duplicate agy search tool_call/);
+  assert.throws(() => guard(name, second.rawInput, 'two'), /duplicate agy search PreToolUse/);
+  assert.throws(() => end(first), /missing agy search PreToolUse/);
+  assert.throws(() => end({ ...second, rawInput: first.rawInput }), /mismatched agy search update/);
+  assert.throws(() => guard('mcp_fleet_search_web', { toolSummary: 'Test' }), /during agy search/);
+  guard(name, first.rawInput);
+  for (const call of [second, first]) {
+    assert.deepEqual(end(call), { type: 'search', id: call.toolCallId, input: call.rawInput });
+    assert.throws(() => end(call), /unmatched search_web tool_call_update/);
+  }
+});
+
+test('a search hook while awaiting exit still requires an announcement and outcome', async () => {
+  const { job, guard } = searchJob(true);
+  const exit = Promise.withResolvers();
+  job.exited = exit.promise;
+  job.child = { stdin: { write() {}, end() {} } };
+  job.events.end({ event: { jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } } });
+  const answer = job.advance(null, [{ text: 'start', media: [] }]);
+  await new Promise(setImmediate);
+  guard('search_web', { query: 'late' });
+  job.stop = 'NO_TOOL_CALL';
+  exit.resolve(0);
+  await assert.rejects(answer, /incomplete agy task/);
+});
+
+test('outstanding searches share a byte budget until completion', () => {
+  const { job, guard } = searchJob(true);
+  const name = 'search_web';
+  const args = { query: 'x'.repeat(LIMIT / 2) };
+  const first = { name, toolCallId: 'one', rawInput: args };
+  job.observe({ ...first, sessionUpdate: 'tool_call' });
+  guard(name, args);
+  assert.throws(() => guard(name, args, 'two'), /too many outstanding/);
+  job.observe({ ...first, sessionUpdate: 'tool_call_update', status: 'completed' });
+  guard(name, args, 'two');
+});
+
+test('tool diagnostics identify the phase without echoing arbitrary names, IDs or arguments', () => {
+  const { job, guard } = searchJob(true);
+  const name = 'mcp_fleet_PRIVATE';
+  const call = { sessionUpdate: 'tool_call', name, toolCallId: 'PRIVATE', rawInput: { query: 'PRIVATE' } };
+  assert.throws(() => job.observe(call), { message: 'disallowed native tool at tool_call: Fleet MCP' });
+  assert.throws(() => job.observe({ ...call, sessionUpdate: 'tool_call_update' }),
+    { message: 'unmatched agy tool_call_update: Fleet MCP' });
+  assert.throws(() => guard('PRIVATE', call.rawInput), { message: 'disallowed native tool at PreToolUse: unknown tool' });
+  assert.throws(() => guard('mcp_fleet_search_web', {}), /missing Fleet toolSummary/);
+});
+
 test('MCP must match the root guard except for the native summary', () => {
   const { job, guard, call } = searchJob();
   const input = { n: 2, nested: { toolSummary: 3 } };
   const args = { ...input, toolSummary: 'Test' };
   assert.throws(() => call(input), /unexpected MCP/);
-  assert.throws(() => guard('search_web', args), /unexpected native tool/);
+  assert.throws(() => guard('search_web', args), /disallowed native tool at PreToolUse: search_web/);
   const native = { sessionUpdate: 'tool_call', name: 'search_web', rawInput: { query: 'test' }, toolCallId: 'one' };
-  assert.throws(() => job.observe(native), /unexpected native tool/);
+  assert.throws(() => job.observe(native), /disallowed native tool at tool_call: search_web/);
   guard('mcp_fleet_search_web', args);
   assert.throws(() => call(args), /mismatched MCP/);
   assert.throws(() => call({ n: 2 }), /mismatched MCP/);

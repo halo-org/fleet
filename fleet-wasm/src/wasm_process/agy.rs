@@ -169,6 +169,10 @@ fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
     let config = json!({
         "provider_id": "fixture",
         "models": [{
+            "name": "gemini-4-neon",
+            "context_window": 200_000,
+            "compaction_threshold": 13,
+        }, {
             "name": "gemini-3.1-pro",
             "context_window": 200_000,
             "compaction_threshold": 13,
@@ -300,22 +304,8 @@ impl IdleHandler for Check {
 }
 impl ErrorHandler for Check {
     fn handle_error<E: Error>(&self, error: E) -> impl Future<Output = ()> + Send {
-        let mut source = error.source();
-        let mut message = error.to_string();
-        while let Some(cause) = source {
-            message = cause.to_string();
-            source = cause.source();
-        }
-        async move {
-            if message.contains("unexpected native tool") {
-                fs::write("forbidden", message).unwrap();
-            } else if message.contains("agy root Stop reported ERROR") {
-                fs::write("failed", message).unwrap();
-            } else {
-                assert!(message.contains("lost agy callback"), "{message}");
-                fs::write("lost", message).unwrap();
-            }
-        }
+        let message = format!("{error:?}");
+        async move { panic!("{message}") }
     }
     fn handle_error_with_backoff<E: Error>(
         &self,
@@ -347,12 +337,14 @@ async fn upload(store: &Store, id: u128, bytes: &[u8], media_type: &str) -> Cont
 }
 
 async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
-    let alias = if matches!(case, "search" | "denied") {
+    let alias = if matches!(case, "search" | "parallel" | "denied") {
         "search_web"
     } else {
         "square"
     };
-    let config = if case == "search" {
+    let config = if case == "parallel" {
+        json!({"thought_level": "medium", "tools": [{"type": "web_search"}]})
+    } else if matches!(case, "search" | "forbidden") {
         json!({"thought_level": "high", "tools": [{"type": "web_search"}]})
     } else {
         json!({"thought_level": "high"})
@@ -361,7 +353,11 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
         name: "probe".into(),
         parameters: BTreeMap::new(),
         model: Configured {
-            name: "probe:gemini-3.1-pro".into(),
+            name: if case == "parallel" {
+                "probe:gemini-4-neon".into()
+            } else {
+                "probe:gemini-3.1-pro".into()
+            },
             config: config.as_object().unwrap().clone(),
         },
         tools: BTreeMap::from([(
@@ -805,7 +801,7 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     }
 }
 
-async fn check_search(store: &Store, agent_id: AgentId) {
+async fn check_search(store: &Store, agent_id: AgentId, case: &str) {
     let (_, registry) = providers(store.clone());
     let models = registry();
     fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
@@ -822,10 +818,28 @@ async fn check_search(store: &Store, agent_id: AgentId) {
     else {
         panic!("unexpected search history {events:?}")
     };
-    core::assert_matches!(calls.output.as_slice(), [ModelOutput::ProviderToolCall(search), ModelOutput::Opaque(_), ModelOutput::ToolCall(call)]
-        if search.name == "search_web".into() && search.call_id == "query-1".into() &&
-        search.content.as_deref() == Some("Search: squares") &&
-        call.tool == ToolKey::Tool("search_web".into()) && call.id == result.call_id);
+    let [
+        searches @ ..,
+        ModelOutput::Opaque(_),
+        ModelOutput::ToolCall(call),
+    ] = calls.output.as_slice()
+    else {
+        panic!("unexpected search output {calls:?}")
+    };
+    assert_eq!(call.tool, ToolKey::Tool("search_web".into()));
+    assert_eq!(call.id, result.call_id);
+    let mut expected = vec![("query-1", "Search: squares")];
+    if case == "parallel" {
+        expected.push(("query-2", "Search: cubes"));
+    }
+    assert_eq!(searches.len(), expected.len());
+    for (id, text) in expected {
+        assert!(searches.iter().any(
+            |block| matches!(block, ModelOutput::ProviderToolCall(search)
+            if search.name == "search_web".into() && search.call_id == id.into() &&
+            search.content.as_deref() == Some(text))
+        ));
+    }
     assert_eq!(
         answer.output.first(),
         Some(&ModelOutput::Text("ANSWER".into()))
@@ -871,8 +885,27 @@ async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
             .unwrap();
         fs::rename(journal, "saved-journal").unwrap();
-    } else {
+    } else if case == "missing" {
         fs::write("missing-session", "").unwrap();
+    } else {
+        let events = history(store).await;
+        let [
+            EventPayload::Input(..),
+            EventPayload::ModelResponse(ready),
+            EventPayload::ModelResponse(reset),
+            EventPayload::TurnEnd(TurnEnd::Completed),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected denial history {events:?}")
+        };
+        let denied = if case == "denied" {
+            "search_web"
+        } else {
+            "list_resources"
+        };
+        core::assert_matches!(reset.output.as_slice(), [ModelOutput::Text(text), ModelOutput::Opaque(_)]
+            if text.contains("disallowed native tool") && text.contains(denied) && !text.contains("PRIVATE_MARK"));
+        assert_ne!(ready.continuation_token, reset.continuation_token);
     }
     let message = Message {
         id: 2.into(),
@@ -904,22 +937,11 @@ async fn held_callback() {
         "held" | "ready" | "replace" | "steer" | "empty" => {
             return check_interrupt(&store, &context, input, &case).await;
         }
-        "changed" | "missing" | "journal" => {
+        "changed" | "missing" | "journal" | "forbidden" | "denied" => {
             return check_recovery(&store, context.agent_id, &case).await;
         }
-        "search" => return check_search(&store, context.agent_id).await,
+        "search" | "parallel" => return check_search(&store, context.agent_id, &case).await,
         _ => {}
-    }
-    if matches!(case.as_str(), "forbidden" | "denied") {
-        let (_, registry) = providers(store.clone());
-        let models = registry();
-        fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;
-        models.shutdown().await;
-        let events = history(&store).await;
-        core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(ready)]
-            if matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)]));
-        assert!(std::path::Path::new("forbidden").exists());
-        return;
     }
     let (mut models, registry) = startup(store.clone(), &context, input.clone(), cold).await;
     if cold {
@@ -964,25 +986,10 @@ async fn held_callback() {
     let store = Store::open("events.redb").unwrap();
     let events = history(&store).await;
     if cold {
-        core::assert_matches!(
-            events.as_slice(),
-            [
-                EventPayload::Input(..),
-                EventPayload::ModelResponse(_),
-                EventPayload::ModelResponse(_),
-                EventPayload::ToolResult(_),
-                EventPayload::Compaction(_)
-            ]
-        );
-        assert!(
-            store
-                .agent_state(context.agent_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_stalled
-        );
-        assert!(std::path::Path::new("lost").exists());
+        core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(_),
+            EventPayload::ModelResponse(_), EventPayload::ToolResult(_), EventPayload::Compaction(_),
+            EventPayload::ModelResponse(reset), EventPayload::TurnEnd(TurnEnd::Completed)]
+            if matches!(reset.output.first(), Some(ModelOutput::Text(text)) if text.contains("lost agy callback")));
         return;
     }
     check_turns(&events);
@@ -1081,15 +1088,9 @@ async fn check_restart(store: &Store, agent_id: AgentId) {
         .., EventPayload::Input(id, ..), EventPayload::ModelResponse(call),
         EventPayload::ToolResult(result), EventPayload::Compaction(_),
         EventPayload::ModelResponse(sibling), EventPayload::ToolResult(other), EventPayload::Compaction(_),
+        EventPayload::ModelResponse(reset), EventPayload::TurnEnd(TurnEnd::Completed),
     ] if *id == failure.id && call.usage.input == 35 && sibling.usage.input == 0
-        && result.output.is_error && other.output.is_error && result.call_id != other.call_id);
-    assert!(
-        store
-            .agent_state(agent_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_stalled
-    );
-    assert!(std::path::Path::new("failed").exists());
+        && result.output.is_error && other.output.is_error && result.call_id != other.call_id
+        && matches!(reset.output.first(), Some(ModelOutput::Text(text))
+            if text.contains("agy root Stop reported ERROR") && !text.contains("UPSTREAM_MARK")));
 }

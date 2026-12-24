@@ -489,15 +489,21 @@ fn readable_foreign_summary_is_context_not_a_native_checkpoint() {
 #[test]
 fn no_safe_prompt_ends_the_turn_with_a_visible_request_for_input() {
     let mut response = Response::default();
-    let frame = json!({"type": "reset", "token": "agy:reset"}).to_string();
+    let preview =
+        json!({"type": "delta", "index": 0, "block": {"type": "text", "text": "partial"}});
     response
-        .push(frame.as_bytes(), &[], "agy:test", "native")
+        .push(preview.to_string().as_bytes(), &[], "agy:test", "native")
+        .unwrap();
+    let frame = json!({"type": "reset", "token": "agy:reset", "reason": "incomplete agy task"});
+    response
+        .push(frame.to_string().as_bytes(), &[], "agy:test", "native")
         .unwrap();
     let Chunk::ResponseEnd(answer) = response.finish().unwrap() else {
         panic!("expected the turn to end")
     };
     assert_matches!(answer.output.as_slice(), [ModelOutput::Text(text), ModelOutput::Opaque(token)]
-        if text.contains("what to do next") && token == "agy:reset");
+        if text.contains("what to do next") && text.contains("incomplete agy task")
+            && !text.contains("partial") && token == "agy:reset");
 }
 
 #[test]

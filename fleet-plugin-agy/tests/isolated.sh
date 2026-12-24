@@ -9,7 +9,7 @@ ln -s /usr/bin/python3 "$lab/bin/python3"
 cp "${1:?pass a stock Linux x64 antigravity test executable}" "$lab/bin/agy"
 case $(sha512sum < "$lab/bin/agy" | cut -d' ' -f1) in
     d39b7e9a7f31e1c8f7cee3ad4774dce578a9a377c413c6fd31c95fe104908ac00a8e8a28b5f981ad6ca5cbceab91ebdd74efd2fc43aad92fa42c828c6dd7a2b5) echo 'Testing agy 1.6.1' ;;
-    9095e19e56ad546006120de00a2d76ea5e1175f34d26ad0a7a42fe543e6e466db8357922132097047f0326f4c70632fd48194aee306ccd4691d9aaec0e892fe2) echo 'Testing agy 1.6.3' ;;
+    9095e19e56ad546006120de00a2d76ea5e1175f34d26ad0a7a42fe543e6e466db8357922132097047f0326f4c70632fd48194aee306ccd4691d9aaec0e892fe2) echo 'Testing agy 1.6.3'; touch "$lab/neon" ;;
     *) echo 'Unknown agy test executable' >&2; exit 1 ;;
 esac
 cargo build --locked --release --target wasm32-unknown-unknown -p fleet-plugin-agy -p fleet-plugin-host

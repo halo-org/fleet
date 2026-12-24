@@ -22,6 +22,7 @@ enum Frame {
     },
     Reset {
         token: String,
+        reason: Option<String>,
     },
     Segment {
         token: String,
@@ -126,14 +127,17 @@ impl Response {
             Frame::Retry { message } => return Err(crate::error(message)),
             Frame::Stall { message } => return Err(crate::stall(message)),
             Frame::Delta { index, block } => return Ok(self.delta(index, block)),
-            Frame::Reset { token } => {
-                if self.preview.is_some() || !token.starts_with("agy:") {
+            Frame::Reset { token, reason } => {
+                if !token.starts_with("agy:") {
                     return Err(crate::stall("invalid agy reset"));
                 }
-                let notice = "I lost context and can't safely continue the previous request. \
-                    Prior actions may have taken effect. Please tell me what to do next.";
+                let reason = reason.unwrap_or_else(|| "lost context".into());
+                let notice = format!(
+                    "I stopped because I can't safely continue ({reason}). Prior actions may have \
+                    taken effect. I won't retry them. Please tell me what to do next."
+                );
                 let output = vec![
-                    ModelOutput::Text(notice.into()),
+                    ModelOutput::Text(notice),
                     ModelOutput::Opaque(token.clone()),
                 ];
                 self.terminal = Some(Chunk::ResponseEnd(response(
