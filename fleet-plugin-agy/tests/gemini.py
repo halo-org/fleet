@@ -214,22 +214,25 @@ def infer(number, request, case):
 CITATION = "http://127.0.0.1:39192/citation"
 
 
-def search(number, request, enabled):
+def search(number, request, parallel):
     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
-    assert "mcp_fleet_search_web" in names and ("search_web" in names) == enabled
+    assert {"mcp_fleet_search_web", "search_web"} <= names
     assert names <= {"search_web", "mcp_fleet_search_web", "list_resources", "read_resource", "manage_task"}
     if number == 1:
         return {"functionCall": {"name": "search_web", "id": "query-1", "args": {"query": "squares"}}}
     results = [part["functionResponse"] for item in request["contents"] for part in item["parts"]
                if "functionResponse" in part]
-    assert results[0]["name"] == "search_web" and results[0]["id"] == "query-1"
-    output = results[0]["response"]["output"]
-    assert "Mock summary" in output and CITATION in output
+    count = 2 if parallel else 1
+    assert {r["id"] for r in results[:count]} == {f"query-{i+1}" for i in range(count)}
+    for result in results[:count]:
+        assert result["name"] == "search_web"
+        output = result["response"]["output"]
+        assert "Mock summary" in output and CITATION in output
     if number == 2:
         return {"functionCall": {"name": "mcp_fleet_search_web", "id": "fleet-1",
                                  "args": {"n": 49, "toolSummary": "Square it"}}}
-    assert len(results) == 2 and results[1]["name"] == "mcp_fleet_search_web"
-    assert results[1]["response"]["error"].endswith("Too large")
+    assert len(results) == count + 1 and results[-1]["name"] == "mcp_fleet_search_web"
+    assert results[-1]["response"]["error"].endswith("Too large")
     if number == 4:
         assert "FOLLOW_UP" in str(request["contents"])
         return {"text": "NEXT"}
@@ -237,10 +240,11 @@ def search(number, request, enabled):
 
 
 async def run(case):
-    count = titles = searches = 0
+    count = titles = 0
+    searches = []
 
     async def gemini(reader, writer):
-        nonlocal count, titles, searches
+        nonlocal count, titles
         try:
             lines = (await reader.readuntil(b"\r\n\r\n")).decode().lower().split("\r\n")
             headers = dict(line.split(": ", 1) for line in lines[1:] if line)
@@ -249,10 +253,10 @@ async def run(case):
             assert "PERSONAL_MARK" not in str(request)
             print("Native destination:", lines[0])
             if "gemini-3.1-flash-lite:generatecontent" in lines[0]:
-                assert case == "search" and count == 1
+                assert case in ("search", "parallel") and count == 1
                 assert request["tools"] == [{"googleSearch": {}}]
-                assert request["contents"][0]["parts"] == [{"text": "squares"}]
-                searches += 1
+                part, = request["contents"][0]["parts"]
+                searches.append(part["text"])
                 writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
                 writer.write(packet({"candidates": [{
                     "content": {"role": "model", "parts": [{"text": "Mock summary"}]},
@@ -264,15 +268,31 @@ async def run(case):
                 return
             assert ":streamgeneratecontent?alt=sse" in lines[0]
             if request.get("tools"):
-                assert "gemini-3.1-pro-preview:" in lines[0]
+                if case == "parallel":
+                    assert "gemini-4-neon:" in lines[0]
+                    assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+                else:
+                    assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
-                if case in ("search", "denied"):
-                    part = search(count, request, case == "search")
+                if case in ("search", "parallel"):
+                    part = search(count, request, case == "parallel")
+                elif case in ("forbidden", "denied"):
+                    names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
+                    assert ("search_web" in names) == (case == "forbidden")
+                    if count == 1:
+                        name = "list_resources" if case == "forbidden" else "search_web"
+                        args = {"ServerName": "PRIVATE_MARK"} if case == "forbidden" else {"query": "PRIVATE_MARK"}
+                        part = {"functionCall": {"name": name, "id": "PRIVATE_MARK", "args": args}}
+                    else:
+                        assert count == 2
+                        check_media(request, [])
+                        body = str(request["contents"])
+                        assert "disallowed native tool" in body and "PRIVATE_MARK" not in body
+                        assert "Lossy Fleet conversation history" in body and body.count("START_MARK") == 1
+                        assert body.count("FIRST_MARK") == 1 and "functionResponse" not in body
+                        part = {"text": "FRESH"}
                 else:
                     part = infer(count, request, case)
-                if case == "forbidden":
-                    assert count == 1
-                    part = {"functionCall": {"name": "list_resources", "id": "denied", "args": {}}}
                 if part is None:
                     error = {"code": 429, "message": "UPSTREAM_MARK", "status": "RESOURCE_EXHAUSTED"}
                     writer.write(b"HTTP/1.0 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n")
@@ -287,7 +307,7 @@ async def run(case):
                 if "FIRST_MARK" not in str(request["contents"]):
                     check_media(request, MEDIA[:2])
                 else:
-                    assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal")
+                    assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal", "denied", "forbidden")
                     check_media(request, [])
                 titles += 1
                 part = {"text": "Offline title"}
@@ -302,6 +322,10 @@ async def run(case):
                     "candidatesTokenCount": n + 1, "thoughtsTokenCount": 4, "totalTokenCount": 6 * n + 5,
                 },
             }
+            if case == "parallel" and n == 2:
+                body["candidates"][0]["content"]["parts"].append({"functionCall": {
+                    "name": "search_web", "id": "query-2", "args": {"query": "cubes"},
+                }})
             if n == 7:
                 body["candidates"][0]["content"]["parts"].append({"functionCall": {
                     "name": "mcp_fleet_square", "id": "gem-4",
@@ -347,12 +371,12 @@ async def run(case):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
-        sessions = 2 if case in ("held", "missing", "changed", "journal") else 1
+        sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "forbidden") else 1
         assert len({session for session, _ in prompts}) == sessions
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
         if case in ("ready", "replace", "empty"):
             expected = [[]]
-        if case in ("held", "search", "missing", "changed", "journal"):
+        if sessions == 2 or case in ("search", "parallel"):
             expected.append([])
         if case == "turns":
             expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])
@@ -360,10 +384,12 @@ async def run(case):
         print("ACP prompt media hashes:", expected)
         print("Titles:", titles)
         assert titles == sessions
-        assert searches == (1 if case == "search" else 0)
-        assert count == {"turns": 7, "search": 4}.get(case, sessions)
+        assert sorted(searches) == {"search": ["squares"], "parallel": ["cubes", "squares"]}.get(case, [])
+        assert count == {"turns": 7, "search": 4, "parallel": 4}.get(case, sessions)
         await drained()
 
 
-for case in ("empty", "journal", "changed", "missing", "search", "denied", "ready", "replace", "steer", "held", "turns", "cold", "forbidden"):
+if (LAB / "neon").exists():
+    asyncio.run(run("parallel"))
+for case in ("forbidden", "denied", "empty", "journal", "changed", "missing", "search", "ready", "replace", "steer", "held", "turns", "cold"):
     asyncio.run(run(case))

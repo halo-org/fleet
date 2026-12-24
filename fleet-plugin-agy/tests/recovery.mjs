@@ -100,6 +100,96 @@ async function complete(send) {
   return answer.token;
 }
 
+test('delivery failure is a durable reset; only the next prompt starts a new session', async t => {
+  const { send, prompts } = client(t);
+  const token = await complete(send);
+  Job.prototype.advance.mock.mockImplementationOnce(async (result, prompt) => {
+    prompts.push(prompt[0].text);
+    throw new Error('PRIVATE');
+  });
+  const failed = { checkpoint: { native: token }, turnEnd: completed, messages: [message('second')] };
+  const reset = await send(failed);
+  assert.equal(reset.type, 'reset');
+  assert.equal(reset.reason, 'agy delivery uncertain');
+  assert.deepEqual(await send(failed), reset);
+  const next = { checkpoint: { native: reset.token }, turnEnd: completed, messages: [message('third')] };
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  const ready = await send({ ...next, history: '[{"user":"second"},{"assistant":"stopped"}]' });
+  assert.equal(ready.recovered, true);
+  const answer = await send({ checkpoint: { native: ready.token } });
+  assert.equal(answer.type, 'segment');
+  assert.equal(prompts.length, 3);
+  assert.deepEqual(prompts.slice(0, 2), ['first', 'second']);
+  assert.match(prompts[2], /^Lossy Fleet conversation history .*\n.*"second".*\nEnd of history. Current user request:\n\nthird$/);
+});
+
+test('a lost callback cannot yield the same tool again or accept a different result', async t => {
+  const { send, key } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+  const request = { checkpoint: { native: ready.token } };
+  const call = { id: 'held', index: 0, input: { n: 2 } };
+  const socket = { writable: true };
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    this.pending = { call, socket };
+    this.child = { exitCode: null, signalCode: null };
+    return { blocks: [], call };
+  });
+  const response = await send(request);
+  assert.equal(response.call.id, 'held');
+  const path = `${key}.json`;
+  const saved = readFileSync(path);
+  const journal = JSON.parse(saved);
+  journal.response.call.input.n = 3;
+  writeFileSync(path, JSON.stringify(journal));
+  assert.equal((await send(request)).type, 'stall');
+  assert.deepEqual(JSON.parse(readFileSync(path)), journal);
+  writeFileSync(path, saved);
+  assert.deepEqual(await send(request), response);
+  socket.writable = false;
+  const wrong = await send({ checkpoint: { native: response.token }, result: { id: 'other' } });
+  assert.equal(wrong.type, 'stall');
+  const reset = await send(request);
+  assert.equal(reset.type, 'reset');
+  assert.equal(reset.reason, 'lost agy callback');
+  assert.deepEqual(await send(request), reset);
+  assert.equal(Job.prototype.advance.mock.callCount(), 1);
+});
+
+test('malformed cold callbacks cannot authorize a reset', async t => {
+  const { send, key } = client(t);
+  const path = `${key}.json`;
+  const checkpoint = { native: 'agy:previous' };
+  for (const [session, id] of [['invalid', 'held'], [randomUUID(), undefined]]) {
+    const call = { id, index: 0, input: {} };
+    const journal = JSON.stringify({ session, response: { type: 'segment', token: checkpoint.native, call } });
+    writeFileSync(path, journal);
+    const reply = await send({ checkpoint, result: id ? { id } : null });
+    assert.equal(reply.type, 'stall');
+    assert.equal(readFileSync(path, 'utf8'), journal);
+  }
+});
+
+test('an existing in-flight journal resets only the exact interrupted request', async t => {
+  const { key, send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('uncertain')] });
+  const request = { checkpoint: { native: ready.token } };
+  let pending;
+  Job.prototype.advance.mock.mockImplementationOnce(async () => {
+    pending = readFileSync(`${key}.json`);
+    throw new Error('lost after delivery');
+  });
+  await send(request);
+  writeFileSync(`${key}.json`, pending);
+  writeFileSync(`${key}.delivery`, 'pending');
+  assert.equal((await send({ checkpoint: { native: 'stale' } })).type, 'stall');
+  assert.deepEqual(readFileSync(`${key}.json`), pending);
+  const reset = await send(request);
+  assert.equal(reset.type, 'reset');
+  assert.match(reset.reason, /interrupted agy generation/);
+  assert.deepEqual(await send(request), reset);
+  assert.deepEqual(prompts, []);
+});
+
 test('losing the journal after delivery cannot authorize a repeat of a follow-up', async t => {
   const { key, send, prompts } = client(t);
   const token = await complete(send);
@@ -108,7 +198,7 @@ test('losing the journal after delivery cannot authorize a repeat of a follow-up
     throw new Error('lost after delivery');
   });
   const next = { checkpoint: { native: token }, turnEnd: completed, messages: [message('second')] };
-  assert.equal((await send(next)).type, 'stall');
+  assert.equal((await send(next)).type, 'reset');
   renameSync(`${key}.json`, 'saved-journal');
   assert.equal((await send(next)).type, 'stall');
   assert.deepEqual(prompts, ['first', 'second']);

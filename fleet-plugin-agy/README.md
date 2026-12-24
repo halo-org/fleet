@@ -122,7 +122,11 @@ still `mcp_fleet_search_web` and requires the usual hook, MCP and committed
 result checks. It neither enables nor handles native search.
 
 agy runs the search inside its own loop. Fleet records `search_web` and the
-query as a provider tool call, not a Fleet callback. Search results and
+query as a provider tool call, not a Fleet callback. Concurrent searches
+match each `PreToolUse`, ACP announcement and outcome by native call ID and
+input. They are reported in completion order. At most 64 searches and 16 MiB
+of encoded search IDs and inputs can be outstanding. This does not allow concurrent
+Fleet callbacks or mixing one with outstanding searches. Search results and
 citations stay in native history unless the model includes them in its answer.
 Like the Fleet tool catalog, the opt-in is part of the checkpoint context.
 Changing it between turns uses [lossy recovery](#lossy-recovery), not the
@@ -272,7 +276,8 @@ new yield budget. A non-progressing provider can starve queued input.
    deadlock, and agy needs an actual RPC reply.
    The native outcome must match the result's error flag. MCP has no shared
    native call ID. Multiple calls from one inference work when agy dispatches
-   them serially. Overlapping calls can stall even after an earlier commit.
+   them serially. An overlapping Fleet call can stop the task even after an
+   earlier commit.
 4. Reasoning and text stream as separate Fleet blocks. The final response or
    yield commits only this segment. Usage is the difference between cumulative
    ACP prompt snapshots, not the sum of snapshots and the terminal total.
@@ -281,9 +286,9 @@ new yield budget. A non-progressing provider can starve queued input.
    tool announcements can affect attribution. This is not a billing ledger.
 5. One outstanding prompt per process. Require `end_turn`, clean exit and a
    matching idle root `Stop` hook with `terminationReason: NO_TOOL_CALL`.
-   `ERROR` stalls even after metered output. Missing or conflicting evidence
-   also stalls. agy can stream warnings as ordinary text. Neither text nor
-   usage determines success. A normal Stop can complete without text and
+   `ERROR` or incomplete evidence after delivery triggers a visible reset,
+   not a successful native answer. agy can stream warnings as ordinary text.
+   Neither text nor usage determines success. A normal Stop can complete without text and
    cannot prove a complete upstream stream or distinguish discarded attempts.
 
 ## Media
@@ -341,18 +346,15 @@ after the last turn end belongs to the new prompt.
   matching provider, agent, model, system prompt, role extensions, supported tool
   catalog, thinking option and current token.
   A repeat also needs the same request digest. A held
-  call requires the same live RPC. Stale, conflicting or uncertain
-  work stalls (`Other`, `Recovery::Never`). A lost response is not a rollback.
+  call requires the same live RPC. Stale or conflicting requests still
+  stall (`Other`, `Recovery::Never`). A lost response is not a rollback.
   Keep the native home, agent directory and journal together. Losing the agent
   directory and journal before the first Fleet commit cannot be distinguished
   from a new session.
-- On lost callbacks or an in-flight journal, **do not replay**. A cold native
-  session may say canceled even after a successful write. Fence the worker,
-  inspect Fleet events, native status and tool-side receipts and reconcile the
-  effects and undelivered input. Resume
-  only with a verified compatible owner or explicitly interrupt and switch to a
-  provider that can rebuild from Fleet history. No automatic repair of a lost
-  RPC, transcript rewriting or resubmission of tool data as a user request.
+- After a failure, **do not replay**. A cold native session may say canceled
+  even after a successful write. Inspect Fleet events, native status and
+  tool-side receipts before asking to repeat an action. A [reset](#lossy-recovery)
+  cannot undo effects, repair a lost RPC or prove delivery.
   Transport retries can reconnect; dropping a stream does not cancel a job.
   The worker allows 30 seconds to receive the request and 60 seconds for native
   startup. Fleet sets no deadline for a job, generation or relay. A hung step
@@ -362,8 +364,8 @@ after the last turn end belongs to the new prompt.
   per pipe and worker input lines to 16 MiB. JSON numbers outside JavaScript's
   safe integer range are rejected, including in tool schemas and native events.
   There is no exactly-once billing or effect guarantee.
-- A turn end does not resolve uncertain delivery, a cached response ahead of
-  Fleet, a lost callback or a divergent retry. Keep the journal and native
+- A turn end does not resolve a cached response ahead of Fleet, an unmatched
+  callback or a divergent retry. Keep the journal and native
   home intact. Do not delete files to force another attempt. An accidental
   context change during a held call can be reverted before resuming. For an
   unsupported late result, switch providers after reconciling effects.
@@ -427,9 +429,21 @@ checkpoint with no known callback or result. If a pending prompt's session
 keeps disappearing before submission, allow one replacement, then ask for
 input rather than yielding forever. A reset is itself checkpointed so the next
 turn can proceed. It does not clear locks, delete journals or edit stored events.
-An existing in-flight or inconsistent journal, lost callback, unmatched
-result or divergent retry still requires reconciliation. Do not remove a
-journal to force recovery: absent evidence cannot prove non-delivery.
+
+Once prompt or result delivery starts, native failure (including a denied tool)
+retires the job and checkpoints a reset instead of retrying the failed work.
+The notice supersedes partial previews. It identifies tool failures by phase
+and a fixed label, never by arbitrary name, ID or arguments. An exact retry
+returns the same reset. Only a new turn supplies a new request. Previous input
+may appear as quoted context, not a prompt to execute. A lost Fleet callback
+can also reset on the exact request or its matching token and committed result.
+
+For an older in-flight journal, drain the old worker before upgrading and
+resume the stalled agent **without changing the request**. A matching scope
+and request digest with no live job yields the same visible stop, not a native
+resume. Then send a new prompt. An inconsistent journal, unmatched result or
+divergent retry still requires reconciliation. Do not remove a journal to
+force recovery: absent evidence cannot prove non-delivery.
 
 The recovery tests (`node --test fleet-plugin-agy/tests/recovery.mjs`) use
 a disposable directory and a mock job. No CLI or account is needed.
@@ -467,7 +481,10 @@ separate profiles and logs and fail at `session/new`. The Wasm cases supply
 conflicting personal settings and a personal `fleet` profile. They check that
 the personal files survive unchanged and the model sees Fleet's system prompt
 and tool set. They exercise search denial and opt-in, Google grounding delegation
-and a same-name Fleet callback on `gemini-3.1-pro`. No real account is used. The workspace
+and a same-name Fleet callback on `gemini-3.1-pro`, plus concurrent searches on
+`gemini-4-neon` / `medium` with 1.6.3. A disabled search and an unsupported
+resource helper must both stop visibly and allow a fresh prompt with bounded
+history. No real account is used. The workspace
 `PATH` contains only Node, Python and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings
 at subprocess launch. The fixture observes mock SSE requests. It runs

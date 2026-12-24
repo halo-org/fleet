@@ -4,7 +4,7 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { check, frames, LIMIT, listen, packet, parse, Stall } from './io.mjs';
-import { Job, ResumeRejected } from './native.mjs';
+import { Job, ResumeRejected, validSession } from './native.mjs';
 
 class LaunchError extends Error {}
 
@@ -102,8 +102,8 @@ function bootstrap(history, messages) {
   return [{ text, media: [] }, ...messages];
 }
 
-function reset(key, scope, request) {
-  const response = { type: 'reset', token: `agy:${randomBytes(32).toString('hex')}` };
+function reset(key, scope, request, reason) {
+  const response = { type: 'reset', token: `agy:${randomBytes(32).toString('hex')}`, reason };
   save(key, { scope, request, response });
   return response;
 }
@@ -146,7 +146,11 @@ async function step(key, request, preview, unavailable = false) {
   const active = !turnEnd && (token || (history && checkpoint !== 'summary'));
   const supersede = previous?.type === 'ready' && state.request !== id && canOpen && !active;
   if (!previous) {
-    check(!state || state.opening, 'interrupted agy generation; reconcile native and Fleet history');
+    if (state && !state.opening) {
+      check(!job && state.scope === scope && state.request === id && validSession(state.session) &&
+        Object.keys(state).length === 3, 'divergent or invalid interrupted agy generation');
+      return reset(key, scope, id, 'interrupted agy generation, delivery uncertain');
+    }
     check(!job && !result && (state ? canOpen : !turnEnd?.call),
       'missing agy session state; reconcile delivery before recovery');
     if (active || (!state && !turnEnd && lstatSync(root, { throwIfNoEntry: false }))) {
@@ -157,8 +161,17 @@ async function step(key, request, preview, unavailable = false) {
     check(session || previous.type === 'reset', 'missing agy session id; reconcile the journal');
     const { call } = previous;
     if (call) {
-      check(job?.session === session && job.holding(call),
-        'lost agy callback; reconcile the committed tool and native session');
+      check(previous.type === 'segment' && validSession(session) && typeof previous.token === 'string' &&
+        previous.token && typeof call.id === 'string' && call.id && Number.isSafeInteger(call.index) &&
+        call.index >= 0 && call.input && typeof call.input === 'object' && !Array.isArray(call.input),
+        'invalid agy callback checkpoint');
+      check(!job || job.session === session, 'mismatched agy callback session');
+      if (!job?.holding(call)) {
+        const committed = previous.token === token && !turnEnd && result && result.id === call.id;
+        check(state.request === id || committed, 'lost agy callback with mismatched request');
+        if (job) await close(key, job);
+        return reset(key, scope, id, 'lost agy callback');
+      }
     }
     if (state.request === id) return previous;
     if (summary) return { type: 'invalid_compaction' };
@@ -261,7 +274,14 @@ async function step(key, request, preview, unavailable = false) {
       const history = turnEnd?.missed ?? transcript;
       const prompt = history ? bootstrap(history, initial ?? messages) : initial ?? messages;
       save(key, state);
-      const output = await job.advance(result, prompt, preview);
+      let output;
+      try {
+        output = await job.advance(result, prompt, preview);
+      } catch (error) {
+        await close(key, job);
+        const reason = error instanceof Stall ? error.message : 'agy delivery uncertain';
+        return reset(key, scope, id, reason);
+      }
       response = { type: 'segment', token: `agy:${next}`, ...output };
       if (!response.call) await close(key, job);
     }

@@ -59,6 +59,15 @@ function counters(tokens) {
   };
 }
 
+function toolLabel(name) {
+  if (['search_web', 'list_resources', 'read_resource', 'manage_task'].includes(name)) return name;
+  return typeof name === 'string' && name.startsWith('mcp_fleet_') ? 'Fleet MCP' : 'unknown tool';
+}
+
+export function validSession(id) {
+  return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id);
+}
+
 export class ResumeRejected extends Stall {}
 
 function reply(event, id, method) {
@@ -80,6 +89,8 @@ export class Job {
   listed = Promise.withResolvers();
   steering = [];
   invocations = 0;
+  searches = new Map();
+  searchBytes = 0;
   expectedUsers = [];
   usage = counters({});
   used = 0;
@@ -151,8 +162,7 @@ export class Job {
     if (resume) params.sessionId = resume;
     const opened = await setup(2, resume ? 'session/resume' : 'session/new', params);
     const session = opened.sessionId;
-    check(typeof session === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(session) &&
-      (!resume || resume === session), 'wrong agy session');
+    check(validSession(session) && (!resume || resume === session), 'wrong agy session');
     this.session = session;
     if (this.tools.size) {
       check(await Promise.race([this.listed.promise, this.exited]) === true, 'agy did not list Fleet tools');
@@ -255,25 +265,43 @@ export class Job {
       this.expectedUsers = this.expectedUsers.concat(this.steering);
       return { injectSteps: this.steering.splice(0).map(userMessage => ({ userMessage })) };
     }
-    const { name, args, id } = event.toolCall;
-    check(event.hookEventName === 'PreToolUse' && this.invocations && !this.pending && !this.guard && id &&
-      this.offered(name), 'unexpected native tool');
-    const guard = { name, args, id };
+    const { name, args, id } = event.toolCall ?? {};
+    check(event.hookEventName === 'PreToolUse' && this.invocations && typeof id === 'string' && id,
+      'invalid agy PreToolUse');
+    this.requireTool(name, 'PreToolUse');
+    check(!this.pending && !this.guard, `overlapping agy PreToolUse: ${toolLabel(name)}`);
     if (name === 'search_web') {
-      check(typeof id === 'string' && typeof args.query === 'string' && Object.keys(args).every(key =>
-        key === 'query' || (key === 'domain' && typeof args.domain === 'string')), 'unexpected agy search input');
-      check(!this.announced || equal(this.announced, guard), 'mismatched agy tool announcement');
+      this.search(id, args, 'PreToolUse');
     } else {
-      check(typeof args.toolSummary === 'string', 'unexpected native tool');
+      check(!this.searches.size, 'Fleet PreToolUse during agy search');
+      check(typeof args?.toolSummary === 'string', 'missing Fleet toolSummary at PreToolUse');
+      this.guard = { name, args, id };
     }
-    this.guard = guard;
     return {};
   }
 
-  offered(name) {
-    if (name === 'search_web') return this.context.webSearch === true;
+  requireTool(name, phase) {
     const prefix = 'mcp_fleet_';
-    return name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
+    const offered = name === 'search_web' ? this.context.webSearch === true :
+      typeof name === 'string' && name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
+    check(offered, `disallowed native tool at ${phase}: ${toolLabel(name)}`);
+  }
+
+  search(id, args, phase) {
+    check(!this.announced && !this.guard && !this.pending, 'agy search during Fleet callback');
+    check(typeof args?.query === 'string' && Object.keys(args).every(key =>
+      key === 'query' || (key === 'domain' && typeof args.domain === 'string')), 'unexpected agy search input');
+    let search = this.searches.get(id);
+    if (!search) {
+      const bytes = Buffer.byteLength(packet({ id, args }));
+      check(this.searches.size < 64 && this.searchBytes + bytes <= LIMIT, 'too many outstanding agy searches');
+      this.searchBytes += bytes;
+      search = { args, bytes };
+      this.searches.set(id, search);
+    }
+    check(!search[phase], `duplicate agy search ${phase}`);
+    check(equal(search.args, args), 'mismatched agy search input');
+    search[phase] = true;
   }
 
   mcp({ id, method, params }, socket) {
@@ -313,8 +341,9 @@ export class Job {
   }
 
   holding(call) {
+    check(equal(call, this.pending?.call), 'mismatched agy callback');
     return !this.failed && this.child.exitCode === null && this.child.signalCode === null &&
-      this.pending?.socket.writable && !this.pending.socket.readableEnded && equal(call, this.pending.call);
+      this.pending.socket.writable && !this.pending.socket.readableEnded;
   }
 
   observe(update) {
@@ -335,27 +364,42 @@ export class Job {
         }
         break;
       }
-      case 'tool_call':
-        check(this.offered(update.name) && !this.announced, 'unexpected native tool');
-        this.announced = { name: update.name, args: update.rawInput, id: update.toolCallId };
-        break;
-      case 'tool_call_update':
-        check(this.announced && update.toolCallId === this.announced.id && update.name === this.announced.name,
-          'unexpected native tool');
-        if (['completed', 'failed'].includes(update.status)) {
-          if (update.name === 'search_web') {
-            check(equal(this.announced, this.guard) &&
-              (update.rawInput === undefined || equal(update.rawInput, this.guard.args)),
-              'mismatched agy tool announcement');
-            const { id, args } = this.guard;
-            this.guard = null;
-            this.announced = null;
-            return { type: 'search', id, input: args };
-          }
-          check(update.status === this.announced.expectedStatus, 'unexpected agy tool outcome');
-          this.announced = null;
+      case 'tool_call': {
+        const { name, rawInput: args, toolCallId: id } = update;
+        this.requireTool(name, 'tool_call');
+        check(typeof id === 'string' && id, 'invalid agy tool_call ID');
+        check(!['failed', 'completed'].includes(update.status), `unverified terminal tool_call: ${toolLabel(name)}`);
+        if (name === 'search_web') {
+          this.search(id, args, 'tool_call');
+        } else {
+          check(!this.announced && !this.searches.size, 'overlapping Fleet tool_call');
+          this.announced = { name, args, id };
         }
         break;
+      }
+      case 'tool_call_update': {
+        const { name, toolCallId: id, status } = update;
+        const terminal = ['completed', 'failed'].includes(status);
+        if (name === 'search_web') {
+          const search = this.searches.get(id);
+          check(search?.tool_call, 'unmatched search_web tool_call_update');
+          check(update.rawInput === undefined || equal(update.rawInput, search.args), 'mismatched agy search update');
+          if (terminal) {
+            check(search.PreToolUse, 'missing agy search PreToolUse');
+            this.searches.delete(id);
+            this.searchBytes -= search.bytes;
+            return { type: 'search', id, input: search.args };
+          }
+        } else {
+          check(this.announced && id === this.announced.id && name === this.announced.name,
+            `unmatched agy tool_call_update: ${toolLabel(name)}`);
+          if (terminal) {
+            check(status === this.announced.expectedStatus, 'unexpected agy tool outcome');
+            this.announced = null;
+          }
+        }
+        break;
+      }
       default:
         check(metadataUpdates.includes(update.sessionUpdate), 'unexpected agy update');
     }
@@ -416,10 +460,10 @@ export class Job {
     }
     if (this.failed) throw this.failed;
     if (!call) {
-      check(this.stop !== 'ERROR', 'agy root Stop reported ERROR; reconcile native and Fleet history');
+      check(this.stop !== 'ERROR', 'agy root Stop reported ERROR');
       check(final && await this.exited === 0 && !this.failed && this.stop === 'NO_TOOL_CALL' && this.invocations &&
-        !this.pending && !this.guard && !this.steering.length && !this.expectedUsers.length && !this.announced,
-        'incomplete agy task');
+        !this.pending && !this.guard && !this.searches.size && !this.steering.length && !this.expectedUsers.length &&
+        !this.announced, 'incomplete agy task');
     } else {
       check(!final && !this.stop && !this.guard && this.holding(call), 'incomplete agy callback');
     }
