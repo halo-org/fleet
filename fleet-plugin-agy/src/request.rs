@@ -1,12 +1,13 @@
 use crate::{
-    ModelsError, ModelsErrorKind,
+    ModelsError,
     bindings::fleet::providers::{
         blobs,
         types::{
             Attachment, ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput,
-            ModelTool, ToolKey, TurnEnd,
+            ModelOutput, ModelTool, ToolKey, TurnEnd,
         },
     },
+    history::Checkpoint,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fleet_models::{ToolNameRules, ToolNames};
@@ -24,8 +25,13 @@ struct Options {
 #[derive(Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 enum Boundary<'a> {
-    Completed,
-    Interrupted { call: Option<&'a str> },
+    Completed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missed: Option<String>,
+    },
+    Interrupted {
+        call: Option<&'a str>,
+    },
 }
 
 pub async fn encode(
@@ -34,46 +40,37 @@ pub async fn encode(
     continuation: Option<ModelContinuation>,
     input: &[ModelInput],
 ) -> Result<Vec<u8>, ModelsError> {
-    let options: Options = serde_json::from_str(&context.model.config)
-        .map_err(|e| crate::error(format!("invalid agy options: {e}")))?;
-    if !options.tools.is_empty() && options.tools != [json!({"type": "web_search"})] {
-        return Err(crate::error("expected only agy web_search in model tools"));
-    }
-    let (token, input) = if let Some(previous) = continuation {
-        if previous.provenance.provider_id != provider
-            || previous.provenance.model_id != context.model.name
-            || input
-                .iter()
-                .any(|item| matches!(item, ModelInput::Assistant(_) | ModelInput::Compaction(_)))
-        {
+    let scope = scope(context, provider)?;
+    let (prefix, delta) = crate::history::split(input);
+    let checkpoint = if let Some(previous) = &continuation {
+        if previous.provenance.provider_id != provider || !prefix.is_empty() {
             return Err(crate::invalid_continuation());
         }
-        (Some(previous.token), input)
-    } else if let [ModelInput::Compaction((source, checkpoint)), tail @ ..] = input {
-        let token = checkpoint
-            .redacted_content
-            .as_ref()
-            .filter(|_| source.provider_id == provider && source.model_id == context.model.name)
-            .ok_or_else(|| ModelsError {
-                kind: ModelsErrorKind::InvalidCompaction,
-                ..crate::error("incompatible agy checkpoint")
-            })?;
-        (Some(token.clone()), tail)
+        Checkpoint::Native(previous.token.clone())
     } else {
-        (None, input)
+        crate::history::checkpoint(prefix, provider)?
     };
-    let (end, input) = current_turn(input)?;
+    let native = matches!(checkpoint, Checkpoint::Native(_));
+    let (end, current) = current_turn(delta, provider)?;
+    let (ended, _) = input.split_at(input.len().saturating_sub(current.len()));
+    let legacy = matches!(prefix, [ModelInput::Compaction((source, checkpoint))]
+        if source.provider_id == provider && checkpoint.content.is_none() && native);
+    let history = if continuation.is_some() || legacy || ended.is_empty() {
+        None
+    } else {
+        Some(crate::history::transcript(ended, provider)?)
+    };
     let mut remaining = 10 * 1024 * 1024;
     let mut messages = Vec::new();
     let mut result = None;
-    for item in input {
+    for item in current {
         match item {
             ModelInput::User((MessageOrigin::Client, blocks)) => {
                 let (text, media) = content(blocks, &mut remaining).await?;
                 messages.push(json!({"text": text, "media": media}));
             }
             ModelInput::ToolResult(value) | ModelInput::ToolCallDetached(value)
-                if token.is_some() && end.is_none() && result.is_none() && messages.is_empty() =>
+                if native && end.is_none() && result.is_none() && messages.is_empty() =>
             {
                 let output = &value.output;
                 let (mut body, media) = content(&output.content, &mut (10 * 1024)).await?;
@@ -107,6 +104,34 @@ pub async fn encode(
             }
         }
     }
+    if end.is_none()
+        && result.is_none()
+        && let Some(ModelInput::Assistant((_, output))) = prefix.last()
+        && output
+            .iter()
+            .any(|block| matches!(block, ModelOutput::ToolCall(_)))
+    {
+        return Err(crate::stall("unresolved tool call before agy recovery"));
+    }
+    Ok(json!({
+        "context": scope,
+        "checkpoint": checkpoint,
+        "turnEnd": end,
+        "messages": messages,
+        "result": result,
+        "history": history,
+        "legacy": legacy,
+    })
+    .to_string()
+    .into_bytes())
+}
+
+fn scope(context: &ModelContext, provider: &str) -> Result<fleet_core::JsonObject, ModelsError> {
+    let options: Options = serde_json::from_str(&context.model.config)
+        .map_err(|e| crate::error(format!("invalid agy options: {e}")))?;
+    if !options.tools.is_empty() && options.tools != [json!({"type": "web_search"})] {
+        return Err(crate::error("expected only agy web_search in model tools"));
+    }
     let id = context.agent_id;
     let mut scope = fleet_core::JsonObject::from_iter([
         (
@@ -123,21 +148,14 @@ pub async fn encode(
     if !options.tools.is_empty() {
         scope.insert("webSearch".into(), Value::Bool(true));
     }
-    Ok(json!({
-        "context": scope,
-        "token": token,
-        "turnEnd": end,
-        "messages": messages,
-        "result": result,
-    })
-    .to_string()
-    .into_bytes())
+    Ok(scope)
 }
 
 /// The first boundary ends the checkpoint's turn. Only input after the last is still live.
-fn current_turn(
-    input: &[ModelInput],
-) -> Result<(Option<Boundary<'_>>, &[ModelInput]), ModelsError> {
+fn current_turn<'a>(
+    input: &'a [ModelInput],
+    provider: &str,
+) -> Result<(Option<Boundary<'a>>, &'a [ModelInput]), ModelsError> {
     let Some(last) = input
         .iter()
         .rposition(|item| matches!(item, ModelInput::TurnEnd(_)))
@@ -154,12 +172,20 @@ fn current_turn(
             }
             ModelInput::User((MessageOrigin::Client, _)) => {}
             ModelInput::TurnEnd(TurnEnd::Completed) if index == 0 => {
-                end = Some(Boundary::Completed);
+                end = Some(Boundary::Completed { missed: None });
             }
             ModelInput::TurnEnd(TurnEnd::Interrupted) => {
                 end.get_or_insert(Boundary::Interrupted { call });
             }
             _ => return Err(crate::stall("incompatible agy turn history")),
+        }
+    }
+    if let Some(Boundary::Completed { missed }) = &mut end
+        && last > 0
+    {
+        let text = crate::history::transcript(ended, provider)?;
+        if text != "[]" {
+            *missed = Some(text);
         }
     }
     Ok((end, current))

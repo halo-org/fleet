@@ -141,10 +141,13 @@ def check_media(request, expected, restart=False):
 
 
 def infer(number, request, case):
-    fresh = case in ("ready", "replace") or (case == "held" and number == 2)
+    recover = case in ("changed", "missing", "journal")
+    fresh = case in ("ready", "replace", "empty") or ((case == "held" or recover) and number == 2)
     media = MEDIA if number == 1 else MEDIA + [("image/png", TOOL)]
     check_media(request, [] if fresh else media, restart=number >= 5)
     tools = {f["name"]: f for t in request["tools"] for f in t["functionDeclarations"]}
+    if case == "changed" and fresh:
+        tools.pop("search_web")
     assert tools.keys() <= {"mcp_fleet_square", "list_resources", "read_resource", "manage_task"}, tools.keys()
     square = tools["mcp_fleet_square"]
     assert square["description"].endswith("Square an integer")
@@ -169,9 +172,21 @@ def infer(number, request, case):
     print(f"Gemini #{number}: {users}, {len(results)} results")
     if fresh:
         expected = "FIRST_MARK\n\nSECOND_MARK" if case == "held" else "FIRST_MARK"
-        assert users == [expected] and not results and "START_MARK" not in str(request)
+        user, = users
+        assert user.endswith('Current user request:\n\n' + expected)
+        assert user.count('FIRST_MARK') == 1 and not results
+        assert 'fleet://blob/' not in user
+        if case == 'empty':
+            assert user.startswith('Fleet context reset.')
+            return {"text": "FRESH"}
+        assert user.startswith('Lossy Fleet conversation history') and user.count('START_MARK') == 1
+        assert ('"interrupted"' in user) != recover
+        assert ('"assistant":"PREVIOUS"' in user) == recover
+        assert ('"tool_activity"' in user) == (case == 'held')
         return {"text": "FRESH"}
     assert re.fullmatch(r"/plan START_MARK\n(Attachment: fleet://blob/\d+\n){3}END_MARK", users[0])
+    if recover:
+        return {"text": "PREVIOUS"}
     if case == "steer":
         assert users[1:] == ["FIRST_MARK"] and not results
         return {"text": "FRESH"}
@@ -269,10 +284,10 @@ async def run(case):
             else:
                 assert "gemini-3.1-flash-lite:" in lines[0]
                 assert "conversation title generator" in str(request["systemInstruction"])
-                if "START_MARK" in str(request["contents"]):
+                if "FIRST_MARK" not in str(request["contents"]):
                     check_media(request, MEDIA[:2])
                 else:
-                    assert case in ("held", "ready", "replace") and "FIRST_MARK" in str(request["contents"])
+                    assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal")
                     check_media(request, [])
                 titles += 1
                 part = {"text": "Offline title"}
@@ -332,12 +347,12 @@ async def run(case):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
-        sessions = 2 if case == "held" else 1
+        sessions = 2 if case in ("held", "missing", "changed", "journal") else 1
         assert len({session for session, _ in prompts}) == sessions
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
-        if case in ("ready", "replace"):
+        if case in ("ready", "replace", "empty"):
             expected = [[]]
-        if case in ("held", "search"):
+        if case in ("held", "search", "missing", "changed", "journal"):
             expected.append([])
         if case == "turns":
             expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])
@@ -350,5 +365,5 @@ async def run(case):
         await drained()
 
 
-for case in ("search", "denied", "ready", "replace", "steer", "held", "turns", "cold", "forbidden"):
+for case in ("empty", "journal", "changed", "missing", "search", "denied", "ready", "replace", "steer", "held", "turns", "cold", "forbidden"):
     asyncio.run(run(case))

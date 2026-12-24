@@ -17,6 +17,11 @@ enum Frame {
     Ready {
         token: String,
         session: String,
+        #[serde(default)]
+        recovered: bool,
+    },
+    Reset {
+        token: String,
     },
     Segment {
         token: String,
@@ -24,6 +29,8 @@ enum Frame {
         call: Option<Call>,
         usage: Usage,
     },
+    InvalidContinuation,
+    InvalidCompaction,
     Retry {
         message: String,
     },
@@ -104,39 +111,53 @@ impl Response {
         }
         let frame = serde_json::from_slice(line)
             .map_err(|e| crate::stall(format!("invalid agy frame: {e}")))?;
-        let mut chunks = Vec::new();
+        let response = |token, output, usage| ModelResponse {
+            output,
+            usage,
+            provenance: ModelProvenance {
+                provider_id: provider.into(),
+                model_id: model.into(),
+            },
+            continuation_token: Some(token),
+        };
         match frame {
+            Frame::InvalidContinuation => return Err(crate::invalid_continuation()),
+            Frame::InvalidCompaction => return Err(crate::history::invalid_compaction()),
             Frame::Retry { message } => return Err(crate::error(message)),
             Frame::Stall { message } => return Err(crate::stall(message)),
-            Frame::Delta { index, block } => {
-                if self.preview.replace(index) != Some(index) {
-                    chunks.push(match &block {
-                        Block::Text { .. } => Chunk::TextStart(index),
-                        Block::Reasoning { .. } => Chunk::ReasoningStart(index),
-                        Block::Search { id, .. } => {
-                            Chunk::ProviderToolCallStart((index, id.clone(), "search_web".into()))
-                        }
-                    });
+            Frame::Delta { index, block } => return Ok(self.delta(index, block)),
+            Frame::Reset { token } => {
+                if self.preview.is_some() || !token.starts_with("agy:") {
+                    return Err(crate::stall("invalid agy reset"));
                 }
-                chunks.push(match block {
-                    Block::Text { text } => Chunk::TextDelta((index, text)),
-                    Block::Reasoning { text } => Chunk::ReasoningDelta((index, text)),
-                    Block::Search { .. } => Chunk::OutputEnd((index, block.into())),
-                });
+                let notice = "I lost context and can't safely continue the previous request. \
+                    Prior actions may have taken effect. Please tell me what to do next.";
+                let output = vec![
+                    ModelOutput::Text(notice.into()),
+                    ModelOutput::Opaque(token.clone()),
+                ];
+                self.terminal = Some(Chunk::ResponseEnd(response(
+                    token,
+                    output,
+                    crate::empty_usage(),
+                )));
             }
-            Frame::Ready { token, session } => {
+            Frame::Ready {
+                token,
+                session,
+                recovered,
+            } => {
                 if self.preview.is_some() || token.is_empty() || session.is_empty() {
                     return Err(crate::stall("invalid agy session checkpoint"));
                 }
-                self.terminal = Some(Chunk::Yield(ModelResponse {
-                    output: vec![ModelOutput::Opaque(session)],
-                    usage: crate::empty_usage(),
-                    provenance: ModelProvenance {
-                        provider_id: provider.into(),
-                        model_id: model.into(),
-                    },
-                    continuation_token: Some(token),
-                }));
+                let mut output = Vec::new();
+                if recovered {
+                    let notice = "I'm starting a new agy session. Some or all prior context is missing. \
+                        Previous tool actions may still have taken effect.";
+                    output.push(ModelOutput::Text(notice.into()));
+                }
+                output.push(ModelOutput::Opaque(session));
+                self.terminal = Some(Chunk::Yield(response(token, output, crate::empty_usage())));
             }
             Frame::Segment {
                 token,
@@ -148,6 +169,9 @@ impl Response {
                     .into_iter()
                     .map(ModelOutput::from)
                     .collect::<Vec<_>>();
+                if token.starts_with("agy:") {
+                    output.push(ModelOutput::Opaque(token.clone()));
+                }
                 let terminal = if let Some(call) = call {
                     let tool = tools
                         .get(call.index)
@@ -166,24 +190,36 @@ impl Response {
                 if token.is_empty() {
                     return Err(crate::stall("missing agy token"));
                 }
-                self.terminal = Some(terminal(ModelResponse {
-                    output,
-                    usage: ModelUsage {
-                        input: usage.input,
-                        output: usage.output,
-                        cache_read: usage.cache_read,
-                        cache_write: usage.cache_write,
-                        context: usage.context,
-                    },
-                    provenance: ModelProvenance {
-                        provider_id: provider.into(),
-                        model_id: model.into(),
-                    },
-                    continuation_token: Some(token),
-                }));
+                let usage = ModelUsage {
+                    input: usage.input,
+                    output: usage.output,
+                    cache_read: usage.cache_read,
+                    cache_write: usage.cache_write,
+                    context: usage.context,
+                };
+                self.terminal = Some(terminal(response(token, output, usage)));
             }
         }
-        Ok(chunks)
+        Ok(Vec::new())
+    }
+
+    fn delta(&mut self, index: u32, block: Block) -> Vec<Chunk> {
+        let mut chunks = Vec::new();
+        if self.preview.replace(index) != Some(index) {
+            chunks.push(match &block {
+                Block::Text { .. } => Chunk::TextStart(index),
+                Block::Reasoning { .. } => Chunk::ReasoningStart(index),
+                Block::Search { id, .. } => {
+                    Chunk::ProviderToolCallStart((index, id.clone(), "search_web".into()))
+                }
+            });
+        }
+        chunks.push(match block {
+            Block::Text { text } => Chunk::TextDelta((index, text)),
+            Block::Reasoning { text } => Chunk::ReasoningDelta((index, text)),
+            Block::Search { .. } => Chunk::OutputEnd((index, block.into())),
+        });
+        chunks
     }
 
     pub fn finish(self) -> Result<Chunk, ModelsError> {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { Job } from '../runtime/native.mjs';
+import { Job, ResumeRejected } from '../runtime/native.mjs';
 
 const init = {
   protocolVersion: 1,
@@ -14,13 +14,17 @@ const init = {
   },
 };
 
-function server(hello, earlyText) {
+function server(hello, earlyText, error) {
   const sessionId = randomUUID();
   return spawn(process.execPath, ['--input-type=module', '-e', `
     import { createInterface } from 'node:readline';
     const sessionId = '${sessionId}';
     for await (const line of createInterface({ input: process.stdin })) {
       const { id, method } = JSON.parse(line);
+      if (method === 'session/resume') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id, error: ${JSON.stringify(error)} }));
+        break;
+      }
       if (method === 'session/prompt') {
         const params = { sessionId, update: { sessionUpdate: 'invalid' } };
         const update = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params });
@@ -68,6 +72,21 @@ test('reject incompatible ACP servers before opening a session', async () => {
 test('native login requires personal auth support', async () => {
   for (const authMethods of [[{ id: 'gemini-api-key' }], {}, [null]]) {
     await rejectSetup({ ...init, authMethods }, /unsupported agy native login/);
+  }
+});
+
+test('authentication and unrelated resume errors do not request a context reset', async () => {
+  for (const error of [
+    { code: -32000, message: 'Authentication required' },
+    { code: -32603, message: 'Internal error' },
+  ]) {
+    const job = new Job('.', { tools: [] });
+    try {
+      await assert.rejects(job.initialize(server(init, null, error), randomUUID()), failure =>
+        !(failure instanceof ResumeRejected) && failure.message === `agy ACP request 2 failed: ${error.code}`);
+    } finally {
+      await job.close();
+    }
   }
 });
 

@@ -59,10 +59,16 @@ function counters(tokens) {
   };
 }
 
-function reply(event, id) {
+export class ResumeRejected extends Stall {}
+
+function reply(event, id, method) {
   check(event.jsonrpc === '2.0' && event.id === id, 'wrong agy ACP reply');
   if ('error' in event) {
     check(Number.isSafeInteger(event.error?.code), 'invalid agy ACP error');
+    if (method === 'session/resume' && event.error.code === -32603 &&
+        /^Failed to read session [0-9a-f-]{36}; retry, or load it with session\/load$/.test(event.error.message)) {
+      throw new ResumeRejected('agy could not read the session');
+    }
     throw new Stall(`agy ACP request ${id} failed: ${event.error.code}`);
   }
   return event.result;
@@ -121,7 +127,7 @@ export class Job {
       for (;;) {
         const { value: event, done } = await output.next();
         if (done) throw new Error('agy exited before initialization');
-        if (!('method' in event)) return reply(event, id);
+        if (!('method' in event)) return reply(event, id, method);
         this.setupUpdate(event);
       }
     };

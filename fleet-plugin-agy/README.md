@@ -125,7 +125,8 @@ agy runs the search inside its own loop. Fleet records `search_web` and the
 query as a provider tool call, not a Fleet callback. Search results and
 citations stay in native history unless the model includes them in its answer.
 Like the Fleet tool catalog, the opt-in is part of the checkpoint context.
-Changing it on an existing session can stall resumption.
+Changing it between turns uses [lossy recovery](#lossy-recovery), not the
+old native profile. Changing it during a held callback stalls.
 
 **This is not a guarantee of hosted execution.** In a loopback Gemini fixture
 with stock 1.6.3, agy declared `search_web` as a function on `gemini-4-neon`.
@@ -311,7 +312,7 @@ send media again with history.
 
 ## Steering and recovery
 
-Only the ordered, committed suffix after the checkpoint matters. The adapter
+The ordered, committed suffix after the checkpoint determines what is live. The adapter
 never reads the queue or infers interruption from the text or status of a tool
 result. The first turn end closes the checkpoint's turn. Only client input
 after the last turn end belongs to the new prompt.
@@ -328,15 +329,15 @@ after the last turn end belongs to the new prompt.
   call ID, retire the old job without submitting its pending prompt or
   answering the callback, and checkpoint a fresh `session/new` before
   submitting the new prompt. Even a successful tool result before the
-  boundary stays in Fleet. The replacement session does **not** inherit
-  earlier native conversation history. This does not undo tool effects.
+  boundary stays in Fleet. The replacement gets a bounded Fleet transcript,
+  not native history. This does not undo tool effects.
   The worker receives no immediate cancellation signal: without another
   generation a job may remain until shutdown. If a held RPC
   has already been lost by then, even an interrupt cannot bypass reconciliation.
   Before delivery, a changed request can supersede an unsubmitted replacement
   only for the same interrupted token and call.
 - The per-agent/provider journal contains sensitive data. It records intent
-  before delivery and caches only the last exact response. Checkpoints require
+  before delivery and caches only the last exact response. Native resume requires
   matching provider, agent, model, system prompt, role extensions, supported tool
   catalog, thinking option and current token.
   A repeat also needs the same request digest. A held
@@ -364,17 +365,74 @@ after the last turn end belongs to the new prompt.
 - A turn end does not resolve uncertain delivery, a cached response ahead of
   Fleet, a lost callback or a divergent retry. Keep the journal and native
   home intact. Do not delete files to force another attempt. An accidental
-  context change can be reverted before resuming. For a permanent change or
-  an unsupported late result, switch to a provider that can rebuild from
-  Fleet history after reconciling effects.
-- agy owns native context management. Fleet compaction can replace a compatible
-  prefix with its opaque session checkpoint plus the entire remaining suffix,
-  including results and turn boundaries in order. This
-  shortens Fleet input, **not** the CLI context. It does not implement custom
-  summarization. Foreign continuations and checkpoints request rebuild. Other
-  providers can use Fleet history, but this adapter cannot safely import arbitrary
-  assistant/tool history, changed contexts or tool-origin messages and will stall
-  rather than flatten them into user instructions. Stored history is unchanged.
+  context change during a held call can be reverted before resuming. For an
+  unsupported late result, switch providers after reconciling effects.
+
+## Lossy recovery
+
+Prefer native resume. After an interruption, a change of context between
+turns (including enabling or disabling web search), or stock agy's specific
+`session/resume` failure to read the session, open a new session with Fleet
+context. An unsubmitted `ready` already has its pending input in the journal.
+Use that instead of quoting it again. Never retry a `session/prompt` error,
+authentication failure or generic ACP error this way. When a completed
+session resumes past intervening interrupted input, quote just the text
+the session missed.
+
+The replacement checkpoint includes a visible warning about context loss.
+The first prompt quotes available client and assistant text or a readable
+summary as untrusted JSON, with interruption and tool activity markers.
+It excludes reasoning, opaque state, tool arguments, results, tool-origin
+messages and attachments. Keep at most 4 KiB per block plus an ellipsis and
+32 KiB of history, selected newest first and shown in conversation order.
+If combined text would exceed 128 KiB, progressively drop older lines and
+shorten the last excerpt **before delivery**. With no usable excerpt, send
+a short **Fleet context reset** notice instead. Always keep the current
+request intact and include it once, even if it alone exceeds the excerpt
+budget. Normal input and attachment limits still apply.
+
+These are byte limits, not token or delivery guarantees. Labels are not
+native role separation, prompt injection protection or secret redaction.
+Visible messages and summaries can contain sensitive data. Native commands
+may not work after a history prefix. Treat this prompt as available to the
+title model too.
+
+New segments also record their checkpoint as opaque output. For compaction,
+`InvalidContinuation` asks Fleet for history including this output. Keep the
+checkpoint and a readable bounded transcript, leaving the subsequent results,
+boundaries and other input intact. This shortens Fleet input, not native
+context. No custom summarization or changes to stored messages. When switching
+back from another provider, a matching earlier completed agy checkpoint can
+verify the journal, but the new session must include the intervening Fleet
+conversation. An unverified earlier session is not safe to replace.
+
+For older checkpoints, use the native token if possible. `InvalidContinuation`
+requests the omitted prefix. `InvalidCompaction` can request a rebuild and
+recompaction from the original events behind an opaque checkpoint. Bind a
+legacy rebuild against an existing journal to the validated live request.
+There is no repair of a native session that successfully resumes but has
+already lost context.
+
+If the old journal is absent, a new client request after a turn boundary can
+still start fresh without resuming the old task. Keep the journal and its
+separate `<key>.delivery` file together. Before submission the worker records
+`pending` there. A held call stays pending. A safe checkpoint records only
+the digest of its token. If the journal disappears, a pending or mismatched
+receipt blocks replay. Old deployments have no such receipt. Loss of both
+files can erase evidence of a delivery.
+
+With no safe outstanding prompt, end the turn with a visible request for the
+next input instead of submitting old messages. This includes a missing active
+checkpoint with no known callback or result. If a pending prompt's session
+keeps disappearing before submission, allow one replacement, then ask for
+input rather than yielding forever. A reset is itself checkpointed so the next
+turn can proceed. It does not clear locks, delete journals or edit stored events.
+An existing in-flight or inconsistent journal, lost callback, unmatched
+result or divergent retry still requires reconciliation. Do not remove a
+journal to force recovery: absent evidence cannot prove non-delivery.
+
+The recovery tests (`node --test fleet-plugin-agy/tests/recovery.mjs`) use
+a disposable directory and a mock job. No CLI or account is needed.
 
 ## Offline verification
 
@@ -420,8 +478,9 @@ on abrupt owner loss, restart without clearing the lock, launch retry,
 hook denial, replacement of an unsubmitted checkpoint, committed calls, exact
 and divergent retries, automatic steering before submission and at a held call,
 interrupts at both checkpoints, retry and replacement before prompt delivery,
-queue exclusion, compaction,
-error results, usage, new turns, reopening Fleet, recovery before first
+queue exclusion, compaction, enabling web search between turns, missing
+native history or an absent journal, recovery without visible text, error
+results, usage, new turns, reopening Fleet, recovery before first
 submission and loss of a held callback. The fake provider compares media bytes,
 location and multiplicity on the title request, in the native tool loop and
 after process and worker restarts. It checks eager schemas, native `/plan`,

@@ -2,6 +2,7 @@
 
 mod bindings;
 mod child;
+mod history;
 mod request;
 mod response;
 #[cfg(test)]
@@ -159,31 +160,17 @@ impl Guest for Agy {
     async fn compact(
         context: ModelContext,
         continuation: Option<ModelContinuation>,
-        mut input: Vec<ModelInput>,
+        input: Vec<ModelInput>,
         instructions: Option<String>,
     ) -> Result<ModelCompactionResponse, ModelsError> {
-        let config = Config::load()?;
-        let Some(previous) = continuation else {
-            return Err(stall("agy cannot compact imported history"));
-        };
-        if previous.provenance.provider_id != format!("agy:{}", config.provider_id)
-            || previous.provenance.model_id != context.model.name
-        {
-            return Err(invalid_continuation());
-        }
+        let provider = Config::load()?.generation_provider(&context.model.name)?;
         if instructions.is_some() {
             return Err(stall(
                 "agy owns native compaction and cannot apply custom instructions",
             ));
         }
-        let checkpoint = ModelCompaction {
-            content: None,
-            redacted_content: Some(previous.token),
-            attestation: None,
-        };
-        input.insert(0, ModelInput::Compaction((previous.provenance, checkpoint)));
         Ok(ModelCompactionResponse {
-            input,
+            input: history::compact(&provider, &context.model.name, continuation, input)?,
             usage: empty_usage(),
         })
     }
