@@ -197,7 +197,10 @@ fn interruption_separates_a_new_prompt_from_the_same_callback_delta() {
         user,
     ]);
 
-    assert_eq!(again, next);
+    assert_eq!(next["interrupts"], 1);
+    assert_eq!(again["interrupts"], 2);
+    assert_eq!(again["turnEnd"], next["turnEnd"]);
+    assert_eq!(again["messages"], next["messages"]);
     assert_eq!(steer["messages"], next["messages"]);
     assert_eq!(steer["result"]["text"], "49");
     assert!(steer["turnEnd"].is_null());
@@ -234,6 +237,7 @@ fn only_the_active_turn_needs_its_attachments() {
     ];
     let request = encode(&context(), &input).unwrap();
     assert_eq!(request["turnEnd"], json!({"reason": "completed"}));
+    assert_eq!(request["interrupts"], 1);
     assert_eq!(request["messages"], json!([{"text": "next", "media": []}]));
     input.remove(3);
     let error = encode(&context(), &input).unwrap_err();
@@ -474,6 +478,47 @@ fn compaction_keeps_the_checkpoint_and_a_bounded_recovery_transcript() {
 }
 
 #[test]
+fn legacy_callback_rebuilds_keep_the_active_request_and_result_through_compaction() {
+    let task = "Review the changes. Never publish them.";
+    let mut input = vec![user(task)];
+    for id in 0..8 {
+        let call = ToolCall {
+            id: id.to_string(),
+            tool: ToolKey::Toolkit(("kit".into(), "find".into())),
+            input: "{}".into(),
+            is_async: false,
+        };
+        let result = ToolResult {
+            call_id: call.id.clone(),
+            output: ToolOutput {
+                content: vec![ContentBlock::Text("found".into())],
+                structured_content: None,
+                is_error: false,
+            },
+        };
+        let output = vec![
+            ModelOutput::Text("x".repeat(4096)),
+            ModelOutput::ToolCall(call),
+        ];
+        input.push(ModelInput::Assistant((provenance(), output)));
+        input.push(ModelInput::ToolResult(result));
+    }
+    let request = encode(&context(), &input).unwrap();
+    let mut compacted = crate::history::compact("agy:test", "native", None, input).unwrap();
+    let replay = encode(&context(), &compacted).unwrap();
+    compacted.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), user("next")]);
+    let interrupted = encode(&context(), &compacted).unwrap();
+
+    assert_eq!(interrupted["turnEnd"]["call"], "7");
+    assert_eq!(request, replay);
+    assert_eq!(request["checkpoint"], "rebuild");
+    assert_eq!(request["result"]["id"], "7");
+    let history = request["history"].as_str().unwrap();
+    assert!(history.len() <= 32 * 1024);
+    assert!(history.contains(task));
+}
+
+#[test]
 fn returning_from_another_provider_requires_the_earlier_checkpoint() {
     let mut other = provenance();
     other.provider_id = "other".into();
@@ -507,6 +552,40 @@ fn returning_from_another_provider_requires_the_earlier_checkpoint() {
 }
 
 #[test]
+fn returning_to_agy_keeps_the_interruption_before_a_foreign_answer() {
+    let mut other = provenance();
+    other.provider_id = "other".into();
+    for (anchor, completed) in [("session", false), ("agy:first", true)] {
+        let mut input = vec![
+            user("first"),
+            ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque(anchor.into())])),
+        ];
+        if completed {
+            input.extend([ModelInput::TurnEnd(TurnEnd::Completed), user("follow-up")]);
+        }
+        input.extend([
+            ModelInput::TurnEnd(TurnEnd::Interrupted),
+            user("another task"),
+            ModelInput::Assistant((other.clone(), vec![ModelOutput::Text("reply".into())])),
+            ModelInput::TurnEnd(TurnEnd::Completed),
+            user("now"),
+        ]);
+        let request = encode(&context(), &input).unwrap();
+        let compacted = crate::history::compact("agy:test", "native", None, input).unwrap();
+        let replay = encode(&context(), &compacted).unwrap();
+
+        assert_eq!(request, replay);
+        assert_eq!(
+            request["checkpoint"]["interrupted"],
+            json!({
+                "anchor": anchor, "completed": completed, "call": null, "interrupts": 1
+            })
+        );
+        assert_eq!(request["messages"], json!([{"text": "now", "media": []}]));
+    }
+}
+
+#[test]
 fn readable_foreign_summary_is_context_not_a_native_checkpoint() {
     let mut source = provenance();
     source.provider_id = "other".into();
@@ -536,23 +615,37 @@ fn readable_foreign_summary_is_context_not_a_native_checkpoint() {
 }
 
 #[test]
-fn no_safe_prompt_ends_the_turn_with_a_visible_request_for_input() {
+fn recovered_sessions_yield_only_the_checkpoint() {
+    let mut response = Response::default();
+    let frame = json!({
+        "type": "ready", "token": "next", "session": "fresh", "recovered": true
+    });
+    let chunks = response
+        .push(frame.to_string().as_bytes(), &[], "agy:test", "native")
+        .unwrap();
+    assert!(chunks.is_empty());
+    let Chunk::Yield(ready) = response.finish().unwrap() else {
+        panic!("expected a checkpoint")
+    };
+    assert_matches!(ready.output.as_slice(), [ModelOutput::Opaque(session)] if session == "fresh");
+    assert_eq!(ready.continuation_token.as_deref(), Some("next"));
+}
+
+#[test]
+fn reset_stalls_without_committing_a_response() {
     let mut response = Response::default();
     let preview =
         json!({"type": "delta", "index": 0, "block": {"type": "text", "text": "partial"}});
     response
         .push(preview.to_string().as_bytes(), &[], "agy:test", "native")
         .unwrap();
-    let frame = json!({"type": "reset", "token": "agy:reset", "reason": "incomplete agy task"});
-    response
+    let frame = json!({"type": "reset", "reason": "incomplete agy task"});
+    let error = response
         .push(frame.to_string().as_bytes(), &[], "agy:test", "native")
-        .unwrap();
-    let Chunk::ResponseEnd(answer) = response.finish().unwrap() else {
-        panic!("expected the turn to end")
-    };
-    assert_matches!(answer.output.as_slice(), [ModelOutput::Text(text), ModelOutput::Opaque(token)]
-        if text.contains("what to do next") && text.contains("incomplete agy task")
-            && !text.contains("partial") && token == "agy:reset");
+        .unwrap_err();
+    assert_matches!(error.kind, ModelsErrorKind::Other);
+    assert_matches!(error.recovery, Recovery::Never);
+    assert_eq!(error.message, "incomplete agy task");
 }
 
 #[test]

@@ -317,6 +317,25 @@ impl ErrorHandler for Check {
     }
 }
 
+struct ExpectStall(&'static str);
+
+impl ErrorHandler for ExpectStall {
+    fn handle_error<E: Error>(&self, error: E) -> impl Future<Output = ()> + Send {
+        let message = format!("{error:?}");
+        assert!(message.contains(self.0), "{message}");
+        assert!(!message.contains("PRIVATE_MARK") && !message.contains("UPSTREAM_MARK"));
+        core::future::ready(())
+    }
+
+    fn handle_error_with_backoff<E: Error>(
+        &self,
+        error: E,
+        retries: u32,
+    ) -> impl Future<Output = ()> + Send {
+        Check.handle_error_with_backoff(error, retries)
+    }
+}
+
 async fn upload(store: &Store, id: u128, bytes: &[u8], media_type: &str) -> ContentBlock {
     let mime = if media_type == "image/*" {
         "image/png"
@@ -716,7 +735,7 @@ async fn retry_replacement(
     let [ModelResponseChunk::Yield(replacement)] = ready.as_slice() else {
         panic!("expected replacement")
     };
-    core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Text(notice), ModelOutput::Opaque(_)] if notice.contains("prior context"));
+    core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Opaque(_)]);
     let stale = models
         .generate(context, Some(previous), &[])
         .try_collect::<Vec<_>>()
@@ -780,10 +799,7 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
         panic!("{events:?}")
     };
     assert_ne!(original.output, replacement.output);
-    core::assert_matches!(
-        replacement.output.as_slice(),
-        [ModelOutput::Text(_), ModelOutput::Opaque(_)]
-    );
+    core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Opaque(_)]);
     if case == "held" {
         core::assert_matches!(middle, [EventPayload::ModelResponse(_), EventPayload::ToolResult(result),
             EventPayload::TurnEnd(TurnEnd::Interrupted), EventPayload::Compaction(checkpoint),
@@ -866,7 +882,18 @@ async fn check_search(store: &Store, agent_id: AgentId, case: &str) {
 async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
     let (_, registry) = providers(store.clone());
     let models = registry();
-    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    let denied = matches!(case, "forbidden" | "denied");
+    if denied {
+        let error = ExpectStall("disallowed native tool");
+        fleet_core::run(Check, error, store, store, &models, Square(store.clone())).await;
+        let state = store.agent_state(agent_id).await.unwrap().unwrap();
+        assert!(state.is_stalled);
+        let events = history(store).await;
+        core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(ready)]
+            if matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)]));
+    } else {
+        fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    }
     if case == "changed" {
         let mut stored = store.role(&"probe".into()).await.unwrap().unwrap();
         stored
@@ -887,25 +914,6 @@ async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
         fs::rename(journal, "saved-journal").unwrap();
     } else if case == "missing" {
         fs::write("missing-session", "").unwrap();
-    } else {
-        let events = history(store).await;
-        let [
-            EventPayload::Input(..),
-            EventPayload::ModelResponse(ready),
-            EventPayload::ModelResponse(reset),
-            EventPayload::TurnEnd(TurnEnd::Completed),
-        ] = events.as_slice()
-        else {
-            panic!("unexpected denial history {events:?}")
-        };
-        let denied = if case == "denied" {
-            "search_web"
-        } else {
-            "list_resources"
-        };
-        core::assert_matches!(reset.output.as_slice(), [ModelOutput::Text(text), ModelOutput::Opaque(_)]
-            if text.contains("disallowed native tool") && text.contains(denied) && !text.contains("PRIVATE_MARK"));
-        assert_ne!(ready.continuation_token, reset.continuation_token);
     }
     let message = Message {
         id: 2.into(),
@@ -913,16 +921,23 @@ async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
         mode: MessageMode::Queue,
         content: vec![ContentBlock::Text("FIRST_MARK".into())],
     };
-    store
-        .send_message("follow", agent_id, &message)
-        .await
-        .unwrap();
+    if denied {
+        store
+            .interrupt_agent("stop", agent_id, false, Some(&message))
+            .await
+            .unwrap();
+    } else {
+        store
+            .send_message("follow", agent_id, &message)
+            .await
+            .unwrap();
+    }
     fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
     models.shutdown().await;
     let events = history(store).await;
     core::assert_matches!(events.as_slice(), [.., EventPayload::Input(..),
         EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer),
-        EventPayload::TurnEnd(TurnEnd::Completed)] if matches!(ready.output.as_slice(), [ModelOutput::Text(_), ModelOutput::Opaque(_)])
+        EventPayload::TurnEnd(TurnEnd::Completed)] if matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)])
         && answer.output.first() == Some(&ModelOutput::Text("FRESH".into())));
 }
 
@@ -973,10 +988,21 @@ async fn held_callback() {
             .append_tool_result(context.agent_id, &result)
             .await
             .unwrap();
-        check_retries(&store, &models, &context, previous, call, &result).await;
+        check_retries(&store, &models, &context, previous.clone(), call, &result).await;
         fixture("crash").await;
         drop(models);
         models = registry();
+        let replay = models
+            .generate(&context, Some(&previous), &[])
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(replay, chunks);
+        let error = store
+            .append_model_response(context.agent_id, 3.into(), false, call)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("tool call ID already exists"));
     }
     fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;
     models.shutdown().await;
@@ -988,8 +1014,9 @@ async fn held_callback() {
     if cold {
         core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(_),
             EventPayload::ModelResponse(_), EventPayload::ToolResult(_), EventPayload::Compaction(_),
-            EventPayload::ModelResponse(reset), EventPayload::TurnEnd(TurnEnd::Completed)]
-            if matches!(reset.output.first(), Some(ModelOutput::Text(text)) if text.contains("lost agy callback")));
+            EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer), EventPayload::TurnEnd(TurnEnd::Completed)]
+            if matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)])
+                && answer.output.first() == Some(&ModelOutput::Text("RECOVERED".into())));
         return;
     }
     check_turns(&events);
@@ -1081,16 +1108,16 @@ async fn check_restart(store: &Store, agent_id: AgentId) {
         .send_message("failure", agent_id, &failure)
         .await
         .unwrap();
-    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    let error = ExpectStall("agy root Stop reported ERROR");
+    fleet_core::run(Check, error, store, store, &models, Square(store.clone())).await;
     models.shutdown().await;
+    let state = store.agent_state(agent_id).await.unwrap().unwrap();
+    assert!(state.is_stalled);
     let events = history(store).await;
     core::assert_matches!(events.as_slice(), [
         .., EventPayload::Input(id, ..), EventPayload::ModelResponse(call),
         EventPayload::ToolResult(result), EventPayload::Compaction(_),
         EventPayload::ModelResponse(sibling), EventPayload::ToolResult(other), EventPayload::Compaction(_),
-        EventPayload::ModelResponse(reset), EventPayload::TurnEnd(TurnEnd::Completed),
     ] if *id == failure.id && call.usage.input == 35 && sibling.usage.input == 0
-        && result.output.is_error && other.output.is_error && result.call_id != other.call_id
-        && matches!(reset.output.first(), Some(ModelOutput::Text(text))
-            if text.contains("agy root Stop reported ERROR") && !text.contains("UPSTREAM_MARK")));
+        && result.output.is_error && other.output.is_error && result.call_id != other.call_id);
 }
