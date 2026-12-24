@@ -3,6 +3,9 @@
 //! Without optional features, the store exposes [`fleet_core::ClientStore`] and
 //! [`fleet_core::RuntimeStore`] and does not depend on `fleet-kit`.
 //!
+//! The `databases` feature runs agent SQL on a separate worker. Ownership and pending cleanup
+//! are maintained with all feature sets. Reopen with this feature to finish cleanup.
+//!
 //! The `blobs` feature implements `fleet_kit::Blobs` and resumable attachment uploads. Payloads
 //! are raw values in separate tables, not embedded in event JSON. Published blobs are immutable
 //! and retained until their owner is deleted. Attachment validation and ownership are maintained
@@ -63,6 +66,9 @@ mod blob_records;
 #[cfg(feature = "blobs")]
 mod blobs;
 mod data;
+mod database_records;
+#[cfg(feature = "databases")]
+mod databases;
 mod deletion;
 mod listeners;
 mod messages;
@@ -105,6 +111,8 @@ mod queries;
 pub use self::agent_access::{AgentAccess, AgentDelivery, AgentTaskAccess};
 #[cfg(feature = "blobs")]
 pub use self::blobs::{AgentBlobs, MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, Upload};
+#[cfg(feature = "databases")]
+pub use self::databases::{DatabaseRequest, DatabaseResult};
 #[cfg(feature = "notifications")]
 pub use self::notifications::NotificationClaim;
 #[cfg(feature = "queries")]

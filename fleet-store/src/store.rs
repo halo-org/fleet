@@ -37,8 +37,9 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Formats 5 through 15 are upgraded transactionally to format 16, which adds typed
-    /// attachments. Format 15 assigned random blob IDs and one owner per blob. Format 14 stored private
+    /// Formats 5 through 16 are upgraded transactionally to format 17, which tracks agent
+    /// database ownership and cleanup. Format 16 added typed attachments. Format 15 assigned
+    /// random blob IDs and one owner per blob. Format 14 stored private
     /// checkpoints separately from tool call records. Earlier upgrades recorded detached
     /// and suspended tool calls, gave child agents a state instead of an inbox section, indexed
     /// and counted them by the call that created them, indexed those that are stalled or have
@@ -52,7 +53,7 @@ impl Store {
     /// format. Returns other errors if the database cannot be opened or the worker cannot be
     /// started.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::new(redb::Database::create(path)?)
+        Self::new(redb::Database::create(&path)?, Some(path.as_ref()))
     }
 
     /// Creates an in-memory store.
@@ -63,16 +64,17 @@ impl Store {
     pub fn memory() -> Result<Self, StoreError> {
         Self::new(
             redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?,
+            None,
         )
     }
 
-    fn new(database: redb::Database) -> Result<Self, StoreError> {
+    fn new(database: redb::Database, path: Option<&Path>) -> Result<Self, StoreError> {
         let transaction = database.begin_write()?;
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(16) => {}
-                None | Some(15) => records.put(&[], &16_u32)?,
+                Some(17) => {}
+                None | Some(15 | 16) => records.put(&[], &17_u32)?,
                 Some(format @ 5..=14) => {
                     if format == 5 {
                         records.index_requests()?;
@@ -90,7 +92,7 @@ impl Store {
                         crate::tool_access_records::migrate_checkpoints(&mut records)?;
                     }
                     crate::blob_records::migrate(&transaction, &mut records)?;
-                    records.put(&[], &16_u32)?;
+                    records.put(&[], &17_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -111,7 +113,7 @@ impl Store {
         transaction.open_table(crate::usage_records::USAGE)?;
         transaction.commit()?;
         let listeners = Listeners::default();
-        let worker = Arc::new(WorkerHandle::new(database, listeners.clone())?);
+        let worker = Arc::new(WorkerHandle::new(database, listeners.clone(), path)?);
         Ok(Self {
             worker,
             listeners,
@@ -817,7 +819,10 @@ impl RuntimeStore for Store {
                     agent.interrupt_includes_async_tool_calls = false;
                     agent.parked_at = agent.latest_event;
                     Ok(())
-                })
+                })?;
+                #[cfg(feature = "databases")]
+                worker.databases.cleanup();
+                Ok(())
             })
             .await
     }
@@ -1268,7 +1273,10 @@ impl RuntimeStore for Store {
             .call(move |worker| {
                 worker.mutate(agent_id.into(), |records, agent| {
                     crate::worker::append_tool_result(records, agent, result)
-                })
+                })?;
+                #[cfg(feature = "databases")]
+                worker.databases.cleanup();
+                Ok(())
             })
             .await
     }

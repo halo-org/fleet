@@ -3,6 +3,10 @@
 #![cfg(test)]
 #![cfg(feature = "subagents")]
 
+#[cfg(feature = "databases")]
+#[path = "agent_access/databases.rs"]
+mod databases;
+
 #[path = "agent_access/tasks.rs"]
 mod tasks;
 
