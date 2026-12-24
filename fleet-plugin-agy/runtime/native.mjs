@@ -9,7 +9,7 @@ import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
 
 const metadataUpdates = ['available_commands_update', 'session_info_update', 'config_option_update'];
 
-const profile = `---
+const profile = webSearch => `---
 name: fleet
 description: Fleet assistant
 mainAgent: true
@@ -18,7 +18,7 @@ excludeDefaultComponents: true
 inheritCustomizations: false
 inheritMcp: false
 commandExecutionPolicy: "off"
-tools: []
+tools: [${webSearch === true ? 'search_web' : ''}]
 hooks: [guard.json]
 ---
 `;
@@ -30,10 +30,10 @@ function executable() {
   return realpathSync(path);
 }
 
-function configure(root, { system, tools }) {
+function configure(root, { system, tools, webSearch }) {
   const agents = join(root, 'work/.agents/agents');
   mkdirSync(agents, { recursive: true });
-  writeFileSync(join(agents, 'fleet.md'), profile + system + '\n');
+  writeFileSync(join(agents, 'fleet.md'), profile(webSearch) + system + '\n');
   const hook = { type: 'command', command: 'fleet-hook' };
   const fleet = { PreInvocation: [hook], PreToolUse: [{ matcher: '*', hooks: [hook] }], Stop: [hook] };
   writeFileSync(join(agents, 'guard.json'), packet({ fleet }));
@@ -251,12 +251,21 @@ export class Job {
     }
     const { name, args, id } = event.toolCall;
     check(event.hookEventName === 'PreToolUse' && this.invocations && !this.pending && !this.guard && id &&
-      this.offered(name) && typeof args.toolSummary === 'string', 'unexpected native tool');
-    this.guard = { name, args, id };
+      this.offered(name), 'unexpected native tool');
+    const guard = { name, args, id };
+    if (name === 'search_web') {
+      check(typeof id === 'string' && typeof args.query === 'string' && Object.keys(args).every(key =>
+        key === 'query' || (key === 'domain' && typeof args.domain === 'string')), 'unexpected agy search input');
+      check(!this.announced || equal(this.announced, guard), 'mismatched agy tool announcement');
+    } else {
+      check(typeof args.toolSummary === 'string', 'unexpected native tool');
+    }
+    this.guard = guard;
     return {};
   }
 
   offered(name) {
+    if (name === 'search_web') return this.context.webSearch === true;
     const prefix = 'mcp_fleet_';
     return name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
   }
@@ -328,6 +337,15 @@ export class Job {
         check(this.announced && update.toolCallId === this.announced.id && update.name === this.announced.name,
           'unexpected native tool');
         if (['completed', 'failed'].includes(update.status)) {
+          if (update.name === 'search_web') {
+            check(equal(this.announced, this.guard) &&
+              (update.rawInput === undefined || equal(update.rawInput, this.guard.args)),
+              'mismatched agy tool announcement');
+            const { id, args } = this.guard;
+            this.guard = null;
+            this.announced = null;
+            return { type: 'search', id, input: args };
+          }
           check(update.status === this.announced.expectedStatus, 'unexpected agy tool outcome');
           this.announced = null;
         }
@@ -372,11 +390,15 @@ export class Job {
         this.child.stdin.end();
       } else {
         const delta = this.observe(this.update(event));
-        if (delta?.text) {
-          size += Buffer.byteLength(delta.text);
+        if (delta?.type === 'search' || delta?.text) {
+          size += Buffer.byteLength(delta.text ?? packet(delta));
           check(size <= LIMIT, 'agy response too large');
-          if (blocks.at(-1)?.type !== delta.type) blocks.push({ type: delta.type, text: '' });
-          blocks.at(-1).text += delta.text;
+          if (delta.type === 'search') {
+            blocks.push(delta);
+          } else {
+            if (blocks.at(-1)?.type !== delta.type) blocks.push({ type: delta.type, text: '' });
+            blocks.at(-1).text += delta.text;
+          }
           preview(blocks.length - 1, delta);
         }
       }

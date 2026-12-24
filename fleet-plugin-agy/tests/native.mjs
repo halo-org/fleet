@@ -122,24 +122,50 @@ test('a successful Fleet result cannot become a failed native call', async () =>
   await assert.rejects(job.advance({ text: 'ok', media: [], error: false }), /unexpected agy tool outcome/);
 });
 
-test('MCP must match the root guard except for the native summary', () => {
-  const job = new Job('.', { model: 'test', tools: [{ mcp: { name: 'lookup' } }] });
+function searchJob(webSearch) {
+  const job = new Job('.', { model: 'test', webSearch, tools: [{ mcp: { name: 'search_web' } }] });
   const session = randomUUID();
   job.session = session;
   job.prompted = true;
   const root = { conversationId: session, rootConversationId: session, modelName: 'test-low' };
   job.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
-  const params = { name: 'lookup', _meta: {
+  const guard = (name, args) => job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { name, args, id: 'one' } });
+  const params = { name: 'search_web', _meta: {
     'antigravity.google/conversation_id': session,
     'antigravity.google/root_conversation_id': session,
   } };
   const call = input => job.mcp({ method: 'tools/call', id: 1, params: { ...params, arguments: input } }, {});
+  return { job, guard, call };
+}
+
+test('native search requires a matching hook and cannot authorize a same-name Fleet tool', () => {
+  const { job, guard, call } = searchJob(true);
+  const name = 'search_web';
+  const args = { query: 'squares', domain: 'example.org' };
+  for (const other of ['read_url', 'run_command', 'read_file', 'manage_task', 'mcp_fleet_other']) {
+    assert.throws(() => guard(other, { toolSummary: 'Test' }), /unexpected native tool/);
+  }
+  assert.throws(() => guard(name, { ...args, url: 'example.org' }), /unexpected agy search input/);
+  const update = { name, rawInput: args, toolCallId: 'one' };
+  job.observe({ ...update, sessionUpdate: 'tool_call' });
+  const done = { ...update, sessionUpdate: 'tool_call_update', status: 'completed' };
+  assert.throws(() => job.observe(done), /mismatched agy/);
+  assert.throws(() => guard(name, { query: 'other' }), /mismatched agy/);
+  guard(name, args);
+  assert.throws(() => call(args), /unexpected MCP/);
+  assert.deepEqual(job.observe(done), { type: 'search', id: 'one', input: args });
+  guard('mcp_fleet_search_web', { toolSummary: 'Test' });
+});
+
+test('MCP must match the root guard except for the native summary', () => {
+  const { job, guard, call } = searchJob();
   const input = { n: 2, nested: { toolSummary: 3 } };
   const args = { ...input, toolSummary: 'Test' };
-  const guard = name => job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { name, args, id: 'one' } });
   assert.throws(() => call(input), /unexpected MCP/);
-  assert.throws(() => guard('manage_task'), /unexpected native tool/);
-  guard('mcp_fleet_lookup');
+  assert.throws(() => guard('search_web', args), /unexpected native tool/);
+  const native = { sessionUpdate: 'tool_call', name: 'search_web', rawInput: { query: 'test' }, toolCallId: 'one' };
+  assert.throws(() => job.observe(native), /unexpected native tool/);
+  guard('mcp_fleet_search_web', args);
   assert.throws(() => call(args), /mismatched MCP/);
   assert.throws(() => call({ n: 2 }), /mismatched MCP/);
   call(input);

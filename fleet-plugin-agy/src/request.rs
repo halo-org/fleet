@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields)]
 struct Options {
     thought_level: Option<String>,
+    #[serde(default)]
+    tools: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -34,6 +36,9 @@ pub async fn encode(
 ) -> Result<Vec<u8>, ModelsError> {
     let options: Options = serde_json::from_str(&context.model.config)
         .map_err(|e| crate::error(format!("invalid agy options: {e}")))?;
+    if !options.tools.is_empty() && options.tools != [json!({"type": "web_search"})] {
+        return Err(crate::error("expected only agy web_search in model tools"));
+    }
     let (token, input) = if let Some(previous) = continuation {
         if previous.provenance.provider_id != provider
             || previous.provenance.model_id != context.model.name
@@ -103,16 +108,23 @@ pub async fn encode(
         }
     }
     let id = context.agent_id;
+    let mut scope = fleet_core::JsonObject::from_iter([
+        (
+            "agent".into(),
+            json!(format!("{:016x}{:016x}", id.high, id.low)),
+        ),
+        ("provider".into(), json!(provider)),
+        ("model".into(), json!(context.model.name)),
+        ("thoughtLevel".into(), json!(options.thought_level)),
+        ("system".into(), json!(context.system_prompt)),
+        ("role".into(), json!(context.role_extensions)),
+        ("tools".into(), Value::Array(catalog(&context.tools)?)),
+    ]);
+    if !options.tools.is_empty() {
+        scope.insert("webSearch".into(), Value::Bool(true));
+    }
     Ok(json!({
-        "context": {
-            "agent": format!("{:016x}{:016x}", id.high, id.low),
-            "provider": provider,
-            "model": context.model.name,
-            "thoughtLevel": options.thought_level,
-            "system": context.system_prompt,
-            "role": context.role_extensions,
-            "tools": catalog(&context.tools)?,
-        },
+        "context": scope,
         "token": token,
         "turnEnd": end,
         "messages": messages,

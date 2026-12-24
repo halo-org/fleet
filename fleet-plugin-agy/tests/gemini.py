@@ -192,23 +192,65 @@ def infer(number, request, case):
     return {"text": {3: "ANSWER", 4: "NEXT", 5: "RESTARTED"}[number]}
 
 
+CITATION = "http://127.0.0.1:39192/citation"
+
+
+def search(number, request, enabled):
+    names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
+    assert "mcp_fleet_search_web" in names and ("search_web" in names) == enabled
+    assert names <= {"search_web", "mcp_fleet_search_web", "list_resources", "read_resource", "manage_task"}
+    if number == 1:
+        return {"functionCall": {"name": "search_web", "id": "query-1", "args": {"query": "squares"}}}
+    results = [part["functionResponse"] for item in request["contents"] for part in item["parts"]
+               if "functionResponse" in part]
+    assert results[0]["name"] == "search_web" and results[0]["id"] == "query-1"
+    output = results[0]["response"]["output"]
+    assert "Mock summary" in output and CITATION in output
+    if number == 2:
+        return {"functionCall": {"name": "mcp_fleet_search_web", "id": "fleet-1",
+                                 "args": {"n": 49, "toolSummary": "Square it"}}}
+    assert len(results) == 2 and results[1]["name"] == "mcp_fleet_search_web"
+    assert results[1]["response"]["error"].endswith("Too large")
+    if number == 4:
+        assert "FOLLOW_UP" in str(request["contents"])
+        return {"text": "NEXT"}
+    return {"text": "ANSWER"}
+
+
 async def run(case):
-    count = titles = 0
+    count = titles = searches = 0
 
     async def gemini(reader, writer):
-        nonlocal count, titles
+        nonlocal count, titles, searches
         try:
             lines = (await reader.readuntil(b"\r\n\r\n")).decode().lower().split("\r\n")
             headers = dict(line.split(": ", 1) for line in lines[1:] if line)
-            assert ":streamgeneratecontent?alt=sse" in lines[0]
             assert headers["x-goog-api-key"] == "offline_dummy"
             request = json.loads(await reader.readexactly(int(headers["content-length"])))
             assert "PERSONAL_MARK" not in str(request)
             print("Native destination:", lines[0])
+            if "gemini-3.1-flash-lite:generatecontent" in lines[0]:
+                assert case == "search" and count == 1
+                assert request["tools"] == [{"googleSearch": {}}]
+                assert request["contents"][0]["parts"] == [{"text": "squares"}]
+                searches += 1
+                writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
+                writer.write(packet({"candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Mock summary"}]},
+                    "finishReason": "STOP",
+                    "groundingMetadata": {"groundingChunks": [{"web": {"uri": CITATION, "title": "Source"}}]},
+                }]}))
+                await writer.drain()
+                writer.close()
+                return
+            assert ":streamgeneratecontent?alt=sse" in lines[0]
             if request.get("tools"):
                 assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
-                part = infer(count, request, case)
+                if case in ("search", "denied"):
+                    part = search(count, request, case == "search")
+                else:
+                    part = infer(count, request, case)
                 if case == "forbidden":
                     assert count == 1
                     part = {"functionCall": {"name": "list_resources", "id": "denied", "args": {}}}
@@ -246,7 +288,7 @@ async def run(case):
                     "name": "mcp_fleet_square", "id": "gem-4",
                     "args": {"n": 49, "toolSummary": "Square another"},
                 }})
-            if n == 4:
+            if n == 4 and case == "turns":
                 body["candidates"][0]["content"]["parts"].insert(0, {"thought": True, "text": "THOUGHT_MARK"})
             if n == 6:
                 del body["usageMetadata"]
@@ -291,7 +333,7 @@ async def run(case):
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
         if case in ("ready", "replace"):
             expected = [[]]
-        if case == "held":
+        if case in ("held", "search"):
             expected.append([])
         if case == "turns":
             expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])
@@ -299,9 +341,10 @@ async def run(case):
         print("ACP prompt media hashes:", expected)
         print("Titles:", titles)
         assert titles == sessions
-        assert count == (7 if case == "turns" else sessions)
+        assert searches == (1 if case == "search" else 0)
+        assert count == {"turns": 7, "search": 4}.get(case, sessions)
         await drained()
 
 
-for case in ("ready", "replace", "steer", "held", "turns", "cold", "forbidden"):
+for case in ("search", "denied", "ready", "replace", "steer", "held", "turns", "cold", "forbidden"):
     asyncio.run(run(case))
