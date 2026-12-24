@@ -4,17 +4,22 @@ import { InvalidContinuation } from './history.mjs';
 
 export class ContextTooLong extends Error {}
 
-function start(block, gate) {
+function start(block, session) {
   switch (block.type) {
     case 'text': return { type: 'text_start' };
     case 'thinking':
     case 'redacted_thinking': return { type: 'reasoning_start' };
-    case 'tool_use': return { type: 'tool_start', id: block.id, tool: gate.index(block.name) };
+    case 'tool_use':
+      if (block.name === 'WebSearch' && session.allowedTools.includes(block.name)) {
+        return { type: 'search_start', id: block.id };
+      }
+      return { type: 'tool_start', id: block.id, tool: session.gate.index(block.name) };
     default: throw new StepError('Unsupported Claude output');
   }
 }
 
-function delta(type, update, emit) {
+function delta({ type, name }, update, emit) {
+  if (name === 'WebSearch' && type === 'tool_use' && update.type === 'input_json_delta') return;
   if ((type === 'text' && update.type === 'text_delta') ||
       (type === 'thinking' && update.type === 'thinking_delta') ||
       (type === 'tool_use' && update.type === 'input_json_delta')) {
@@ -30,25 +35,44 @@ function updateUsage(usage, update) {
   }
 }
 
+function auxiliaryUsage(session, result) {
+  const previous = session.totals;
+  const totals = {};
+  const extra = {};
+  for (const [key, field] of Object.entries({
+    input_tokens: 'inputTokens', output_tokens: 'outputTokens',
+    cache_read_input_tokens: 'cacheReadInputTokens', cache_creation_input_tokens: 'cacheCreationInputTokens',
+  })) {
+    totals[key] = Object.values(result.modelUsage).reduce((sum, model) => sum + model[field], 0);
+    extra[key] = previous ? Math.max(0, totals[key] - (previous[key] ?? 0) - result.usage[key]) : 0;
+  }
+  session.totals = totals;
+  return extra;
+}
+
 export async function consume(session, previous, emit) {
   const { query, gate } = session;
   let message, active, completed, stop, apiError;
   const blocks = [];
-  const usage = {};
+  const usage = [];
+  const ids = new Set(previous?.ids);
+  const searches = new Set();
+  let model;
   let index = 0;
   let stopped = false;
+  let searched = false;
   const calls = [];
   while (true) {
     const { value: m, done } = await query.next();
     check(!done, 'Incomplete Claude query');
     const heartbeat = m.type === 'tool_progress' && m.heartbeat === true && m.session_id === session.id &&
-      !m.subagent_type && !m.subagent_retry && [...calls, ...(previous?.calls ?? [])].some(call =>
-        call.id === m.parent_tool_use_id && call.name === m.tool_name);
+      !m.subagent_type && !m.subagent_retry && ((m.tool_name === 'WebSearch' && searches.has(m.parent_tool_use_id)) ||
+        [...calls, ...(previous?.calls ?? [])].some(call => call.id === m.parent_tool_use_id && call.name === m.tool_name));
     check((!m.parent_tool_use_id || heartbeat) && !m.aborted && !m.supersedes?.length && !m.abandoned_blocks &&
       !['compact_boundary', 'model_refusal_fallback'].includes(m.subtype), 'Unexpected Claude stream');
     if (m.type === 'system' && m.subtype === 'init') {
       check(!message && m.claude_code_version === CLAUDE_CODE_VERSION &&
-        equal(m.tools.toSorted(), gate.options.allowedTools.toSorted()), 'Unexpected Claude version or tools');
+        equal(m.tools.toSorted(), session.allowedTools.toSorted()), 'Unexpected Claude version or tools');
       session.initialized = true;
     } else if (m.type === 'result') {
       if (m.terminal_reason === 'prompt_too_long') throw new ContextTooLong();
@@ -60,7 +84,13 @@ export async function consume(session, previous, emit) {
         `Claude Code: ${apiError ?? m.subtype}`);
       check(stopped && !calls.length && stop === 'end_turn' && m.stop_reason === stop &&
         m.terminal_reason === 'completed' && m.session_id === session.id, 'Unexpected Claude stop');
+      if (session.allowedTools.includes('WebSearch')) usage.unshift(auxiliaryUsage(session, m));
       break;
+    } else if (m.type === 'user' && searches.size) {
+      check(m.session_id === session.id && !m.tool_use_result?.detachedToolCall &&
+        m.message.content.every(block => block.type === 'tool_result' && searches.delete(block.tool_use_id)),
+        'Unexpected Claude search result');
+      blocks.push({ type: m.type, uuid: m.uuid, content: m.message.content });
     } else if (m.type === 'assistant') {
       if (m.error || m.message.model === '<synthetic>') {
         apiError = m.error ?? 'synthetic assistant';
@@ -69,25 +99,33 @@ export async function consume(session, previous, emit) {
       check(m.session_id === session.id && m.message.id === message?.id && active &&
         !completed && m.message.content.length === 1, 'Unexpected Claude assistant');
       completed = m.message.content[0];
-      blocks.push({ uuid: m.uuid, content: completed });
+      blocks.push({ type: m.type, uuid: m.uuid, content: m.message.content });
     } else if (m.type === 'stream_event') {
-      check(session.initialized && !stopped, 'Unexpected Claude inference');
       const event = m.event;
+      if (stopped && searched && !searches.size && event.type === 'message_start') {
+        message = stop = null;
+        index = 0;
+        stopped = searched = false;
+      }
+      check(session.initialized && !stopped, 'Unexpected Claude inference');
       switch (event.type) {
         case 'message_start':
-          check(!message, 'Multiple Claude messages');
+          check(!message && !searches.size, 'Unexpected Claude message');
           gate.start();
           message = event.message;
-          updateUsage(usage, message.usage);
+          model ??= message.model;
+          check(message.model === model, 'Claude model changed during search');
+          usage.push({});
+          updateUsage(usage.at(-1), message.usage);
           break;
         case 'content_block_start':
           check(message && !active && event.index === index, 'Unexpected Claude block');
           active = event.content_block;
-          emit(start(active, gate));
+          emit(start(active, session));
           break;
         case 'content_block_delta':
           check(active && event.index === index, 'Unexpected Claude delta');
-          delta(active.type, event.delta, emit);
+          delta(active, event.delta, emit);
           break;
         case 'content_block_stop':
           check(active && completed?.type === active.type && event.index === index &&
@@ -95,8 +133,16 @@ export async function consume(session, previous, emit) {
           if (completed.type === 'tool_use') {
             const { id, name, input } = completed;
             check(id, 'Missing Claude tool ID');
-            calls.push({ id, name, input });
-            emit({ type: 'tool_use', id, tool: gate.index(name), input });
+            check(!ids.has(id), 'Reused Claude tool ID');
+            ids.add(id);
+            if (name === 'WebSearch') {
+              searched = true;
+              searches.add(id);
+              emit({ type: 'search', id, input });
+            } else {
+              calls.push({ id, name, input });
+              emit({ type: 'tool_use', id, tool: gate.index(name), input });
+            }
           } else {
             emit(completed);
           }
@@ -104,14 +150,15 @@ export async function consume(session, previous, emit) {
           index++;
           break;
         case 'message_delta':
-          updateUsage(usage, event.usage);
+          updateUsage(usage.at(-1), event.usage);
           stop = event.delta.stop_reason;
           break;
         case 'message_stop':
-          check(!apiError && !active && blocks.length && blocks.length === index, 'Incomplete Claude response');
+          check(!apiError && !active && index, 'Incomplete Claude response');
           stopped = true;
+          if (calls.length || searched) check(stop === 'tool_use', 'Unexpected Claude tool stop');
           if (calls.length) {
-            check(stop === 'tool_use', 'Unexpected Claude tool stop');
+            check(!searches.size, 'Claude proposed Fleet tools with an unfinished WebSearch');
             gate.hold(calls);
           }
           break;
@@ -119,5 +166,5 @@ export async function consume(session, previous, emit) {
     }
     if (stopped && calls.length) break;
   }
-  return { calls, blocks, model: message.model, usage };
+  return { calls, blocks, model, usage };
 }

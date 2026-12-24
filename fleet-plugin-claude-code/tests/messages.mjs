@@ -11,6 +11,18 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
 assert.equal(process.cwd(), process.env.HOME);
+const target = listen(() => assert.fail('Claude connected to a search result'));
+target.listen(0, '127.0.0.1');
+await once(target, 'listening');
+const url = `https://127.0.0.1:${target.address().port}/result`;
+const search = { name: 'WebSearch', id: 'toolu_search', input: { query: 'squares' } };
+const hosted = [
+  { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: search.input },
+  { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [
+    { type: 'web_search_result', title: 'Squares', url, encrypted_content: 'dummy', page_age: null },
+  ] },
+  'Found',
+];
 const requests = [];
 const square = { name: 'mcp__fleet__square', id: 'toolu_square', input: { n: 17 } };
 const two = { ...square, id: 'toolu_two', input: { n: 2 } };
@@ -35,7 +47,8 @@ const server = createServer(async (req, res) => {
   send('message_start', { message: {
     type: 'message', role: 'assistant', model: body.model, id: `msg_${requests.length}`,
     content: [], stop_reason: null, usage: {
-      input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 17, cache_creation_input_tokens: 13,
+      input_tokens: 10, output_tokens: 1,
+      cache_read_input_tokens: blocks[0] === 'QUEUED' ? null : 17, cache_creation_input_tokens: 13,
     },
   } });
   if (blocks[0] === 'pause') {
@@ -43,6 +56,11 @@ const server = createServer(async (req, res) => {
     return;
   }
   for (const [index, block] of blocks.entries()) {
+    if (block.type === 'web_search_tool_result') {
+      send('content_block_start', { index, content_block: block });
+      send('content_block_stop', { index });
+      continue;
+    }
     if (block.thinking) {
       send('content_block_start', { index, content_block: { type: 'thinking', thinking: '', signature: '' } });
       send('content_block_delta', { index, delta: { type: 'thinking_delta', thinking: block.thinking } });
@@ -54,13 +72,13 @@ const server = createServer(async (req, res) => {
     if (index && block.id) await wait(block === three ? 31_000 : 300);
     const plain = typeof block === 'string';
     send('content_block_start', { index, content_block: plain ? { type: 'text', text: '' }
-      : { type: 'tool_use', id: block.id, name: block.name, input: {} } });
+      : { type: block.type ?? 'tool_use', id: block.id, name: block.name, input: {} } });
     send('content_block_delta', { index, delta: plain ? { type: 'text_delta', text: block }
       : { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
     send('content_block_stop', { index });
   }
   send('message_delta', { delta: {
-    stop_reason: blocks.some(b => b.id) ? 'tool_use' : 'end_turn', stop_sequence: null,
+    stop_reason: blocks.some(b => b.id && !b.type) ? 'tool_use' : 'end_turn', stop_sequence: null,
   }, usage: { input_tokens: null, cache_read_input_tokens: null, cache_creation_input_tokens: null, output_tokens: 35 } });
   send('message_stop');
   res.end();
@@ -113,6 +131,7 @@ const restart = listen(async socket => {
   const cli = all.find(p => p.parent === worker.pid);
   assert.equal(cli.group, worker.pid);
   killed = cli.pid;
+  process.kill(cli.local, 'SIGSTOP');
   process.kill(worker.local, 'SIGKILL');
   await gone(worker.pid);
   const files = globSync('.claude/projects/*/*.jsonl');
@@ -195,6 +214,17 @@ for (const body of requests.slice(-2)) {
   assert.deepEqual(results.map(b => [b.tool_use_id, b.content[0].text]), [[square.id, 'once']]);
 }
 
+replies.push([search], hosted, ['answer'], ['summary']);
+await run('web_search');
+const [offered, backend, answer, compact] = requests.slice(-4);
+assert.deepEqual(offered.tools.map(t => t.name).sort(), ['WebSearch', 'mcp__fleet__math__square']);
+assert.deepEqual(backend.tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }]);
+assert.match(JSON.stringify(backend.messages), /squares/);
+const found = blocks(answer).find(b => b.type === 'tool_result');
+assert.equal(found.tool_use_id, search.id);
+assert(found.content.includes(url));
+assert.deepEqual(compact.tools, []);
+
 const checkpoint = frame => JSON.parse(frame.token).checkpoint;
 const resultOf = (call, output) => ({ kind: 'result', id: call.id, is_error: false, content: say(output).content });
 const manifest = 'private/node_modules/@anthropic-ai/claude-agent-sdk/package.json';
@@ -257,6 +287,30 @@ assert.equal(requests.length, count);
 assert.equal((await step(request, 'overflow')).kind, 'context_too_long');
 assert.equal((await step(request, square, { ...two, name: 'Bash' })).kind, 'other');
 assert.equal((await step(request, { ...two, name: 'Bash' })).kind, 'other');
+assert.equal((await step(request, search)).kind, 'other');
+const enabled = { ...request, web_search: true };
+assert.equal((await step(enabled, { ...two, name: 'WebFetch', input: { url, prompt: 'read' } })).kind, 'other');
+assert.equal((await step(enabled, { ...two, name: 'Bash' })).kind, 'other');
+replies.push([search], hosted, [square]);
+const searched = await step(enabled);
+assert(searched.token, JSON.stringify(searched));
+const follow = { ...request, continuation: searched.token, input: [resultOf(square, '289')] };
+assert.equal((await step(follow)).kind, 'invalid_continuation');
+const done = await step({ ...follow, web_search: true }, 'done');
+assert.equal(checkpoint(done).session, checkpoint(searched).session);
+assert.deepEqual(blocks(requests.at(-1)).filter(b => b.type === 'tool_result').map(b => b.tool_use_id),
+  [search.id, square.id]);
+const again = await step({ ...enabled, continuation: done.token, input: [say('next')] }, 'next');
+assert.equal(checkpoint(again).session, checkpoint(done).session);
+assert.equal(again.usage.reduce((sum, message) => sum + message.output_tokens, 0), 35);
+assert.match((await step(enabled, square, search)).message, /unfinished WebSearch/);
+replies.push([search, square], hosted);
+const mixed = await step(enabled);
+assert.deepEqual(checkpoint(mixed).calls, [{ id: square.id, async: true }]);
+const combined = await step({ ...enabled, continuation: mixed.token, input: follow.input }, 'mixed');
+assert.equal(checkpoint(combined).session, checkpoint(mixed).session);
+assert.deepEqual(blocks(requests.at(-1)).filter(b => b.type === 'tool_result').map(b => b.tool_use_id),
+  [search.id, square.id]);
 const beforeSteer = await step(request, square);
 const steered = await step({ ...request, continuation: beforeSteer.token,
   input: [resultOf(square, 'committed'), say('steering')] }, 'answer');
@@ -281,4 +335,5 @@ child.stdin.end();
 assert.equal((await once(child, 'exit'))[0], 0);
 assert.equal(replies.length, 0);
 server.close();
+target.close();
 console.log('Claude Code loopback checks passed');

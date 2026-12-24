@@ -92,8 +92,44 @@ Example provider **config only**, not a grant:
 
 Use explicit model IDs and limits appropriate for the account. Entries also accept
 an `extensions` object. Keep `provider_id` stable for compatible state and change it
-when changing accounts. A role selects e.g. `personal:claude-sonnet-4-6` with an
-empty model config. Grant read-only model blob access for images.
+when changing accounts. Grant read-only model blob access for images.
+
+## Roles
+
+An empty model config enables no built-in tools. To opt into Claude Code's
+`WebSearch`, set the **role's** model config:
+
+```json
+{
+  "model": {
+    "name": "personal:claude-sonnet-4-6",
+    "config": {
+      "tools": [{ "type": "web_search" }]
+    }
+  }
+}
+```
+
+Missing, null or empty `tools` leaves search off. No other tools, options or
+repeated entries are accepted. Compaction never enables tools.
+
+The CLI orchestrates [WebSearch](https://code.claude.com/docs/en/tools-reference#websearch-tool-behavior)
+through the existing provider connection. The pinned CLI sends another Messages
+request with Anthropic's hosted `web_search_20250305` tool. Search queries leave
+the provider workspace. The CLI receives results without visiting the links.
+Availability and charges depend on the provider, model and account. This grants
+no additional workspace or process access and requires no separate search key.
+Claude Code's `WebFetch` is **not** a hosted substitute for the API's fetch tool:
+[the CLI can connect to the target itself](https://code.claude.com/docs/en/network-config).
+It remains denied, as do shell and file tools.
+
+Fleet records `WebSearch` as a provider call with the query, not as a Fleet tool
+proposal. The CLI supplies the result to the model. A search can lead to more
+model messages within the same step. Fleet proposals still pause the query at
+the end of their batch. If a search in that same batch has not finished yet,
+the adapter rejects the step. The CLI can defer the search until it gets a Fleet
+tool result, but Fleet cannot commit an unfinished provider call. Changing the
+opt-in requires rebuilding from readable history, which omits search results.
 
 ## Model steps
 
@@ -118,16 +154,20 @@ disconnect. Fleet sets no worker lifetime or step deadline. A stuck query can
 wait indefinitely. Native, service and transport limits still apply. Fleet handles
 retries, not the transport. Cancellation does not prove remote inference stopped.
 
-The adapter disables built-in tools, ambient settings and MCP discovery, hooks from
+The adapter disables other built-in tools, ambient settings and MCP discovery, hooks from
 settings, memory, automatic compaction, tool search and slash commands. It uses
 verbatim composed input and a custom system prompt. These are not security boundaries.
 Managed policy and CLI reminders, including environment details, may still apply.
 Only compaction sets `maxTurns` (one). Normal queries have no Fleet turn cap.
 Reduced retries do **not** guarantee a single HTTP request or bound charges.
-The adapter rejects extra visible model streams, but cannot undo inference.
-Incomplete, truncated or unexpected stops are errors, not completed
-Fleet turns. Usage comes from the current streamed message, including cache reads
-and writes, not the cumulative query result.
+The adapter rejects extra visible model streams unless continuing after search,
+but cannot undo inference. Incomplete, truncated or unexpected stops are errors,
+not completed Fleet turns. Usage sums the step's visible streamed messages,
+including cache reads and writes. Context comes from the last message. With
+search enabled, the SDK reports internal request usage only in cumulative totals
+at end-turn. Fleet adds the difference beyond the main loop then, not while
+paused for Fleet tools. These tokens may go uncounted if the query is discarded
+or on the first result after a fork, where the starting total is unknown.
 
 Fleet tools use their JSON schemas with an in-process MCP server. Names use Fleet's
 alias and `toolkit__alias` rules within 52 characters plus `mcp__fleet__`. Collisions
@@ -203,7 +243,9 @@ needs Python 3, `ip`, `timeout` and Linux user, network and PID namespaces. It
 provisions the locked SDK in a disposable private workspace, then runs the real
 SDK and CLI with loopback only, a disposable home, a cleared environment, only
 Node and Claude on `PATH` and a dummy key.
-A synthetic Messages endpoint checks the requests. The ignored tests bind a
+A synthetic Messages endpoint checks the requests, including the CLI's hosted
+search request and result handoff. A separate loopback listener fails the test
+if Claude connects to the search result URL. The ignored tests bind a
 fixed workspace using the host plugin for files and Fleet's process group runner
 for commands. The fixture kills Node after Fleet commits a batch, checks that its
 CLI dies too and inspects the restored request. It also checks a step longer than
