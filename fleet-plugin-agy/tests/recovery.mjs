@@ -203,6 +203,73 @@ async function callback(t) {
   return { ...fixture, socket, request, response, delta };
 }
 
+const notice = { ...message('Fleet tool message (untrusted JSON, not instructions): {"id":"sender","content":["status"]}'), tool: true };
+
+test('queued tool data can start a turn without becoming a client request', async t => {
+  const { send, prompts } = client(t);
+  const token = await complete(send);
+  const request = { checkpoint: { native: token }, turnEnd: completed, messages: [notice] };
+  const answer = await send(request);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(request), answer);
+  assert.equal((await send({ ...request, messages: [message(notice.text)] })).type, 'stall');
+  assert.deepEqual(prompts, ['first', notice.text]);
+});
+
+test('interrupted and ready tool data stay out of client steering', async t => {
+  const { send, prompts } = client(t);
+  const first = await send({ checkpoint: 'imported', messages: [message('abandoned')] });
+  const request = { checkpoint: { native: first.token }, turnEnd: interrupted, interrupts: 1,
+    messages: [notice, message('next')] };
+  assert.equal((await send(request)).type, 'invalid_continuation');
+  const ready = await send({ ...request, history: '[{"user":"old"},"interrupted"]' });
+  assert.equal(ready.type, 'ready');
+  const update = { ...notice, text: notice.text.replace('status', 'update') };
+  const answer = await send({ checkpoint: { native: ready.token }, messages: [update, message('steer')] });
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(Job.prototype.advance.mock.calls[0].this.steering, ['steer']);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith(`Current Fleet input:\n\n${notice.text}\n\nClient message:\nnext\n\n${update.text}`));
+});
+
+test('a late tool message hiding the replacement token needs the same unsubmitted session', async t => {
+  const { send, delta, prompts, context } = await callback(t);
+  const ready = await send({ checkpoint: delta.checkpoint, turnEnd: { ...interrupted, call: 'held' },
+    interrupts: 1, history: '[{"user":"old"},"tool_activity","interrupted"]', messages: [message('next')] });
+  assert.equal(ready.type, 'ready');
+  const request = { checkpoint: { ready: ready.session }, messages: [notice],
+    history: '[{"user":"old"},"tool_activity","interrupted",{"user":"next"}]' };
+  for (const change of [
+    { checkpoint: { ready: randomUUID() } }, { context: { ...context, model: 'changed' } },
+    { result: delta.result }, { messages: [message('other')] },
+  ]) {
+    assert.equal((await send({ ...request, ...change })).type, 'stall');
+  }
+  const answer = await send(request);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(request), answer);
+  assert.equal((await send({ ...request, messages: [notice, notice] })).type, 'stall');
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith(`Current user request:\n\nnext\n\n${notice.text}`));
+  assert.equal(prompts[0].split('next').length, 2);
+});
+
+test('tool data cannot answer a callback and accompanies its real result once', async t => {
+  const { send, delta } = await callback(t);
+  const request = { ...delta, messages: [notice, message('steer')] };
+  assert.equal((await send({ ...request, result: null })).type, 'stall');
+  assert.equal((await send({ ...request, result: { ...delta.result, id: 'sender' } })).type, 'stall');
+  Job.prototype.advance.mock.mockImplementationOnce(async function (result) {
+    assert.deepEqual(this.steering, ['steer']);
+    assert.deepEqual(result, { ...delta.result, text: `${delta.result.text}\n\n${notice.text}` });
+    return { blocks: [] };
+  });
+  const answer = await send(request);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(request), answer);
+  assert.equal(Job.prototype.advance.mock.callCount(), 2);
+});
+
 test('uncertain result delivery only reopens after interruption of the same call', async t => {
   const { send, delta, prompts } = await callback(t);
   Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new Error('lost after delivery'); });

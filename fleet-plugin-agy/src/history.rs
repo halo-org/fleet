@@ -39,6 +39,7 @@ pub fn split(input: &[ModelInput]) -> (&[ModelInput], &[ModelInput]) {
 #[serde(rename_all = "snake_case")]
 pub enum Checkpoint {
     Native(String),
+    Ready(String),
     Earlier(String),
     Interrupted {
         anchor: String,
@@ -131,13 +132,14 @@ fn background(prefix: &[ModelInput]) -> BTreeMap<&str, usize> {
     calls
 }
 
-/// The earliest call needed to identify a late result in the delta.
+/// The earliest background call behind a late result or tool message in the delta.
 pub fn hidden_call(prefix: &[ModelInput], delta: &[ModelInput]) -> Option<usize> {
     let calls = background(prefix);
     delta
         .iter()
         .filter_map(|item| match item {
             ModelInput::ToolResult(result) => calls.get(result.call_id.as_str()).copied(),
+            ModelInput::User((MessageOrigin::ToolCall(id), _)) => calls.get(id.as_str()).copied(),
             _ => None,
         })
         .min()

@@ -337,17 +337,19 @@ send media again with history.
 
 The ordered, committed suffix after the checkpoint determines what is live. The adapter
 never reads the queue or infers interruption from the text or status of a tool
-result. The first turn end closes the checkpoint's turn. Only client input
-after the last turn end belongs to the new prompt.
+result. The first turn end closes the checkpoint's turn. Only input after
+the last turn end belongs to the new prompt.
 
-Fleet commits a call's pending messages immediately before its final result,
-including when settling an interrupt. For a live callback, agy appends text
-messages from that call to its MCP result as untrusted JSON, never as client
-steering. Tool messages with attachments, messages without a matching live
-result and late results stall rather than starting a prompt or answering a
-second time. To use that data, reconcile effects and switch to a provider
-that supports it. To abandon the turn, [interrupt and give a new client
-prompt](#when-recovery-stalls).
+Fleet can consume a message from a tool before its result, for example a
+queued send to the same agent. Fleet can also wrap a detached call's late
+result as a tool message. agy quotes standalone text with the originating
+call ID as untrusted JSON. It can arrive alone or alongside a client request.
+At `ready` it joins the pending prompt. At a held callback it accompanies
+the real MCP reply. It never supplies a callback result or client steering.
+Pending messages committed immediately before their own final result stay
+in that result. Tool messages with attachments and raw late results still
+stall. Reconcile effects and switch providers to use unsupported data, or
+[interrupt and give a new client prompt](#when-recovery-stalls).
 
 - **No boundary:** client text after a `ready` checkpoint or a matching held
   result automatically steers the active turn. The next root `PreInvocation`
@@ -440,8 +442,10 @@ checkpoint and a readable bounded transcript, leaving the subsequent results,
 boundaries and other input intact. If a late result in that suffix needs
 an earlier detach or async call for identification, compact only up to a
 response before that evidence. A late result may also cause Fleet to omit
-the latest continuation. For an unsubmitted `ready` or a reset at `ready`,
-the interrupted session ID can then identify the checkpoint in the journal.
+the latest continuation. If a wrapped late result arrives at `ready`, the
+session ID must match the unsubmitted journal and the context must still
+match. For an interrupted `ready` or a reset at `ready`, the interrupted
+session ID can identify the checkpoint in the journal.
 If a prior compaction makes results ambiguous, ask Fleet to rebuild before
 recompacting. This shortens Fleet input, not native
 context. No custom summarization or changes to stored messages. When switching
