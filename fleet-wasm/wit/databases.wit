@@ -1,0 +1,21 @@
+/// Database operations for tools with database access.
+interface databases {
+    use types.{json-object};
+
+    /// The operation to run in place of the tool output.
+    variant operation {
+        /// Create a database owned by the calling agent. Returns its bearer URI as text.
+        create,
+        /// Run {database, sql, params?, wait?}. Returns a JSON object as text and structured content.
+        sql(json-object),
+    }
+
+    /// Supply the final tool result instead of writing to the execution stream. Close the
+    /// empty stream to start the operation. The host releases the instance before waiting.
+    /// The driving call and nested path identify one operation across retries.
+    delegate: func(request: operation) -> result<_, string>;
+}
+
+world database-host {
+    import databases;
+}

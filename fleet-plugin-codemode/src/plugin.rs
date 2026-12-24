@@ -209,6 +209,7 @@ impl setup::Guest for CodeMode {
     async fn requirements() -> Result<RequiredAccess, String> {
         Ok(RequiredAccess {
             blobs: true,
+            databases: false,
             http: Vec::new(),
             websockets: Vec::new(),
             filesystem: Vec::new(),

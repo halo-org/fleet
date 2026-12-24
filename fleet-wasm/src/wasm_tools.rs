@@ -27,12 +27,13 @@ const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
 
 /// A WebAssembly tool provider.
 ///
-/// Clones share the provider's tool list. An execution keeps its instance until the call's output
-/// or until its stream is dropped.
+/// Clones share the provider's tool list. Delegating a result releases the instance before
+/// the host starts the operation.
 #[derive(Clone)]
 pub struct WasmTools {
     call_state: Option<crate::WasmCallState>,
     list: WasmToolList,
+    databases: Option<crate::WasmDatabases>,
     blobs: Option<crate::WasmBlobs>,
     roles: Option<crate::WasmRoles>,
     skills: Option<crate::WasmSkills>,
@@ -55,6 +56,7 @@ impl WasmTools {
     ) -> Result<Self, WasmError> {
         Ok(Self {
             list: WasmToolList::default(),
+            databases: None,
             call_state: None,
             blobs: None,
             roles: None,
@@ -68,6 +70,10 @@ impl WasmTools {
 
     pub(crate) fn set_call_state(&mut self, state: Option<crate::WasmCallState>) {
         self.call_state = state;
+    }
+
+    pub(crate) fn set_databases(&mut self, databases: Option<crate::WasmDatabases>) {
+        self.databases = databases;
     }
 
     pub(crate) fn set_blobs(&mut self, blobs: Option<crate::WasmBlobs>) {
@@ -183,15 +189,25 @@ impl WasmTools {
                     Ok::<_, WasmError>(())
                 })
                 .await
-                .map_err(WasmError::runtime)?
+                .map_err(WasmError::runtime)??;
+            let database = store.data_mut().database().take();
+            drop(store);
+            match database {
+                Some(call) => call
+                    .execute()
+                    .await
+                    .transpose()
+                    .map(|output| output.map(ToolEvent::Output)),
+                None => Ok(None),
+            }
         };
-        let errors = stream::once(run)
-            .filter_map(|result| future::ready(result.err().map(Err)))
+        let completion = stream::once(run)
+            .filter_map(|result| future::ready(result.transpose()))
             .boxed();
         let tools = self.clone();
         let context = context.clone();
 
-        stream::select(receiver, errors).then(move |event| {
+        stream::select(receiver, completion).then(move |event| {
             let tools = tools.clone();
             let context = context.clone();
             async move {
@@ -269,6 +285,10 @@ impl WasmTools {
         if !executing {
             return store;
         }
+        *store.data_mut().database() = self
+            .databases
+            .as_ref()
+            .map(|host| host.for_call(context.agent_id, context.call_id.clone()));
         store.data_mut().set_roles(
             self.roles
                 .as_ref()
@@ -362,6 +382,7 @@ impl StreamConsumer<WasmState> for EventConsumer {
         let mut event = None;
         source.read(&mut store, &mut event)?;
         if let Some(event) = event {
+            *store.data_mut().database() = None;
             let event = event
                 .map_err(WasmError::from_tool)
                 .and_then(|event| match event {

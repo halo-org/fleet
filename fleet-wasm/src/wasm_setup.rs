@@ -12,6 +12,8 @@ use crate::{WasmCommand, WasmProcessAccess, bindings::setup::exports::fleet::pro
 pub struct WasmRequirements {
     /// Whether model and tool calls need blobs.
     pub blobs: bool,
+    /// Whether tools need database access.
+    pub databases: bool,
     /// Origins that outgoing HTTP requests use, as written.
     pub http: Vec<String>,
     /// Origins that outgoing WebSocket connections use, as written.
@@ -93,6 +95,7 @@ impl From<setup::RequiredAccess> for WasmRequirements {
     fn from(requirements: setup::RequiredAccess) -> Self {
         Self {
             blobs: requirements.blobs,
+            databases: requirements.databases,
             http: requirements.http,
             websockets: requirements.websockets,
             filesystem: requirements

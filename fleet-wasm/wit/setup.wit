@@ -70,6 +70,8 @@ interface setup {
     record required-access {
         /// Whether model and tool calls need blobs.
         blobs: bool,
+        /// Whether tool calls need database access.
+        databases: bool,
         /// Origins that outgoing HTTP requests use, in the grammar of the HTTP grant.
         http: list<string>,
         /// Origins that outgoing WebSockets use, in the grammar of the WebSocket grant.

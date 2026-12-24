@@ -167,6 +167,7 @@ optional `name`:
 {
   "requirements": {
     "blobs": true,
+    "databases": false,
     "http": ["https://api.openai.com"],
     "websockets": [],
     "filesystem": [],
@@ -283,6 +284,7 @@ plugin whose providers to describe:
       "name": "work",
       "current": {
         "blobs": false,
+        "databases": false,
         "http": [],
         "websockets": [],
         "filesystem": [],
@@ -301,6 +303,7 @@ plugin whose providers to describe:
       },
       "proposed": {
         "blobs": true,
+        "databases": false,
         "http": [],
         "websockets": [],
         "filesystem": [],
@@ -744,7 +747,7 @@ sandbox's provider. Answers are kept in memory only.
 testing clients and changes. It reads `config.json` from the directory in the usual
 format and keeps every store in memory, so each start is fresh. Bundled plugins must
 be local, and plugins cannot be installed or previewed from URLs. Providers may use
-only capabilities provided by Fleet: blobs,
+only capabilities provided by Fleet: blobs, in-memory agent databases,
 credentials, workers, roles, skills, agents, tool calls, the registry and workspace providers. Providers
 approved for HTTP, WebSocket, filesystem or process access are rejected, whether they are
 written through the API or stored on startup. Plugins that only import those
@@ -1978,6 +1981,45 @@ subscriptions end, and reads of a deleted agent return 404.
 
 The deleted rows are removed, not hidden. The database does not overwrite freed pages, so their
 bytes can remain in `fleet.db` until the pages are reused.
+
+## Agent databases
+
+The [SQL plugin](../fleet-plugin-sql) provides `create_database` and `sql`,
+including atomic waits and claims. Approve `"databases": true` only for trusted
+providers. It grants [the host interface](../fleet-wasm/wit/databases.wit), not
+filesystem access. Existing providers default to no grant. A database URI is a
+bearer secret usable by unrelated agents with SQL access. No client API is needed.
+
+The creating **agent** owns the database, independently of the call, workspace,
+turn or provider. [Deleting the agent's tree](#deleting-agents) revokes the URI
+in the deletion transaction, even for other trees. In-flight writes can finish;
+parked callers in other trees receive a tool error. File cleanup is asynchronous
+and resumes after restart. Deleting a caller does not delete databases it merely
+used or undo its writes. Deletion does not securely erase disk pages or backups.
+
+### Deployment and backups (format 17)
+
+Stop Fleet and back up the data directory before upgrading. Format 17 records
+ownership and cleanup in `fleet.db` (redb). Older binaries cannot open it. For
+older stores also see [format 16](#upgrading-to-format-16). Rebuild the server
+and **all** plugins exporting `setup` or importing `agents` together, including
+installed components. `required-access` gains `databases` and `spawn` takes an
+optional prompt. [Build commands](#upgrading-the-child-interfaces) include the
+SQL plugin. Update remote pins, locks and grants before resuming work.
+
+SQLite is bundled into the server. `fleet.db.databases/` beside `fleet.db` is
+created on demand. Each database directory contains `main`, `receipts` and
+possibly recovery journals. Use one Fleet process and a private persistent
+local filesystem with reliable locking, sync and atomic deletion. Keep the entire
+directory on one volume, outside agent workspaces and provider mounts. Use a
+stable absolute UTF-8 data path. Do not open or modify these files independently.
+There is no service to provision or WAL checkpoint to run.
+
+For backups **stop Fleet** and copy `fleet.db` and the entire sibling directory
+as one unit, including journals. Restore the matching pair at the same path
+with matching providers and plugins. Mixing snapshots or losing just the
+receipts can invalidate replay guarantees. Roll back with a pre-upgrade backup
+and its matching binary and components, not by downgrading in place.
 
 ## Attachments and blobs
 

@@ -177,6 +177,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     let config = Config::parse(config)?;
     Ok(RequiredAccess {
         blobs: true,
+        databases: false,
         http: vec![config.origin()],
         websockets: Vec::new(),
         filesystem: Vec::new(),

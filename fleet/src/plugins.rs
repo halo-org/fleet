@@ -3,13 +3,14 @@ use crate::{
     PluginToolAccess, PluginToolCalls, ProviderCredentials, StoredPlugin, WeakProviders,
 };
 use core::{error::Error, time::Duration};
-use fleet_core::JsonObject;
+use fleet_core::{ContentBlock, JsonObject, ToolOutput};
+use fleet_store::{DatabaseRequest, DatabaseResult, StoreError};
 use fleet_wasm::{
-    Wasm, WasmAgents, WasmBlobs, WasmCallState, WasmCapabilities, WasmCommand, WasmComponent,
-    WasmCredentials, WasmError, WasmMount, WasmOrigin, WasmPluginRegistry, WasmProcessAccess,
-    WasmProvider, WasmRegistry, WasmRegistryAccess, WasmRequirements, WasmRoleAccess, WasmRoles,
-    WasmSkillAccess, WasmSkills, WasmToolAccess, WasmToolCalls, WasmWebSocketOrigin,
-    WasmWorkspaceAccess,
+    DatabaseOperation, Wasm, WasmAgents, WasmBlobs, WasmCallState, WasmCapabilities, WasmCommand,
+    WasmComponent, WasmCredentials, WasmDatabases, WasmError, WasmMount, WasmOrigin,
+    WasmPluginRegistry, WasmProcessAccess, WasmProvider, WasmRegistry, WasmRegistryAccess,
+    WasmRequirements, WasmRoleAccess, WasmRoles, WasmSkillAccess, WasmSkills, WasmToolAccess,
+    WasmToolCalls, WasmWebSocketOrigin, WasmWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -91,6 +92,8 @@ pub struct ProviderWorkspace {
 pub struct ProviderCapabilities {
     #[serde(default)]
     blobs: bool,
+    #[serde(default)]
+    databases: bool,
     #[serde(default)]
     http: Vec<String>,
     #[serde(default)]
@@ -192,6 +195,7 @@ enum RegistryPermission {
 )]
 pub struct ProviderRequirements {
     blobs: bool,
+    databases: bool,
     http: Vec<String>,
     websockets: Vec<String>,
     filesystem: Vec<RequiredMount>,
@@ -647,6 +651,9 @@ pub fn capabilities_for(
     }
     let blob_store = fleet.blob_store().clone();
     Ok(WasmCapabilities {
+        databases: capabilities
+            .databases
+            .then(|| databases(fleet, nested_calls)),
         blobs: capabilities.blobs.then(|| {
             WasmBlobs::new(blob_store.clone())
                 .with_media(fleet_media::Ffmpeg::new(
@@ -765,6 +772,7 @@ impl ProviderRequirements {
         };
         Ok(Self {
             blobs: requirements.blobs,
+            databases: requirements.databases,
             http: requirements.http,
             websockets: requirements.websockets,
             filesystem: requirements
@@ -925,6 +933,37 @@ fn skills(fleet: &Fleet, provider: &str) -> WasmSkills {
 
 fn registry_access(providers: &WeakProviders) -> WasmPluginRegistry {
     WasmPluginRegistry::new(PluginRegistry::new(providers.clone()))
+}
+
+fn databases(fleet: &Fleet, calls: &Arc<NestedCalls<WasmRegistry>>) -> WasmDatabases {
+    let store = fleet.blob_store().clone();
+    let calls = calls.clone();
+    WasmDatabases::new(move |agent, call, operation| {
+        let store = store.clone();
+        let scope = calls.scope(agent, call);
+        async move {
+            let request = match operation {
+                DatabaseOperation::Create => DatabaseRequest::Create,
+                DatabaseOperation::Sql(input) => DatabaseRequest::Sql(input),
+            };
+            let result = store
+                .database(agent, scope.call, &scope.keys, request)
+                .await?;
+            let (text, structured_content, is_error) = match result {
+                DatabaseResult::Created(uri) => (uri, None, false),
+                DatabaseResult::Rows(text) => {
+                    let rows = serde_json::from_str(&text)?;
+                    (text, Some(rows), false)
+                }
+                DatabaseResult::Rejected(message) => (message, None, true),
+            };
+            Ok::<_, StoreError>(ToolOutput {
+                content: vec![ContentBlock::Text(text)],
+                structured_content,
+                is_error,
+            })
+        }
+    })
 }
 
 fn agents(

@@ -34,6 +34,7 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
 mod agent_tasks;
+mod databases;
 mod provider_workspaces;
 
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";
@@ -60,6 +61,7 @@ fn build() -> PathBuf {
         "fleet-plugin-sandbox",
         "fleet-plugin-skills",
         "fleet-plugin-sprites",
+        "fleet-plugin-sql",
         "fleet-plugin-tasks",
         "fleet-plugin-tools",
         "fleet-wasm-test-worker",
@@ -164,6 +166,14 @@ fn run_with(settings: Value, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
 }
 
 fn run_config(config: Config, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
+    run_with_timeout(config, Duration::from_secs(60), test);
+}
+
+fn run_with_timeout(
+    config: Config,
+    timeout: Duration,
+    test: impl AsyncFnOnce(&Fleet, &WasmRegistry),
+) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -173,7 +183,7 @@ fn run_config(config: Config, test: impl AsyncFnOnce(&Fleet, &WasmRegistry)) {
             let (fleet, providers) = open(config, &directory()).await.unwrap();
             let registry = providers.registry();
             tokio::time::timeout(
-                Duration::from_secs(60),
+                timeout,
                 future::join(fleet.run(registry, registry, registry), async {
                     test(&fleet, registry).await;
                     fleet.shutdown();
@@ -3206,6 +3216,7 @@ fn providers_are_listed_with_their_config() {
                 "config": { "oauth": "http://127.0.0.1:1337/sandbox/oauth" },
                 "capabilities": {
                     "blobs": false,
+                    "databases": false,
                     "http": [],
                     "websockets": [],
                     "filesystem": [],
@@ -3805,6 +3816,7 @@ fn previews_return_requirements_without_changing_anything() {
             json!({
                 "requirements": {
                     "blobs": false,
+                    "databases": false,
                     "http": [],
                     "websockets": [],
                     "filesystem": [],
@@ -4514,6 +4526,7 @@ fn plugin_previews_describe_providers_without_changing_anything() {
             let requirements = |workers, credentials, roles: Value| {
                 json!({
                     "blobs": false,
+                    "databases": false,
                     "http": [],
                     "websockets": [],
                     "filesystem": [],

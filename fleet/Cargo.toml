@@ -16,7 +16,7 @@ base64 = { workspace = true, features = ["alloc"] }
 fleet-core.workspace = true
 fleet-kit.workspace = true
 fleet-media.workspace = true
-fleet-store = { workspace = true, features = ["queries", "blobs", "roles", "skills", "notifications", "subagents", "tool-calls", "tool-access", "usage"] }
+fleet-store = { workspace = true, features = ["queries", "databases", "blobs", "roles", "skills", "notifications", "subagents", "tool-calls", "tool-access", "usage"] }
 fleet-workspaces.workspace = true
 fleet-wasm.workspace = true
 form_urlencoded = { workspace = true, features = ["alloc"] }
