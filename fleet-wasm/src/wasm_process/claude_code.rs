@@ -528,6 +528,47 @@ async fn compact(
 
 #[tokio::test]
 #[ignore = "run fleet-plugin-claude-code/tests/isolated.sh with loopback only"]
+async fn web_search() {
+    let store = Store::memory().unwrap();
+    let (_, models, _) = providers(&store);
+    let (mut context, input) = setup(&store).await;
+    context
+        .model
+        .config
+        .insert("tools".into(), json!([{"type": "web_search"}]));
+    let chunks = models
+        .generate(&context, None, core::slice::from_ref(&input))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let [
+        ModelResponseChunk::ProviderToolCallStart(0, id, name),
+        ModelResponseChunk::OutputEnd(0, ModelOutput::ProviderToolCall(search)),
+        ModelResponseChunk::TextStart(1),
+        ModelResponseChunk::TextDelta(1, _),
+        ModelResponseChunk::OutputEnd(1, _),
+        ModelResponseChunk::ResponseEnd(answer),
+    ] = chunks.as_slice()
+    else {
+        panic!("unexpected search response {chunks:?}")
+    };
+    assert_eq!(search.call_id, *id);
+    assert_eq!(search.name, *name);
+    assert_eq!(search.name, "WebSearch".into());
+    assert_eq!(search.content.as_deref(), Some("Search: squares"));
+    assert_eq!(answer.usage.input, 120);
+    assert_eq!(answer.usage.output, 105);
+    assert_eq!(answer.usage.context, 75);
+    assert!(answer.continuation_token.is_some());
+    models
+        .compact(&context, None, &[input], None)
+        .await
+        .unwrap();
+    models.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "run fleet-plugin-claude-code/tests/isolated.sh with loopback only"]
 async fn lease_and_disconnect() {
     let store = Store::memory().unwrap();
     let (_, models, mut cancelled) = providers(&store);

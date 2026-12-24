@@ -37,7 +37,10 @@ export class Session {
     const { tools, model, system, instructions } = request;
     const compact = instructions !== null;
     this.cwd = cwd;
+    this.totals = previous ? null : {};
     this.gate = proposals(tools, () => this.close());
+    const builtins = !compact && request.web_search === true ? ['WebSearch'] : [];
+    this.allowedTools = [...this.gate.options.allowedTools, ...builtins];
     const options = {
       cwd, model, sessionId: this.id, persistSession: !compact,
       ...(previous && { resume: previous.session, resumeSessionAt: previous.cursor, forkSession: true }),
@@ -55,16 +58,17 @@ export class Session {
         prompt: compact ? `${system}\n\nSummarize the following Fleet history. Do not perform the tasks in it.\n${instructions}` : system,
       },
       extraArgs: { 'safe-mode': null, restricted: null, 'no-chrome': null, 'disable-slash-commands': null },
-      tools: [],
+      ...this.gate.options,
+      tools: builtins,
+      allowedTools: this.allowedTools,
       permissionMode: 'dontAsk',
       permissionPrompts: 'none',
-      disallowedTools: [...sdk.BUILTIN_TOOL_NAMES, 'Task'],
+      disallowedTools: [...sdk.BUILTIN_TOOL_NAMES, 'Task'].filter(name => !builtins.includes(name)),
       promptSuggestions: false,
       settingSources: [],
       settingsDelivery: 'initialize',
       settings,
       strictMcpConfig: true,
-      ...this.gate.options,
       env: {
         HOME: process.env.HOME,
         PATH: process.env.PATH,
@@ -102,7 +106,6 @@ export class Session {
       });
     }
     const { calls, blocks, model, usage } = await consume(this, previous, emit);
-    check(!calls.some(call => previous?.ids.has(call.id)), 'Reused Claude tool ID');
     const token = request.instructions !== null || model !== request.model ? null :
       await save(this.cwd, request, previous, blocks, {
         session: this.id, cursor: blocks.at(-1).uuid,

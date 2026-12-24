@@ -1,8 +1,8 @@
 use crate::{
     ModelsError, ModelsErrorKind,
     bindings::fleet::providers::types::{
-        ModelOutput, ModelProvenance, ModelReasoning, ModelResponse, ModelResponseChunk as Chunk,
-        ModelTool, ModelUsage, ToolCall,
+        ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
+        ModelResponseChunk as Chunk, ModelTool, ModelUsage, ToolCall,
     },
 };
 use serde::Deserialize;
@@ -15,6 +15,9 @@ enum Frame {
     ToolStart {
         id: String,
         tool: usize,
+    },
+    SearchStart {
+        id: String,
     },
     TextDelta {
         text: String,
@@ -40,10 +43,14 @@ enum Frame {
         tool: usize,
         input: fleet_core::JsonObject,
     },
+    Search {
+        id: String,
+        input: fleet_core::JsonObject,
+    },
     End {
         model: String,
         token: Option<String>,
-        usage: Usage,
+        usage: Vec<Usage>,
     },
     Error {
         kind: String,
@@ -82,6 +89,21 @@ impl From<Usage> for ModelUsage {
     }
 }
 
+fn total_usage(mut messages: Vec<Usage>) -> Result<ModelUsage, ModelsError> {
+    let last = messages
+        .pop()
+        .ok_or_else(|| crate::error("missing Claude usage"))?;
+    let mut total = ModelUsage::from(last);
+    for message in messages {
+        let prior = ModelUsage::from(message);
+        total.input = total.input.saturating_add(prior.input);
+        total.output = total.output.saturating_add(prior.output);
+        total.cache_read = total.cache_read.saturating_add(prior.cache_read);
+        total.cache_write = total.cache_write.saturating_add(prior.cache_write);
+    }
+    Ok(total)
+}
+
 #[derive(Default)]
 pub struct Response {
     output: Vec<ModelOutput>,
@@ -116,6 +138,13 @@ impl Response {
                     offered(tool)?.key.clone(),
                 ))));
             }
+            Frame::SearchStart { id } => {
+                return Ok(Some(Chunk::ProviderToolCallStart((
+                    i,
+                    id,
+                    "WebSearch".into(),
+                ))));
+            }
             Frame::TextDelta { text } => return Ok(Some(Chunk::TextDelta((i, text)))),
             Frame::ThinkingDelta { thinking } => {
                 return Ok(Some(Chunk::ReasoningDelta((i, thinking))));
@@ -146,6 +175,15 @@ impl Response {
                     input: serde_json::Value::Object(input).to_string(),
                 })
             }
+            Frame::Search { id, input } => ModelOutput::ProviderToolCall(ModelProviderToolCall {
+                call_id: id,
+                name: "WebSearch".into(),
+                content: input
+                    .get("query")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|query| format!("Search: {query}")),
+                payload: serde_json::Value::Object(input).to_string(),
+            }),
             Frame::End {
                 model,
                 token,
@@ -153,7 +191,7 @@ impl Response {
             } => {
                 self.end = Some(Ok(ModelResponse {
                     output: core::mem::take(&mut self.output),
-                    usage: usage.into(),
+                    usage: total_usage(usage)?,
                     provenance: ModelProvenance {
                         provider_id: provider.into(),
                         model_id: model,

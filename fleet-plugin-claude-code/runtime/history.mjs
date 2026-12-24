@@ -10,7 +10,8 @@ const text = text => ({ type: 'text', text });
 
 function fingerprint(request, checkpoint, messages) {
   const { version, provider, config, agent, model, system, role, tools } = request;
-  return digest([version, provider, config, agent, model, system, role, tools, checkpoint, messages]);
+  const catalog = request.web_search === true ? [...tools, 'WebSearch'] : tools;
+  return digest([version, provider, config, agent, model, system, role, catalog, checkpoint, messages]);
 }
 
 function prefix(messages) {
@@ -18,14 +19,15 @@ function prefix(messages) {
 }
 
 export async function save(dir, request, previous, blocks, checkpoint) {
+  if (blocks.at(-1).type !== 'assistant') return null;
   for (const delay of [0, 25, 50, 100, 200, 400, 800]) {
     if (delay) await wait(delay);
     const messages = await sdk.getSessionMessages(checkpoint.session, { dir, includeSystemMessages: true });
     if (messages.at(-1)?.uuid !== checkpoint.cursor) continue;
     if (previous && prefix(messages.slice(0, previous.length)) !== previous.prefix) return null;
     const tail = messages.slice(-blocks.length);
-    if (messages.at(-blocks.length - 1)?.type !== 'user' || !blocks.every(({ uuid, content }, i) =>
-        tail[i]?.type === 'assistant' && tail[i].uuid === uuid && equal(tail[i].message.content, [content]))) {
+    if (messages.at(-blocks.length - 1)?.type !== 'user' || !blocks.every(({ type, uuid, content }, i) =>
+        tail[i]?.type === type && tail[i].uuid === uuid && equal(tail[i].message.content, content))) {
       return null;
     }
     return JSON.stringify({ checkpoint, hash: fingerprint(request, checkpoint, messages) });

@@ -25,11 +25,20 @@ pub async fn request(
     input: &[ModelInput],
     instructions: Option<&str>,
 ) -> Result<Vec<u8>, ModelsError> {
-    if !serde_json::from_str::<fleet_core::JsonObject>(&context.model.config)
-        .map_err(|e| crate::error(e.to_string()))?
-        .is_empty()
-    {
-        return Err(crate::error("Claude does not accept role model options"));
+    let mut options = serde_json::from_str::<fleet_core::JsonObject>(&context.model.config)
+        .map_err(|e| crate::error(e.to_string()))?;
+    let web_search = match options.remove("tools") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(tools)) if tools.is_empty() => false,
+        Some(tools) if tools == json!([{"type": "web_search"}]) => true,
+        _ => {
+            return Err(crate::error(
+                "expected only Claude web_search in model tools",
+            ));
+        }
+    };
+    if !options.is_empty() {
+        return Err(crate::error("unknown Claude role model option"));
     }
     if let Some(previous) = &continuation
         && (previous.provenance.provider_id != provider
@@ -57,6 +66,7 @@ pub async fn request(
         "model": context.model.name,
         "system": context.system_prompt,
         "tools": tools,
+        "web_search": web_search && instructions.is_none(),
         "continuation": continuation.map(|c| c.token),
         "input": history,
         "instructions": instructions,

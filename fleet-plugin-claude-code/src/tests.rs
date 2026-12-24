@@ -32,6 +32,36 @@ fn provenance() -> ModelProvenance {
 }
 
 #[test]
+fn only_web_search_is_opt_in() {
+    let request = |config: Value, instructions| {
+        let mut context = context();
+        context.model.config = config.to_string();
+        crate::input::request(&context, "claude:test", "{}", None, &[], instructions)
+            .now_or_never()
+            .unwrap()
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let search = json!({"tools": [{"type": "web_search"}]});
+    let enabled = request(search.clone(), None).unwrap();
+    let summary = request(search, Some("Summarize")).unwrap();
+    assert_eq!(enabled["web_search"], true);
+    assert_eq!(summary["web_search"], false);
+    for config in [json!({}), json!({"tools": null}), json!({"tools": []})] {
+        let disabled = request(config, None).unwrap();
+        assert_eq!(disabled["web_search"], false);
+    }
+    for config in [
+        json!({"tools": [{"type": "web_fetch"}]}),
+        json!({"tools": [{"type": "web_search", "extra": true}]}),
+        json!({"tools": [{"type": "web_search"}, {"type": "web_search"}]}),
+        json!({"tools": ["Bash"]}),
+        json!({"allowedTools": ["WebFetch"]}),
+    ] {
+        request(config, None).unwrap_err();
+    }
+}
+
+#[test]
 fn foreign_state_requires_rebuilding() {
     let context = context();
     let previous = ModelContinuation {
