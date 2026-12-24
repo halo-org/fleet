@@ -20,10 +20,10 @@ for a title. That extra request is not included in reported prompt usage.
 
 ## Provisioning prerequisites
 
-- The component embeds its JavaScript modules directly. They use only Node's
-  standard library. No npm, package cache, scripts or supervisor to provision.
-  Nothing is downloaded or installed on first use. Node and the official CLI
-  are **not** bundled.
+- The component embeds its JavaScript modules and a Python lock helper. Both
+  use only standard libraries. No npm, package cache, scripts or supervisor to
+  provision. Nothing is downloaded or installed on first use. Node, Python
+  and the official CLI are **not** bundled.
   Upgrade Fleet and plugins together: `yield` extends the response stream and
   `turn-end` extends model input in `fleet:providers@0.0.0`. Rust exhaustive
   matches also need updating. No new event or migration. Older readers cannot
@@ -38,22 +38,25 @@ for a title. That extra request is not included in reported prompt usage.
   trusted roles and callers. A directory or workspace ID alone is not isolation.
   Restrict network access, protect sockets, enforce quotas and
   own retention, cleanup, revocation and draining of the entire process tree.
-- Supply Node 24+ (`node`) and a verified, unmodified Linux x64 CLI (`agy` or
-  `antigravity`) on a trusted absolute `PATH`. Keep both immutable. Stock
+- Supply Node 24+ (`node`), Python 3.8+ (`python3` with `fcntl` and `ctypes`)
+  and a verified, unmodified Linux x64 CLI (`agy` or `antigravity`) on a
+  trusted absolute `PATH`. Keep them immutable. Stock
   1.6.1 and 1.6.3 are tested below. Verify a new build before rollout. The
   runtime checks the protocol and behavior, not a CLI version string.
   Allow `node --input-type=module -e` with the component's bootstrap and relay
   programs in the same writable private root. Do not inherit Node options,
   preload scripts or host secrets. This is code execution, not a sandbox. Use a
   short, executable workspace path without `:` for Unix sockets and local
-  durable storage with atomic directory creation, rename and fsync. Node's
+  durable storage with directory `flock`, fsync and atomic rename (including
+  libc and filesystem support for `renameat2` with `RENAME_NOREPLACE`). Node's
   resolved path must fit a Linux shebang (at most 250 bytes, no whitespace).
-- The backend **must** support commands without a deadline and kill the
-  whole command process group on leader exit, cancellation, timeout, provider
-  loss or revocation, including loss during spawn. A backend that kills only
-  the direct child (including the default host workspace) is insufficient.
-  The isolated test uses Fleet's group spawn for the owner. Check the chosen
-  backend before deployment.
+- Use one Linux PID namespace with `/proc` and a working orphan reaper. The
+  backend **must** start the Node owner as a dedicated process group leader,
+  support commands without a deadline and provide whole-group cleanup on
+  cancellation, timeout, provider loss or revocation, including loss during
+  spawn. Descendants must stay in the group. The default host workspace is
+  insufficient. Check the chosen backend before deployment and be prepared
+  to fence survivors if cleanup fails.
 - Provide authorized [native authentication](#native-authentication) separately.
   The worker passes a minimal environment with updates disabled. Review the
   applicable account, usage and integration terms before deployment.
@@ -160,8 +163,20 @@ the original home. Fleet does not migrate sessions from another home.
 
 The first generation connects to one provider-private Wasm worker. It starts a
 workspace child, sends the embedded sources over stdin and keeps the pipe open.
-The bootstrap exclusively creates the directory `agy.lock` before staging.
-It publishes a private `fleet-agy-<sha256>` directory by rename and checks
+Before staging, the bootstrap runs `python3 -I -S -c` to take a nonblocking
+exclusive `flock` on the open workspace directory. Node keeps the same open
+file description until exit and passes it to every `agy acp` child. The kernel
+releases the lock on last close, including after `SIGKILL`.
+
+A grandchild can close inherited descriptors. Under the lock, the helper also
+requires the **entire** previous process group to be gone (`killpg` with
+signal zero), not just its leader. It records the namespace and group in a
+versioned subdirectory of `agy.lock` by atomic rename. First publication never
+replaces an existing path. The directory stays in place to exclude older
+workers. An unreaped child or reused group number can block admission, never
+justify taking ownership or killing that group. There is no lease or expiry.
+
+The bootstrap publishes a private `fleet-agy-<sha256>` directory by rename and checks
 its exact contents, owner, modes and file types before import, including on
 reuse. The directory holds only replaceable code. Journals and per-agent
 directories stay in the root across upgrades.
@@ -176,23 +191,38 @@ part of the checked bundle and its digest.
 
 Only after the Node worker is listening does the Wasm worker hand out its
 random socket name to generations. A new incarnation gets a different name.
-Another operator or version cannot take over a locked root. The lock is local,
-not a distributed lease. Fence old processes before moving or restoring state.
+Old socket files after a crash do not grant ownership or prevent restart.
 
-Use graceful provider shutdown. Closing stdin stops admission and closes the
-owner's connections. It kills and waits for agy before removing the lock. The
-bundled MCP and hook relays exit on socket EOF. No subprocess is detached.
-Drain before replacement. The owner has no scheduled expiry. Losing a live
-callback requires reconciliation, not automatic replay.
+Drain before replacement. Fleet closes worker admission on provider shutdown
+and allows five seconds for cleanup. Stdin EOF, `SIGTERM`, `SIGINT` or `SIGHUP`
+stops the listening worker, closes its connections and kills and waits for agy.
+The bundled MCP and hook relays exit on socket EOF. Cleanup is best effort.
+[Sprites](../fleet-plugin-sprites/README.md#commands) can lose the transport
+without stopping the command. Its supervisor can also send `SIGKILL` on
+cancellation or exec parent loss, and leader exit need not stop descendants.
+A replacement may see contention while the old group drains. **Retry after
+it exits. Do not remove the versioned lock.**
 
-**After a crash the lock stays in place.** There is no expiry, PID probe or
-stale-lock takeover. Disable all launches, fence the old environment and verify
-that every owner and descendant has stopped. Only then remove the empty
-`agy.lock` directory and reopen the root. An existing regular lock file also
-blocks startup. Retire old versions before removing it. Keep the provider home
-and agent journals intact. Changes in numeric formatting in a schema may cause
-a context mismatch on upgrade. Clearing the lock restores admission, not a held
-RPC or permission to repeat an uncertain delivery.
+### Upgrading from a legacy lock
+
+An empty `agy.lock` directory can mean either a live legacy worker or a crash.
+It cannot be safely reclaimed automatically. A regular file, symlink, unknown
+layout or different PID namespace also blocks startup. This is local exclusion,
+not coordination across machines, namespaces, snapshots or detached processes.
+
+1. Disable launches and retire older versions. Fence the old environment,
+   including pending execs, and verify all owners and descendants are gone.
+   An empty exec list, a missing leader or the age of a lock is not proof.
+   Fence before moving or restoring state too.
+2. Only for a confirmed **empty legacy directory**, run `rmdir agy.lock` in
+   the private root after fencing. For other unexpected paths investigate and
+   preserve them for manual migration. Never recursively delete the lock or
+   reset the workspace. Keep the native home, per-agent directories and
+   journals together.
+3. Reopen with the new worker. Admission does not recover a held RPC or
+   authorize replay of uncertain deliveries. [Reconcile lost callbacks and
+   in-flight journals](#steering-and-recovery). Changes in numeric formatting
+   in a schema may cause a context mismatch on upgrade.
 
 ## Generation boundaries
 
@@ -348,8 +378,11 @@ after the last turn end belongs to the new prompt.
 
 ## Offline verification
 
-Run `cargo test --locked -p fleet-plugin-agy` and
-`node --test fleet-plugin-agy/tests/native.mjs`. For the ignored integration test,
+Run `cargo test --locked -p fleet-plugin-agy`,
+`node --test fleet-plugin-agy/tests/native.mjs` and, on Linux with Python 3.11+,
+`python3 -I fleet-plugin-agy/tests/ownership.py`. The last test needs no CLI or
+login. It covers legacy locks, simultaneous owners, shutdown, abrupt death and
+a surviving group member without the lock descriptor. For the ignored integration test,
 use a disposable Linux x64 VM with user, mount, PID and network namespaces,
 iproute2, util-linux, Bash, Node 24+, Python 3.11+ for the external fixture and
 a merged `/usr`. Only dependency setup and download require networking.
@@ -377,13 +410,13 @@ conflicting personal settings and a personal `fleet` profile. They check that
 the personal files survive unchanged and the model sees Fleet's system prompt
 and tool set. They exercise search denial and opt-in, Google grounding delegation
 and a same-name Fleet callback on `gemini-3.1-pro`. No real account is used. The workspace
-`PATH` contains only Node and the stock CLI. No staged runtime files or running
+`PATH` contains only Node, Python and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings
 at subprocess launch. The fixture observes mock SSE requests. It runs
 `fleet_core::run`, the file store and both Wasm plugins with a fixed test binding,
 not a deployment sandbox. It checks clean staging, owner contention, concurrent
 startup, rejected symlinks, shutdown with an open relay, process-group cleanup
-on abrupt owner loss, refusal to steal a crash lock, fenced restart, launch retry,
+on abrupt owner loss, restart without clearing the lock, launch retry,
 hook denial, replacement of an unsubmitted checkpoint, committed calls, exact
 and divergent retries, automatic steering before submission and at a held call,
 interrupts at both checkpoints, retry and replacement before prompt delivery,

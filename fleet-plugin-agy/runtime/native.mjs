@@ -85,7 +85,7 @@ export class Job {
     this.tools = new Map(context.tools.map(tool => [tool.mcp.name, tool]));
   }
 
-  async start(resume) {
+  async start(resume, lock) {
     check(!import.meta.dirname.includes(':'), 'invalid agy hook directory');
     const home = process.env.HOME;
     check(home && isAbsolute(home) && resolve(home) !== this.root, 'expected separate absolute agy HOME');
@@ -96,7 +96,7 @@ export class Job {
       'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet',
       '--cli_dir_name', relative(join(home, '.gemini/antigravity-cli'), config),
     ], {
-      cwd: this.cwd, stdio: ['pipe', 'pipe', 'ignore'],
+      cwd: this.cwd, stdio: ['pipe', 'pipe', 'ignore', lock],
       env: {
         HOME: home, PATH: import.meta.dirname, FLEET_AGY_HOOK: this.socket,
         AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_MODEL_API_MAX_RETRIES: '0',

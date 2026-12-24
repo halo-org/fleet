@@ -5,6 +5,7 @@ lab=$(mktemp -d)
 trap 'rm -rf "$lab"' EXIT
 mkdir "$lab/bin"
 cp "$(node -p process.execPath)" "$lab/bin/node"
+ln -s /usr/bin/python3 "$lab/bin/python3"
 cp "${1:?pass a stock Linux x64 antigravity test executable}" "$lab/bin/agy"
 case $(sha512sum < "$lab/bin/agy" | cut -d' ' -f1) in
     d39b7e9a7f31e1c8f7cee3ad4774dce578a9a377c413c6fd31c95fe104908ac00a8e8a28b5f981ad6ca5cbceab91ebdd74efd2fc43aad92fa42c828c6dd7a2b5) echo 'Testing agy 1.6.1' ;;
@@ -37,5 +38,7 @@ env -i PATH=/usr/bin:/usr/sbin:/bin unshare -Urnmpf --kill-child bash -eu -c '
     mount -t tmpfs tmpfs /tmp
     export HOME=$(mktemp -d)
     setpriv --bounding-set=-all --no-new-privs timeout 30 bin/node tests/login.mjs
-    exec setpriv --bounding-set=-all --no-new-privs timeout 120 python3 -I -B -u gemini.py
+    # Leave Bash as PID 1 to reap orphaned grandchildren.
+    setpriv --bounding-set=-all --no-new-privs timeout 120 python3 -I -B -u gemini.py
+    exit $?
 ' </dev/null

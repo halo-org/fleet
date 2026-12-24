@@ -64,8 +64,12 @@ impl WorkspaceAccess for Fixed {
             return self.host.spawn(&self.binding.context, retry, command).await;
         }
         assert_eq!(
-            command.args.last().unwrap(),
+            command.args[2],
             include_str!("../../../fleet-plugin-agy/runtime/bootstrap.mjs")
+        );
+        assert_eq!(
+            command.args[3],
+            include_str!("../../../fleet-plugin-agy/runtime/lock.py")
         );
         let mut args = command.args.clone();
         args.insert(0, "--import=/run/lab/offline.mjs".into());
@@ -845,13 +849,6 @@ async fn held_callback() {
         check_retries(&store, &models, &context, previous, call, &result).await;
         fixture("crash").await;
         drop(models);
-        let error = registry()
-            .generate(&context, None, &[])
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("already owned"), "{error:?}");
-        fixture("restart").await;
         models = registry();
     }
     fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;
