@@ -163,7 +163,7 @@ a time, are retried with backoff.
 
 ## Persistent reasoning
 
-For GPT-6.3 Astra on the OpenAI API or Codex, select persistent reasoning instead
+For GPT-6.3 Astra on the OpenAI API service, select persistent reasoning instead
 of a fixed effort:
 
 ```json
@@ -174,10 +174,6 @@ of a fixed effort:
   }
 }
 ```
-
-For a provider named `codex`, use `codex:gpt-6.3-astra`. Codex support is
-experimental. The backend may reject the request, and deadline handling across
-Codex checkpoints is unverified.
 
 OpenAI gives the model a 24-hour window, not a minimum runtime. Waiting for
 Fleet tools counts against the deadline. Fleet adds OpenAI's hosted clock and
@@ -190,6 +186,10 @@ turn. To continue, switch to a fixed effort or another model and resume. Fleet
 omits the timing items and rebuilds incompatible checkpoints from available
 history. Resuming alone does not request an extension. Other rejections, including
 unclassified HTTP 400 errors, follow the usual retry policy.
+
+Fleet rejects `persistent` on the Codex service before sending a request.
+If a Codex role already uses it, remove `effort` or choose a fixed effort,
+then resume any stalled agents.
 
 ## History and compaction
 
