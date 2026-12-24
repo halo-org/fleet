@@ -61,10 +61,11 @@ for a title. That extra request is not included in reported prompt usage.
   tool descriptions and results, session state and account material. Never
   prepopulate agent directories or install ambient plugins, MCP servers,
   hooks or instructions. Fleet writes only its own per-agent configuration.
-  The profile excludes default components, has an empty tool list,
-  disables customization inheritance, subagent eligibility and shell
-  automation. The worker denies command, file and URL operations, disables MCP
-  inheritance and allows only listed Fleet calls. `manage_task` and resource
+  The profile excludes default components and disables customization
+  inheritance, subagent eligibility and shell automation. Its native tool list
+  is empty unless the role opts into [web search](#web-search). The worker
+  denies command, file and URL operations, disables MCP inheritance and
+  allows only listed Fleet calls over MCP. `manage_task` and resource
   helpers can still be declared by stock agy. `PreToolUse` denies other tools
   and unexpected activity fails the job. **Hooks can fail open.** Do not rely on
   the profile, tool list or output parsing as a security boundary.
@@ -91,6 +92,47 @@ or `{}` for the native thinking default. These are session options, not flags.
 Set `thought_level` explicitly for stable behavior. The offline Gemini fixture
 starts with `gemini-3.1-pro` / `low` on 1.6.1 and `gemini-4-neon` / `high` on
 1.6.3. Both accept the configured `gemini-3.1-pro` / `high`.
+
+## Web search
+
+Search is off by default. To enable stock agy `search_web`, set the **role's**
+`model.config.tools` as below. This example uses a provider named `personal`
+that lists Neon:
+
+```json
+{
+  "model": {
+    "name": "personal:gemini-4-neon",
+    "config": {
+      "thought_level": "high",
+      "tools": [{ "type": "web_search" }]
+    }
+  }
+}
+```
+
+Omit `tools` or use `[]` to keep search disabled. Other tools, duplicates and
+extra fields are rejected. This setting changes the per-agent profile, not
+personal settings or ACP session options. It grants no URL access, URL Context,
+Maps, shell, file or other native tools. A Fleet alias named `search_web` is
+still `mcp_fleet_search_web` and requires the usual hook, MCP and committed
+result checks. It neither enables nor handles native search.
+
+agy runs the search inside its own loop. Fleet records `search_web` and the
+query as a provider tool call, not a Fleet callback. Search results and
+citations stay in native history unless the model includes them in its answer.
+Like the Fleet tool catalog, the opt-in is part of the checkpoint context.
+Changing it on an existing session can stall resumption.
+
+**This is not a guarantee of hosted execution.** In a loopback Gemini fixture
+with stock 1.6.3, agy declared `search_web` as a function on `gemini-4-neon`.
+After `PreToolUse`, agy sent the query in a separate
+`gemini-3.1-flash-lite:generateContent` request with `tools: [{"googleSearch":{}}]`
+and returned the mock summary and citation to the model. The fixture saw no
+request for the cited URL. Native OAuth without a login stopped at `session/new`.
+We have not verified where search runs or what network access it needs on
+OAuth. Treat queries as leaving the worker, restrict egress independently and
+allow for extra usage that ACP may not report.
 
 ## Native authentication
 
@@ -333,7 +375,8 @@ probe checks that concurrent launches use one unauthenticated home, keep
 separate profiles and logs and fail at `session/new`. The Wasm cases supply
 conflicting personal settings and a personal `fleet` profile. They check that
 the personal files survive unchanged and the model sees Fleet's system prompt
-and tool set. No real account is used. The workspace
+and tool set. They exercise search denial and opt-in, Google grounding delegation
+and a same-name Fleet callback on `gemini-3.1-pro`. No real account is used. The workspace
 `PATH` contains only Node and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings
 at subprocess launch. The fixture observes mock SSE requests. It runs

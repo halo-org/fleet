@@ -48,6 +48,33 @@ fn provenance() -> ModelProvenance {
 }
 
 #[test]
+fn only_web_search_is_opt_in() {
+    let request = |config: Value| {
+        let mut context = context();
+        context.model.config = config.to_string();
+        encode(&context, &[])
+    };
+    let default = request(json!({})).unwrap();
+    let disabled = request(json!({"tools": []})).unwrap();
+    let enabled = request(json!({"tools": [{"type": "web_search"}]})).unwrap();
+    assert_eq!(default, disabled);
+    assert!(default["context"].get("webSearch").is_none());
+    assert_eq!(enabled["context"]["webSearch"], true);
+    assert_eq!(enabled["context"]["tools"], default["context"]["tools"]);
+
+    for tools in [
+        json!([{"type": "google_search"}]),
+        json!([{"type": "web_search", "extra": true}]),
+        json!([{"type": "web_search"}, {"type": "web_search"}]),
+        json!([{"type": "web_search"}, {"type": "url_context"}]),
+        json!(["search_web"]),
+    ] {
+        let error = request(json!({"tools": tools})).unwrap_err();
+        assert!(error.message.contains("tools"));
+    }
+}
+
+#[test]
 fn callbacks_can_only_select_offered_tools() {
     let context = context();
     let request = encode(&context, &[]).unwrap();
@@ -236,6 +263,22 @@ fn reasoning_and_text_use_separate_preview_blocks() {
     assert_matches!(delta(0, "reasoning", "one").as_slice(), [Chunk::ReasoningStart(0), Chunk::ReasoningDelta((0, text))] if text == "one");
     assert_matches!(delta(0, "reasoning", "two").as_slice(), [Chunk::ReasoningDelta((0, text))] if text == "two");
     assert_matches!(delta(1, "text", "answer").as_slice(), [Chunk::TextStart(1), Chunk::TextDelta((1, text))] if text == "answer");
+}
+
+#[test]
+fn search_preview_is_a_provider_call() {
+    let frame = json!({
+        "type": "delta",
+        "index": 1,
+        "block": {"type": "search", "id": "one", "input": {"query": "squares"}}
+    });
+    let chunks = Response::default()
+        .push(frame.to_string().as_bytes(), &[], "agy:test", "native")
+        .unwrap();
+    assert_matches!(chunks.as_slice(), [
+        Chunk::ProviderToolCallStart((1, id, name)),
+        Chunk::OutputEnd((1, ModelOutput::ProviderToolCall(call))),
+    ] if id == "one" && name == "search_web" && call.payload == r#"{"query":"squares"}"#);
 }
 
 #[test]

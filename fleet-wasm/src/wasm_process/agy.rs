@@ -228,7 +228,7 @@ impl Tools for Square {
         stream::once(async move {
             let events = history(&self.0).await;
             core::assert_matches!(events.last(), Some(EventPayload::ModelResponse(response))
-                if matches!(response.output.as_slice(), [ModelOutput::ToolCall(call)]
+                if matches!(response.output.as_slice(), [.., ModelOutput::ToolCall(call)]
                     if call.id == context.call_id && call.input == *input));
             assert_eq!(input.len(), 1);
             let n = input["n"].as_u64().unwrap();
@@ -342,19 +342,26 @@ async fn upload(store: &Store, id: u128, bytes: &[u8], media_type: &str) -> Cont
     })
 }
 
-async fn setup(store: &Store) -> (ModelContext, ModelInput) {
+async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
+    let alias = if matches!(case, "search" | "denied") {
+        "search_web"
+    } else {
+        "square"
+    };
+    let config = if case == "search" {
+        json!({"thought_level": "high", "tools": [{"type": "web_search"}]})
+    } else {
+        json!({"thought_level": "high"})
+    };
     let role = Role {
         name: "probe".into(),
         parameters: BTreeMap::new(),
         model: Configured {
             name: "probe:gemini-3.1-pro".into(),
-            config: json!({"thought_level": "high"})
-                .as_object()
-                .unwrap()
-                .clone(),
+            config: config.as_object().unwrap().clone(),
         },
         tools: BTreeMap::from([(
-            "square".into(),
+            alias.into(),
             RoleTool {
                 tool: Configured {
                     name: "square".into(),
@@ -421,7 +428,7 @@ async fn setup(store: &Store) -> (ModelContext, ModelInput) {
         agent_id: agent.id,
         system_prompt: role.system_prompt,
         tools: vec![ModelTool {
-            key: ToolKey::Tool("square".into()),
+            key: ToolKey::Tool(alias.into()),
             description: tool.description,
             is_async: false,
             input_schema: tool.input_schema,
@@ -742,18 +749,63 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     }
 }
 
+async fn check_search(store: &Store, agent_id: AgentId) {
+    let (_, registry) = providers(store.clone());
+    let models = registry();
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    let events = history(store).await;
+    let [
+        EventPayload::Input(..),
+        EventPayload::ModelResponse(_),
+        EventPayload::ModelResponse(calls),
+        EventPayload::ToolResult(result),
+        EventPayload::Compaction(_),
+        EventPayload::ModelResponse(answer),
+        EventPayload::TurnEnd(TurnEnd::Completed),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected search history {events:?}")
+    };
+    core::assert_matches!(calls.output.as_slice(), [ModelOutput::ProviderToolCall(search), ModelOutput::ToolCall(call)]
+        if search.name == "search_web".into() && search.call_id == "query-1".into() &&
+        search.content.as_deref() == Some("Search: squares") &&
+        call.tool == ToolKey::Tool("search_web".into()) && call.id == result.call_id);
+    assert_eq!(answer.output, [ModelOutput::Text("ANSWER".into())]);
+    assert_ne!(calls.continuation_token, answer.continuation_token);
+
+    let message = Message {
+        id: 2.into(),
+        origin: MessageOrigin::Client,
+        mode: MessageMode::Queue,
+        content: vec![ContentBlock::Text("FOLLOW_UP".into())],
+    };
+    store
+        .send_message("follow", agent_id, &message)
+        .await
+        .unwrap();
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    models.shutdown().await;
+    let events = history(store).await;
+    core::assert_matches!(events.as_slice(), [.., EventPayload::ModelResponse(next),
+        EventPayload::TurnEnd(TurnEnd::Completed)] if next.output == [ModelOutput::Text("NEXT".into())]);
+}
+
 #[tokio::test]
 #[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
 async fn held_callback() {
     let store = Store::open("events.redb").unwrap();
     let case = env::var("CASE").unwrap();
     let cold = case == "cold";
-    let (context, input) = setup(&store).await;
+    let (context, input) = setup(&store, &case).await;
     if matches!(case.as_str(), "held" | "ready" | "replace" | "steer") {
         check_interrupt(&store, &context, input, &case).await;
         return;
     }
-    if case == "forbidden" {
+    if case == "search" {
+        check_search(&store, context.agent_id).await;
+        return;
+    }
+    if matches!(case.as_str(), "forbidden" | "denied") {
         let (_, registry) = providers(store.clone());
         let models = registry();
         fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;

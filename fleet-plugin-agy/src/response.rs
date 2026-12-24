@@ -1,8 +1,8 @@
 use crate::{
     ModelsError,
     bindings::fleet::providers::types::{
-        ModelOutput, ModelProvenance, ModelReasoning, ModelResponse, ModelResponseChunk as Chunk,
-        ModelTool, ModelUsage, ToolCall,
+        ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
+        ModelResponseChunk as Chunk, ModelTool, ModelUsage, ToolCall,
     },
 };
 use serde::Deserialize;
@@ -33,10 +33,40 @@ enum Frame {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "text", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum Block {
-    Text(String),
-    Reasoning(String),
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Search {
+        id: String,
+        input: fleet_core::JsonObject,
+    },
+}
+
+impl From<Block> for ModelOutput {
+    fn from(block: Block) -> Self {
+        match block {
+            Block::Text { text } => Self::Text(text),
+            Block::Reasoning { text } => Self::Reasoning(ModelReasoning {
+                content: Some(text),
+                redacted_content: None,
+                attestation: None,
+            }),
+            Block::Search { id, input } => Self::ProviderToolCall(ModelProviderToolCall {
+                call_id: id,
+                name: "search_web".into(),
+                content: input
+                    .get("query")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|query| format!("Search: {query}")),
+                payload: serde_json::Value::Object(input).to_string(),
+            }),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -80,14 +110,18 @@ impl Response {
             Frame::Stall { message } => return Err(crate::stall(message)),
             Frame::Delta { index, block } => {
                 if self.preview.replace(index) != Some(index) {
-                    chunks.push(match block {
-                        Block::Text(_) => Chunk::TextStart(index),
-                        Block::Reasoning(_) => Chunk::ReasoningStart(index),
+                    chunks.push(match &block {
+                        Block::Text { .. } => Chunk::TextStart(index),
+                        Block::Reasoning { .. } => Chunk::ReasoningStart(index),
+                        Block::Search { id, .. } => {
+                            Chunk::ProviderToolCallStart((index, id.clone(), "search_web".into()))
+                        }
                     });
                 }
                 chunks.push(match block {
-                    Block::Text(text) => Chunk::TextDelta((index, text)),
-                    Block::Reasoning(text) => Chunk::ReasoningDelta((index, text)),
+                    Block::Text { text } => Chunk::TextDelta((index, text)),
+                    Block::Reasoning { text } => Chunk::ReasoningDelta((index, text)),
+                    Block::Search { .. } => Chunk::OutputEnd((index, block.into())),
                 });
             }
             Frame::Ready { token, session } => {
@@ -112,14 +146,7 @@ impl Response {
             } => {
                 let mut output = blocks
                     .into_iter()
-                    .map(|block| match block {
-                        Block::Text(text) => ModelOutput::Text(text),
-                        Block::Reasoning(text) => ModelOutput::Reasoning(ModelReasoning {
-                            content: Some(text),
-                            redacted_content: None,
-                            attestation: None,
-                        }),
-                    })
+                    .map(ModelOutput::from)
                     .collect::<Vec<_>>();
                 let terminal = if let Some(call) = call {
                     let tool = tools
