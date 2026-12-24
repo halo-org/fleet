@@ -57,6 +57,7 @@ struct Input {
 #[serde(deny_unknown_fields)]
 struct Spawn {
     task: String,
+    prompt: Option<String>,
     role: String,
     #[serde(default)]
     parameters: Map<String, Value>,
@@ -93,8 +94,8 @@ impl Guest for Agents {
             ),
             metadata(
                 "spawn_agent",
-                "Start an idle agent",
-                "Starts an agent without a prompt. Use message_agent with its task name. Cancel \
+                "Start an agent",
+                "Queues an optional prompt and returns readiness, not a response. Cancel \
                  the task to stop it. Inside a script the name and agent last only for that call.",
                 false,
             ),
@@ -167,17 +168,23 @@ async fn spawn(context: &ToolContext, input: &str) -> Result<ToolEvent, Error> {
         return Err(Error::Input("Choose a nonblank task name.".into()));
     }
     let (role, extensions) = child(&config, input.role, input.parameters, input.title).await?;
-    let scope = agents::spawn("agent".into(), input.task.clone(), role, extensions)
-        .await
-        .map_err(|error| match error.kind {
-            AgentsErrorKind::Conflict => Error::Input(format!(
-                "The task name {} is in use. Choose a different name.",
-                input.task
-            )),
-            AgentsErrorKind::AccessDenied => Error::Input(error.message),
-            AgentsErrorKind::ScopeClosed => Error::Interrupted,
-            _ => agents_error("failed to spawn agent", &error),
-        })?;
+    let scope = agents::spawn(
+        "agent".into(),
+        input.task.clone(),
+        role,
+        extensions,
+        input.prompt,
+    )
+    .await
+    .map_err(|error| match error.kind {
+        AgentsErrorKind::Conflict => Error::Input(format!(
+            "The task name {} is in use. Choose a different name.",
+            input.task
+        )),
+        AgentsErrorKind::AccessDenied => Error::Input(error.message),
+        AgentsErrorKind::ScopeClosed => Error::Interrupted,
+        _ => agents_error("failed to spawn agent", &error),
+    })?;
     let ready = |text: String| ToolOutput {
         content: vec![ContentBlock::Text(text)],
         structured_content: None,
@@ -493,7 +500,6 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
         .as_object_mut()
         .expect("properties are an object");
     if name == "spawn_agent" {
-        properties.remove("prompt");
         properties.remove("attachments");
         required = vec!["role"];
     } else if name == "message_agent" {

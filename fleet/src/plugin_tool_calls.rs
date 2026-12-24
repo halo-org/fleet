@@ -234,9 +234,10 @@ impl<T: Tools<Error: Send> + Send + Sync> AgentTasks for PluginAgentTasks<T> {
         task: &str,
         role: &Configured<RoleName>,
         extensions: &JsonObject,
+        prompt: Option<&str>,
     ) -> Result<AgentScope, Self::Error> {
         self.agents
-            .spawn_task(key, task, role, extensions)
+            .spawn_task(key, task, role, extensions, prompt)
             .await
             .map_err(PluginToolCallsError::Store)
     }

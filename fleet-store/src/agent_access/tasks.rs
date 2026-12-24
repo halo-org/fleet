@@ -67,7 +67,7 @@ impl AgentTaskAccess {
         ))?)
     }
 
-    /// Publishes an idle child. Direct calls bind the name as their first task handle.
+    /// Publishes a child with optional input. Direct calls bind the name as their first task handle.
     /// Nested calls publish only within their driving call and never bind a task handle.
     ///
     /// # Errors
@@ -78,11 +78,21 @@ impl AgentTaskAccess {
         task: &str,
         role: &Configured<RoleName>,
         extensions: &JsonObject,
+        prompt: Option<&str>,
     ) -> Result<AgentScope, StoreError> {
         let key = self.task_key(key)?;
         let id = identity(&key, b'a');
         let agent = super::child(self.parent.clone(), id, role, extensions)?;
-        let request = Request::CreateAgent(agent, None);
+        let message = prompt.map(|text| {
+            data::Message::from(Message {
+                id: identity(&key, b'm').into(),
+                origin: MessageOrigin::Client,
+                mode: MessageMode::Queue,
+                content: vec![ContentBlock::Text(text.into())],
+            })
+        });
+        let wake = message.is_some();
+        let request = Request::CreateAgent(agent, message);
         let parent = u128::from(self.parent.agent);
         let call = self.parent.call.to_string();
         let task = task.to_owned();
@@ -143,6 +153,9 @@ impl AgentTaskAccess {
                 worker.listeners.notify(Topic::Agent(id));
                 worker.listeners.notify(Topic::Agents);
                 worker.listeners.notify(Topic::AgentScopes);
+                if wake {
+                    worker.notify_wake(id, false);
+                }
                 Ok(scope)
             })
             .await

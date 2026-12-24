@@ -9,7 +9,7 @@ fn access(store: &Store, call: &str) -> AgentTaskAccess {
 
 async fn spawn(owner: &AgentTaskAccess) {
     let scope = owner
-        .spawn_task("spawn", "editor", &role(), &JsonObject::new())
+        .spawn_task("spawn", "editor", &role(), &JsonObject::new(), None)
         .await
         .unwrap();
     assert_eq!(scope, AgentScope::Task);
@@ -25,6 +25,33 @@ async fn send(sender: &AgentTaskAccess, key: &str) -> (AgentId, MessageId) {
         panic!("expected a published child")
     };
     (agent, message)
+}
+
+#[test]
+fn spawn_queues_the_prompt_once_before_later_sends() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let owner = access(&store, "drive");
+        let start = async |text| {
+            owner
+                .spawn_task("spawn", "editor", &role(), &JsonObject::new(), Some(text))
+                .await
+        };
+        start("start").await.unwrap();
+        let (child, second) = send(&access(&store, "other"), "second").await;
+        let input = consume(&store, child).await;
+        assert_matches!(input, EventPayload::Input(_, MessageOrigin::Client, content)
+            if content == [ContentBlock::Text("start".into())]);
+
+        start("start").await.unwrap();
+        let error = start("different").await.unwrap_err();
+        assert_matches!(error, StoreError::IdempotencyConflict);
+        assert_eq!(
+            pending(&store, child).await,
+            [(second, MessageOrigin::Client)]
+        );
+    });
 }
 
 #[test]
@@ -123,7 +150,7 @@ fn compaction_keeps_owners_but_later_reuse_cannot_redirect_an_old_sender() {
         let sender = access(&store, "sender").nested(vec![(1, "js".into())]);
         let (child, message) = send(&sender, "one").await;
         let duplicate = access(&store, "other")
-            .spawn_task("spawn", "editor", &role(), &JsonObject::new())
+            .spawn_task("spawn", "editor", &role(), &JsonObject::new(), None)
             .await
             .unwrap_err();
         assert_matches!(duplicate, StoreError::TaskHandleInUse);
@@ -250,7 +277,7 @@ fn a_handle_does_not_publish_a_private_child_even_when_it_matches_a_local_name()
         assert_matches!(error, StoreError::AgentDenied);
         let nested = owner.nested(vec![(0, "js".into())]);
         let scope = nested
-            .spawn_task("local", "editor", &role(), &JsonObject::new())
+            .spawn_task("local", "editor", &role(), &JsonObject::new(), None)
             .await
             .unwrap();
         assert_eq!(scope, AgentScope::Local);
