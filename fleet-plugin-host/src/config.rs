@@ -72,6 +72,7 @@ fn schema() -> Value {
 fn requirements() -> RequiredAccess {
     RequiredAccess {
         blobs: false,
+        databases: false,
         http: Vec::new(),
         websockets: Vec::new(),
         filesystem: vec![Mount {

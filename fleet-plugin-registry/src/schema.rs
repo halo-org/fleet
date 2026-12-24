@@ -31,6 +31,7 @@ pub fn capabilities(description: &str) -> Value {
         "type": "object",
         "description": description,
         "properties": {
+            "databases": boolean("Whether tools can create databases and execute SQL with a database URI."),
             "blobs": boolean("Whether model and tool calls can read images and tool calls can create them."),
             "http": strings(
                 "Origins outgoing HTTP requests may use, such as https://api.example.com or \

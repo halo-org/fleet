@@ -114,6 +114,7 @@ mod wasm_blobs;
 mod wasm_call_state;
 mod wasm_capabilities;
 mod wasm_credentials;
+mod wasm_databases;
 mod wasm_error;
 mod wasm_http;
 mod wasm_models;
@@ -145,6 +146,7 @@ pub use self::{
     wasm_call_state::WasmCallState,
     wasm_capabilities::{WasmCapabilities, WasmMount},
     wasm_credentials::WasmCredentials,
+    wasm_databases::{DatabaseOperation, WasmDatabases},
     wasm_error::WasmError,
     wasm_http::WasmOrigin,
     wasm_plugin_registry::WasmPluginRegistry,

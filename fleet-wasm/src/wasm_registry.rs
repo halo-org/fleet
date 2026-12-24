@@ -312,6 +312,7 @@ impl WasmProvider {
         if let Some(tools) = &mut tools {
             tools.set_call_state(capabilities.call_state);
             tools.set_blobs(blob_host);
+            tools.set_databases(capabilities.databases);
             tools.set_roles(roles);
             tools.set_skills(skills);
             tools.set_registry(registry);

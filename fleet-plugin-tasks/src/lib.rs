@@ -399,6 +399,7 @@ fn schema() -> Value {
 const fn requirements() -> RequiredAccess {
     RequiredAccess {
         blobs: false,
+        databases: false,
         http: Vec::new(),
         websockets: Vec::new(),
         filesystem: Vec::new(),

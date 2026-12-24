@@ -597,6 +597,7 @@ mod component {
             }
             Ok(RequiredAccess {
                 blobs: false,
+                databases: false,
                 http: if requirements == Some("origin") {
                     vec!["example.com".into()]
                 } else {

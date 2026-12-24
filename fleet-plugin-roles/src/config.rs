@@ -72,6 +72,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     let config = Config::parse(config).map_err(|error| error.message)?;
     Ok(RequiredAccess {
         blobs: false,
+        databases: false,
         http: Vec::new(),
         websockets: Vec::new(),
         filesystem: Vec::new(),

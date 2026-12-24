@@ -154,6 +154,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     let config = ProviderConfig::parse(config)?;
     Ok(RequiredAccess {
         blobs: false,
+        databases: false,
         http: vec![format!("https://{}", crate::sprites::AUTHORITY)],
         websockets: if config.api_beta.is_some() {
             vec![format!("wss://{}", crate::sprites::AUTHORITY)]

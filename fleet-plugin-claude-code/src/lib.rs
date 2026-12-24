@@ -81,6 +81,7 @@ impl setup::Guest for ClaudeCode {
         Config::load(&configuration::get()).map_err(|error| error.message)?;
         Ok(RequiredAccess {
             blobs: true,
+            databases: false,
             http: Vec::new(),
             websockets: Vec::new(),
             filesystem: Vec::new(),

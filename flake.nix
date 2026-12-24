@@ -39,6 +39,7 @@
         "sandbox"
         "skills"
         "sprites"
+        "sql"
         "tasks"
         "tools"
       ];

@@ -160,6 +160,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
     }
     Ok(RequiredAccess {
         blobs: true,
+        databases: false,
         http: base
             .scheme_str()
             .zip(base.authority())

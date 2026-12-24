@@ -32,6 +32,7 @@ pub struct WasmEnvironment {
 }
 
 pub struct WasmState {
+    database: Option<crate::wasm_databases::DatabaseCall>,
     checkpoint: Option<crate::wasm_call_state::Checkpoint>,
     agents: Option<WasmAgents>,
     workspace_access: Option<WasmWorkspaceAccess>,
@@ -77,6 +78,7 @@ impl WasmState {
         *wasi.filesystem() = filesystem;
 
         Self {
+            database: None,
             checkpoint: None,
             agents,
             workspace_access,
@@ -119,6 +121,10 @@ impl WasmState {
 
     pub const fn limits(&mut self) -> &mut StoreLimits {
         &mut self.limits
+    }
+
+    pub const fn database(&mut self) -> &mut Option<crate::wasm_databases::DatabaseCall> {
+        &mut self.database
     }
 
     pub fn agents(&self) -> Option<WasmAgents> {

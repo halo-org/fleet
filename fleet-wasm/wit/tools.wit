@@ -88,7 +88,7 @@ interface tools {
     ///
     /// A successful stream emits exactly one output or suspended as its final item. Before it,
     /// detached lets the call continue in the background. Ending without either means an
-    /// incomplete execution. An error ends the stream.
+    /// incomplete execution unless the plugin delegated the result to the databases host. An error ends the stream.
     /// Tool outputs with is-error set are successful results and should not be retried.
     execute: async func(
         context: tool-context,

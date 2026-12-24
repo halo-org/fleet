@@ -17,6 +17,8 @@ use wasmtime_wasi::{FsPerms, WasiCtx, filesystem::WasiFilesystemCtx};
 pub struct WasmCapabilities {
     /// Blobs available to model and tool calls.
     pub blobs: Option<WasmBlobs>,
+    /// Database operations available to tools.
+    pub databases: Option<crate::WasmDatabases>,
     /// Whether private workers may outlive individual provider calls.
     pub workers: bool,
     /// Origins that outgoing HTTP requests may use.
@@ -55,6 +57,7 @@ pub struct WasmCapabilities {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WasmCapability {
     Blobs,
+    Databases,
     Workers,
     Process,
     Credentials,
@@ -89,6 +92,7 @@ impl WasmCapabilities {
     const fn grants(&self, capability: WasmCapability) -> bool {
         match capability {
             WasmCapability::Blobs => self.blobs.is_some(),
+            WasmCapability::Databases => self.databases.is_some(),
             WasmCapability::Workers => self.workers,
             WasmCapability::Process => self.process.grants(),
             WasmCapability::Credentials => self.credentials.is_some(),
@@ -131,8 +135,9 @@ impl WasmCapabilities {
 }
 
 impl WasmCapability {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Blobs,
+        Self::Databases,
         Self::Workers,
         Self::Process,
         Self::Credentials,
@@ -154,6 +159,7 @@ impl fmt::Display for WasmCapability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Blobs => "blobs",
+            Self::Databases => "databases",
             Self::Workers => "workers",
             Self::Process => "process",
             Self::Credentials => "credentials",

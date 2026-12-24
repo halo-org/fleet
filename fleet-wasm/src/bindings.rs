@@ -17,6 +17,16 @@ pub mod blob_host {
 
 pub use blob_host::fleet::providers::{blobs, media};
 
+pub mod database_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "database-host",
+        with: { "fleet:providers/types": super::types },
+    });
+}
+
+pub use database_host::fleet::providers::databases;
+
 pub mod role_host {
     wasmtime::component::bindgen!({
         path: "wit",
