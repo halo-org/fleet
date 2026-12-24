@@ -47,7 +47,7 @@ enum OwnMessage {
 
 /// The driving call's state and the agents that keep its scope open.
 #[derive(Default)]
-struct OpenScope {
+pub struct OpenScope {
     agents: BTreeSet<u128>,
     revision: u128,
     is_async: bool,
@@ -622,7 +622,7 @@ fn closing_scopes<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
 }
 
 /// Returns the driving call's state and the agents keeping its scope open, or none if closed.
-fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+pub fn open_scope<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     scopes: &impl redb::ReadableTable<u128, &'static [u8]>,
     agent: u128,

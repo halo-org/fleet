@@ -19,14 +19,17 @@ image = { workspace = true, optional = true }
 getrandom.workspace = true
 sha2.workspace = true
 redb = { workspace = true, features = ["std"] }
+rusqlite = { workspace = true, optional = true, features = ["bundled", "hooks", "limits"] }
 saphyr-parser = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 futures-executor = { workspace = true, features = ["std"] }
 
 [features]
+databases = ["subagents", "dep:rusqlite"]
 queries = ["dep:fleet-kit"]
 blobs = ["dep:fleet-kit", "dep:image"]
 roles = ["dep:fleet-kit"]

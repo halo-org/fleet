@@ -12,7 +12,7 @@ pub enum StoreError {
     BlobTooLarge,
     /// The blob is invalid or corrupt.
     InvalidBlob,
-    /// The operating system could not generate a blob ID.
+    /// The operating system could not generate an ID.
     Random(getrandom::Error),
     /// The upload is absent or expired.
     UploadNotFound,
@@ -52,7 +52,10 @@ pub enum StoreError {
     Database(redb::Error),
     /// A stored record could not be encoded or decoded.
     Encoding(serde_json::Error),
-    /// The worker could not be started.
+    /// A host SQLite operation failed.
+    #[cfg(feature = "databases")]
+    Sqlite(rusqlite::Error),
+    /// A store directory or worker operation failed.
     Io(std::io::Error),
 }
 
@@ -63,7 +66,7 @@ impl fmt::Display for StoreError {
             Self::BlobDenied => f.write_str("blob access denied"),
             Self::BlobTooLarge => f.write_str("blob or upload limit exceeded"),
             Self::InvalidBlob => f.write_str("invalid or corrupt blob"),
-            Self::Random(_) => f.write_str("could not generate blob ID"),
+            Self::Random(_) => f.write_str("could not generate random ID"),
             Self::UploadNotFound => f.write_str("upload not found or expired"),
             Self::UploadConflict => f.write_str("upload offset or state changed"),
             Self::PreconditionFailed => f.write_str("resource changed"),
@@ -83,7 +86,9 @@ impl fmt::Display for StoreError {
             Self::Closed => f.write_str("store worker stopped"),
             Self::Database(_) => f.write_str("database operation failed"),
             Self::Encoding(_) => f.write_str("record encoding failed"),
-            Self::Io(_) => f.write_str("could not start store worker"),
+            #[cfg(feature = "databases")]
+            Self::Sqlite(_) => f.write_str("database file operation failed"),
+            Self::Io(_) => f.write_str("store I/O failed"),
         }
     }
 }
@@ -93,6 +98,8 @@ impl core::error::Error for StoreError {
         match self {
             Self::Database(error) => Some(error),
             Self::Encoding(error) => Some(error),
+            #[cfg(feature = "databases")]
+            Self::Sqlite(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Random(error) => Some(error),
             _ => None,

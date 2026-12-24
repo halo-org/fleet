@@ -10,8 +10,9 @@ use fleet_core::AgentId;
 use redb::{ReadableTable, Table, WriteTransaction};
 use std::collections::BTreeSet;
 
-const AGENT_RECORDS: [u8; 15] = [
+const AGENT_RECORDS: [u8; 16] = [
     records::AGENT,
+    crate::database_records::CREATED,
     crate::blob_records::DEDUP,
     records::EVENT,
     records::MESSAGE,
@@ -29,7 +30,7 @@ const AGENT_RECORDS: [u8; 15] = [
 ];
 
 impl Store {
-    /// Deletes a root agent, its descendants and their owned blobs.
+    /// Deletes a root agent, its descendants and their owned blobs and databases.
     ///
     /// Their history and pending work are removed in one transaction. Client receipts keep only a
     /// fingerprint of their request, and the agents' IDs cannot be reused. Each agent's workspace
@@ -62,6 +63,8 @@ impl Store {
                     agents
                 };
                 transaction.commit()?;
+                #[cfg(feature = "databases")]
+                worker.databases.cleanup();
                 for &id in &agents {
                     worker.previews.remove(&id);
                     worker.listeners.notify(Topic::Agent(id));
@@ -119,6 +122,7 @@ fn delete(
     }
     for &id in agents {
         let agent = records.agent(id)?;
+        crate::database_records::delete(records, id)?;
         crate::stalls::remove_deadline(records, &agent)?;
         crate::suspensions::remove_all(records, &agent)?;
         release_records::schedule_deleted(records, now, id, agent.revision, agent.agent.role)?;

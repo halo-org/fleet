@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_16() {
+    fn opening_marks_format_6_databases_as_format_17() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -716,7 +716,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(16)));
+        assert_eq!(formats, (Some(6), Some(17)));
     }
 
     #[test]

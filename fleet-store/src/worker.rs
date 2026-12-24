@@ -5,10 +5,17 @@ use crate::{
 use fleet_core::{ModelResponseChunk, Wake};
 use futures_channel::oneshot;
 use redb::{ReadableDatabase as _, WriteTransaction};
-use std::{collections::BTreeMap, sync::mpsc, thread};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, mpsc},
+    thread,
+};
 
 pub struct Worker {
-    pub database: redb::Database,
+    pub database: Arc<redb::Database>,
+    #[cfg(feature = "databases")]
+    pub databases: crate::databases::Handle,
     pub listeners: Listeners,
     pub previews: BTreeMap<u128, crate::preview::PreviewState>,
     pub wake_sequence: u128,
@@ -23,12 +30,23 @@ pub struct WorkerHandle {
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
 impl WorkerHandle {
-    pub fn new(database: redb::Database, listeners: Listeners) -> Result<Self, StoreError> {
+    pub fn new(
+        database: redb::Database,
+        listeners: Listeners,
+        path: Option<&Path>,
+    ) -> Result<Self, StoreError> {
+        let database = Arc::new(database);
+        #[cfg(feature = "databases")]
+        let databases = crate::databases::Handle::new(database.clone(), path)?;
+        #[cfg(not(feature = "databases"))]
+        let _ = path;
         let (sender, receiver) = mpsc::channel::<Job>();
         let thread = thread::Builder::new()
             .name("fleet-store".into())
             .spawn(move || {
                 let mut worker = Worker {
+                    #[cfg(feature = "databases")]
+                    databases,
                     database,
                     listeners,
                     previews: BTreeMap::new(),
@@ -262,6 +280,10 @@ pub fn append_tool_result(
     records.put(&key, &call)?;
     agent.tool_call_interrupt_intents.remove(&call_id);
     crate::tool_access_records::remove(records, agent.agent.id, &call_id)?;
+    crate::database_records::finish(
+        records,
+        &crate::database_records::driver(agent.agent.id, &call_id),
+    )?;
     records.remove(&records::key(
         records::PENDING_TOOL,
         agent.agent.id,
