@@ -115,6 +115,10 @@ impl PreviewState {
                 };
                 (*index, content)
             }
+            ModelResponseChunk::Refused(_) => {
+                self.invalidate();
+                return true;
+            }
             ModelResponseChunk::Yield(response) | ModelResponseChunk::ResponseEnd(response) => {
                 let replacement = (0..)
                     .zip(&response.output)

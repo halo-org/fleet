@@ -1072,10 +1072,7 @@ pub enum ApiModelInput {
         compaction: ApiModelCompaction,
     },
     /// A turn boundary.
-    TurnEnd {
-        /// Why the turn ended.
-        reason: ApiTurnEnd,
-    },
+    TurnEnd(ApiTurnEnd),
 }
 
 /// A response from a model.
@@ -1354,12 +1351,21 @@ pub struct ApiCompaction {
 
 /// The end of a turn.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ApiTurnEnd {
     /// The agent finished responding.
     Completed,
     /// The turn was interrupted.
     Interrupted,
+    /// The provider refused to generate a response.
+    Refused {
+        /// Why the provider refused the request.
+        message: String,
+        /// The provider and model that refused the request.
+        provenance: ApiModelProvenance,
+        /// Token usage, if reported by the provider.
+        usage: Option<ApiModelUsage>,
+    },
 }
 
 // === Events ===
@@ -1412,10 +1418,7 @@ pub enum ApiEventPayload {
     /// Compacted model context.
     Compaction(ApiCompaction),
     /// The end of a turn.
-    TurnEnd {
-        /// Why the turn ended.
-        reason: ApiTurnEnd,
-    },
+    TurnEnd(ApiTurnEnd),
 }
 
 /// The direction to read events.
@@ -1874,9 +1877,7 @@ impl From<ModelInput> for ApiModelInput {
                 provenance: provenance.into(),
                 compaction: compaction.into(),
             },
-            ModelInput::TurnEnd(reason) => Self::TurnEnd {
-                reason: reason.into(),
-            },
+            ModelInput::TurnEnd(end) => Self::TurnEnd(end.into()),
         }
     }
 }
@@ -2164,6 +2165,11 @@ impl From<TurnEnd> for ApiTurnEnd {
         match turn_end {
             TurnEnd::Completed => Self::Completed,
             TurnEnd::Interrupted => Self::Interrupted,
+            TurnEnd::Refused(refusal) => Self::Refused {
+                message: refusal.message,
+                provenance: refusal.provenance.into(),
+                usage: refusal.usage.map(Into::into),
+            },
         }
     }
 }
@@ -2220,9 +2226,7 @@ impl From<EventPayload> for ApiEventPayload {
             }
             EventPayload::ToolResult(result) => Self::ToolResult(result.into()),
             EventPayload::Compaction(compaction) => Self::Compaction(compaction.into()),
-            EventPayload::TurnEnd(turn_end) => Self::TurnEnd {
-                reason: turn_end.into(),
-            },
+            EventPayload::TurnEnd(end) => Self::TurnEnd(end.into()),
         }
     }
 }
@@ -3013,7 +3017,7 @@ mod tests {
         ] {
             let event = Event {
                 cursor: 22.into(),
-                payload: EventPayload::TurnEnd(turn_end),
+                payload: EventPayload::TurnEnd(turn_end.clone()),
             };
             let value = serde_json::to_value(ApiEvent::from(event)).unwrap();
 

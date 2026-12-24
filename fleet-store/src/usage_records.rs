@@ -45,19 +45,20 @@ impl From<&data::ModelUsage> for UsageRecord {
     }
 }
 
-/// Adds the usage of an appended model response.
+/// Adds the reported usage of a generation.
 pub fn record_response(
     transaction: &WriteTransaction,
     agent: &AgentRecord,
-    response: &data::ModelResponse,
+    provenance: &data::ModelProvenance,
+    usage: &data::ModelUsage,
 ) -> Result<(), StoreError> {
     record(
         transaction,
         crate::agents::now_millis(),
-        Some(&response.provenance),
+        Some(provenance),
         &agent.agent.role.name,
         MODEL_RESPONSE,
-        &response.usage,
+        usage,
     )
 }
 

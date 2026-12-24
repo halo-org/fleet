@@ -79,9 +79,10 @@ export function prompt(input, previous, compact) {
   const open = new Map(previous?.calls.map(call => [call.id, call]));
   const results = [];
   const messages = [];
-  const lastAssistant = input.findLastIndex(item => item.kind === 'assistant');
+  const lastBoundary = input.findLastIndex(item => item.kind === 'assistant' || item.kind === 'refused');
   for (const [index, item] of input.entries()) {
-    if (item.kind === 'user' && item.from_tool == null && !compact && index > lastAssistant) {
+    if (item.kind === 'refused') continue;
+    if (item.kind === 'user' && item.from_tool == null && !compact && index > lastBoundary) {
       messages.push(...item.content);
     } else if (previous && (item.kind === 'result' || item.kind === 'detached')) {
       if (open.delete(item.id)) {

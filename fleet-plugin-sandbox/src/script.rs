@@ -21,6 +21,9 @@ pub struct Step {
     /// Whether to reject the current OAuth token before describing the credential.
     #[serde(default)]
     pub refresh: bool,
+    /// A refusal returned instead of a response.
+    #[serde(default)]
+    pub refusal: Option<String>,
     /// An error returned instead of a response.
     #[serde(default)]
     pub error: Option<Failure>,

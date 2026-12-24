@@ -18,7 +18,7 @@ use self::bindings::{
         configuration,
         types::{
             MessageOrigin, Model, ModelCompaction, ModelCompactionResponse, ModelContext,
-            ModelContinuation, ModelInput, ModelOutput, ModelResponseChunk, Recovery,
+            ModelContinuation, ModelInput, ModelOutput, ModelResponseChunk, Recovery, TurnEnd,
         },
     },
 };
@@ -167,7 +167,12 @@ impl Guest for ClaudeCode {
         let instructions = instructions.as_deref().unwrap_or(
             "Summarize the conversation for another assistant to continue. Preserve the user's goals, constraints, decisions, progress, tool results, pending calls and next steps.",
         );
-        input.retain(|item| !matches!(item, ModelInput::TurnEnd(_)));
+        input.retain(|item| {
+            !matches!(
+                item,
+                ModelInput::TurnEnd(TurnEnd::Completed | TurnEnd::Interrupted)
+            )
+        });
         let latest = if input
             .iter()
             .any(|item| matches!(item, ModelInput::Assistant(_)))

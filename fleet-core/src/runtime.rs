@@ -6,11 +6,11 @@
 use crate::{
     Agent, AgentId, AgentState, Backoff, Compaction, ConfiguredTool, Error as _, ErrorHandler,
     Event, EventCursor, EventLog, EventPayload, IdleHandler, Model, ModelCompactionResponse,
-    ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelRequest, ModelResponse,
-    ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance, Roles, RuntimeError,
-    RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender, Stall, StallToken,
-    Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent, ToolKey, ToolOutput, ToolResult,
-    Tools, Wake,
+    ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelRefusal, ModelRequest,
+    ModelResponse, ModelResponseChunk, ModelTool, Models, OperationError, Role, RoleInstance,
+    Roles, RuntimeError, RuntimeStore, RuntimeStoreErrorKind, Signal, SignalReceiver, SignalSender,
+    Stall, StallToken, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent, ToolKey,
+    ToolOutput, ToolResult, Tools, Wake,
 };
 use alloc::{
     boxed::Box,
@@ -97,6 +97,7 @@ enum ReconcileAction {
 enum ModelResult {
     Response(ModelResponse),
     Yield(ModelResponse),
+    Refused(ModelRefusal),
     Compaction(ModelCompactionResponse),
 }
 
@@ -1106,6 +1107,7 @@ where
                     return Ok(ModelResult::Response(response));
                 }
                 ModelResponseChunk::Yield(response) => return Ok(ModelResult::Yield(response)),
+                ModelResponseChunk::Refused(refusal) => return Ok(ModelResult::Refused(refusal)),
                 _ => {}
             }
         }
@@ -1175,6 +1177,14 @@ where
                         source,
                     })
             }
+            ModelResult::Refused(refusal) => self
+                .store
+                .append_model_refusal(agent_id, latest_event, &refusal)
+                .await
+                .map_err(|source| OperationError::AppendModelRefusal {
+                    model: agent_role.role.model.name.clone(),
+                    source,
+                }),
             ModelResult::Compaction(response) => {
                 let compaction = Compaction {
                     last_event: latest_event,
@@ -1201,6 +1211,7 @@ where
             Ok(()) => Ok(ReconcileAction::Continue),
             Err(
                 OperationError::AppendModelResponse { source, .. }
+                | OperationError::AppendModelRefusal { source, .. }
                 | OperationError::AppendCompaction { source, .. },
             ) if source.kind() == RuntimeStoreErrorKind::Conflict => Ok(ReconcileAction::Continue),
             Err(error) => Err(error),

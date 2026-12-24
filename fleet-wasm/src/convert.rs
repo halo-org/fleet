@@ -2,9 +2,9 @@ use crate::{WasmError, bindings::types};
 use fleet_core::{
     AgentId, ConfiguredTool, ContentBlock, JsonObject, MessageOrigin, Model, ModelCompaction,
     ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelOutput,
-    ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse, ModelResponseChunk,
-    ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse, Tool, ToolCall,
-    ToolContext, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelRefusal, ModelResponse,
+    ModelResponseChunk, ModelTool, ModelUsage, Prompt, PromptContext, PromptOutput, PromptResponse,
+    Tool, ToolCall, ToolContext, ToolKey, ToolOutput, ToolResult, TurnEnd,
 };
 use fleet_kit::{
     OutputChannel, ProcessEvent, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceExit,
@@ -86,11 +86,32 @@ impl From<&ModelTool> for types::ModelTool {
     }
 }
 
-impl From<TurnEnd> for types::TurnEnd {
-    fn from(value: TurnEnd) -> Self {
+impl From<&ModelRefusal> for types::ModelRefusal {
+    fn from(value: &ModelRefusal) -> Self {
+        Self {
+            message: value.message.clone(),
+            provenance: (&value.provenance).into(),
+            usage: value.usage.as_ref().map(Into::into),
+        }
+    }
+}
+
+impl From<types::ModelRefusal> for ModelRefusal {
+    fn from(value: types::ModelRefusal) -> Self {
+        Self {
+            message: value.message,
+            provenance: value.provenance.into(),
+            usage: value.usage.map(Into::into),
+        }
+    }
+}
+
+impl From<&TurnEnd> for types::TurnEnd {
+    fn from(value: &TurnEnd) -> Self {
         match value {
             TurnEnd::Completed => Self::Completed,
             TurnEnd::Interrupted => Self::Interrupted,
+            TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }
     }
 }
@@ -100,6 +121,7 @@ impl From<types::TurnEnd> for TurnEnd {
         match value {
             types::TurnEnd::Completed => Self::Completed,
             types::TurnEnd::Interrupted => Self::Interrupted,
+            types::TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }
     }
 }
@@ -115,7 +137,7 @@ impl From<&ModelInput> for types::ModelInput {
             }
             ModelInput::ToolCallDetached(result) => Self::ToolCallDetached(result.into()),
             ModelInput::ToolResult(result) => Self::ToolResult(result.into()),
-            ModelInput::TurnEnd(end) => Self::TurnEnd((*end).into()),
+            ModelInput::TurnEnd(end) => Self::TurnEnd(end.into()),
             ModelInput::Compaction(provenance, compaction) => {
                 Self::Compaction((provenance.into(), compaction.into()))
             }
@@ -204,6 +226,7 @@ impl TryFrom<types::ModelResponseChunk> for ModelResponseChunk {
                 Self::OutputEnd(index, output.try_into()?)
             }
             types::ModelResponseChunk::Yield(response) => Self::Yield(response.try_into()?),
+            types::ModelResponseChunk::Refused(refusal) => Self::Refused(refusal.into()),
             types::ModelResponseChunk::ResponseEnd(response) => {
                 Self::ResponseEnd(response.try_into()?)
             }

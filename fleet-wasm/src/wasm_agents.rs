@@ -522,7 +522,7 @@ impl From<Event> for agents::Event {
                 EventPayload::Compaction(compaction) => {
                     agents::EventPayload::Compaction(compaction.into())
                 }
-                EventPayload::TurnEnd(end) => agents::EventPayload::TurnEnd(end.into()),
+                EventPayload::TurnEnd(end) => agents::EventPayload::TurnEnd((&end).into()),
             },
         }
     }
@@ -543,7 +543,7 @@ impl From<TurnEndEvent> for agents::TurnEndEvent {
     fn from(value: TurnEndEvent) -> Self {
         Self {
             cursor: value.cursor.into(),
-            payload: value.payload.into(),
+            payload: (&value.payload).into(),
         }
     }
 }

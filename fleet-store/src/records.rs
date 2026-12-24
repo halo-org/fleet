@@ -598,6 +598,19 @@ impl AgentRecord {
         }
     }
 
+    pub fn check_model_input(&self, expected: u128) -> Result<(), StoreError> {
+        self.check_latest_event(Some(expected))?;
+        if self.parked_at == self.latest_event {
+            return Err(StoreError::Conflict("agent is parked at the input cursor"));
+        }
+        if self.synchronous_tool_calls != 0 {
+            return Err(StoreError::Conflict(
+                "agent has unresolved synchronous tool calls",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check_latest_event(&self, expected: Option<u128>) -> Result<(), StoreError> {
         if self.latest_event != expected {
             return Err(StoreError::Conflict("latest event does not match"));

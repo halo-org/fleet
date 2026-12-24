@@ -4,8 +4,8 @@ use super::{
 };
 use crate::{OpenAiError, ToolNames};
 use fleet_core::{
-    ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelResponse,
-    ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, Recovery, ToolCall,
+    ModelOutput, ModelProvenance, ModelProviderToolCall, ModelReasoning, ModelRefusal,
+    ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, ModelsErrorKind, Recovery, ToolCall,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -39,7 +39,7 @@ pub struct Decoder<'a> {
     offset: u32,
     last_phase: Option<api::Phase>,
     has_tool_call: bool,
-    usage: ModelUsage,
+    usage: Option<ModelUsage>,
     videos: super::video::Videos,
     has_video: bool,
 }
@@ -64,13 +64,7 @@ impl<'a> Decoder<'a> {
             has_tool_call: false,
             videos: super::video::Videos::new(),
             has_video: false,
-            usage: ModelUsage {
-                input: 0,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                context: 0,
-            },
+            usage: None,
         }
     }
 
@@ -138,6 +132,18 @@ impl<'a> Decoder<'a> {
         };
 
         Ok(Step::Chunk(chunk))
+    }
+
+    pub fn refusal(&mut self, error: OpenAiError) -> Result<ModelResponseChunk, OpenAiError> {
+        let (message, usage) = error.refusal().ok_or(error)?;
+        if let Some(usage) = usage {
+            self.record_usage(usage);
+        }
+        Ok(ModelResponseChunk::Refused(ModelRefusal {
+            message: message.into(),
+            provenance: self.provenance.clone(),
+            usage: self.usage,
+        }))
     }
 
     pub fn continuation(&mut self) -> Result<Vec<Value>, OpenAiError> {
@@ -285,8 +291,11 @@ impl<'a> Decoder<'a> {
                     status,
                 },
             ) if *id == call_id && *tool == name => {
+                if status.is_some_and(|status| status != "completed") {
+                    return Ok(Step::Skip);
+                }
                 self.has_tool_call = true;
-                self.tool_call(call_id, &name, &arguments, status.as_deref())?
+                self.tool_call(call_id, &name, &arguments)?
             }
             (Start::WebSearch(start_id), api::Output::WebSearchCall { id, status, action })
                 if *start_id == id =>
@@ -294,11 +303,7 @@ impl<'a> Decoder<'a> {
                 let content = match status.as_str() {
                     "completed" => action.as_ref().and_then(web_search_content),
                     "failed" => Some("Web search failed.".into()),
-                    _ => {
-                        return Err(protocol(
-                            "model response contains an unfinished provider tool call",
-                        ));
-                    }
+                    _ => return Ok(Step::Skip),
                 };
                 ModelOutput::ProviderToolCall(ModelProviderToolCall {
                     call_id: id.into(),
@@ -344,11 +349,7 @@ impl<'a> Decoder<'a> {
         id: String,
         name: &str,
         arguments: &str,
-        status: Option<&str>,
     ) -> Result<ModelOutput, OpenAiError> {
-        if status.is_some_and(|status| status != "completed") {
-            return Err(protocol("model response contains an unfinished tool call"));
-        }
         let key = self.names.key(name);
         Ok(ModelOutput::ToolCall(ToolCall {
             id: id.into(),
@@ -361,6 +362,17 @@ impl<'a> Decoder<'a> {
             input: serde_json::from_str(arguments)
                 .map_err(|error| OpenAiError::source("failed to decode tool input", error))?,
         }))
+    }
+
+    const fn record_usage(&mut self, mut usage: ModelUsage) -> ModelUsage {
+        if let Some(previous) = self.usage {
+            usage.input = previous.input.saturating_add(usage.input);
+            usage.output = previous.output.saturating_add(usage.output);
+            usage.cache_read = previous.cache_read.saturating_add(usage.cache_read);
+            usage.cache_write = previous.cache_write.saturating_add(usage.cache_write);
+        }
+        self.usage = Some(usage);
+        usage
     }
 
     fn finish(&mut self, response: api::Response, incomplete: bool) -> Result<Step, OpenAiError> {
@@ -382,15 +394,10 @@ impl<'a> Decoder<'a> {
             return Err(protocol("model response did not finish all output blocks"));
         }
 
-        let usage: ModelUsage = response
+        let usage = response
             .usage
-            .ok_or_else(|| protocol("model response has no token usage"))?
-            .into();
-        self.usage.context = usage.context;
-        self.usage.input = self.usage.input.saturating_add(usage.input);
-        self.usage.output = self.usage.output.saturating_add(usage.output);
-        self.usage.cache_read = self.usage.cache_read.saturating_add(usage.cache_read);
-        self.usage.cache_write = self.usage.cache_write.saturating_add(usage.cache_write);
+            .ok_or_else(|| protocol("model response has no token usage"))?;
+        let usage = self.record_usage(usage.into());
 
         if !self.has_tool_call && self.has_video {
             return Ok(Step::Video);
@@ -412,7 +419,7 @@ impl<'a> Decoder<'a> {
         Ok(Step::Chunk(ModelResponseChunk::ResponseEnd(
             ModelResponse {
                 output: core::mem::take(&mut self.output).into_values().collect(),
-                usage: self.usage,
+                usage,
                 provenance: self.provenance.clone(),
                 continuation_token,
             },

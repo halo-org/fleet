@@ -51,7 +51,7 @@ pub async fn encode(
         crate::history::checkpoint(prefix, provider)?
     };
     let native = matches!(checkpoint, Checkpoint::Native(_));
-    let (end, current) = current_turn(delta, provider)?;
+    let (end, current) = current_turn(delta, provider, native)?;
     let (ended, _) = input.split_at(input.len().saturating_sub(current.len()));
     let legacy = matches!(prefix, [ModelInput::Compaction((source, checkpoint))]
         if source.provider_id == provider && checkpoint.content.is_none() && native);
@@ -155,6 +155,7 @@ fn scope(context: &ModelContext, provider: &str) -> Result<fleet_core::JsonObjec
 fn current_turn<'a>(
     input: &'a [ModelInput],
     provider: &str,
+    native: bool,
 ) -> Result<(Option<Boundary<'a>>, &'a [ModelInput]), ModelsError> {
     let Some(last) = input
         .iter()
@@ -167,6 +168,7 @@ fn current_turn<'a>(
     let mut call = None;
     for (index, item) in ended.iter().enumerate() {
         match item {
+            ModelInput::ToolResult(_) | ModelInput::ToolCallDetached(_) if !native => {}
             ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) if index == 0 => {
                 call = Some(result.call_id.as_str());
             }
@@ -174,7 +176,7 @@ fn current_turn<'a>(
             ModelInput::TurnEnd(TurnEnd::Completed) if index == 0 => {
                 end = Some(Boundary::Completed { missed: None });
             }
-            ModelInput::TurnEnd(TurnEnd::Interrupted) => {
+            ModelInput::TurnEnd(TurnEnd::Interrupted | TurnEnd::Refused(_)) => {
                 end.get_or_insert(Boundary::Interrupted { call });
             }
             _ => return Err(crate::stall("incompatible agy turn history")),

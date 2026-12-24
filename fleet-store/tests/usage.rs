@@ -6,7 +6,7 @@ use core::assert_matches;
 use fleet_core::{
     Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, MessageOrigin, ModelCompaction, ModelInput, ModelOutput, ModelProvenance,
-    ModelResponse, ModelUsage, RuntimeStore as _,
+    ModelRefusal, ModelResponse, ModelUsage, RuntimeStore as _,
 };
 use fleet_kit::{UsageDimension, UsageKind, UsageLedger as _, UsageModel, UsageQuery, UsageTotal};
 use fleet_store::{Store, StoreError};
@@ -113,6 +113,33 @@ async fn requests(
             (total.model, role, total.kind, total.input, total.requests)
         })
         .collect()
+}
+
+#[test]
+fn a_refusal_records_reported_usage_once() {
+    let store = Store::memory().unwrap();
+    let refusal = ModelRefusal {
+        message: "Request declined.".into(),
+        provenance: model("large"),
+        usage: Some(usage(10)),
+    };
+    futures_executor::block_on(async {
+        let id = start(&store, 1, "coder").await;
+        store
+            .append_model_refusal(id, 0.into(), &refusal)
+            .await
+            .unwrap();
+        let error = store
+            .append_model_refusal(id, 0.into(), &refusal)
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        let totals = requests(&store, &[UsageDimension::Model]).await;
+        assert_eq!(
+            totals,
+            [(Some(UsageModel::Known(model("large"))), None, None, 10, 1)]
+        );
+    });
 }
 
 #[test]

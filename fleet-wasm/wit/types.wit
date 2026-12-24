@@ -62,11 +62,13 @@ interface types {
     }
 
     /// The end of a turn.
-    enum turn-end {
+    variant turn-end {
         /// The agent finished responding.
         completed,
         /// The turn was interrupted.
         interrupted,
+        /// The model provider refused to generate a response.
+        refused(model-refusal),
     }
 
     /// Input to a model.
@@ -101,6 +103,16 @@ interface types {
         continuation-token: option<string>,
     }
 
+    /// A provider's refusal to generate a response.
+    record model-refusal {
+        /// Why the provider refused the request.
+        message: string,
+        /// The provider and model that refused the request.
+        provenance: model-provenance,
+        /// Token usage, if reported by the provider.
+        usage: option<model-usage>,
+    }
+
     /// A chunk of a streamed model response.
     variant model-response-chunk {
         /// The start of a text block.
@@ -124,6 +136,8 @@ interface types {
         /// Commits progress and requests another generation in this turn.
         /// Include only this generation's output and usage.
         yield(model-response),
+        /// Ends the turn without committing any output from this generation.
+        refused(model-refusal),
     }
 
     /// A model output.

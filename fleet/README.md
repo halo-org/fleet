@@ -1503,20 +1503,35 @@ shown.
 ## Turn boundaries in model input
 
 Model providers receive turn ends in order with the other inputs, including in the delta
-after a continuation. They mark where a turn completed or was interrupted. They are not
-messages and do not add text to the prompt. A provider holding a tool call can distinguish
-same-turn steering from a new request after an interruption, even when the tool result is
-identical.
+after a continuation. They mark where a turn completed, was interrupted or was refused.
+They are not messages and do not add text to the prompt. A provider holding a tool call
+can distinguish same-turn steering from a new request after an interruption, even when the
+tool result is identical.
 
-A compaction's `input` array may retain a boundary in the same form as a turn end event's
-payload: `{ "type": "turn_end", "reason": "completed" }` or
-`{ "type": "turn_end", "reason": "interrupted" }`. This is not another turn end event.
+A turn end has `type: "turn_end"` and a `reason` of `completed`, `interrupted` or `refused`.
+When a provider explicitly declines generation, Fleet records the refusal instead of a model
+response. It discards the preview and runs no tool calls from that generation. A refusal does
+not stall the agent or prevent later messages. For example:
+
+```json
+{
+  "type": "turn_end",
+  "reason": "refused",
+  "message": "Request declined.",
+  "provenance": { "provider_id": "sandbox", "model_id": "scripted" },
+  "usage": null
+}
+```
+
+`usage` is the reported token usage or `null` when unavailable. A compaction's `input` array
+may retain a boundary in the same form. This is not another turn end event.
 Summaries, older compactions and reduced history need not contain every boundary. Fleet
 does not infer missing boundaries. Providers that depend on them should preserve the
 suffix they need when compacting.
 
-Rebuild the host and plugins together for the new `model-input` case in the WIT files.
-Existing records remain readable. Older readers cannot read compactions containing this case.
+Rebuild the host and plugins together for the updated `turn-end` and `model-response-chunk`
+WIT variants. Existing records remain readable. Older readers cannot read refusals in
+events or compactions.
 
 ## Pending messages
 
@@ -2112,7 +2127,8 @@ deletion before switching over.
 ## Notifications
 
 Fleet sends a Web Push notification to every registered device when an agent completes a turn
-with no queued messages. Interrupted turns, snooze expiry and restoring an agent do not notify.
+with no queued messages. Interrupted and refused turns, snooze expiry and restoring an agent
+do not notify.
 The payload is a [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message)
 message such as
 
@@ -2156,7 +2172,8 @@ resubscribe when they see a new key.
 ## Token usage
 
 Fleet totals the tokens that providers report for every model response and compaction it
-stores, by UTC hour, model, role and kind. `GET /usage` reads these totals:
+stores, by UTC hour, model, role and kind. Refusals with reported usage count toward
+`model_response` totals. `GET /usage` reads these totals:
 
 | Parameter | Value |
 | --- | --- |
@@ -2213,8 +2230,9 @@ when grouped by them. `model` is `{"provider_id":...,"model_id":...}`, or `null`
 is unknown. `role` is the agent's role name when the tokens were used, and a subagent's tokens
 count under its own role. `kind` is `model_response` or `compaction`. `input` includes
 `cache_read` and `cache_write`, so the share of input read from cache is `cache_read / input`.
-`requests` counts stored responses and compactions. A provider may make several HTTP requests for
-one of them, such as when the OpenAI provider continues a response that reached its token limit.
+`requests` counts stored responses, refusals with reported usage and compactions. A provider
+may make several HTTP requests for one of them, such as when the OpenAI provider continues
+a response that reached its token limit.
 The OpenAI provider sums token usage across these requests. The event's `usage.context`
 counts only the final request's input and output. Fleet uses this size to decide when to
 compact. Context size is not summed in `/usage`.

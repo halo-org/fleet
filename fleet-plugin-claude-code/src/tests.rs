@@ -2,8 +2,8 @@ use crate::{
     ModelsErrorKind,
     bindings::fleet::providers::types::{
         AgentId, Configured, ModelCompaction, ModelContext, ModelContinuation, ModelInput,
-        ModelOutput, ModelProvenance, ModelProviderToolCall, ModelResponseChunk, ModelTool,
-        ToolKey, TurnEnd,
+        ModelOutput, ModelProvenance, ModelProviderToolCall, ModelRefusal, ModelResponseChunk,
+        ModelTool, ToolKey, TurnEnd,
     },
     response::Response,
 };
@@ -101,6 +101,11 @@ fn reconstruction_omits_opaque_history() {
     let input = [
         ModelInput::Assistant((provenance(), output)),
         ModelInput::TurnEnd(TurnEnd::Interrupted),
+        ModelInput::TurnEnd(TurnEnd::Refused(ModelRefusal {
+            message: "private".into(),
+            provenance: provenance(),
+            usage: None,
+        })),
     ];
     let request = crate::input::request(&context(), "claude:test", "{}", None, &input, None)
         .now_or_never()
@@ -112,7 +117,7 @@ fn reconstruction_omits_opaque_history() {
         json!([{
             "kind": "assistant",
             "output": [{"provider_tool": "search", "call": "search1", "content": "found"}],
-        }])
+        }, {"kind": "refused"}])
     );
 }
 
