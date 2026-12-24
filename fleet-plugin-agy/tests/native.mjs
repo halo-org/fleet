@@ -158,6 +158,51 @@ function searchJob(webSearch) {
   return { job, guard, call };
 }
 
+const task = {
+  sessionUpdate: 'tool_call', name: 'manage_task', toolCallId: 'one', kind: 'other', title: 'Run manage_task',
+  status: 'in_progress', args: { Action: 'list' }, rawInput: { Action: 'list' },
+};
+const reason = 'manage_task is unavailable. Continue without it. Use Fleet tools if available.';
+const text = `tool call denied by pre-tool hook: ${reason}`;
+const denied = {
+  ...task, sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: text,
+  content: [{ type: 'content', content: { type: 'text', text } }],
+};
+
+test('manage_task requires the matching hook denial before another tool can run', () => {
+  const { job, guard, call } = searchJob(true);
+  assert.equal(job.observe(task), undefined);
+  assert.throws(() => job.observe(denied), /unverified/);
+  assert.throws(() => guard(task.name, { Action: 'status', TaskId: 'other' }), /mismatched/);
+  assert.deepEqual(guard(task.name, task.args), { decision: 'deny', reason });
+  assert.throws(() => call(task.args), /unexpected MCP/);
+  assert.throws(() => guard('mcp_fleet_search_web', { toolSummary: 'Test' }), /incomplete/);
+  assert.throws(() => guard('search_web', { query: 'test' }), /incomplete/);
+  assert.equal(job.observe(denied), undefined);
+  assert.throws(() => job.observe(denied), /unverified/);
+  guard('search_web', { query: 'test' });
+  assert.throws(() => job.observe(task), /overlapping/);
+});
+
+test('a failed manage_task update alone is not proof of denial', () => {
+  const { job, guard } = searchJob();
+  assert.deepEqual(guard(task.name, task.args), { decision: 'deny', reason });
+  assert.throws(() => job.observe(denied), /unverified/);
+  assert.throws(() => job.observe({ ...task, status: 'completed' }), /unexpected/);
+  job.observe(task);
+  assert.throws(() => job.observe(task), /mismatched/);
+  assert.throws(() => guard(task.name, task.args), /mismatched/);
+  const other = { Action: 'status', TaskId: 'other' };
+  for (const change of [
+    { toolCallId: 'other' }, { rawInput: {} }, { args: other, rawInput: other },
+    { status: 'completed' }, { rawOutput: 'not found' },
+    { content: [] }, { locations: [{ path: 'unexpected' }] },
+  ]) {
+    assert.throws(() => job.observe({ ...denied, ...change }), /unverified/);
+  }
+  assert.equal(job.observe(denied), undefined);
+});
+
 test('native search requires a matching hook and cannot authorize a same-name Fleet tool', () => {
   const { job, guard, call } = searchJob(true);
   const name = 'search_web';
@@ -196,6 +241,17 @@ test('concurrent searches require their own hook, announcement and outcome', () 
     assert.deepEqual(end(call), { type: 'search', id: call.toolCallId, input: call.rawInput });
     assert.throws(() => end(call), /unmatched search_web tool_call_update/);
   }
+});
+
+test('a manage_task denial without its outcome cannot complete a turn', async () => {
+  const { job, guard } = searchJob();
+  job.child = { stdin: { write() {}, end() {} } };
+  job.exited = Promise.resolve(0);
+  job.observe(task);
+  guard(task.name, task.args);
+  job.stop = 'NO_TOOL_CALL';
+  job.events.end({ event: { jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } } });
+  await assert.rejects(job.advance(null, [{ text: 'start', media: [] }]), /incomplete agy task/);
 });
 
 test('a search hook while awaiting exit still requires an announcement and outcome', async () => {

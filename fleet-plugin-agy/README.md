@@ -69,9 +69,9 @@ for a title. That extra request is not included in reported prompt usage.
   is empty unless the role opts into [web search](#web-search). The worker
   denies command, file and URL operations, disables MCP inheritance and
   allows only listed Fleet calls over MCP. `manage_task` and resource
-  helpers can still be declared by stock agy. `PreToolUse` denies other tools
-  and unexpected activity fails the job. **Hooks can fail open.** Do not rely on
-  the profile, tool list or output parsing as a security boundary.
+  helpers can still be declared by stock agy. `PreToolUse` denies them.
+  **Hooks can fail open.** Do not rely on the profile, tool list or output
+  parsing as a security boundary.
 
 Example provider config (not a grant):
 
@@ -95,6 +95,22 @@ or `{}` for the native thinking default. These are session options, not flags.
 Set `thought_level` explicitly for stable behavior. The offline Gemini fixture
 starts with `gemini-3.1-pro` / `low` on 1.6.1 and `gemini-4-neon` / `high` on
 1.6.3. Both accept the configured `gemini-3.1-pro` / `high`.
+
+## Native task management
+
+In the offline fixture, stock 1.6.1 and 1.6.3 declare `manage_task` even
+with `tools: []`. Fleet never grants it. The hook denies the call and directs
+the model to Fleet tools. agy returns the denial to the model in its own loop.
+Fleet emits no tool event or assistant notice for the denial and does not
+retry the prompt. A Fleet alias `manage_task` still requires a separate
+`mcp_fleet_manage_task` callback.
+
+Before accepting another tool or completing the turn, Fleet requires a
+matching hook and ACP announcement by ID and input, then the exact failed
+update confirming the hook denial. Success, any other failure, missing
+evidence or overlapping tools still stall the job. Other disallowed tools,
+including resource helpers, still stall. Upgrading does not replay an
+[already stalled turn](#when-recovery-stalls).
 
 ## Web search
 
@@ -437,10 +453,10 @@ If there is no safe prompt to submit, report a Fleet model error (`Other`,
 callback or result. If an unsubmitted session keeps disappearing, allow one
 replacement, then stall rather than yielding forever.
 
-Once prompt or result delivery starts, native failure (including a denied tool)
-retires the job and journals a reset. An exact retry reports the same error
-without repeating delivery. Tool errors identify the phase and a fixed label,
-not arbitrary names, IDs or arguments. Fleet commits neither partial previews
+Once prompt or result delivery starts, native failure (including an unverified
+tool denial) retires the job and journals a reset. An exact retry reports the
+same error without repeating delivery. Tool errors use fixed labels, not
+arbitrary names, IDs or arguments. Fleet commits neither partial previews
 nor a response or turn end for the failure.
 
 After checking for effects, **interrupt the stalled turn** and provide a new
@@ -519,7 +535,9 @@ conflicting personal settings and a personal `fleet` profile. They check that
 the personal files survive unchanged and the model sees Fleet's system prompt
 and tool set. They exercise search denial and opt-in, Google grounding delegation
 and a same-name Fleet callback on `gemini-3.1-pro`, plus concurrent searches on
-`gemini-4-neon` / `medium` with 1.6.3. A disabled search and an unsupported
+`gemini-4-neon` / `medium` with 1.6.3. They check that a native `manage_task`
+denial reaches the model before a same-name Fleet callback, an answer and a
+follow-up on 3.1 Pro (1.6.1) and Neon (1.6.3). A disabled search and an unsupported
 resource helper must both stall without assistant text and allow a fresh
 prompt with bounded history after an interrupt. No real account is used. The workspace
 `PATH` contains only Node, Python and the stock CLI. No staged runtime files or running
