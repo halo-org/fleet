@@ -37,6 +37,7 @@ impl Guest for Agy {
     async fn run(_: Vec<u8>, incoming: Listener) -> Result<(), String> {
         let binding = workspace_access::open().await.map_err(|e| e.message)?;
         let mut command = crate::child::command(include_str!("../runtime/bootstrap.mjs"));
+        command.args.push(include_str!("../runtime/lock.py").into());
         command.output_limit = Some(64 * 1024);
         let id = command.id.clone();
         let child = workspace_access::spawn(binding.clone(), false, command)
@@ -72,14 +73,26 @@ async fn serve(child: &Child, incoming: Listener) -> Result<(), String> {
                 ProcessEvent::Stderr(_) => {}
                 ProcessEvent::Exit(WorkspaceExit::Code(2)) => {
                     return Err(
-                        "agy workspace already owned; fence before clearing agy.lock".into(),
+                        "agy workspace already owned; drain the previous process group".into(),
                     );
                 }
                 ProcessEvent::Exit(WorkspaceExit::Code(3)) => {
                     return Err("unsafe path or modified runtime bundle".into());
                 }
                 ProcessEvent::Exit(WorkspaceExit::Code(4)) => {
-                    return Err("cannot lock, stage or listen in the private agy workspace".into());
+                    return Err(
+                        "cannot initialize agy workspace; check Python 3 and filesystem support"
+                            .into(),
+                    );
+                }
+                ProcessEvent::Exit(WorkspaceExit::Code(5)) => {
+                    return Err(
+                        "legacy or unexpected agy.lock; fence the old environment before migration"
+                            .into(),
+                    );
+                }
+                ProcessEvent::Exit(WorkspaceExit::Code(6)) => {
+                    return Err("agy worker requires a dedicated process group".into());
                 }
                 ProcessEvent::Exit(status) => {
                     return Err(format!("initialize agy worker: {status:?}; check Node 24+"));

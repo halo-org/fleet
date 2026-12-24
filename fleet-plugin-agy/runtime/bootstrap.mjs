@@ -1,8 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readdirSync, renameSync, rmdirSync, rmSync, writeFileSync,
+  closeSync, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync,
+  readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -71,27 +71,26 @@ function stage(bundle) {
 if (parseInt(process.versions.node) < 24) process.exit(1);
 process.umask(0o077);
 const bundle = await readBundle();
-try {
-  mkdirSync('agy.lock');
-} catch (error) {
-  process.exit(error.code === 'EEXIST' ? 2 : 4);
-}
-
+const shutdown = Promise.withResolvers();
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown.resolve);
 const owner = randomBytes(16).toString('hex');
 let stop;
 try {
-  syncDirectory('.');
+  const lock = openSync('.', 'r');
+  const result = spawnSync('python3', ['-I', '-S', '-c', process.argv[1]], {
+    stdio: ['ignore', 'ignore', 'inherit', lock],
+  });
+  if (result.status !== 0) process.exit([2, 5, 6].includes(result.status) ? result.status : 4);
   const worker = await import(stage(bundle));
-  stop = await worker.start(owner);
+  stop = await worker.start(owner, lock);
 } catch (error) {
-  rmdirSync('agy.lock');
   process.exit(error instanceof Unsafe ? 3 : 4);
 }
 process.stdout.write(owner);
 if (!process.stdin.readableEnded) {
+  process.stdin.once('end', shutdown.resolve);
   process.stdin.resume();
-  await once(process.stdin, 'end');
+  await shutdown.promise;
 }
+process.stdin.destroy();
 await stop();
-rmdirSync('agy.lock');
-syncDirectory('.');

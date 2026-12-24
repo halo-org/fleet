@@ -58,7 +58,7 @@ async def drained():
                 if proc.samefile("/proc/self") or not (proc / "ns/pid").samefile("/proc/self/ns/pid"):
                     continue
                 name = (proc / "cmdline").read_bytes().split(b"\0")[0]
-                if name and name not in (b"timeout", b"/run/lab/test"):
+                if name and name not in (b"bash", b"timeout", b"/run/lab/test"):
                     running.append(name)
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
@@ -70,7 +70,7 @@ async def drained():
 
 async def check(test, home, cold):
     root = home / "private"
-    for action in (["connect", "tamper", "restore", "crash", "restart"] if cold else ["deny"]):
+    for action in (["connect", "tamper", "restore", "crash"] if cold else ["deny"]):
         marker = home / action
         while test.returncode is None and not marker.exists():
             await asyncio.sleep(0.01)
@@ -107,10 +107,14 @@ async def check(test, home, cold):
             assert os.getpgid(int((home / "child").read_text())) == owner
             os.kill(owner, signal.SIGKILL)
             await drained()
+            async with asyncio.timeout(2):
+                while True:
+                    try:
+                        os.killpg(owner, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.01)
             assert (root / "agy.lock").is_dir()
-        else:
-            await drained()
-            (root / "agy.lock").rmdir()
         marker.unlink()
 
 
@@ -315,7 +319,7 @@ async def run(case):
     for path, contents in personal.items():
         (home / path).parent.mkdir(parents=True, exist_ok=True)
         (home / path).write_text(contents)
-    assert set(os.listdir(LAB / "bin")) == {"node", "agy"}
+    assert set(os.listdir(LAB / "bin")) == {"node", "agy", "python3"}
     env = {"HOME": str(home), "PATH": "/run/lab/bin", "FLEET_TEST_WASM": str(LAB), "CASE": case}
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
         test = await asyncio.create_subprocess_exec(

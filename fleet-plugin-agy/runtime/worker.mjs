@@ -35,6 +35,7 @@ function save(key, state) {
 const live = new Map();
 const tasks = new Map();
 let stopping = false;
+let workspaceLock;
 
 function schedule(key, run) {
   const previous = tasks.get(key) ?? Promise.resolve();
@@ -123,7 +124,7 @@ async function step(key, request, preview) {
       live.set(key, job);
       const launch = setTimeout(() => job.fail(), 60_000);
       try {
-        await job.start(session);
+        await job.start(session, workspaceLock);
       } catch (error) {
         if (error instanceof Stall) throw error;
         throw new LaunchError(`could not initialize agy: ${error.code ?? error.name}`);
@@ -190,7 +191,8 @@ async function handle(socket) {
   if (socket.writable) socket.end(packet(response));
 }
 
-export async function start(owner) {
+export async function start(owner, lock) {
+  workspaceLock = lock;
   const disconnect = await listen(`${owner}.sock`, handle);
   return async () => {
     stopping = true;
