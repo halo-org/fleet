@@ -1294,8 +1294,10 @@ for the delegation tools and parent workspace configuration.
 
 Optionally approve `"agent_tasks": true` in addition to `"agents": true` to let
 tools publish and message named children. Without this grant, `spawn` and `message`
-are denied. `spawn` creates an idle child and publishes it atomically with its
-[task handle](#tool-calls). `message` queues input to a published child of the
+are denied. `spawn` creates the child and publishes it atomically with its
+[task handle](#tool-calls) and optional initial text prompt. Without a prompt
+the child starts idle. Rebuild components importing `agents` for the new signature.
+`message` queues input to a published child of the
 direct parent in the sender's task context and returns the child and message IDs
 for `wait-for-turn-end`. It does not grant `tool_calls` or change `send` by ID.
 A task handle alone does not publish a child. In particular, oneshots remain private.

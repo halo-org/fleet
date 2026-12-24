@@ -16,8 +16,10 @@ Call the tools directly, for example:
 ```
 
 `spawn_agent` takes this input and optionally `parameters`, validated as for a
-oneshot. It takes no prompt. It creates an idle child and binds and publishes
-its nonblank task name atomically. A name in use fails without creating a child.
+oneshot. It creates an idle child unless you supply a text `prompt`, which it
+queues once as the child's first input. Creation, binding and publication of the
+nonblank task name and any initial input are atomic, including inside Code Mode
+(where the name is local). Readiness does not wait for a reply. A name in use fails without creating a child.
 The call starts in the foreground, detaches with `Agent editor is ready.` and
 suspends without a timer. No plugin stays running. A normal turn interrupt after
 detach, turn end, retry or restart does not stop the child.

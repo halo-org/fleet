@@ -32,6 +32,7 @@ trait TasksObject: Send + Sync {
         task: String,
         role: Configured<RoleName>,
         extensions: JsonObject,
+        prompt: Option<String>,
     ) -> BoxFuture<'_, Result<agents::AgentScope, agents::AgentsError>>;
     fn message(
         &self,
@@ -49,9 +50,10 @@ impl<T: AgentTasks + Send + Sync> TasksObject for T {
         task: String,
         role: Configured<RoleName>,
         extensions: JsonObject,
+        prompt: Option<String>,
     ) -> BoxFuture<'_, Result<agents::AgentScope, agents::AgentsError>> {
         Box::pin(async move {
-            AgentTasks::spawn(self, &key, &task, &role, &extensions)
+            AgentTasks::spawn(self, &key, &task, &role, &extensions, prompt.as_deref())
                 .await
                 .map(|scope| match scope {
                     AgentScope::Task => agents::AgentScope::Task,
@@ -323,13 +325,16 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         task: String,
         role: types::Configured,
         extensions: String,
+        prompt: Option<String>,
     ) -> Result<agents::AgentScope, agents::AgentsError> {
         let tasks = task_host(store)?;
         let role = Configured {
             name: role.name.into(),
             config: object(&role.config)?,
         };
-        tasks.spawn(key, task, role, object(&extensions)?).await
+        tasks
+            .spawn(key, task, role, object(&extensions)?, prompt)
+            .await
     }
 
     async fn message(

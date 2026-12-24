@@ -107,7 +107,7 @@ pub trait AgentTasks {
     /// Provider error.
     type Error: fleet_core::Error<AgentsErrorKind> + Send + 'static;
 
-    /// Creates an idle child and publishes it with its name in one operation.
+    /// Publishes a new child and queues its optional initial prompt in one operation.
     ///
     /// A direct call binds the task handle. A nested call publishes only within the outermost
     /// driving call and binds no handle. Both children live until the driving call ends.
@@ -117,6 +117,7 @@ pub trait AgentTasks {
         task: &str,
         role: &Configured<RoleName>,
         extensions: &JsonObject,
+        prompt: Option<&str>,
     ) -> impl Future<Output = Result<AgentScope, Self::Error>> + Send;
 
     /// Queues a message to a published child in the driving call's context.

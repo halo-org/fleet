@@ -150,10 +150,10 @@ interface agents {
         local,
     }
 
-    /// Creates an idle child and publishes it atomically. Requires agent tasks access.
+    /// Publishes a new child and queues its optional prompt atomically. Requires agent tasks access.
     /// Direct calls bind a task and nested calls publish a local name instead.
     /// Either way, the child lives only until the driving call ends.
-    spawn: async func(key: string, task: string, role: configured, extensions: json-object)
+    spawn: async func(key: string, task: string, role: configured, extensions: json-object, prompt: option<string>)
         -> result<agent-scope, agents-error>;
 
     /// Queues input to a published child in the driving call's context. Requires agent tasks

@@ -87,6 +87,23 @@ fn a_refusal_fails_the_message_but_keeps_the_child_available() {
 }
 
 #[test]
+fn a_direct_spawn_can_queue_the_first_prompt() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let mut call = spawn();
+        call["input"]["prompt"] = "begin".into();
+        start(fleet, "coder", &json!({ "tool_calls": [call] })).await;
+        let child = &children(fleet, "idle", 1).await[0];
+        let history = events(fleet, child["id"].as_str().unwrap()).await;
+        assert_eq!(
+            event_types(&history),
+            ["input", "model_response", "turn_end"]
+        );
+        assert_eq!(history[0]["content"][0]["text"], "begin");
+    });
+}
+
+#[test]
 fn scripts_message_a_detached_child_until_cancellation() {
     run_config(codemode_config(), async |fleet, _| {
         setup(fleet).await;
