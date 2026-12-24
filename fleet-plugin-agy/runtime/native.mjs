@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
 
+const taskDenial = 'manage_task is unavailable. Continue without it. Use Fleet tools if available.';
 const metadataUpdates = ['available_commands_update', 'session_info_update', 'config_option_update'];
 
 const profile = webSearch => `---
@@ -268,6 +269,10 @@ export class Job {
     const { name, args, id } = event.toolCall ?? {};
     check(event.hookEventName === 'PreToolUse' && this.invocations && typeof id === 'string' && id,
       'invalid agy PreToolUse');
+    if (name === 'manage_task') {
+      this.denyTask(id, args, 'PreToolUse');
+      return { decision: 'deny', reason: taskDenial };
+    }
     this.requireTool(name, 'PreToolUse');
     check(!this.pending && !this.guard, `overlapping agy PreToolUse: ${toolLabel(name)}`);
     if (name === 'search_web') {
@@ -281,10 +286,40 @@ export class Job {
   }
 
   requireTool(name, phase) {
+    check(!this.denial, 'incomplete agy manage_task denial');
     const prefix = 'mcp_fleet_';
     const offered = name === 'search_web' ? this.context.webSearch === true :
       typeof name === 'string' && name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
     check(offered, `disallowed native tool at ${phase}: ${toolLabel(name)}`);
+  }
+
+  denyTask(id, args, phase) {
+    check(!this.guard && !this.pending && !this.announced && !this.searches.size, 'overlapping agy manage_task');
+    check(['list', 'status', 'kill', 'send_input'].includes(args?.Action) && Object.keys(args).every(key =>
+      ['Action', 'TaskId', 'Input'].includes(key) && typeof args[key] === 'string'),
+      `disallowed native tool at ${phase}: manage_task`);
+    const denial = this.denial ??= { id, args };
+    check(!denial[phase] && denial.id === id && equal(denial.args, args), 'mismatched agy manage_task denial');
+    denial[phase] = true;
+  }
+
+  observeTask(update) {
+    const { sessionUpdate, toolCallId, rawInput } = update;
+    const expected = {
+      sessionUpdate, toolCallId, name: 'manage_task', args: rawInput, rawInput,
+      kind: 'other', title: 'Run manage_task', status: 'in_progress',
+    };
+    if (sessionUpdate === 'tool_call') {
+      check(equal(update, expected), 'unexpected agy manage_task announcement');
+      this.denyTask(toolCallId, rawInput, 'tool_call');
+    } else {
+      const text = `tool call denied by pre-tool hook: ${taskDenial}`;
+      check(this.denial?.PreToolUse && this.denial.tool_call && this.denial.id === toolCallId &&
+        equal(this.denial.args, rawInput) && equal(update, {
+          ...expected, status: 'failed', rawOutput: text, content: [{ type: 'content', content: { type: 'text', text } }],
+        }), 'unverified agy manage_task denial');
+      this.denial = null;
+    }
   }
 
   search(id, args, phase) {
@@ -366,8 +401,9 @@ export class Job {
       }
       case 'tool_call': {
         const { name, rawInput: args, toolCallId: id } = update;
-        this.requireTool(name, 'tool_call');
         check(typeof id === 'string' && id, 'invalid agy tool_call ID');
+        if (name === 'manage_task') return this.observeTask(update);
+        this.requireTool(name, 'tool_call');
         check(!['failed', 'completed'].includes(update.status), `unverified terminal tool_call: ${toolLabel(name)}`);
         if (name === 'search_web') {
           this.search(id, args, 'tool_call');
@@ -379,6 +415,7 @@ export class Job {
       }
       case 'tool_call_update': {
         const { name, toolCallId: id, status } = update;
+        if (name === 'manage_task') return this.observeTask(update);
         const terminal = ['completed', 'failed'].includes(status);
         if (name === 'search_web') {
           const search = this.searches.get(id);
@@ -463,7 +500,7 @@ export class Job {
       check(this.stop !== 'ERROR', 'agy root Stop reported ERROR');
       check(final && await this.exited === 0 && !this.failed && this.stop === 'NO_TOOL_CALL' && this.invocations &&
         !this.pending && !this.guard && !this.searches.size && !this.steering.length && !this.expectedUsers.length &&
-        !this.announced, 'incomplete agy task');
+        !this.announced && !this.denial, 'incomplete agy task');
     } else {
       check(!final && !this.stop && !this.guard && this.holding(call), 'incomplete agy callback');
     }

@@ -224,24 +224,38 @@ def infer(number, request, case):
 CITATION = "http://127.0.0.1:39192/citation"
 
 
-def search(number, request, parallel):
+NATIVE_TOOLS = ("search", "parallel", "task", "task-neon")
+
+
+def native_tools(number, request, case):
+    task = case in ("task", "task-neon")
+    native = "manage_task" if task else "search_web"
+    fleet = "mcp_fleet_" + native
     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
-    assert {"mcp_fleet_search_web", "search_web"} <= names
-    assert names <= {"search_web", "mcp_fleet_search_web", "list_resources", "read_resource", "manage_task"}
+    assert {fleet, native} <= names <= {fleet, native, "list_resources", "read_resource", "manage_task"}
     if number == 1:
-        return {"functionCall": {"name": "search_web", "id": "query-1", "args": {"query": "squares"}}}
+        if task:
+            return {"functionCall": {"name": native, "id": "task-1", "args": {"Action": "list"}}}
+        return {"functionCall": {"name": native, "id": "query-1", "args": {"query": "squares"}}}
     results = [part["functionResponse"] for item in request["contents"] for part in item["parts"]
                if "functionResponse" in part]
-    count = 2 if parallel else 1
-    assert {r["id"] for r in results[:count]} == {f"query-{i+1}" for i in range(count)}
-    for result in results[:count]:
-        assert result["name"] == "search_web"
-        output = result["response"]["output"]
-        assert "Mock summary" in output and CITATION in output
+    count = 2 if case == "parallel" else 1
+    if task:
+        assert results[0]["name"] == native and results[0]["id"] == "task-1"
+        assert results[0]["response"]["error"].endswith(
+            "tool call denied by pre-tool hook: manage_task is unavailable. "
+            "Continue without it. Use Fleet tools if available.")
+    else:
+        assert {r["id"] for r in results[:count]} == {f"query-{i+1}" for i in range(count)}
+        for result in results[:count]:
+            assert result["name"] == native
+            output = result["response"]["output"]
+            assert "Mock summary" in output and CITATION in output
     if number == 2:
-        return {"functionCall": {"name": "mcp_fleet_search_web", "id": "fleet-1",
+        assert len(results) == count
+        return {"functionCall": {"name": fleet, "id": "fleet-1",
                                  "args": {"n": 49, "toolSummary": "Square it"}}}
-    assert len(results) == count + 1 and results[-1]["name"] == "mcp_fleet_search_web"
+    assert len(results) == count + 1 and results[-1]["name"] == fleet
     assert results[-1]["response"]["error"].endswith("Too large")
     if number == 4:
         assert "FOLLOW_UP" in str(request["contents"])
@@ -278,14 +292,15 @@ async def run(case):
                 return
             assert ":streamgeneratecontent?alt=sse" in lines[0]
             if request.get("tools"):
-                if case == "parallel":
+                if case in ("parallel", "task-neon"):
                     assert "gemini-4-neon:" in lines[0]
-                    assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+                    level = "MEDIUM" if case == "parallel" else "HIGH"
+                    assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == level
                 else:
                     assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
-                if case in ("search", "parallel"):
-                    part = search(count, request, case == "parallel")
+                if case in NATIVE_TOOLS:
+                    part = native_tools(count, request, case)
                 elif case in ("forbidden", "denied"):
                     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
                     assert ("search_web" in names) == (case == "forbidden")
@@ -391,7 +406,7 @@ async def run(case):
             expected = [[]]
         if case == "cold":
             expected.append([hashlib.sha256(TOOL).hexdigest()])
-        elif sessions == 2 or case in ("search", "parallel"):
+        elif sessions == 2 or case in NATIVE_TOOLS:
             expected.append([])
         if case == "turns":
             expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])
@@ -400,10 +415,11 @@ async def run(case):
         print("Titles:", titles)
         assert titles == sessions
         assert sorted(searches) == {"search": ["squares"], "parallel": ["cubes", "squares"]}.get(case, [])
-        assert count == {"turns": 7, "search": 4, "parallel": 4}.get(case, sessions)
+        assert count == (4 if case in NATIVE_TOOLS else 7 if case == "turns" else sessions)
         await drained()
 
 
+asyncio.run(run("task-neon" if (LAB / "neon").exists() else "task"))
 if (LAB / "neon").exists():
     asyncio.run(run("parallel"))
 for case in ("forbidden", "denied", "empty", "journal", "changed", "missing", "search", "ready", "replace", "steer", "held", "turns", "cold"):

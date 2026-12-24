@@ -356,10 +356,10 @@ async fn upload(store: &Store, id: u128, bytes: &[u8], media_type: &str) -> Cont
 }
 
 async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
-    let alias = if matches!(case, "search" | "parallel" | "denied") {
-        "search_web"
-    } else {
-        "square"
+    let alias = match case {
+        "search" | "parallel" | "denied" => "search_web",
+        "task" | "task-neon" => "manage_task",
+        _ => "square",
     };
     let config = if case == "parallel" {
         json!({"thought_level": "medium", "tools": [{"type": "web_search"}]})
@@ -372,7 +372,7 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
         name: "probe".into(),
         parameters: BTreeMap::new(),
         model: Configured {
-            name: if case == "parallel" {
+            name: if matches!(case, "parallel" | "task-neon") {
                 "probe:gemini-4-neon".into()
             } else {
                 "probe:gemini-3.1-pro".into()
@@ -817,7 +817,7 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     }
 }
 
-async fn check_search(store: &Store, agent_id: AgentId, case: &str) {
+async fn check_native_tools(store: &Store, agent_id: AgentId, case: &str) {
     let (_, registry) = providers(store.clone());
     let models = registry();
     fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
@@ -832,7 +832,7 @@ async fn check_search(store: &Store, agent_id: AgentId, case: &str) {
         EventPayload::TurnEnd(TurnEnd::Completed),
     ] = events.as_slice()
     else {
-        panic!("unexpected search history {events:?}")
+        panic!("unexpected native tool history {events:?}")
     };
     let [
         searches @ ..,
@@ -840,14 +840,18 @@ async fn check_search(store: &Store, agent_id: AgentId, case: &str) {
         ModelOutput::ToolCall(call),
     ] = calls.output.as_slice()
     else {
-        panic!("unexpected search output {calls:?}")
+        panic!("unexpected native tool output {calls:?}")
     };
-    assert_eq!(call.tool, ToolKey::Tool("search_web".into()));
+    let (alias, expected) = match case {
+        "parallel" => (
+            "search_web",
+            vec![("query-1", "Search: squares"), ("query-2", "Search: cubes")],
+        ),
+        "search" => ("search_web", vec![("query-1", "Search: squares")]),
+        _ => ("manage_task", vec![]),
+    };
+    assert_eq!(call.tool, ToolKey::Tool(alias.into()));
     assert_eq!(call.id, result.call_id);
-    let mut expected = vec![("query-1", "Search: squares")];
-    if case == "parallel" {
-        expected.push(("query-2", "Search: cubes"));
-    }
     assert_eq!(searches.len(), expected.len());
     for (id, text) in expected {
         assert!(searches.iter().any(
@@ -955,7 +959,9 @@ async fn held_callback() {
         "changed" | "missing" | "journal" | "forbidden" | "denied" => {
             return check_recovery(&store, context.agent_id, &case).await;
         }
-        "search" | "parallel" => return check_search(&store, context.agent_id, &case).await,
+        "search" | "parallel" | "task" | "task-neon" => {
+            return check_native_tools(&store, context.agent_id, &case).await;
+        }
         _ => {}
     }
     let (mut models, registry) = startup(store.clone(), &context, input.clone(), cold).await;
