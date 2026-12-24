@@ -194,9 +194,12 @@ Only after the Node worker is listening does the Wasm worker hand out its
 random socket name to generations. A new incarnation gets a different name.
 Old socket files after a crash do not grant ownership or prevent restart.
 
-Drain before replacement. Fleet closes worker admission on provider shutdown
-and allows five seconds for cleanup. Stdin EOF, `SIGTERM`, `SIGINT` or `SIGHUP`
-stops the listening worker, closes its connections and kills and waits for agy.
+Drain before replacement. On a provider edit or plugin upgrade, Fleet closes
+old worker admission and waits for up to five seconds of cleanup before
+publishing the replacement. During that window new connections can fail with
+`worker provider is shutting down`. The wait does not prove remote exit.
+Stdin EOF, `SIGTERM`, `SIGINT` or `SIGHUP` stops the listening worker, closes
+its connections and kills and waits for agy.
 The bundled MCP and hook relays exit on socket EOF. Cleanup is best effort.
 [Sprites](../fleet-plugin-sprites/README.md#commands) can lose the transport
 without stopping the command. Its supervisor can also send `SIGKILL` on
@@ -475,8 +478,9 @@ at subprocess launch. The fixture observes mock SSE requests. It runs
 not a deployment sandbox. It checks clean staging, owner contention, concurrent
 startup, rejected symlinks, shutdown with an open relay, process-group cleanup
 on abrupt owner loss, restart without clearing the lock, launch retry,
-hook denial, replacement of an unsubmitted checkpoint, committed calls, exact
-and divergent retries, automatic steering before submission and at a held call,
+hook denial, replacement of an unsubmitted checkpoint, committed calls,
+concurrent submission of the same checkpoint, exact and divergent retries,
+a burst of steering before submission and steering at a held call,
 interrupts at both checkpoints, retry and replacement before prompt delivery,
 queue exclusion, compaction, enabling web search between turns, missing
 native history or an absent journal, recovery without visible text, error

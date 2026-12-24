@@ -8,7 +8,7 @@ use super::{
                 Model, ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput,
                 ModelProvenance, ModelResponse, ModelResponseChunk, ModelUsage, Recovery,
             },
-            workspace_access,
+            workers, workspace_access,
         },
     },
 };
@@ -98,7 +98,12 @@ impl Guest for Component {
         input: Vec<ModelInput>,
         _: Option<String>,
     ) -> Result<ModelCompactionResponse, ModelsError> {
-        probe().await.map_err(error)?;
+        let id = probe().await.map_err(error)?;
+        drop(
+            workers::connect("workspace".into(), format!("workspace:{id}").into_bytes())
+                .await
+                .map_err(error)?,
+        );
         Ok(ModelCompactionResponse {
             input,
             usage: usage(),

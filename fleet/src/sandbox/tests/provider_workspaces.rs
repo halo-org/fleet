@@ -127,6 +127,44 @@ fn models_and_workers_share_the_provider_environment_until_deletion() {
 }
 
 #[test]
+fn replacement_waits_for_workspace_worker_cleanup() {
+    run_config(fixture_config(), async |fleet, registry| {
+        let mut model = json!({
+            "plugin": "fixture",
+            "config": {"drain": true},
+            "capabilities": {"workers": true, "workspace": {"name": "sandbox:default"}}
+        });
+        let (status, _) = put_provider(fleet, "model", None, &model).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let old = WasmRegistry::new();
+        old.insert("model", registry.get("model").unwrap()).unwrap();
+        let id = generate(registry, "model", 1).await;
+
+        tokio::time::pause();
+        model["config"] = json!({});
+        let context = context("model", 2);
+        let mut replace = pin!(replace_provider(fleet, "model", &model));
+        let draining = async {
+            while old.compact(&context, None, &[], None).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
+        assert!(matches!(
+            future::select(pin!(draining), &mut replace).await,
+            future::Either::Left(_)
+        ));
+        let error = registry
+            .compact(&context, None, &[], None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "worker provider is shutting down");
+
+        replace.await;
+        assert_eq!(generate(registry, "model", 3).await, id);
+    });
+}
+
+#[test]
 fn only_the_reviewed_concrete_workspace_is_available() {
     run_config(fixture_config(), async |fleet, registry| {
         let mut model =
