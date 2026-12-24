@@ -130,6 +130,34 @@ async function complete(send) {
   return answer.token;
 }
 
+for (const reset of [false, true]) {
+  test(`late result at ${reset ? 'reset' : 'unsubmitted ready'} requires the session and interrupt`, async t => {
+    const { send, prompts } = client(t);
+    const ready = await send({ checkpoint: 'imported', messages: [message('old')] });
+    const checkpoint = { native: ready.token };
+    if (reset) {
+      Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new Error('lost after delivery'); });
+      assert.equal((await send({ checkpoint })).type, 'reset');
+    }
+    const late = { checkpoint, turnEnd: { ...interrupted, call: 'old' }, interrupts: 1, messages: [message('new')] };
+    assert.equal((await send(late)).type, 'invalid_continuation');
+    assert.equal((await send({ ...late, legacy: true })).type, 'invalid_compaction');
+    const next = (anchor, interrupts) => send({
+      checkpoint: { interrupted: { anchor, completed: false, call: null, interrupts: 0 } },
+      turnEnd: interrupted, interrupts, history: '[{"user":"old"},"interrupted"]', messages: [message('new')],
+    });
+    assert.equal((await next(randomUUID(), 1)).type, 'stall');
+    assert.equal((await next(ready.session, 0)).type, 'stall');
+    const replacement = await next(ready.session, 1);
+    assert.equal(replacement.type, 'ready');
+    assert.deepEqual(await next(ready.session, 1), replacement);
+    assert.equal((await send({ checkpoint })).type, 'stall');
+    await send({ checkpoint: { native: replacement.token } });
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].endsWith('Current user request:\n\nnew'));
+  });
+}
+
 test('a failed follow-up needs a new interrupt, not a retry or steering', async t => {
   const { send, prompts } = client(t);
   const token = await complete(send);

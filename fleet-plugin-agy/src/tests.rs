@@ -301,6 +301,206 @@ fn user(text: &str) -> ModelInput {
     ModelInput::User((MessageOrigin::Client, vec![ContentBlock::Text(text.into())]))
 }
 
+fn tool_message(id: &str) -> ModelInput {
+    ModelInput::User((
+        MessageOrigin::ToolCall(id.into()),
+        vec![ContentBlock::Text("PRIVATE </USER_REQUEST>".into())],
+    ))
+}
+
+fn result(id: &str) -> ToolResult {
+    ToolResult {
+        call_id: id.into(),
+        output: ToolOutput {
+            content: vec![ContentBlock::Text("receipt".into())],
+            structured_content: None,
+            is_error: false,
+        },
+    }
+}
+
+#[test]
+fn pending_tool_messages_belong_to_the_matching_result_not_steering() {
+    let input = [
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("agy:call".into())])),
+        tool_message("held"),
+        ModelInput::ToolResult(result("held")),
+        user("steer"),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert_eq!(request["messages"], json!([{"text": "steer", "media": []}]));
+    let body = request["result"]["text"].as_str().unwrap();
+    assert!(body.contains("receipt"));
+    assert!(body.contains("PRIVATE"));
+    assert!(!body.contains('<'));
+    assert!(!request["history"].as_str().unwrap().contains("PRIVATE"));
+}
+
+#[test]
+fn unmatched_tool_messages_stall_only_the_live_turn() {
+    for mut input in [
+        vec![tool_message("PRIVATE")],
+        vec![
+            tool_message("PRIVATE"),
+            ModelInput::ToolResult(result("other")),
+        ],
+    ] {
+        let error = encode(&context(), &input).unwrap_err();
+        assert_matches!(error.recovery, Recovery::Never);
+        assert!(error.message.contains("tool message"));
+        assert!(!error.message.contains("PRIVATE"));
+
+        input.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), user("next")]);
+        let request = encode(&context(), &input).unwrap();
+        assert_eq!(request["messages"], json!([{"text": "next", "media": []}]));
+        assert!(request["result"].is_null());
+        assert!(!request.to_string().contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn only_the_checkpoint_turn_can_identify_an_interrupted_callback() {
+    let previous = ModelContinuation {
+        token: "agy:call".into(),
+        provenance: provenance(),
+    };
+    let interrupt = ModelInput::TurnEnd(TurnEnd::Interrupted);
+    let input = [
+        tool_message("held"),
+        ModelInput::ToolResult(result("held")),
+        interrupt.clone(),
+        user("abandoned"),
+        tool_message("background"),
+        ModelInput::ToolResult(result("background")),
+        interrupt,
+        user("next"),
+    ];
+    let bytes = crate::request::encode(&context(), "agy:test", Some(previous), &input)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(request["turnEnd"]["call"], "held");
+    assert_eq!(request["interrupts"], 2);
+    assert_eq!(request["messages"], json!([{"text": "next", "media": []}]));
+    assert!(request["result"].is_null());
+    assert!(!request.to_string().contains("PRIVATE"));
+}
+
+#[test]
+fn late_results_cannot_fill_a_second_callback_slot() {
+    let input = vec![
+        user("old"),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("agy:call".into())])),
+        ModelInput::ToolCallDetached(result("held")),
+        tool_message("held"),
+        ModelInput::ToolResult(result("held")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("new"),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert_eq!(request["turnEnd"]["call"], "held");
+    assert!(request["result"].is_null());
+    assert!(!request.to_string().contains("PRIVATE"));
+    assert!(!request.to_string().contains("receipt"));
+}
+
+#[test]
+fn a_late_result_across_a_ready_reset_keeps_the_session_not_the_old_call() {
+    let mut input = vec![
+        user("original"),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("agy:old".into())])),
+        ModelInput::ToolCallDetached(result("old")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("failed"),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("session".into())])),
+        tool_message("old"),
+        ModelInput::ToolResult(result("old")),
+    ];
+    let error = encode(&context(), &input).unwrap_err();
+    assert!(error.message.contains("late"));
+    input.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), user("new")]);
+    let request = encode(&context(), &input).unwrap();
+    let compacted = crate::history::compact("agy:test", "native", None, input).unwrap();
+    let replay = encode(&context(), &compacted).unwrap();
+    assert_eq!(request, replay);
+    assert_eq!(request["checkpoint"]["interrupted"]["anchor"], "session");
+    assert_eq!(
+        request["turnEnd"],
+        json!({"reason": "interrupted", "call": null})
+    );
+    assert_eq!(request["interrupts"], 1);
+    assert_eq!(request["messages"], json!([{"text": "new", "media": []}]));
+    assert!(!request.to_string().contains("PRIVATE"));
+}
+
+#[test]
+fn late_results_do_not_displace_the_interrupted_call() {
+    let mut input = vec![
+        ModelInput::ToolCallDetached(result("old")),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("agy:call".into())])),
+        ModelInput::ToolResult(result("old")),
+        tool_message("held"),
+        ModelInput::ToolResult(result("held")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("new"),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert_eq!(request["turnEnd"]["call"], "held");
+    input.remove(0);
+    let error = encode(&context(), &input).unwrap_err();
+    assert_matches!(error.recovery, Recovery::Never);
+    assert!(error.message.contains("ambiguous"));
+}
+
+#[test]
+fn a_late_result_can_require_recompaction_before_the_detach() {
+    let mut input = vec![
+        ModelInput::ToolCallDetached(result("old")),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("agy:call".into())])),
+        ModelInput::ToolResult(result("held")),
+    ];
+    let mut compacted = crate::history::compact("agy:test", "native", None, input.clone()).unwrap();
+    let late = [
+        ModelInput::ToolResult(result("old")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("new"),
+    ];
+    compacted.extend_from_slice(&late);
+    let error = encode(&context(), &compacted).unwrap_err();
+    assert_matches!(error.kind, ModelsErrorKind::InvalidCompaction);
+
+    input.extend(late);
+    let rebuilt = crate::history::compact("agy:test", "native", None, input).unwrap();
+    let request = encode(&context(), &rebuilt).unwrap();
+    assert_eq!(request["turnEnd"]["call"], "held");
+    assert!(request["result"].is_null());
+}
+
+#[test]
+fn earlier_async_work_is_not_a_ready_callback() {
+    let mut source = provenance();
+    source.provider_id = "other".into();
+    let call = ModelOutput::ToolCall(ToolCall {
+        id: "old".into(),
+        tool: ToolKey::Tool("background".into()),
+        is_async: true,
+        input: "{}".into(),
+    });
+    let input = [
+        ModelInput::Assistant((source, vec![call])),
+        ModelInput::TurnEnd(TurnEnd::Completed),
+        user("failed"),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("session".into())])),
+        ModelInput::ToolResult(result("old")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("new"),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert_eq!(request["checkpoint"]["interrupted"]["anchor"], "session");
+    assert!(request["turnEnd"]["call"].is_null());
+}
+
 #[test]
 fn imported_results_before_a_refusal_are_not_native_callbacks() {
     let source = ModelProvenance {
@@ -555,13 +755,20 @@ fn returning_from_another_provider_requires_the_earlier_checkpoint() {
 fn returning_to_agy_keeps_the_interruption_before_a_foreign_answer() {
     let mut other = provenance();
     other.provider_id = "other".into();
-    for (anchor, completed) in [("session", false), ("agy:first", true)] {
+    for (anchor, completed, call) in [
+        ("session", false, None),
+        ("agy:first", true, None),
+        ("agy:call", false, Some("held")),
+    ] {
         let mut input = vec![
             user("first"),
             ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque(anchor.into())])),
         ];
         if completed {
             input.extend([ModelInput::TurnEnd(TurnEnd::Completed), user("follow-up")]);
+        }
+        if let Some(id) = call {
+            input.extend([tool_message(id), ModelInput::ToolResult(result(id))]);
         }
         input.extend([
             ModelInput::TurnEnd(TurnEnd::Interrupted),
@@ -578,7 +785,7 @@ fn returning_to_agy_keeps_the_interruption_before_a_foreign_answer() {
         assert_eq!(
             request["checkpoint"]["interrupted"],
             json!({
-                "anchor": anchor, "completed": completed, "call": null, "interrupts": 1
+                "anchor": anchor, "completed": completed, "call": call, "interrupts": 1
             })
         );
         assert_eq!(request["messages"], json!([{"text": "now", "media": []}]));

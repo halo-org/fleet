@@ -5,6 +5,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const LIMIT: usize = 32 * 1024;
 const BLOCK_LIMIT: usize = 4 * 1024;
@@ -89,15 +90,101 @@ pub fn checkpoint(prefix: &[ModelInput], provider: &str) -> Result<Checkpoint, M
             }
             _ => continue,
         };
-        let (_, later) = prefix.split_at(index.saturating_add(1));
-        return earlier(checkpoint, item, later);
+        let (before, later) = prefix.split_at(index.saturating_add(1));
+        return earlier(checkpoint, before, later);
     }
     Ok(Checkpoint::Imported)
 }
 
+pub fn ready_session(prefix: &[ModelInput]) -> Option<&str> {
+    let ModelInput::Assistant((_, output)) = prefix.last()? else {
+        return None;
+    };
+    match output.as_slice() {
+        [ModelOutput::Opaque(session)] if !session.starts_with("agy:") => Some(session),
+        _ => None,
+    }
+}
+
+fn background(prefix: &[ModelInput]) -> BTreeMap<&str, usize> {
+    let mut calls = BTreeMap::new();
+    for (index, item) in prefix.iter().enumerate() {
+        match item {
+            ModelInput::ToolCallDetached(result) => {
+                calls.insert(result.call_id.as_str(), index);
+            }
+            ModelInput::Assistant((_, output)) => {
+                for block in output {
+                    if let ModelOutput::ToolCall(call) = block
+                        && call.is_async
+                    {
+                        calls.insert(call.id.as_str(), index);
+                    }
+                }
+            }
+            ModelInput::ToolResult(result) => {
+                calls.remove(result.call_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// The earliest call needed to identify a late result in the delta.
+pub fn hidden_call(prefix: &[ModelInput], delta: &[ModelInput]) -> Option<usize> {
+    let calls = background(prefix);
+    delta
+        .iter()
+        .filter_map(|item| match item {
+            ModelInput::ToolResult(result) => calls.get(result.call_id.as_str()).copied(),
+            _ => None,
+        })
+        .min()
+}
+
+pub fn interrupted_call<'a>(
+    prefix: &[ModelInput],
+    delta: &'a [ModelInput],
+) -> Result<Option<&'a str>, ModelsError> {
+    let mut call = None;
+    let mut background = background(prefix);
+    for item in delta {
+        let result = match item {
+            ModelInput::User(_) => continue,
+            ModelInput::ToolResult(result)
+                if background.remove(result.call_id.as_str()).is_some() =>
+            {
+                continue;
+            }
+            ModelInput::ToolResult(result) => result,
+            ModelInput::ToolCallDetached(result) => {
+                background.insert(result.call_id.as_str(), 0);
+                result
+            }
+            _ => break,
+        };
+        if call.replace(result.call_id.as_str()).is_some() || ready_session(prefix).is_some() {
+            if prefix.is_empty() {
+                return Err(crate::invalid_continuation());
+            }
+            if prefix
+                .iter()
+                .any(|item| matches!(item, ModelInput::Compaction(_)))
+            {
+                return Err(invalid_compaction());
+            }
+            return Err(crate::stall(
+                "ambiguous tool results before agy interruption",
+            ));
+        }
+    }
+    Ok(call)
+}
+
 fn earlier(
     mut checkpoint: Checkpoint,
-    item: &ModelInput,
+    prefix: &[ModelInput],
     later: &[ModelInput],
 ) -> Result<Checkpoint, ModelsError> {
     let Some(next) = later.first() else {
@@ -120,7 +207,7 @@ fn earlier(
             return Err(crate::stall("cannot switch back to unfinished agy work"));
         }
         Checkpoint::Rebuild if interrupts > 0 => {
-            let ModelInput::Assistant((_, output)) = item else {
+            let Some(ModelInput::Assistant((_, output))) = prefix.last() else {
                 return Err(invalid_compaction());
             };
             let Some(ModelOutput::Opaque(session)) = output.last() else {
@@ -131,11 +218,10 @@ fn earlier(
         Checkpoint::Summary => return Ok(Checkpoint::EarlierSummary),
         _ => return Ok(checkpoint),
     };
-    let call = match next {
-        ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) if !completed => {
-            Some(result.call_id.clone())
-        }
-        _ => None,
+    let call = if completed {
+        None
+    } else {
+        interrupted_call(prefix, later)?.map(str::to_owned)
     };
     Ok(Checkpoint::Interrupted {
         anchor,
@@ -165,7 +251,18 @@ pub fn compact(
             },
         )
     } else {
-        let (prefix, _) = split(&input);
+        let (prefix, delta) = split(&input);
+        if matches!(prefix.last(), Some(ModelInput::Assistant((source, _))) if source.provider_id == provider)
+            && delta
+                .iter()
+                .any(|item| matches!(item, ModelInput::TurnEnd(_)))
+        {
+            interrupted_call(prefix, delta)?;
+        }
+        let prefix = hidden_call(prefix, delta).map_or(prefix, |index| {
+            let (before, _) = prefix.split_at(index);
+            split(before).0
+        });
         if prefix.is_empty() {
             return Ok(input);
         }
