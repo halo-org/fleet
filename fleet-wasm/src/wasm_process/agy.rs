@@ -384,7 +384,7 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
         },
         extensions: JsonObject::new(),
     };
-    let message = Message {
+    let mut message = Message {
         id: 1.into(),
         origin: MessageOrigin::Client,
         mode: MessageMode::Steer,
@@ -414,6 +414,11 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
             ContentBlock::Text("END_MARK".into()),
         ],
     };
+    if case == "empty" {
+        message
+            .content
+            .retain(|block| matches!(block, ContentBlock::Attachment(_)));
+    }
     store
         .create_agent("create", &agent, Some(&message))
         .await
@@ -584,6 +589,16 @@ async fn check_retries(
         .unwrap_err();
     assert!(error.to_string().contains("stale"));
     previous.token = call.continuation_token.clone().unwrap();
+    let error = models
+        .generate(
+            &changed,
+            Some(&previous),
+            &[ModelInput::ToolResult(result.clone())],
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("held callback"), "{error:?}");
     let image = result.output.content[0].clone();
     let delta = [
         ModelInput::ToolResult(result.clone()),
@@ -658,24 +673,50 @@ async fn retry_replacement(
     let user =
         |text: &str| ModelInput::User(MessageOrigin::Client, vec![ContentBlock::Text(text.into())]);
     let mut input = vec![ModelInput::TurnEnd(TurnEnd::Interrupted), user("abandoned")];
+    let retry = async |input: &[ModelInput]| {
+        let error = models
+            .generate(context, Some(previous), input)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("incompatible agy continuation"));
+        let mut rebuilt = vec![
+            user("START_MARK"),
+            ModelInput::Assistant(
+                previous.provenance.clone(),
+                vec![ModelOutput::Opaque("ready".into())],
+            ),
+        ];
+        rebuilt.extend_from_slice(input);
+        let mut divergent = rebuilt.clone();
+        divergent.push(user("divergent"));
+        let error = models
+            .generate(context, None, &divergent)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("divergent agy rebuild"),
+            "{error:?}"
+        );
+        models
+            .generate(context, None, &rebuilt[1..])
+            .try_collect::<Vec<_>>()
+            .await
+    };
     fs::write("fail-launch", "").unwrap();
-    let error = models
-        .generate(context, Some(previous), &input)
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap_err();
+    let error = retry(&input).await.unwrap_err();
     assert!(
         error.to_string().contains("could not initialize agy"),
         "{error:?}"
     );
 
     input.push(user("another steer"));
-    let ready = models
-        .generate(context, Some(previous), &input)
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    core::assert_matches!(ready.as_slice(), [ModelResponseChunk::Yield(_)]);
+    let ready = retry(&input).await.unwrap();
+    let [ModelResponseChunk::Yield(replacement)] = ready.as_slice() else {
+        panic!("expected replacement")
+    };
+    core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Text(notice), ModelOutput::Opaque(_)] if notice.contains("prior context"));
     let stale = models
         .generate(context, Some(previous), &[])
         .try_collect::<Vec<_>>()
@@ -695,7 +736,7 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
             mode: MessageMode::Steer,
             content: vec![ContentBlock::Text("FIRST_MARK".into())],
         };
-        if matches!(case, "ready" | "replace") {
+        if matches!(case, "ready" | "replace" | "empty") {
             if case == "replace" {
                 retry_replacement(&models, context, &previous).await;
             }
@@ -714,7 +755,7 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     models.shutdown().await;
     let events = history(store).await;
     core::assert_matches!(events.as_slice(), [.., EventPayload::ModelResponse(answer),
-        EventPayload::TurnEnd(TurnEnd::Completed)] if answer.output == [ModelOutput::Text("FRESH".into())]);
+        EventPayload::TurnEnd(TurnEnd::Completed)] if answer.output.first() == Some(&ModelOutput::Text("FRESH".into())));
     if case == "steer" {
         assert_eq!(events.len(), 5);
         return;
@@ -731,7 +772,10 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
         panic!("{events:?}")
     };
     assert_ne!(original.output, replacement.output);
-    core::assert_matches!(replacement.output.as_slice(), [ModelOutput::Opaque(_)]);
+    core::assert_matches!(
+        replacement.output.as_slice(),
+        [ModelOutput::Text(_), ModelOutput::Opaque(_)]
+    );
     if case == "held" {
         core::assert_matches!(middle, [EventPayload::ModelResponse(_), EventPayload::ToolResult(result),
             EventPayload::TurnEnd(TurnEnd::Interrupted), EventPayload::Compaction(checkpoint),
@@ -766,11 +810,14 @@ async fn check_search(store: &Store, agent_id: AgentId) {
     else {
         panic!("unexpected search history {events:?}")
     };
-    core::assert_matches!(calls.output.as_slice(), [ModelOutput::ProviderToolCall(search), ModelOutput::ToolCall(call)]
+    core::assert_matches!(calls.output.as_slice(), [ModelOutput::ProviderToolCall(search), ModelOutput::Opaque(_), ModelOutput::ToolCall(call)]
         if search.name == "search_web".into() && search.call_id == "query-1".into() &&
         search.content.as_deref() == Some("Search: squares") &&
         call.tool == ToolKey::Tool("search_web".into()) && call.id == result.call_id);
-    assert_eq!(answer.output, [ModelOutput::Text("ANSWER".into())]);
+    assert_eq!(
+        answer.output.first(),
+        Some(&ModelOutput::Text("ANSWER".into()))
+    );
     assert_ne!(calls.continuation_token, answer.continuation_token);
 
     let message = Message {
@@ -787,7 +834,51 @@ async fn check_search(store: &Store, agent_id: AgentId) {
     models.shutdown().await;
     let events = history(store).await;
     core::assert_matches!(events.as_slice(), [.., EventPayload::ModelResponse(next),
-        EventPayload::TurnEnd(TurnEnd::Completed)] if next.output == [ModelOutput::Text("NEXT".into())]);
+        EventPayload::TurnEnd(TurnEnd::Completed)] if next.output.first() == Some(&ModelOutput::Text("NEXT".into())));
+}
+
+async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
+    let (_, registry) = providers(store.clone());
+    let models = registry();
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    if case == "changed" {
+        let mut stored = store.role(&"probe".into()).await.unwrap().unwrap();
+        stored
+            .role
+            .model
+            .config
+            .insert("tools".into(), json!([{"type": "web_search"}]));
+        store
+            .put_role("enable", &stored.role, Some(stored.version))
+            .await
+            .unwrap();
+    } else if case == "journal" {
+        let journal = fs::read_dir("private")
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        fs::rename(journal, "saved-journal").unwrap();
+    } else {
+        fs::write("missing-session", "").unwrap();
+    }
+    let message = Message {
+        id: 2.into(),
+        origin: MessageOrigin::Client,
+        mode: MessageMode::Queue,
+        content: vec![ContentBlock::Text("FIRST_MARK".into())],
+    };
+    store
+        .send_message("follow", agent_id, &message)
+        .await
+        .unwrap();
+    fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
+    models.shutdown().await;
+    let events = history(store).await;
+    core::assert_matches!(events.as_slice(), [.., EventPayload::Input(..),
+        EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer),
+        EventPayload::TurnEnd(TurnEnd::Completed)] if matches!(ready.output.as_slice(), [ModelOutput::Text(_), ModelOutput::Opaque(_)])
+        && answer.output.first() == Some(&ModelOutput::Text("FRESH".into())));
 }
 
 #[tokio::test]
@@ -797,13 +888,15 @@ async fn held_callback() {
     let case = env::var("CASE").unwrap();
     let cold = case == "cold";
     let (context, input) = setup(&store, &case).await;
-    if matches!(case.as_str(), "held" | "ready" | "replace" | "steer") {
-        check_interrupt(&store, &context, input, &case).await;
-        return;
-    }
-    if case == "search" {
-        check_search(&store, context.agent_id).await;
-        return;
+    match case.as_str() {
+        "held" | "ready" | "replace" | "steer" | "empty" => {
+            return check_interrupt(&store, &context, input, &case).await;
+        }
+        "changed" | "missing" | "journal" => {
+            return check_recovery(&store, context.agent_id, &case).await;
+        }
+        "search" => return check_search(&store, context.agent_id).await,
+        _ => {}
     }
     if matches!(case.as_str(), "forbidden" | "denied") {
         let (_, registry) = providers(store.clone());
@@ -827,7 +920,7 @@ async fn held_callback() {
         let [ModelResponseChunk::Yield(call)] = chunks.as_slice() else {
             panic!("expected a call")
         };
-        let [ModelOutput::ToolCall(tool)] = call.output.as_slice() else {
+        let [ModelOutput::Opaque(_), ModelOutput::ToolCall(tool)] = call.output.as_slice() else {
             panic!("expected a call")
         };
         store
@@ -927,9 +1020,9 @@ fn check_turns(events: &[EventPayload]) {
         Some(json!({"square": 49}))
     );
     assert!(error.output.is_error);
-    core::assert_matches!(answer.output.as_slice(), [ModelOutput::Reasoning(reasoning), ModelOutput::Text(text)]
+    core::assert_matches!(answer.output.as_slice(), [ModelOutput::Reasoning(reasoning), ModelOutput::Text(text), ModelOutput::Opaque(_)]
         if reasoning.content.as_deref() == Some("THOUGHT_MARK") && text == "ANSWER");
-    assert_eq!(next.output, [ModelOutput::Text("NEXT".into())]);
+    assert_eq!(next.output.first(), Some(&ModelOutput::Text("NEXT".into())));
     for (response, input, read, output, context) in [
         (first, 10, 2, 7, 17),
         (second, 15, 3, 8, 23),
@@ -961,7 +1054,7 @@ async fn check_restart(store: &Store, agent_id: AgentId) {
     core::assert_matches!(restarted.as_slice(), [
         .., EventPayload::Input(id, ..), EventPayload::ModelResponse(response),
         EventPayload::TurnEnd(TurnEnd::Completed),
-    ] if *id == message.id && response.output == [ModelOutput::Text("RESTARTED".into())]);
+    ] if *id == message.id && response.output.first() == Some(&ModelOutput::Text("RESTARTED".into())));
 
     let failure = Message {
         id: 6.into(),
