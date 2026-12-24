@@ -906,21 +906,22 @@ impl Providers {
 
     /// Puts a loaded provider and its connections in place of any it replaces.
     ///
-    /// The replaced provider loses access to credentials and its workers stop.
+    /// Retire the old provider's credential access and drain its workers
+    /// before making the same workspace available to the replacement.
     async fn register(&self, name: &str, loaded: Loaded) {
         let state = &*self.0;
-        state.authentication.register(loaded.connections).await;
-        let replaced = state
-            .registry
-            .insert(name, loaded.provider)
-            .expect("provider names are valid");
         let credentials = self.credentials().insert(name.into(), loaded.credentials);
         if let Some(credentials) = credentials {
             credentials.retire();
         }
-        if let Some(replaced) = replaced {
-            replaced.shutdown().await;
+        if let Some(previous) = state.registry.get(name) {
+            previous.shutdown().await;
         }
+        state.authentication.register(loaded.connections).await;
+        state
+            .registry
+            .insert(name, loaded.provider)
+            .expect("provider names are valid");
         state.authentication.probe();
     }
 

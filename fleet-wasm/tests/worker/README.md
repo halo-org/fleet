@@ -6,6 +6,8 @@ It also exercises startup failure and shutdown of a CPU-bound worker.
 
 The model and worker probe a fixed provider workspace. They check that the host
 rejects changes to the binding and that generation and the worker see the same ID.
+Compaction checks admission without waiting for a reply. With `{"drain":true}`
+the worker waits one second after admission closes to simulate slow cleanup.
 
 Its tools export lists the names in the config's `tools` array and the toolkits
 in its `toolkits` object, which maps each toolkit's name to its aliases and tool

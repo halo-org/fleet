@@ -188,7 +188,7 @@ def infer(number, request, case):
     if recover:
         return {"text": "PREVIOUS"}
     if case == "steer":
-        assert users[1:] == ["FIRST_MARK"] and not results
+        assert users[1:] == [f"STEER_{i}" for i in range(2, 10)] and not results
         return {"text": "FRESH"}
     assert "<PLAN>" in str(request)
     if number >= 6:

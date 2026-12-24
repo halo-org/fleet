@@ -569,6 +569,9 @@ mod component {
                     drop(echo(connection, count).await);
                 }));
             }
+            if configuration::get() == r#"{"drain":true}"# {
+                monotonic_clock::wait_for(1_000_000_000).await;
+            }
             Ok(())
         }
     }

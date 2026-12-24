@@ -527,7 +527,8 @@ async fn startup(
     );
     let ready = open(&models).await.unwrap();
     core::assert_matches!(ready.as_slice(), [ModelResponseChunk::Yield(_)]);
-    let conflict = open(&registry()).await.unwrap_err();
+    let replacement = registry();
+    let conflict = open(&replacement).await.unwrap_err();
     assert!(
         conflict.to_string().contains("already owned"),
         "{conflict:?}"
@@ -542,12 +543,11 @@ async fn startup(
             "{error:?}"
         );
         fixture("restore").await;
-        models = registry();
-        let (a, b) = futures_util::future::try_join(open(&models), open(&models))
+        models = replacement;
+        let replies = futures_util::future::try_join_all((0..8).map(|_| open(&models)))
             .await
             .unwrap();
-        assert_eq!(a, ready);
-        assert_eq!(b, ready);
+        assert_eq!(replies, vec![ready; 8]);
     } else {
         fixture("deny").await;
     }
@@ -734,25 +734,33 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     let models = registry();
     if case != "held" {
         let previous = checkpoint(store, &models, context, input).await;
-        let message = Message {
-            id: 2.into(),
+        let steer = |id: u128, text: &str| Message {
+            id: id.into(),
             origin: MessageOrigin::Client,
             mode: MessageMode::Steer,
-            content: vec![ContentBlock::Text("FIRST_MARK".into())],
+            content: vec![ContentBlock::Text(text.into())],
         };
         if matches!(case, "ready" | "replace" | "empty") {
             if case == "replace" {
                 retry_replacement(&models, context, &previous).await;
             }
             store
-                .interrupt_agent("stop", context.agent_id, false, Some(&message))
+                .interrupt_agent(
+                    "stop",
+                    context.agent_id,
+                    false,
+                    Some(&steer(2, "FIRST_MARK")),
+                )
                 .await
                 .unwrap();
         } else {
-            store
-                .send_message("steer", context.agent_id, &message)
-                .await
-                .unwrap();
+            for id in 2..10 {
+                let text = format!("STEER_{id}");
+                store
+                    .send_message(&text, context.agent_id, &steer(id, &text))
+                    .await
+                    .unwrap();
+            }
         }
     }
     fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
@@ -761,7 +769,7 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     core::assert_matches!(events.as_slice(), [.., EventPayload::ModelResponse(answer),
         EventPayload::TurnEnd(TurnEnd::Completed)] if answer.output.first() == Some(&ModelOutput::Text("FRESH".into())));
     if case == "steer" {
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 12);
         return;
     }
     let [
@@ -916,11 +924,15 @@ async fn held_callback() {
     let (mut models, registry) = startup(store.clone(), &context, input.clone(), cold).await;
     if cold {
         let previous = checkpoint(&store, &models, &context, input).await;
-        let chunks = models
-            .generate(&context, Some(&previous), &[])
-            .try_collect::<Vec<_>>()
+        let submit = || {
+            models
+                .generate(&context, Some(&previous), &[])
+                .try_collect::<Vec<_>>()
+        };
+        let (chunks, duplicate) = futures_util::future::try_join(submit(), submit())
             .await
             .unwrap();
+        assert_eq!(duplicate, chunks);
         let [ModelResponseChunk::Yield(call)] = chunks.as_slice() else {
             panic!("expected a call")
         };
