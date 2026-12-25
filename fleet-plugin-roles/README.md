@@ -58,6 +58,9 @@ accepts the role extensions `fleet.title`, `fleet.description`, `fleet.hidden` a
 `fleet.workspace`, and the parameter extensions `fleet.title`, `fleet.description`
 and `fleet.schema`. Extension parameter targets must start with `fleet.workspace`.
 
+`compaction.threshold` overrides the current model's proactive compaction threshold
+in context tokens. It has no effect when the model provides no threshold.
+
 Roles saved through the HTTP API or UI omit defaults such as `"fleet.hidden": false`
 and an empty `compaction`. They read back without them.
 

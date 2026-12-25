@@ -870,7 +870,19 @@ Targets use `"type": "model"`, `"type": "tool"`, `"type": "toolkit"` or
 `"type": "workspace"`, with a `path` array of object keys. Tool targets also
 specify the tool alias in `tool`, and toolkit targets the toolkit alias in `toolkit`.
 Workspace paths start at the role's `workspace`, for example `["config", "cwd"]`.
-Compaction accepts `threshold` and `instructions`.
+
+Compaction accepts `threshold` and `instructions`. If the current model provides a
+threshold, Fleet compacts when the last reported context token count reaches it.
+A role's `threshold` overrides that value but cannot enable proactive compaction
+for a model without a threshold. Fleet can still compact to recover from an
+oversized context or incompatible compaction. Use `instructions` to customize
+summarization where supported.
+
+The optional `model.compaction-threshold` changes the `fleet:providers@0.0.0`
+Wasm ABI. Rebuild Fleet and model plugins from the same revision. Drain old
+workers, switch the host and plugins together (including installed components and
+pinned digests), then resume work. Mismatched components can fail to load. No
+store migration is needed.
 
 Agents look up their role on each turn, so edits apply to running agents without
 restarting Fleet.

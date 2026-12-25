@@ -4,10 +4,10 @@ use core::{assert_matches, future, pin::pin, task::Poll};
 use fleet_core::{
     Agent, AgentId, ClientStore as _, ClientStoreErrorKind, Configured, ContentBlock, Error as _,
     ErrorHandler, EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin,
-    ModelName, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Recovery, RoleName,
-    RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit, RuntimeStore as _, StallReason,
-    Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent, ToolKey, ToolName, ToolOutput,
-    Toolkit, ToolkitName, Tools, TurnEnd,
+    Model, ModelName, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, Recovery,
+    RoleCompaction, RoleName, RoleParameter, RoleParameterTarget, RoleTool, RoleToolkit,
+    RuntimeStore as _, StallReason, Timestamp, Tool, ToolCall, ToolCallId, ToolContext, ToolEvent,
+    ToolKey, ToolName, ToolOutput, Toolkit, ToolkitName, Tools, TurnEnd,
 };
 use fleet_simulator::{PartitionId, Scheduler, Simulator, ToolCallSuspension, ToolsSimulatorError};
 use futures_util::{Stream, StreamExt as _, future::join, stream};
@@ -184,6 +184,100 @@ fn run_finishes_steering_turn_before_queued_message() {
         );
         assert_eq!(snapshot.pending_messages, []);
     }
+}
+
+#[test]
+fn run_applies_the_role_threshold_only_to_models_with_a_threshold() {
+    let scheduler = Scheduler::new(0);
+    scheduler.disable_faults();
+    let mut simulator = Simulator::new(&scheduler, 0);
+    let partition = simulator.store.add_partition();
+    let agent = agent(simulator.roles.role_names()[0].clone());
+    let mut role = simulator.roles.role(&agent.role.name).unwrap().clone();
+    role.tools.clear();
+    role.compaction = Some(RoleCompaction {
+        threshold: Some(100),
+        instructions: None,
+    });
+    let ordinary = role.model.name.clone();
+    role.model.name = "native".into();
+    simulator.models.insert(Model {
+        name: role.model.name.clone(),
+        context_window: 100_000,
+        compaction_threshold: None,
+        extensions: JsonObject::new(),
+    });
+    simulator.roles.insert(role.clone());
+
+    scheduler.run(async {
+        let mut first = message(0, MessageMode::Queue);
+        first.content = vec![ContentBlock::Text("x".repeat(500))];
+        simulator
+            .store
+            .create_agent("create", &agent, Some(&first))
+            .await
+            .unwrap();
+        for id in 1..=2 {
+            simulator
+                .store
+                .send_message(&id.to_string(), agent.id, &message(id, MessageMode::Queue))
+                .await
+                .unwrap();
+        }
+        simulator.run(partition).await;
+    });
+
+    let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+    assert_eq!(snapshot.events.len(), 9);
+    for [_, response, end] in snapshot.events.as_chunks::<3>().0 {
+        assert_matches!(&response.payload, EventPayload::ModelResponse(response) if response.usage.context >= 100);
+        assert_eq!(end.payload, EventPayload::TurnEnd(TurnEnd::Completed));
+    }
+
+    role.model.name = ordinary;
+    simulator.roles.insert(role);
+    scheduler.run(async {
+        simulator
+            .store
+            .send_message("switch", agent.id, &message(3, MessageMode::Queue))
+            .await
+            .unwrap();
+        simulator.run(partition).await;
+    });
+
+    let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+    assert_matches!(&snapshot.events[9].payload, EventPayload::Compaction(_));
+    assert_matches!(&snapshot.events[10].payload, EventPayload::Input(..));
+}
+
+#[test]
+fn run_compacts_oversized_context_without_a_threshold() {
+    let scheduler = Scheduler::new(0);
+    scheduler.disable_faults();
+    let mut simulator = Simulator::new(&scheduler, 0);
+    let partition = simulator.store.add_partition();
+    let agent = agent(simulator.roles.role_names()[0].clone());
+    let role = simulator.roles.role(&agent.role.name).unwrap();
+    simulator.models.insert(Model {
+        name: role.model.name.clone(),
+        context_window: 8192,
+        compaction_threshold: None,
+        extensions: JsonObject::new(),
+    });
+
+    scheduler.run(async {
+        let output = ModelOutput::Text("x".repeat(8192));
+        start_turn(&simulator, partition, &agent, [output]).await;
+        simulator.run(partition).await;
+    });
+
+    let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
+    assert_matches!(&snapshot.events[3].payload, EventPayload::Input(..));
+    assert_matches!(&snapshot.events[4].payload, EventPayload::Compaction(_));
+    assert_eq!(
+        snapshot.events.last().unwrap().payload,
+        EventPayload::TurnEnd(TurnEnd::Completed)
+    );
 }
 
 #[test]

@@ -9,11 +9,12 @@ use crate::{
 };
 use core::error::Error;
 use fleet_core::{
-    Agent, AgentId, Attachment, ClientStore as _, Configured, ContentBlock, ErrorHandler,
-    EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin, ModelContext,
-    ModelContinuation, ModelInput, ModelOutput, ModelResponse, ModelResponseChunk, ModelTool,
-    Models as _, Role, RoleTool, RuntimeStore as _, Tool, ToolCall, ToolContext, ToolEvent,
-    ToolKey, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Tools, TurnEnd,
+    Agent, AgentId, Attachment, ClientStore as _, Compaction, Configured, ContentBlock,
+    ErrorHandler, EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin,
+    ModelCompaction, ModelContext, ModelContinuation, ModelInput, ModelOutput, ModelProvenance,
+    ModelResponse, ModelResponseChunk, ModelTool, ModelUsage, Models as _, Role, RoleCompaction,
+    RoleTool, RuntimeStore as _, Tool, ToolCall, ToolContext, ToolEvent, ToolKey, ToolName,
+    ToolOutput, ToolResult, Toolkit, ToolkitName, Tools, TurnEnd,
 };
 use fleet_kit::{
     ProcessEvent, RoleStore as _, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand,
@@ -171,7 +172,6 @@ fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
         "models": [{
             "name": "gemini-4-neon",
             "context_window": 200_000,
-            "compaction_threshold": 13,
         }, {
             "name": "gemini-3.1-pro",
             "context_window": 200_000,
@@ -404,7 +404,10 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
         )]),
         toolkits: BTreeMap::new(),
         system_prompt: "SYSTEM_MARK".into(),
-        compaction: None,
+        compaction: (case == "turns").then_some(RoleCompaction {
+            threshold: Some(13),
+            instructions: None,
+        }),
         extensions: JsonObject::new(),
     };
     store.put_role("role", &role, None).await.unwrap();
@@ -816,11 +819,8 @@ async fn check_interrupt(store: &Store, context: &ModelContext, input: ModelInpu
     if case == "held" {
         core::assert_matches!(middle, [EventPayload::ModelResponse(_),
             EventPayload::Input(_, MessageOrigin::ToolCall(id), _), EventPayload::ToolResult(result),
-            EventPayload::TurnEnd(TurnEnd::Interrupted), EventPayload::Compaction(checkpoint),
-            EventPayload::Input(..), EventPayload::Input(..)] if *id == result.call_id && !result.output.is_error &&
-            matches!(checkpoint.input.as_slice(), [ModelInput::Compaction(..),
-                ModelInput::User(MessageOrigin::ToolCall(_), _), ModelInput::ToolResult(saved),
-                ModelInput::TurnEnd(TurnEnd::Interrupted)] if saved == result));
+            EventPayload::TurnEnd(TurnEnd::Interrupted), EventPayload::Input(..), EventPayload::Input(..)]
+            if *id == result.call_id && !result.output.is_error);
     } else {
         core::assert_matches!(
             middle,
@@ -842,7 +842,6 @@ async fn check_native_tools(store: &Store, agent_id: AgentId, case: &str) {
         EventPayload::ModelResponse(_),
         EventPayload::ModelResponse(calls),
         EventPayload::ToolResult(result),
-        EventPayload::Compaction(_),
         EventPayload::ModelResponse(answer),
         EventPayload::TurnEnd(TurnEnd::Completed),
     ] = events.as_slice()
@@ -960,6 +959,37 @@ async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
         && answer.output.first() == Some(&ModelOutput::Text("FRESH".into())));
 }
 
+async fn append_foreign_compaction(store: &Store, agent_id: AgentId) {
+    let state = store.agent_state(agent_id).await.unwrap().unwrap();
+    let last_event = state.latest_event.unwrap();
+    let compaction = Compaction {
+        last_event,
+        input: vec![ModelInput::Compaction(
+            ModelProvenance {
+                provider_id: "other".into(),
+                model_id: "other".into(),
+            },
+            ModelCompaction {
+                content: None,
+                redacted_content: Some("opaque".into()),
+                attestation: None,
+            },
+        )],
+        pending_tool_calls: vec![],
+        usage: ModelUsage {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            context: 0,
+        },
+    };
+    store
+        .append_compaction(agent_id, last_event, &compaction)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
 async fn held_callback() {
@@ -1024,6 +1054,7 @@ async fn held_callback() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("tool call ID already exists"));
+        append_foreign_compaction(&store, context.agent_id).await;
     }
     fleet_core::run(Check, Check, &store, &store, &models, Square(store.clone())).await;
     models.shutdown().await;
@@ -1034,9 +1065,11 @@ async fn held_callback() {
     let events = history(&store).await;
     if cold {
         core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(_),
-            EventPayload::ModelResponse(_), EventPayload::ToolResult(_), EventPayload::Compaction(_),
-            EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer), EventPayload::TurnEnd(TurnEnd::Completed)]
-            if matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)])
+            EventPayload::ModelResponse(_), EventPayload::ToolResult(result), EventPayload::Compaction(_),
+            EventPayload::Compaction(rebuilt), EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer),
+            EventPayload::TurnEnd(TurnEnd::Completed)]
+            if matches!(rebuilt.input.as_slice(), [ModelInput::Compaction(..), ModelInput::ToolResult(saved)] if saved == result)
+                && matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)])
                 && answer.output.first() == Some(&ModelOutput::Text("RECOVERED".into())));
         return;
     }
@@ -1053,15 +1086,12 @@ fn check_turns(events: &[EventPayload]) {
         EventPayload::ModelResponse(first),
         EventPayload::Input(_, MessageOrigin::ToolCall(sender), _),
         EventPayload::ToolResult(result),
-        EventPayload::Compaction(_),
         EventPayload::Input(..),
         EventPayload::Input(..),
         EventPayload::ModelResponse(second),
         EventPayload::ToolResult(error),
-        EventPayload::Compaction(_),
         EventPayload::ModelResponse(answer),
         EventPayload::TurnEnd(TurnEnd::Completed),
-        EventPayload::Compaction(completed),
         EventPayload::Input(id, ..),
         EventPayload::ModelResponse(next),
         EventPayload::TurnEnd(TurnEnd::Completed),
@@ -1069,13 +1099,6 @@ fn check_turns(events: &[EventPayload]) {
     else {
         panic!("unexpected history {events:?}")
     };
-    core::assert_matches!(
-        completed.input.as_slice(),
-        [
-            ModelInput::Compaction(..),
-            ModelInput::TurnEnd(TurnEnd::Completed)
-        ]
-    );
     assert!(!format!("{events:?}").contains("Offline title"));
     assert_eq!(*id, 2.into());
     assert_ne!(first.continuation_token, second.continuation_token);
@@ -1103,6 +1126,7 @@ fn check_turns(events: &[EventPayload]) {
 }
 
 async fn check_restart(store: &Store, agent_id: AgentId) {
+    append_foreign_compaction(store, agent_id).await;
     let (_, registry) = providers(store.clone());
     let models = registry();
     let message = Message {
@@ -1118,9 +1142,11 @@ async fn check_restart(store: &Store, agent_id: AgentId) {
     fleet_core::run(Check, Check, store, store, &models, Square(store.clone())).await;
     let restarted = history(store).await;
     core::assert_matches!(restarted.as_slice(), [
-        .., EventPayload::Input(id, ..), EventPayload::ModelResponse(response),
-        EventPayload::TurnEnd(TurnEnd::Completed),
-    ] if *id == message.id && response.output.first() == Some(&ModelOutput::Text("RESTARTED".into())));
+        .., EventPayload::Compaction(_), EventPayload::Input(id, ..), EventPayload::Compaction(rebuilt),
+        EventPayload::ModelResponse(response), EventPayload::TurnEnd(TurnEnd::Completed),
+    ] if *id == message.id && response.output.first() == Some(&ModelOutput::Text("RESTARTED".into()))
+        && matches!(rebuilt.input.as_slice(), [ModelInput::Compaction(..),
+            ModelInput::TurnEnd(TurnEnd::Completed), ModelInput::User(..)]));
 
     let failure = Message {
         id: 6.into(),
@@ -1139,8 +1165,7 @@ async fn check_restart(store: &Store, agent_id: AgentId) {
     let events = history(store).await;
     core::assert_matches!(events.as_slice(), [
         .., EventPayload::Input(id, ..), EventPayload::ModelResponse(call),
-        EventPayload::ToolResult(result), EventPayload::Compaction(_),
-        EventPayload::ModelResponse(sibling), EventPayload::ToolResult(other), EventPayload::Compaction(_),
+        EventPayload::ToolResult(result), EventPayload::ModelResponse(sibling), EventPayload::ToolResult(other),
     ] if *id == failure.id && call.usage.input == 35 && sibling.usage.input == 0
         && result.output.is_error && other.output.is_error && result.call_id != other.call_id);
 }

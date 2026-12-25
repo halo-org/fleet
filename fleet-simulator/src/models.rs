@@ -105,7 +105,7 @@ impl<'sim> ModelsSimulator<'sim> {
         }
     }
 
-    /// Returns the names of the generated models in sorted order.
+    /// Returns the model names in sorted order.
     pub fn model_names(&self) -> Vec<ModelName> {
         self.state
             .lock()
@@ -114,6 +114,15 @@ impl<'sim> ModelsSimulator<'sim> {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// Adds or replaces a model.
+    pub fn insert(&mut self, model: Model) {
+        self.state
+            .get_mut()
+            .expect("never poisoned")
+            .models
+            .insert(model.name.clone(), model);
     }
 
     /// Makes generations and compactions of a model fail with the given recovery, or succeed
@@ -706,8 +715,9 @@ fn generate_models(rng: &mut Rng, config: &ModelsSimulatorConfig) -> BTreeMap<Mo
             let model = Model {
                 name: format!("model-{index}").into(),
                 context_window: u32::try_from(context_window).expect("context window fits u32"),
-                compaction_threshold: u32::try_from(compaction_threshold)
-                    .expect("compaction threshold fits u32"),
+                compaction_threshold: Some(
+                    u32::try_from(compaction_threshold).expect("compaction threshold fits u32"),
+                ),
                 extensions: JsonObject::new(),
             };
 
@@ -1408,8 +1418,9 @@ mod tests {
 
             assert_eq!(models.len(), config.model_count);
             for model in models.values() {
-                assert!(model.compaction_threshold > 0);
-                assert!(model.compaction_threshold < model.context_window);
+                let threshold = model.compaction_threshold.unwrap();
+                assert!(threshold > 0);
+                assert!(threshold < model.context_window);
                 small |= model.context_window <= 32_768;
                 large |= model.context_window >= 65_536;
             }

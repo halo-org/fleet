@@ -186,7 +186,7 @@ pub fn schema() -> Value {
                     "threshold": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "The input token count that triggers compaction.",
+                        "description": "Overrides the model's proactive compaction threshold in context tokens, if it has one.",
                     },
                     "instructions": {
                         "type": "string",

@@ -49,6 +49,24 @@ fn provenance() -> ModelProvenance {
 }
 
 #[test]
+fn the_legacy_threshold_is_optional_but_still_validated() {
+    let config = |entry: Value| {
+        let raw = json!({"provider_id": "test", "models": [entry]});
+        crate::Config::parse(&raw.to_string())
+    };
+    let mut entry = json!({"name": "native", "context_window": 100});
+    config(entry.clone()).unwrap();
+    entry["compaction_threshold"] = json!(100);
+    config(entry.clone()).unwrap();
+
+    for threshold in [json!(0), json!(101), json!(null), json!("75")] {
+        entry["compaction_threshold"] = threshold;
+        assert!(config(entry.clone()).is_err());
+    }
+    assert!(config(json!({"name": "native", "context_window": 0})).is_err());
+}
+
+#[test]
 fn only_web_search_is_opt_in() {
     let request = |config: Value| {
         let mut context = context();

@@ -131,7 +131,7 @@ impl Guest for ClaudeCode {
             .map(|entry| Model {
                 name,
                 context_window: entry.context_window,
-                compaction_threshold: entry.compaction_threshold,
+                compaction_threshold: Some(entry.compaction_threshold),
                 extensions: serde_json::Value::Object(entry.extensions).to_string(),
             }))
     }

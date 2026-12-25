@@ -215,28 +215,34 @@ fn only_the_reviewed_concrete_workspace_is_available() {
 }
 
 #[test]
-fn native_model_previews_request_a_workspace_without_choosing_it() {
+fn native_models_request_a_workspace_but_do_not_need_one_for_lookup() {
+    let directory = if std::env::var_os("FLEET_TEST_WASM").is_some() {
+        plugins().to_owned()
+    } else {
+        build_packages(&["fleet-plugin-agy", "fleet-plugin-claude-code"])
+    };
     let mut config = config(json!({}));
     for name in ["agy", "claude_code"] {
         config.plugins.insert(
             name.parse().unwrap(),
             crate::PluginConfig::Local {
-                path: plugins().join(format!("fleet_plugin_{name}.wasm")),
+                path: directory.join(format!("fleet_plugin_{name}.wasm")),
             },
         );
     }
-    run_config(config, async |fleet, _| {
-        for name in ["agy", "claude_code"] {
+    run_config(config, async |fleet, registry| {
+        for (plugin, threshold) in [("agy", None), ("claude_code", Some(75))] {
+            let mut models = vec![json!({
+                "name": "claude-test",
+                "context_window": 100,
+                "compaction_threshold": 75
+            })];
+            if plugin == "agy" {
+                models.push(json!({ "name": "native", "context_window": 100 }));
+            }
             let request = json!({
-                "plugin": name,
-                "config": {
-                    "provider_id": "test",
-                    "models": [{
-                        "name": "claude-test",
-                        "context_window": 100,
-                        "compaction_threshold": 75
-                    }]
-                }
+                "plugin": plugin,
+                "config": { "provider_id": "test", "models": models }
             });
             let (status, preview) = call(fleet, "POST", "/provider-previews", Some(&request)).await;
             assert_eq!(status, StatusCode::OK, "{preview}");
@@ -246,6 +252,15 @@ fn native_model_previews_request_a_workspace_without_choosing_it() {
             assert_eq!(access["workers"], true);
             assert_eq!(access["blobs"], true);
             assert_eq!(access["process"], false);
+
+            let (status, body) = put_provider(fleet, plugin, None, &request).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            for entry in models {
+                let name = format!("{plugin}:{}", entry["name"].as_str().unwrap());
+                let model = Models::get(registry, &name.into()).await.unwrap().unwrap();
+                assert_eq!(model.context_window, 100);
+                assert_eq!(model.compaction_threshold, threshold);
+            }
         }
     });
 }

@@ -44,7 +44,14 @@ struct Config {
 struct Entry {
     name: String,
     context_window: u32,
-    compaction_threshold: u32,
+    #[serde(default, deserialize_with = "deserialize_threshold")]
+    compaction_threshold: Option<u32>,
+}
+
+fn deserialize_threshold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
 }
 
 #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT exports")]
@@ -61,9 +68,14 @@ impl setup::Guest for Agy {
                         "properties": {
                             "name": {"type": "string"},
                             "context_window": {"type": "integer", "minimum": 1},
-                            "compaction_threshold": {"type": "integer", "minimum": 1},
+                            "compaction_threshold": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "deprecated": true,
+                                "description": "Deprecated. Has no effect. agy manages its own context.",
+                            },
                         },
-                        "required": ["name", "context_window", "compaction_threshold"],
+                        "required": ["name", "context_window"],
                         "additionalProperties": false,
                     },
                 },
@@ -100,8 +112,11 @@ impl setup::Guest for Agy {
 
 impl Config {
     fn load() -> Result<Self, ModelsError> {
-        let config: Self =
-            serde_json::from_str(&configuration::get()).map_err(|e| error(e.to_string()))?;
+        Self::parse(&configuration::get())
+    }
+
+    fn parse(raw: &str) -> Result<Self, ModelsError> {
+        let config: Self = serde_json::from_str(raw).map_err(|e| error(e.to_string()))?;
         let mut names = std::collections::BTreeSet::new();
         if config.provider_id.trim().is_empty() {
             return Err(error("missing agy provider ID"));
@@ -113,8 +128,10 @@ impl Config {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 || !names.insert(&entry.name)
-                || entry.compaction_threshold == 0
-                || entry.compaction_threshold > entry.context_window
+                || entry.context_window == 0
+                || entry
+                    .compaction_threshold
+                    .is_some_and(|threshold| threshold == 0 || threshold > entry.context_window)
             {
                 return Err(error("invalid agy model catalog"));
             }
@@ -140,7 +157,7 @@ impl Guest for Agy {
             .map(|entry| Model {
                 name,
                 context_window: entry.context_window,
-                compaction_threshold: entry.compaction_threshold,
+                compaction_threshold: None,
                 extensions: "{}".into(),
             }))
     }

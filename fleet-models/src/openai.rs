@@ -643,7 +643,7 @@ mod tests {
         let model = Model {
             name: "test-model".into(),
             context_window: 100_000,
-            compaction_threshold: 80_000,
+            compaction_threshold: Some(80_000),
             extensions: JsonObject::new(),
         };
         let config = OpenAiConfig {

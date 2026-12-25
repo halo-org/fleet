@@ -26,8 +26,9 @@ interface types {
         name: model-name,
         /// The maximum number of combined input and output tokens this model supports.
         context-window: u32,
-        /// The recommended number of input tokens at which to compact this model's input.
-        compaction-threshold: u32,
+        /// The default context token count that triggers proactive compaction.
+        /// None disables proactive compaction, not compaction during error recovery.
+        compaction-threshold: option<u32>,
         /// Additional data not interpreted by core.
         extensions: json-object,
     }

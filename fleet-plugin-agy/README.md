@@ -81,8 +81,7 @@ Example provider config (not a grant):
   "models": [
     {
       "name": "gemini-3.1-pro",
-      "context_window": 200000,
-      "compaction_threshold": 150000
+      "context_window": 200000
     }
   ]
 }
@@ -95,6 +94,17 @@ or `{}` for the native thinking default. These are session options, not flags.
 Set `thought_level` explicitly for stable behavior. The offline Gemini fixture
 starts with `gemini-3.1-pro` / `low` on 1.6.1 and `gemini-4-neon` / `high` on
 1.6.3. Both accept the configured `gemini-3.1-pro` / `high`.
+
+agy manages its own context. Fleet records the reported context size but does
+not use it to trigger compaction for agy, even if the role sets a threshold.
+The provider's `compaction_threshold` is **deprecated**. Existing integers from
+1 through `context_window` are accepted but have no effect. Omit it in new
+configs. [Upgrade Fleet and model plugins together](../fleet/README.md#roles)
+before removing it from existing configs. Older agy plugins require it.
+
+Fleet can still rebuild a checkpoint during [recovery](#lossy-recovery). This
+shortens Fleet history sent to the adapter, not the native session. Without
+periodic compaction, recovery may have to read more of the event log.
 
 ## Native task management
 
@@ -599,9 +609,10 @@ hook denial, replacement of an unsubmitted checkpoint, committed calls,
 concurrent submission of the same checkpoint, exact and divergent retries,
 a burst of steering before submission and steering at a held call,
 interrupts at both checkpoints, retry and replacement before prompt delivery,
-queue exclusion, compaction, enabling web search between turns, missing
-native history or an absent journal, recovery without visible text, error
-results, usage, new turns, reopening Fleet, recovery before first
+queue exclusion, repeated high context without proactive compaction, rebuilding
+incompatible checkpoints after a tool result and a completed turn, enabling web
+search between turns, missing native history or an absent journal, recovery
+without visible text, error results, usage, new turns, reopening Fleet, recovery before first
 submission and continuation after losing a held callback without duplicating
 its tool call. The fake provider compares media bytes,
 location and multiplicity on the title request, in the native tool loop and
