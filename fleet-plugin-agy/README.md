@@ -403,19 +403,16 @@ Unsupported attachments still stall.
   Keep the native home, agent directory and journal together. Losing the agent
   directory and journal before the first Fleet commit cannot be distinguished
   from a new session.
-- After uncertain delivery, **do not replay**. A cold native session may say canceled
-  even after a successful write. Inspect Fleet events, native status and
-  tool-side receipts before asking to repeat an action. A [reset](#when-recovery-stalls)
-  cannot undo effects, repair a lost RPC or prove delivery.
+- After worker loss, [regenerate missing output](#lost-generations) on a
+  matching retry. Never resume the uncertain session or resend its RPC.
+  A cold native session may say canceled even after a successful write.
   Dropping a stream does not cancel a job.
 - `incomplete agy response` means the relay exited successfully without a
   terminal frame, even if it sent previews. Fleet retries with backoff so
   the worker can check the journal. This is not permission to repeat a native
   prompt or tool result. If a chat is still stalled on this error, check for
   effects, then [resume](../fleet/README.md#stalled-agents) without changing
-  the request. If the retry reports `interrupted agy generation, delivery
-  uncertain`, [interrupt after checking effects](#when-recovery-stalls)
-  instead of resuming again.
+  the request. The same applies to an [older interrupted generation](#lost-generations).
 - The worker allows 30 seconds to receive the request and 60 seconds for native
   startup. Fleet sets no deadline for a job, generation or relay. A hung step
   can block even a replacement after an interrupt: requests for the same agent
@@ -513,17 +510,56 @@ Fleet advances. An interrupt already in the request does not count again.
 | Last durable state | Exact retry | Interrupt at the input checkpoint |
 | --- | --- | --- |
 | `ready`, no submission | Return the same checkpoint. Once committed, submit the saved input, reattaching a stopped job if needed. | Retire the unsubmitted job. |
-| Delivery in flight, no response | Report uncertain delivery. Never send again. | No retry needed before interrupting. |
-| Reset after delivery | Report the same failure. | Do not resume the uncertain session. |
+| Delivery in flight, worker lost | Regenerate from Fleet on a fresh session. | No retry needed before interrupting. |
+| Reset after delivery | Regenerate only for the matching worker-loss reset. Otherwise report the same failure. | Do not resume the uncertain session. |
 | Segment not committed by Fleet | Return the cached answer or identical call, not another inference. | Discard the uncommitted output, even a newly held callback. |
 
 For a replacement after delivery, verify the journal against the checkpoint
-Fleet actually committed, **not** the undelivered response. One new
-interrupt and new input allow a fresh start from Fleet history. Do not
+Fleet actually committed, **not** the undelivered response. An explicit
+interrupt and new input can still start a different task. Do not
 answer a discarded call or reuse the uncertain session. If Fleet committed
 the output instead, its token selects normal continuation. A closed ACP
 output or dead process before a callback reply follows [lost callback
 recovery](#lost-fleet-callbacks), not the uncertain-delivery path.
+
+### Lost generations
+
+**Already stalled on `interrupted agy generation, delivery uncertain`?**
+Drain the old worker and install the updated agy plugin with the same private
+workspace, journal, account, role and tools. [Resume the stalled agent](../fleet/README.md#stalled-agents)
+once, unchanged. Do not interrupt, resend the prompt, repeat the tool or edit
+files. New worker losses use Fleet's existing relay retry and backoff without
+manual intervention.
+
+The old worker recorded intent to send a prompt or MCP result but no model response.
+It may have written a reset on retry. Neither state proves whether the native
+write succeeded. On an exact match, request omitted Fleet history and open a
+fresh session. Yield its opaque checkpoint before submitting anything. If
+that yield is lost, the same retry gets the same checkpoint. There is no
+assistant message or turn boundary for the loss.
+
+- At `ready`, even an empty continuation delta can mean the original task is
+  still live. Verify the opaque session ID and recover the input before the
+  yield, not just a truncated history excerpt. Keep this input through
+  recompaction. At a completed checkpoint use the live follow-up instead.
+- After a committed Fleet call, use the [lost callback prompt](#lost-fleet-callbacks),
+  not another callback reply or the original request as a new task. Rebuild
+  older compactions that hide whether client input belongs to the active
+  turn. Keep active calls intact during recompaction and pass subsequent
+  tool notifications as untrusted data, separate from client instructions.
+
+Generating again can repeat inference and read-only web searches. A native
+MCP request cannot run a Fleet tool. Only Fleet can commit a call and execute
+it, and sending its stored result is not another execution. This is **not**
+exactly-once inference, billing or effects: a model can still propose a similar
+call with a new ID. Recovery cannot observe native activity lost before the
+worker saw or journaled it. Older workers did not record outstanding native
+denials. Keep the environment isolated as described above.
+
+The request, scope, checkpoint, call and interrupt count must agree. Changed
+live input is not an exact retry. Other errors, including `agy delivery uncertain`,
+an unverified native tool or a missing journal, do not authorize regeneration.
+Inspect the journal, Fleet events and tool receipts before repeating an action.
 
 ### When recovery stalls
 
@@ -557,8 +593,7 @@ If an older adapter stalled on `expected a new turn after agy reset` or
 `agy cannot deliver late or unmatched tool output` **after** the required
 interrupt, check effects and [resume the stalled agent](../fleet/README.md#stalled-agents)
 with the updated adapter and unchanged request. Do not repeat the tool,
-delete the journal or interrupt again just to clear a late result. A fresh
-delivery uncertainty still requires reconciliation and a new interrupt.
+delete the journal or interrupt again just to clear a late result.
 
 After moving agy to a fresh Sprite, fence the old worker and check Fleet
 history and tool-side receipts for effects. If the journal is missing or the
@@ -569,15 +604,9 @@ callback, submit its result or replay the old prompt. A surviving callback
 journal must match the checkpoint, context and call ID. A pending or
 mismatched delivery receipt without a journal still blocks recovery.
 
-`interrupted agy generation, delivery uncertain` means the worker found a
-matching in-flight journal but no live job or saved response. It recorded
-intent before sending the prompt or tool result. That cannot tell us whether
-agy received it. The retry records a reset, not a native resume. Further
-retries return the same reset. Check effects and interrupt as above.
-
 Older in-flight journals and cached segments lack the input checkpoint.
 Drain the old worker before upgrading. Resume **without changing the
-request** to record a reset or retrieve the cached segment before interrupting.
+request** to bind an exact retry or retrieve the cached segment.
 Without a stored count, an interrupt can make even identical input ambiguous.
 If the request already changed, the old digest alone cannot prove which
 checkpoint to retire. An inconsistent journal, unmatched result or divergent
@@ -611,7 +640,8 @@ The recovery tests (`node --test fleet-plugin-agy/tests/recovery.mjs`) use
 a disposable directory and a mock job. With Node 24+ and Unix sockets, run
 `cargo test --locked -p fleet-plugin-agy encoded_tool_input -- --ignored`
 to exercise the Rust request encoder and response decoder against the worker.
-Neither test needs a CLI or account.
+This includes killing the worker during native writes and retrying with both
+in-flight and saved reset journals. Neither test needs a CLI or account.
 
 ## Offline verification
 

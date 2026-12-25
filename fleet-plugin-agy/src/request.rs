@@ -4,7 +4,7 @@ use crate::{
         blobs,
         types::{
             Attachment, ContentBlock, MessageOrigin, ModelContext, ModelContinuation, ModelInput,
-            ModelTool, ToolKey, ToolResult, TurnEnd,
+            ModelOutput, ModelTool, ToolKey, ToolResult, TurnEnd,
         },
     },
     history::{Callback, Checkpoint},
@@ -87,6 +87,11 @@ pub async fn encode(
     };
     let callback = tools.callback.filter(|_| end.is_none());
     let (result, messages) = live_input(current, callback).await?;
+    let recovery = if end.is_none() && history.is_some() {
+        recovery_input(prefix, provider).await?
+    } else {
+        None
+    };
     Ok(json!({
         "context": scope,
         "checkpoint": checkpoint,
@@ -96,9 +101,86 @@ pub async fn encode(
         "result": result,
         "history": history,
         "legacy": legacy,
+        "recovery": recovery,
     })
     .to_string()
     .into_bytes())
+}
+
+fn committed_call(prefix: &[ModelInput], provider: &str) -> Option<Value> {
+    let ModelInput::Assistant((source, output)) = prefix.last()? else {
+        return None;
+    };
+    if source.provider_id != provider {
+        return None;
+    }
+    output.iter().find_map(|block| {
+        let ModelOutput::ToolCall(call) = block else {
+            return None;
+        };
+        let key = match &call.tool {
+            ToolKey::Tool(name) => vec![name],
+            ToolKey::Toolkit((kit, name)) => vec![kit, name],
+        };
+        let client = prefix
+            .iter()
+            .rev()
+            .take_while(|item| !matches!(item, ModelInput::TurnEnd(_)))
+            .any(|item| matches!(item, ModelInput::User((MessageOrigin::Client, _))));
+        let (arguments, _) = call
+            .input
+            .split_at(call.input.floor_char_boundary(32 * 1024));
+        (!call.is_async)
+            .then(|| json!({"id": call.id, "key": key, "arguments": arguments, "client": client}))
+    })
+}
+
+// A ready yield commits only a session ID. The task can precede several such
+// yields, including a replacement after a lost callback.
+async fn recovery_input(
+    prefix: &[ModelInput],
+    provider: &str,
+) -> Result<Option<Value>, ModelsError> {
+    if prefix
+        .iter()
+        .rev()
+        .take_while(|item| !matches!(item, ModelInput::TurnEnd(_)))
+        .any(|item| matches!(item, ModelInput::Compaction(_)))
+    {
+        return Ok(Some(json!({"compacted": true})));
+    }
+    if let Some(call) = committed_call(prefix, provider) {
+        return Ok(Some(json!({"call": call})));
+    }
+    let Some(session) = crate::history::ready_session(prefix) else {
+        return Ok(None);
+    };
+    let mut live = Vec::new();
+    let mut before = prefix;
+    while let Some((item, rest)) = before.split_last() {
+        match item {
+            ModelInput::Assistant((source, _))
+                if source.provider_id == provider
+                    && crate::history::ready_session(before).is_some() => {}
+            ModelInput::TurnEnd(_) | ModelInput::Assistant(_) | ModelInput::Compaction(_) => break,
+            _ => live.push(item.clone()),
+        }
+        before = rest;
+    }
+    live.reverse();
+    let call = committed_call(before, provider);
+    if matches!(before.last(), Some(ModelInput::Assistant(_))) && call.is_none() {
+        return Ok(None);
+    }
+    let tools = crate::history::tool_input(before, &live, call.is_some())?;
+    let (result, messages) = live_input(&live, tools.callback).await?;
+    Ok(Some(json!({
+        "session": session,
+        "history": crate::history::transcript(before, provider)?,
+        "call": call,
+        "result": result,
+        "messages": messages,
+    })))
 }
 
 async fn live_input(

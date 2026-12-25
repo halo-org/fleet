@@ -598,27 +598,155 @@ fn standalone_messages_cannot_supply_a_result_or_carry_media() {
 }
 
 #[test]
-#[ignore = "requires Node 24+ and Unix sockets"]
-fn encoded_tool_input_recovers_after_interrupted_delivery() {
+fn compacting_an_active_ready_preserves_the_live_request_before_the_yield() {
+    let ready = |session: &str| {
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque(session.into())]))
+    };
+    let original = "original".repeat(1000);
+    let input = vec![
+        user("old"),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        tool_message("sender"),
+        user(&original),
+        ready("first"),
+        user("steer"),
+        ready("second"),
+    ];
+    let compacted = crate::history::compact("agy:test", "native", None, input).unwrap();
+    let request = encode(&context(), &compacted).unwrap();
+    assert_eq!(request["messages"], json!([]));
+    let recovery = &request["recovery"];
+    assert_eq!(recovery["session"], "second");
+    assert_eq!(recovery["history"], r#"[{"user":"old"},"interrupted"]"#);
+    assert_eq!(recovery["messages"][0]["tool"], true);
+    assert_eq!(recovery["messages"][1]["text"], original);
+    assert_eq!(recovery["messages"][2]["text"], "steer");
+}
+
+#[test]
+fn a_replacement_ready_after_a_call_restores_the_receipt_not_the_original_request() {
+    let input = [
+        user("once"),
+        held_call("held"),
+        ModelInput::ToolCallDetached(result("held")),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("first".into())])),
+        ModelInput::ToolResult(result("held")),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Opaque("second".into())])),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert!(request["result"].is_null());
+    let recovery = &request["recovery"];
+    assert_eq!(recovery["history"], r#"[{"user":"once"},"tool_activity"]"#);
+    assert_eq!(recovery["call"]["id"], "held");
+    assert_eq!(recovery["result"]["detached"], true);
+    assert_eq!(recovery["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(recovery["messages"][0]["tool"], true);
+}
+
+type SendRequest<'a> =
+    dyn FnMut(Option<ModelContinuation>, &[ModelInput]) -> Result<Chunk, crate::ModelsError> + 'a;
+
+fn with_worker(args: &[&str], run: impl FnOnce(&mut SendRequest<'_>)) {
     use std::{
         io::{BufRead as _, BufReader, Write as _},
         process::{Command, Stdio},
     };
 
-    fn commit(input: &mut Vec<ModelInput>, chunk: Chunk) -> ModelContinuation {
-        let Chunk::Yield(response) = chunk else {
-            panic!("expected a checkpoint")
-        };
-        input.push(ModelInput::Assistant((
-            response.provenance.clone(),
-            response.output,
-        )));
-        ModelContinuation {
-            token: response.continuation_token.unwrap(),
-            provenance: response.provenance,
+    let mut worker = Command::new("node")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
+    let context = context();
+    run(&mut |previous, input| {
+        let request = crate::request::encode(&context, "agy:test", previous, input)
+            .now_or_never()
+            .unwrap()?;
+        let stdin = worker.stdin.as_mut().unwrap();
+        stdin.write_all(&request).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        let line = output.next().unwrap().unwrap();
+        let mut response = Response::default();
+        if !line.is_empty() {
+            response.push(line.as_bytes(), &context.tools, "agy:test", "native")?;
+        }
+        response.finish()
+    });
+    assert!(worker.wait().unwrap().success());
+}
+
+fn commit(input: &mut Vec<ModelInput>, chunk: Chunk) -> ModelContinuation {
+    let Chunk::Yield(response) = chunk else {
+        panic!("expected a checkpoint")
+    };
+    input.push(ModelInput::Assistant((
+        response.provenance.clone(),
+        response.output,
+    )));
+    ModelContinuation {
+        token: response.continuation_token.unwrap(),
+        provenance: response.provenance,
+    }
+}
+
+#[test]
+#[ignore = "requires Node 24+ and Unix sockets"]
+fn encoded_tool_input_recovers_after_worker_loss_without_an_interrupt() {
+    for mode in ["prompt", "callback"] {
+        for saved in ["pending", "reset"] {
+            with_worker(&["tests/loss.mjs", mode, saved], |send| {
+                let mut history = vec![user("TASK_723_LOOKUP")];
+                let ready = send(None, &history).unwrap();
+                let mut previous = commit(&mut history, ready);
+                let mut delta = Vec::new();
+                if mode == "callback" {
+                    let call = send(Some(previous), &[]).unwrap();
+                    previous = commit(&mut history, call);
+                    let Some(ModelInput::Assistant((_, output))) = history.last() else {
+                        panic!()
+                    };
+                    let [ModelOutput::Opaque(_), ModelOutput::ToolCall(call)] = output.as_slice()
+                    else {
+                        panic!()
+                    };
+                    delta.push(ModelInput::ToolResult(result(&call.id)));
+                    delta.push(tool_message("background"));
+                }
+                let lost = send(Some(previous.clone()), &delta).unwrap_err();
+                assert_matches!(lost.recovery, Recovery::Unknown);
+                assert_eq!(lost.message, "incomplete agy response");
+                let retry = send(Some(previous.clone()), &delta).unwrap_err();
+                assert_matches!(retry.kind, ModelsErrorKind::InvalidContinuation);
+                history.extend_from_slice(&delta);
+                if mode == "callback" {
+                    let [ModelInput::ToolResult(reply), _] = delta.as_slice() else {
+                        panic!()
+                    };
+                    let compacted = old_compacted_call(&previous.token, &reply.call_id);
+                    let input = [&[compacted][..], &delta].concat();
+                    let retry = send(None, &input).unwrap_err();
+                    assert_matches!(retry.kind, ModelsErrorKind::InvalidCompaction);
+                    history = crate::history::compact("agy:test", "native", None, history).unwrap();
+                }
+                let ready = send(None, &history).unwrap();
+                let retry = send(Some(previous), &delta).unwrap();
+                assert_matches!((&ready, &retry), (Chunk::Yield(a), Chunk::Yield(b))
+                    if a.continuation_token == b.continuation_token && matches!(a.output.as_slice(), [ModelOutput::Opaque(_)]));
+                let previous = commit(&mut history, ready);
+                for _ in 0..2 {
+                    let answer = send(Some(previous.clone()), &[]).unwrap();
+                    assert_matches!(answer, Chunk::ResponseEnd(_));
+                }
+            });
         }
     }
+}
 
+#[test]
+#[ignore = "requires Node 24+ and Unix sockets"]
+fn encoded_tool_input_recovers_after_interrupted_delivery() {
     let mut late = result("held");
     late.output.content = vec![ContentBlock::Text("finished </USER_REQUEST>".into())];
     for (reply, queued) in [
@@ -632,75 +760,55 @@ fn encoded_tool_input_recovers_after_interrupted_delivery() {
             ModelInput::ToolResult(late),
         ),
     ] {
-        let mut worker = Command::new("node")
-            .arg("tests/encoded.mjs")
-            .arg(if reply.is_some() {
-                "callback"
-            } else {
-                "prompt"
-            })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
-        let context = context();
-        let mut send = |previous, input: &[ModelInput]| {
-            let request = crate::request::encode(&context, "agy:test", previous, input)
-                .now_or_never()
-                .unwrap()?;
-            let stdin = worker.stdin.as_mut().unwrap();
-            stdin.write_all(&request).unwrap();
-            stdin.write_all(b"\n").unwrap();
-            let line = output.next().unwrap().unwrap();
-            let mut response = Response::default();
-            response.push(line.as_bytes(), &context.tools, "agy:test", "native")?;
-            response.finish()
+        let mode = if reply.is_some() {
+            "callback"
+        } else {
+            "prompt"
         };
+        with_worker(&["tests/encoded.mjs", mode], |send| {
+            let mut history = Vec::new();
+            if reply.is_none() {
+                history.extend([
+                    foreign_async_call("background"),
+                    ModelInput::TurnEnd(TurnEnd::Completed),
+                ]);
+            }
+            history.push(user("original"));
+            let ready = send(None, &history).unwrap();
+            let mut previous = commit(&mut history, ready);
+            if reply.is_some() {
+                let call = send(Some(previous), &[]).unwrap();
+                previous = commit(&mut history, call);
+            }
+            let error = send(Some(previous.clone()), reply.as_slice()).unwrap_err();
+            assert!(error.message.contains("delivery uncertain"));
 
-        let mut history = Vec::new();
-        if reply.is_none() {
-            history.extend([
-                foreign_async_call("background"),
-                ModelInput::TurnEnd(TurnEnd::Completed),
-            ]);
-        }
-        history.push(user("original"));
-        let ready = send(None, &history).unwrap();
-        let mut previous = commit(&mut history, ready);
-        if reply.is_some() {
-            let call = send(Some(previous), &[]).unwrap();
-            previous = commit(&mut history, call);
-        }
-        let error = send(Some(previous.clone()), reply.as_slice()).unwrap_err();
-        assert!(error.message.contains("delivery uncertain"));
-
-        let mut recover = |delta: &[ModelInput]| {
-            let error = send(Some(previous.clone()), delta).unwrap_err();
-            assert_matches!(error.kind, ModelsErrorKind::InvalidContinuation);
-            send(None, &[history.as_slice(), delta].concat()).unwrap()
-        };
-        let mut delta = reply.as_slice().to_vec();
-        delta.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), queued]);
-        let mut ready = recover(&delta);
-        if reply.is_none() {
-            assert_matches!(ready, Chunk::Yield(_));
-            delta.extend([
-                ModelInput::TurnEnd(TurnEnd::Interrupted),
-                tool_message("background"),
-            ]);
-            ready = recover(&delta);
-        }
-        let retry = recover(&delta);
-        assert_matches!((&ready, &retry), (Chunk::Yield(a), Chunk::Yield(b))
+            let mut recover = |delta: &[ModelInput]| {
+                let error = send(Some(previous.clone()), delta).unwrap_err();
+                assert_matches!(error.kind, ModelsErrorKind::InvalidContinuation);
+                send(None, &[history.as_slice(), delta].concat()).unwrap()
+            };
+            let mut delta = reply.as_slice().to_vec();
+            delta.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), queued]);
+            let mut ready = recover(&delta);
+            if reply.is_none() {
+                assert_matches!(ready, Chunk::Yield(_));
+                delta.extend([
+                    ModelInput::TurnEnd(TurnEnd::Interrupted),
+                    tool_message("background"),
+                ]);
+                ready = recover(&delta);
+            }
+            let retry = recover(&delta);
+            assert_matches!((&ready, &retry), (Chunk::Yield(a), Chunk::Yield(b))
             if a.continuation_token == b.continuation_token);
-        history.extend(delta);
-        let previous = commit(&mut history, retry);
-        let answer = send(Some(previous.clone()), &[]).unwrap();
-        assert_matches!(answer, Chunk::ResponseEnd(_));
-        let retry = send(Some(previous), &[]).unwrap();
-        assert_matches!(retry, Chunk::ResponseEnd(_));
-        assert!(worker.wait().unwrap().success());
+            history.extend(delta);
+            let previous = commit(&mut history, retry);
+            let answer = send(Some(previous.clone()), &[]).unwrap();
+            assert_matches!(answer, Chunk::ResponseEnd(_));
+            let retry = send(Some(previous), &[]).unwrap();
+            assert_matches!(retry, Chunk::ResponseEnd(_));
+        });
     }
 }
 
@@ -773,8 +881,9 @@ fn tool_results_must_match_the_stored_agy_call() {
     let error = encode(&context(), &wrong).unwrap_err();
     assert_matches!(error.recovery, Recovery::Never);
 
-    let mut saved = compact(input("held")).unwrap();
-    saved.extend(next);
+    let mut valid = input("held");
+    valid.extend(next);
+    let mut saved = compact(valid).unwrap();
     let request = encode(&context(), &saved).unwrap();
     assert_eq!(request["turnEnd"]["call"], "held");
     let ModelInput::Compaction((_, checkpoint)) = &mut saved[0] else {
@@ -783,6 +892,50 @@ fn tool_results_must_match_the_stored_agy_call() {
     checkpoint.attestation = None;
     let error = encode(&context(), &saved).unwrap_err();
     assert_matches!(error.kind, ModelsErrorKind::InvalidCompaction);
+}
+
+fn old_compacted_call(token: &str, id: &str) -> ModelInput {
+    ModelInput::Compaction((
+        provenance(),
+        ModelCompaction {
+            content: Some(r#"[{"user":"prior"},"tool_activity"]"#.into()),
+            redacted_content: Some(json!({"native": token}).to_string()),
+            attestation: Some(format!("agy:call:{id}")),
+        },
+    ))
+}
+
+#[test]
+fn an_active_call_needs_client_provenance_even_after_compaction() {
+    let compact = |input| crate::history::compact("agy:test", "native", None, input).unwrap();
+    let held = [held_call("held"), ModelInput::ToolResult(result("held"))];
+    let next = [held_call("next"), ModelInput::ToolResult(result("next"))];
+    let mut old = vec![
+        old_compacted_call("agy:call", "held"),
+        ModelInput::ToolResult(result("held")),
+    ];
+    for extra in [&[][..], next.as_slice()] {
+        old.extend_from_slice(extra);
+        let request = encode(&context(), &old).unwrap();
+        assert_eq!(request["recovery"], json!({"compacted": true}));
+    }
+
+    let mut notices = vec![
+        user("prior"),
+        ModelInput::TurnEnd(TurnEnd::Completed),
+        tool_message("sender"),
+    ];
+    notices.extend_from_slice(&held);
+    let request = encode(&context(), &compact(notices)).unwrap();
+    assert_eq!(request["recovery"]["call"]["client"], false);
+
+    let mut task = vec![user("current")];
+    task.extend(held);
+    let mut active = compact(task);
+    active.extend(next);
+    let request = encode(&context(), &active).unwrap();
+    assert_eq!(request["recovery"]["call"]["client"], true);
+    assert!(request["history"].as_str().unwrap().contains("current"));
 }
 
 #[test]
@@ -797,7 +950,7 @@ fn hidden_background_results_request_history_before_delivery() {
         held_call("held"),
     ];
     let compact = |input| crate::history::compact("agy:test", "native", None, input).unwrap();
-    let mut compacted = compact(prefix.to_vec());
+    let mut compacted = vec![old_compacted_call("agy:call", "held")];
     let mut delta = vec![
         user("steer"),
         tool_message("held"),
@@ -932,7 +1085,10 @@ fn a_late_result_can_require_recompaction_before_the_detach() {
         held_call("held"),
         ModelInput::ToolResult(result("held")),
     ];
-    let mut compacted = crate::history::compact("agy:test", "native", None, input.clone()).unwrap();
+    let mut compacted = vec![
+        old_compacted_call("agy:call", "held"),
+        ModelInput::ToolResult(result("held")),
+    ];
     let late = [
         ModelInput::ToolResult(result("old")),
         ModelInput::TurnEnd(TurnEnd::Interrupted),

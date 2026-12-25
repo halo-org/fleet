@@ -247,6 +247,7 @@ export class Job {
   }
 
   hook(event) {
+    if (event.hookEventName === 'PreToolUse') this.trackTool(event.toolCall?.name);
     check(this.session && event.rootConversationId === this.session && event.conversationId === this.session,
       'wrong agy hook session');
     if (event.hookEventName === 'PreInvocation' && !this.invocations) {
@@ -285,12 +286,19 @@ export class Job {
     return {};
   }
 
+  offered(name) {
+    const prefix = 'mcp_fleet_';
+    return name === 'search_web' ? this.context.webSearch === true :
+      typeof name === 'string' && name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
+  }
+
+  trackTool(name) {
+    if (!this.offered(name)) this.unverified?.(true);
+  }
+
   requireTool(name, phase) {
     check(!this.denial, 'incomplete agy manage_task denial');
-    const prefix = 'mcp_fleet_';
-    const offered = name === 'search_web' ? this.context.webSearch === true :
-      typeof name === 'string' && name.startsWith(prefix) && this.tools.has(name.slice(prefix.length));
-    check(offered, `disallowed native tool at ${phase}: ${toolLabel(name)}`);
+    check(this.offered(name), `disallowed native tool at ${phase}: ${toolLabel(name)}`);
   }
 
   denyTask(id, args, phase) {
@@ -319,6 +327,7 @@ export class Job {
           ...expected, status: 'failed', rawOutput: text, content: [{ type: 'content', content: { type: 'text', text } }],
         }), 'unverified agy manage_task denial');
       this.denial = null;
+      this.unverified?.(false);
     }
   }
 
@@ -404,6 +413,7 @@ export class Job {
       }
       case 'tool_call': {
         const { name, rawInput: args, toolCallId: id } = update;
+        this.trackTool(name);
         check(typeof id === 'string' && id, 'invalid agy tool_call ID');
         if (name === 'manage_task') return this.observeTask(update);
         this.requireTool(name, 'tool_call');
@@ -418,6 +428,7 @@ export class Job {
       }
       case 'tool_call_update': {
         const { name, toolCallId: id, status } = update;
+        this.trackTool(name);
         if (name === 'manage_task') return this.observeTask(update);
         const terminal = ['completed', 'failed'].includes(status);
         if (name === 'search_web') {
