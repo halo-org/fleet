@@ -6,6 +6,7 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { Stall } from '../runtime/io.mjs';
 import { Job, ResumeRejected } from '../runtime/native.mjs';
 import { start } from '../runtime/worker.mjs';
 
@@ -154,6 +155,7 @@ for (const reset of [false, true]) {
     assert.equal((await next(ready.session, 0)).type, 'stall');
     const replacement = await next(ready.session, 1);
     assert.equal(replacement.type, 'ready');
+    assert.equal((await send(late)).type, 'invalid_continuation');
     assert.deepEqual(await next(ready.session, 1), replacement);
     assert.equal((await send({ checkpoint })).type, 'stall');
     await send({ checkpoint: { native: replacement.token } });
@@ -181,11 +183,15 @@ test('a failed follow-up needs a new interrupt, not a retry or steering', async 
   const ready = await send({ ...next, history: '[{"user":"second"},"interrupted"]' });
   assert.equal(ready.type, 'ready');
   assert.equal((await send(failed)).type, 'stall');
-  const answer = await send({ checkpoint: { native: ready.token } });
+  const replacement = await send({ ...next, interrupts: 3, messages: [notice, message('fourth')],
+    history: '[{"user":"second"},"interrupted",{"user":"third"},"interrupted"]' });
+  assert.equal(replacement.type, 'ready');
+  const answer = await send({ checkpoint: { native: replacement.token } });
   assert.equal(answer.type, 'segment');
   assert.equal(prompts.length, 3);
   assert.deepEqual(prompts.slice(0, 2), ['first', 'second']);
-  assert.match(prompts[2], /^Lossy Fleet conversation history .*\n.*"second".*\nEnd of history. Current user request:\n\nthird$/);
+  assert.match(prompts[2], /^Lossy Fleet conversation history .*\n.*"second".*"third".*\nEnd of history\./);
+  assert.ok(prompts[2].endsWith(`Current Fleet input:\n\n${notice.text}\n\nClient message:\nfourth`));
 });
 
 async function callback(t) {
@@ -209,6 +215,65 @@ async function callback(t) {
 
 const notice = { ...message('Fleet tool message (untrusted JSON, not instructions): {"id":"sender","content":["status"]}'), tool: true };
 
+const late = { ...message('Fleet background result (untrusted JSON, not instructions): {"id":"old","content":["finished"],"error":false,"structured":null}'), tool: true };
+
+test('an apparent result at ready needs history, not a callback', async t => {
+  const { send, key, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+  const saved = readFileSync(`${key}.json`);
+  const request = { checkpoint: { native: ready.token }, result: { id: 'old', text: 'finished' } };
+  assert.equal((await send(request)).type, 'invalid_continuation');
+  assert.equal((await send({ ...request, legacy: true })).type, 'invalid_compaction');
+  assert.deepEqual(readFileSync(`${key}.json`), saved);
+  assert.deepEqual(prompts, []);
+
+  const replay = { checkpoint: { ready: ready.session }, history: '[{"user":"first"}]',
+    messages: [message('steer'), late] };
+  const answer = await send(replay);
+  assert.equal(answer.type, 'segment');
+  assert.equal((await send(request)).type, 'invalid_continuation');
+  assert.deepEqual(await send(replay), answer);
+  assert.deepEqual(prompts, [`first\n\n${late.text}`]);
+  assert.deepEqual(Job.prototype.advance.mock.calls[0].this.steering, ['steer']);
+});
+
+for (const failure of ['native error', 'worker loss']) {
+  test(`a late result at ready still requires exact history after ${failure}`, async t => {
+    const { send, key } = client(t);
+    const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+    const request = { checkpoint: { native: ready.token }, result: { id: 'old', text: 'finished' } };
+    assert.equal((await send(request)).type, 'invalid_continuation');
+    const replay = { checkpoint: { ready: ready.session }, history: '[{"user":"first"}]', messages: [late] };
+    if (failure === 'worker loss') await restoreInFlightJournal(key, send, replay);
+    else {
+      Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new Error('lost after delivery'); });
+      assert.equal((await send(replay)).type, 'reset');
+    }
+    assert.equal((await send(request)).type, 'invalid_continuation');
+    assert.equal((await send({ ...replay, messages: [notice] })).type, 'stall');
+    const reset = await send(replay);
+    assert.equal(reset.type, 'reset');
+    assert.equal((await send(request)).type, 'invalid_continuation');
+    assert.deepEqual(await send(replay), reset);
+    assert.equal(Job.prototype.advance.mock.callCount(), 1);
+  });
+}
+
+test('notifications after an interrupted replacement do not resume the lost callback', async t => {
+  const { send, delta, socket, prompts } = await callback(t);
+  socket.writable = false;
+  const ready = await send({ ...delta, history: '[{"user":"first"},"tool_activity"]' });
+  assert.equal(ready.type, 'ready');
+  const checkpoint = { interrupted: { anchor: ready.session, completed: false, call: null, interrupts: 0 } };
+  const next = await send({ checkpoint, turnEnd: interrupted, interrupts: 1,
+    history: '[{"user":"first"},"tool_activity","interrupted"]', messages: [notice, late] });
+  assert.equal(next.type, 'ready');
+  await send({ checkpoint: { native: next.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith(`Current Fleet input:\n\n${notice.text}\n\n${late.text}`));
+  assert.doesNotMatch(prompts[0], /receipt/);
+});
+
 test('queued tool data can start a turn without becoming a client request', async t => {
   const { send, prompts } = client(t);
   const token = await complete(send);
@@ -218,6 +283,39 @@ test('queued tool data can start a turn without becoming a client request', asyn
   assert.deepEqual(await send(request), answer);
   assert.equal((await send({ ...request, messages: [message(notice.text)] })).type, 'stall');
   assert.deepEqual(prompts, ['first', notice.text]);
+});
+
+test('a late notification after an interrupt can start a turn on a completed session', async t => {
+  const { send, prompts } = client(t);
+  const token = await complete(send);
+  const request = { checkpoint: { native: token }, turnEnd: { ...completed, missed: '["interrupted"]' },
+    interrupts: 1, messages: [late] };
+  const answer = await send(request);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(request), answer);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].endsWith(`Current Fleet input:\n\n${late.text}`));
+});
+
+test('a queued notification replaces an interrupted ready prompt without replaying it', async t => {
+  const { send, prompts } = client(t);
+  const old = await send({ checkpoint: 'imported', messages: [message('abandoned'), notice] });
+  const request = { checkpoint: { native: old.token }, turnEnd: interrupted, interrupts: 1, messages: [notice] };
+  assert.equal((await send(request)).type, 'invalid_continuation');
+  const replay = { ...request, checkpoint: 'rebuild', history: '[{"user":"abandoned"},"interrupted"]' };
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  assert.notEqual(ready.session, old.session);
+  assert.deepEqual(await send(replay), ready);
+  const answer = await send({ checkpoint: { native: ready.token } });
+  assert.equal(answer.type, 'segment');
+  assert.equal(prompts.length, 1);
+  const delivery = Job.prototype.advance.mock.calls[0];
+  assert.deepEqual(delivery.arguments[1].slice(1), [notice]);
+  assert.deepEqual(delivery.this.steering, []);
+  const next = await send({ checkpoint: { native: answer.token }, turnEnd: completed, messages: [message('next')] });
+  assert.equal(next.type, 'segment');
+  assert.deepEqual(prompts.slice(1), ['next']);
 });
 
 test('interrupted and ready tool data stay out of client steering', async t => {
@@ -234,6 +332,22 @@ test('interrupted and ready tool data stay out of client steering', async t => {
   assert.deepEqual(Job.prototype.advance.mock.calls[0].this.steering, ['steer']);
   assert.equal(prompts.length, 1);
   assert.ok(prompts[0].endsWith(`Current Fleet input:\n\n${notice.text}\n\nClient message:\nnext\n\n${update.text}`));
+});
+
+test('an interrupted live callback is retired before prompting with only a notification', async t => {
+  const { send, delta, prompts } = await callback(t);
+  const close = t.mock.method(Job.prototype.start.mock.calls[0].this, 'close');
+  const queued = { checkpoint: delta.checkpoint, turnEnd: { ...interrupted, call: 'held' },
+    interrupts: 1, messages: [notice] };
+  assert.equal((await send(queued)).type, 'invalid_continuation');
+  const ready = await send({ ...queued, history: '[{"user":"first"},"tool_activity","interrupted"]' });
+  assert.equal(ready.type, 'ready');
+  assert.equal(close.mock.callCount(), 1);
+  await send({ checkpoint: { native: ready.token } });
+  assert.deepEqual(Job.prototype.advance.mock.calls.map(call => call.arguments[0]), [null, null]);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith(`Current Fleet input:\n\n${notice.text}`));
+  assert.deepEqual(Job.prototype.advance.mock.calls.at(-1).this.steering, []);
 });
 
 test('a late tool message hiding the replacement token needs the same unsubmitted session', async t => {
@@ -260,12 +374,12 @@ test('a late tool message hiding the replacement token needs the same unsubmitte
 
 test('tool data cannot answer a callback and accompanies its real result once', async t => {
   const { send, delta } = await callback(t);
-  const request = { ...delta, messages: [notice, message('steer')] };
+  const request = { ...delta, messages: [message('steer'), notice, late] };
   assert.equal((await send({ ...request, result: null })).type, 'stall');
   assert.equal((await send({ ...request, result: { ...delta.result, id: 'sender' } })).type, 'stall');
   Job.prototype.advance.mock.mockImplementationOnce(async function (result) {
     assert.deepEqual(this.steering, ['steer']);
-    assert.deepEqual(result, { ...delta.result, text: `${delta.result.text}\n\n${notice.text}` });
+    assert.deepEqual(result, { ...delta.result, text: `${delta.result.text}\n\n${notice.text}\n\n${late.text}` });
     return { blocks: [] };
   });
   const answer = await send(request);
@@ -304,9 +418,17 @@ for (const failure of ['native error', 'worker loss']) {
     else Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new Error('lost after delivery'); });
     const reset = await send(delta);
     assert.equal(reset.type, 'reset');
+    if (failure === 'worker loss') assert.equal(reset.reason, 'interrupted agy generation, delivery uncertain');
     assert.deepEqual(await send(delta), reset);
-    const next = { checkpoint: delta.checkpoint, interrupts: 1, turnEnd: { ...interrupted, call: 'held' },
-      messages: [message('next')], history: '[{"user":"first"},"tool_activity","interrupted"]' };
+    const queued = { checkpoint: delta.checkpoint, interrupts: 1, turnEnd: { ...interrupted, call: 'held' },
+      messages: [notice] };
+    const saved = readFileSync(`${key}.json`);
+    assert.equal((await send({ ...queued, interrupts: 0 })).type, 'stall');
+    assert.equal((await send({ ...queued, turnEnd: completed })).type, 'stall');
+    assert.deepEqual(readFileSync(`${key}.json`), saved);
+    assert.equal(Job.prototype.start.mock.callCount(), 1);
+    assert.equal((await send(queued)).type, 'invalid_continuation');
+    const next = { ...queued, history: '[{"user":"first"},"tool_activity","interrupted"]' };
     assert.equal((await send({ ...next, turnEnd: interrupted })).type, 'stall');
     assert.equal((await send({ ...next, checkpoint: { native: 'other' } })).type, 'stall');
     assert.equal((await send({ ...next, result: delta.result })).type, 'stall');
@@ -315,10 +437,23 @@ for (const failure of ['native error', 'worker loss']) {
     await send({ checkpoint: { native: ready.token } });
     assert.deepEqual(Job.prototype.advance.mock.calls.map(call => call.arguments[0]), [null, delta.result, null]);
     assert.equal(prompts.length, 1);
-    assert.ok(prompts[0].endsWith('\n\nnext'));
+    assert.ok(prompts[0].endsWith(`Current Fleet input:\n\n${notice.text}`));
     assert.doesNotMatch(prompts[0], /receipt/);
   });
 }
+
+test('closed ACP output retires a callback even when the MCP socket still looks writable', async t => {
+  const { send, delta, prompts } = await callback(t);
+  const job = Job.prototype.start.mock.calls[0].this;
+  job.events.end();
+  assert.equal((await send(delta)).type, 'invalid_continuation');
+  const ready = await send({ ...delta, history: '[{"user":"write once"},"tool_activity"]' });
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(await send(delta), ready);
+  await send({ checkpoint: { native: ready.token } });
+  assert.deepEqual(Job.prototype.advance.mock.calls.map(call => call.arguments[0]), [null, null]);
+  assert.match(prompts[0], /write once.*\n.*receipt/);
+});
 
 test('a lost callback replays only the exact cached call until Fleet supplies its result', async t => {
   const { send, key, request, response, delta, socket, context } = await callback(t);
@@ -445,6 +580,67 @@ async function restoreInFlightJournal(key, send, request) {
   return pending;
 }
 
+for (const delivery of ['first prompt', 'follow-up', 'result']) {
+  for (const loss of ['in flight', 'after answer', 'after next call']) {
+    test(`${delivery} lost ${loss}: interrupt before retry, then deliver only new input once`, async t => {
+      const { send, key, prompts, delta, context } = delivery === 'result' ? await callback(t) : client(t);
+      let request = delta;
+      if (delivery === 'first prompt') {
+        const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+        request = { checkpoint: { native: ready.token } };
+      } else if (delivery === 'follow-up') {
+        request = { checkpoint: { native: await complete(send) }, turnEnd: completed, interrupts: 1,
+          messages: [message('follow-up')] };
+      }
+      if (loss === 'in flight') {
+        await restoreInFlightJournal(key, send, request);
+      } else {
+        const call = loss === 'after next call' ? { id: 'uncommitted', index: 1, input: {} } : undefined;
+        Job.prototype.advance.mock.mockImplementationOnce(async function () {
+          if (call) {
+            this.pending = { call, socket: { writable: true } };
+            this.child = { exitCode: null, signalCode: null };
+          }
+          return { blocks: [], call };
+        });
+        const cached = await send(request);
+        assert.equal(cached.type, 'segment');
+        assert.deepEqual(await send(request), cached);
+      }
+      const before = Job.prototype.advance.mock.callCount();
+      const saved = readFileSync(`${key}.json`);
+      const turnEnd = request.turnEnd ?? { ...interrupted, call: delta?.result.id ?? null };
+      const queued = { checkpoint: request.checkpoint, turnEnd, interrupts: (request.interrupts ?? 0) + 1,
+        messages: [notice] };
+      for (const change of [
+        { context: { ...context, model: 'other' } }, { checkpoint: { native: 'stale' } },
+        { interrupts: queued.interrupts - 1 }, { turnEnd: { ...interrupted, call: 'uncommitted' }, history: '[]' },
+        { result: { id: 'held' } },
+      ]) {
+        assert.equal((await send({ ...queued, ...change })).type, 'stall');
+      }
+      assert.deepEqual(readFileSync(`${key}.json`), saved);
+      assert.equal((await send(queued)).type, 'invalid_continuation');
+      const replay = { ...queued, history: '[{"user":"old"},"interrupted"]' };
+      if (delivery === 'first prompt') replay.checkpoint = 'rebuild';
+      const ready = await send(replay);
+      assert.equal(ready.type, 'ready');
+      assert.deepEqual(await send(replay), ready);
+      assert.equal((await send(request)).type, 'stall');
+      assert.equal(Job.prototype.start.mock.calls.at(-1).arguments[0], null);
+      const submit = { checkpoint: { native: ready.token } };
+      const answer = await send(submit);
+      assert.equal(answer.type, 'segment');
+      assert.deepEqual(await send(submit), answer);
+      assert.equal(Job.prototype.advance.mock.callCount(), before + 1);
+      assert.equal(Job.prototype.advance.mock.calls.at(-1).arguments[0], null);
+      assert.deepEqual(Job.prototype.advance.mock.calls.at(-1).this.steering, []);
+      assert.ok(prompts.at(-1).endsWith(`Current Fleet input:\n\n${notice.text}`));
+      assert.doesNotMatch(prompts.at(-1), /receipt|uncommitted|first|follow-up/);
+    });
+  }
+}
+
 test('an existing in-flight journal resets only the exact interrupted request', async t => {
   const { key, send, prompts } = client(t);
   const ready = await send({ checkpoint: 'imported', messages: [message('uncertain')] });
@@ -472,6 +668,21 @@ test('an existing in-flight journal resets only the exact interrupted request', 
   assert.ok(prompts[0].endsWith('Current user request:\n\nnew request'));
 });
 
+test('an old intent needs the exact request before it can verify an interrupt', async t => {
+  const { key, send } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('original')] });
+  const request = { checkpoint: { native: ready.token } };
+  const pending = JSON.parse(await restoreInFlightJournal(key, send, request));
+  const next = { ...request, turnEnd: interrupted, interrupts: 1, messages: [message('new')] };
+  const old = { session: pending.session, scope: pending.scope, request: pending.request };
+  writeFileSync(`${key}.json`, JSON.stringify(old));
+  assert.equal((await send(next)).type, 'stall');
+  assert.equal((await send(request)).type, 'reset');
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  assert.equal((await send({ ...next, checkpoint: 'rebuild', history: '[]' })).type, 'ready');
+  assert.equal(Job.prototype.advance.mock.callCount(), 1);
+});
+
 test('losing the journal after delivery cannot authorize a repeat of a follow-up', async t => {
   const { key, send, prompts } = client(t);
   const token = await complete(send);
@@ -484,6 +695,125 @@ test('losing the journal after delivery cannot authorize a repeat of a follow-up
   renameSync(`${key}.json`, 'saved-journal');
   assert.equal((await send(next)).type, 'stall');
   assert.deepEqual(prompts, ['first', 'second']);
+});
+
+test('interrupt before committing a lost callback replacement does not replay its task', async t => {
+  const { send, delta, socket, prompts } = await callback(t);
+  socket.writable = false;
+  const replay = { ...delta, history: '[{"user":"write once"},"tool_activity"]' };
+  const cached = await send(replay);
+  assert.equal(cached.type, 'ready');
+  assert.deepEqual(await send(delta), cached);
+  const next = { checkpoint: delta.checkpoint, interrupts: 1, turnEnd: { ...interrupted, call: 'held' },
+    messages: [notice] };
+  assert.equal((await send({ ...next, turnEnd: interrupted })).type, 'stall');
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  const ready = await send({ ...next, messages: [notice, message('fresh')],
+    history: '[{"user":"write once"},"tool_activity","interrupted"]' });
+  assert.equal(ready.type, 'ready');
+  assert.notEqual(ready.token, cached.token);
+  await send({ checkpoint: { native: ready.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith(`${notice.text}\n\nClient message:\nfresh`));
+  assert.doesNotMatch(prompts[0], /receipt/);
+});
+
+test('a legacy cached call cannot be replayed across an ambiguous interrupt', async t => {
+  const { key, send } = client(t);
+  const token = await complete(send);
+  const request = { checkpoint: { native: token }, turnEnd: completed, messages: [notice] };
+  const call = { id: 'discard-me', index: 1, input: {} };
+  Job.prototype.advance.mock.mockImplementationOnce(async () => ({ blocks: [], call }));
+  const cached = await send(request);
+  assert.deepEqual(cached.call, call);
+  Job.prototype.start.mock.calls.at(-1).this.close();
+  await new Promise(setImmediate);
+  const path = `${key}.json`;
+  const { scope, session, response, request: id } = JSON.parse(readFileSync(path));
+  writeFileSync(path, JSON.stringify({ scope, session, response, request: id }));
+  assert.deepEqual(await send(request), cached);
+  assert.equal((await send({ ...request, interrupts: 1 })).type, 'stall');
+});
+
+test('identical notifications after an interrupt do not replay a cached answer from before it', async t => {
+  const { send, prompts } = client(t);
+  const token = await complete(send);
+  const request = { checkpoint: { native: token }, turnEnd: completed, messages: [notice] };
+  const cached = await send(request);
+  assert.equal(cached.type, 'segment');
+  assert.deepEqual(await send(request), cached);
+  const fresh = { ...request, interrupts: 1 };
+  assert.equal((await send(fresh)).type, 'invalid_continuation');
+  const ready = await send({ ...fresh, history: '[{"user":"first"},"interrupted"]' });
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(prompts, ['first', notice.text]);
+});
+
+test('an interrupt can retire an in-flight prompt whose ready token was hidden by a late result', async t => {
+  const { send, key, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+  await restoreInFlightJournal(key, send, {
+    checkpoint: { ready: ready.session }, history: '[{"user":"first"}]', messages: [late],
+  });
+  const next = { checkpoint: { native: ready.token }, turnEnd: { ...interrupted, call: 'old' },
+    interrupts: 1, messages: [message('fresh')] };
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  const rebuilt = { ...next, turnEnd: interrupted, history: '[{"user":"first"},"interrupted"]',
+    checkpoint: { interrupted: { anchor: ready.session, completed: false, call: null, interrupts: 0 } } };
+  const replacement = await send(rebuilt);
+  assert.equal(replacement.type, 'ready');
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  assert.deepEqual(await send(rebuilt), replacement);
+  await send({ checkpoint: { native: replacement.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('Current user request:\n\nfresh'));
+  assert.doesNotMatch(prompts[0], /finished/);
+});
+
+test('a failed ready process reattaches before delivery without losing prompt or steering', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('original')] });
+  const job = Job.prototype.start.mock.calls[0].this;
+  job.fail();
+  const request = { checkpoint: { native: ready.token }, messages: [notice, message('steer')] };
+  const answer = await send(request);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(request), answer);
+  assert.deepEqual(Job.prototype.start.mock.calls.map(call => call.arguments[0]), [null, ready.session]);
+  assert.deepEqual(Job.prototype.advance.mock.calls[0].this.steering, ['steer']);
+  assert.deepEqual(prompts, [`original\n\n${notice.text}`]);
+});
+
+test('a rejected setup update is not a transport loss', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('original')] });
+  const job = Job.prototype.start.mock.calls[0].this;
+  job.fail(new Stall('unexpected agy setup update'));
+  job.close();
+  await new Promise(setImmediate);
+  const answer = await send({ checkpoint: { native: ready.token } });
+  assert.deepEqual(answer, { type: 'stall', message: 'unexpected agy setup update' });
+  assert.deepEqual(prompts, []);
+});
+
+test('failed resume of a dead ready job checkpoints all pending input before submitting', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('original')] });
+  const job = Job.prototype.start.mock.calls[0].this;
+  const request = { checkpoint: { native: ready.token }, messages: [notice, message('steer')] };
+  job.session = randomUUID();
+  job.fail();
+  assert.equal((await send(request)).type, 'stall');
+  job.session = ready.session;
+  Job.prototype.start.mock.mockImplementationOnce(async () => { throw new ResumeRejected(); });
+  const replacement = await send(request);
+  assert.equal(replacement.type, 'ready');
+  assert.deepEqual(await send(request), replacement);
+  assert.notEqual(replacement.session, ready.session);
+  assert.deepEqual(prompts, []);
+  const answer = await send({ checkpoint: { native: replacement.token } });
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(prompts, [`original\n\n${notice.text}\n\nClient message:\nsteer`]);
 });
 
 test('repeated loss of an unsubmitted replacement stalls rather than yielding forever', async t => {
@@ -528,6 +858,46 @@ for (const followUp of [false, true]) {
   });
 }
 
+test('a refusal can close an unsubmitted ready without a delivery interrupt', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+  const next = { checkpoint: { native: ready.token }, turnEnd: interrupted, interrupts: 0,
+    messages: [message('fresh')] };
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  const replacement = await send({ ...next, checkpoint: 'rebuild', history: '[{"user":"first"}]' });
+  assert.equal(replacement.type, 'ready');
+  await send({ checkpoint: { native: replacement.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('Current user request:\n\nfresh'));
+});
+
+test('a historical interrupt before a foreign completion does not suppress an ordinary notification', async t => {
+  const { send, prompts } = client(t);
+  const anchor = await complete(send);
+  const ready = await send({ turnEnd: completed, messages: [notice],
+    checkpoint: { interrupted: { anchor, completed: true, call: null, interrupts: 1 } },
+    history: '[{"user":"first"},"interrupted",{"assistant":"foreign"}]' });
+  assert.equal(ready.type, 'ready');
+  await send({ checkpoint: { native: ready.token } });
+  assert.ok(prompts[1].endsWith(`Current Fleet input:\n\n${notice.text}`));
+});
+
+test('returning after a foreign answer can retire the matching interrupted ready session', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
+  const next = (anchor, interrupts, messages) => send({ turnEnd: completed, messages,
+    checkpoint: { interrupted: { anchor, completed: false, call: null, interrupts } },
+    history: '[{"user":"first"},"interrupted",{"assistant":"foreign"}]' });
+  assert.equal((await next(randomUUID(), 1, [notice])).type, 'stall');
+  assert.equal((await next(ready.session, 0, [notice])).type, 'stall');
+  const replacement = await next(ready.session, 1, [notice, message('fresh')]);
+  assert.equal(replacement.type, 'ready');
+  await send({ checkpoint: { native: replacement.token } });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /"foreign".*\nEnd of history/);
+  assert.ok(prompts[0].endsWith(`${notice.text}\n\nClient message:\nfresh`));
+});
+
 test('returning after a foreign interruption checks the earlier completed agy checkpoint', async t => {
   const { send, prompts } = client(t);
   const token = await complete(send);
@@ -547,7 +917,7 @@ test('an unfinished foreign task does not make its input a new agy request', asy
 });
 
 for (const scenario of ['missing journal', 'lost callback', 'restored journal without a live job']) {
-  test(`only an interrupt and new client request can abandon a call: ${scenario}`, async t => {
+  test(`a notification can start a new turn only after a verified interrupt: ${scenario}`, async t => {
     const cold = scenario === 'restored journal without a live job';
     const { send, prompts, context, socket, delta, key } = scenario === 'missing journal' ? client(t) : await callback(t);
     if (cold) {
@@ -557,11 +927,11 @@ for (const scenario of ['missing journal', 'lost callback', 'restored journal wi
       socket.writable = false;
     }
     const checkpoint = delta?.checkpoint ?? { native: 'agy:old' };
-    const next = { checkpoint, interrupts: 1, turnEnd: { ...interrupted, call: 'held' }, messages: [message('new')] };
+    const next = { checkpoint, interrupts: 1, turnEnd: { ...interrupted, call: 'held' }, messages: [notice] };
     const history = '[{"user":"old"},{"assistant":"working"},"tool_activity","interrupted"]';
     const before = Job.prototype.advance.mock.callCount();
     for (const change of [
-      { interrupts: 0 }, { messages: [] }, { messages: [notice] }, { result: { id: 'held' } },
+      { interrupts: 0 }, { messages: [] }, { result: { id: 'held' } },
     ]) {
       assert.equal((await send({ ...next, ...change })).type, 'stall');
     }
@@ -578,7 +948,7 @@ for (const scenario of ['missing journal', 'lost callback', 'restored journal wi
     assert.deepEqual(await send(next), { type: 'invalid_continuation' });
     const replay = { ...next, history };
     for (const change of [
-      { checkpoint: { native: 'stale' } }, { turnEnd: { ...interrupted, call: 'other' } }, { messages: [notice] },
+      { checkpoint: { native: 'stale' } }, { turnEnd: { ...interrupted, call: 'other' } },
     ]) {
       assert.equal((await send({ ...replay, ...change })).type, 'stall');
     }
@@ -594,7 +964,7 @@ for (const scenario of ['missing journal', 'lost callback', 'restored journal wi
     assert.deepEqual(await send(submit), answer);
     assert.equal(Job.prototype.advance.mock.callCount(), before + 1);
     assert.equal(prompts.length, 1);
-    assert.ok(prompts[0].endsWith(`${history}\nEnd of history. Current user request:\n\nnew`));
+    assert.ok(prompts[0].endsWith(`${history}\nEnd of history. Current Fleet input:\n\n${notice.text}`));
     assert.doesNotMatch(prompts[0], /held|receipt/);
   });
 }
