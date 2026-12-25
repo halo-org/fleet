@@ -474,6 +474,45 @@ fn only_the_checkpoint_turn_can_identify_an_interrupted_callback() {
 }
 
 #[test]
+fn interrupted_results_must_match_the_stored_agy_call() {
+    let output = vec![
+        ModelOutput::Opaque("agy:old".into()),
+        ModelOutput::ToolCall(ToolCall {
+            id: "held".into(),
+            tool: ToolKey::Tool("write".into()),
+            input: "{}".into(),
+            is_async: false,
+        }),
+    ];
+    let input = |id| {
+        vec![
+            ModelInput::Assistant((provenance(), output.clone())),
+            ModelInput::ToolResult(result(id)),
+        ]
+    };
+    let compact = |input| crate::history::compact("agy:test", "native", None, input);
+    let error = compact(input("other")).unwrap_err();
+    assert_matches!(error.recovery, Recovery::Never);
+
+    let next = [ModelInput::TurnEnd(TurnEnd::Interrupted), user("new")];
+    let mut wrong = input("other");
+    wrong.extend_from_slice(&next);
+    let error = encode(&context(), &wrong).unwrap_err();
+    assert_matches!(error.recovery, Recovery::Never);
+
+    let mut saved = compact(input("held")).unwrap();
+    saved.extend(next);
+    let request = encode(&context(), &saved).unwrap();
+    assert_eq!(request["turnEnd"]["call"], "held");
+    let ModelInput::Compaction((_, checkpoint)) = &mut saved[0] else {
+        panic!("expected a compaction");
+    };
+    checkpoint.attestation = None;
+    let error = encode(&context(), &saved).unwrap_err();
+    assert_matches!(error.kind, ModelsErrorKind::InvalidCompaction);
+}
+
+#[test]
 fn late_results_cannot_fill_a_second_callback_slot() {
     let input = vec![
         user("old"),

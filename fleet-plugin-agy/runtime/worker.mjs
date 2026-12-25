@@ -197,10 +197,13 @@ async function step(key, request, preview, unavailable = false) {
     }
     return { type: legacy ? 'invalid_compaction' : 'invalid_continuation' };
   }
+  const restart = turnEnd && replaces.reason === 'interrupted' && replaces.interrupts > 0 &&
+    !result && messages.some(message => !message.tool);
   const sameSession = interrupted && validSession(token) && token === state?.replaces?.session;
   const required = state?.replaces;
   const canOpen = required
     ? (replaces?.token === required.token || sameSession) && replaces.call === required.call &&
+      (!required.call || restart) &&
       replaces.reason === (required.reason ?? 'interrupted') && replaces.interrupts >= (required.interrupts ?? 0)
     : token === null && !turnEnd?.call;
   const changed = state?.scope !== scope;
@@ -211,7 +214,8 @@ async function step(key, request, preview, unavailable = false) {
     previous.token && !previous.call && (!job || job.session === token);
   const supersede = previous?.type === 'ready' && !state.resultRequest && state.request !== id && !active &&
     (canOpen || abandonedReady);
-  if (interrupted) {
+  const earlierCall = interrupted?.call && interrupted.interrupts > 0 && history && restart;
+  if (interrupted && !earlierCall) {
     check(turnEnd && !result && (interrupted.completed || previous?.type === 'reset' || previous?.type === 'ready'),
       'cannot switch back to unfinished agy work');
   }
@@ -227,8 +231,9 @@ async function step(key, request, preview, unavailable = false) {
         Object.keys(state).length === 3, 'divergent or invalid interrupted agy generation');
       return reset('interrupted agy generation, delivery uncertain');
     }
-    check(!job && !result && (state ? canOpen : !turnEnd?.call),
-      'missing agy session state; reconcile delivery before recovery');
+    const abandonCall = restart && (token || (checkpoint === 'rebuild' && history));
+    check(!job && !result && (state ? canOpen : !replaces?.call || abandonCall),
+      'missing agy session state; reconcile effects and interrupt with a new client request');
     if (active || (!state && !turnEnd && lstatSync(root, { throwIfNoEntry: false }))) {
       return reset();
     }
@@ -255,11 +260,14 @@ async function step(key, request, preview, unavailable = false) {
       }
     }
     if (state.request === id || state.resultRequest === id) return previous;
-    check(!lost || !turnEnd, 'lost agy callback with mismatched request');
+    check(!lost || !turnEnd || (restart && !changed), 'lost agy callback with mismatched request');
     if (summary) return { type: 'invalid_compaction' };
     check(!changed || previous.token === token, 'agy context changed; reconcile the previous session');
     check(previous.token === token, 'stale or divergent agy request');
-    if (earlier) {
+    if (earlierCall) {
+      check(!changed && call?.id === interrupted.call, 'mismatched earlier agy callback');
+      session = null;
+    } else if (earlier) {
       check((previous.type === 'segment' || previous.type === 'reset') && !call && !job && !result,
         'cannot switch back to unfinished agy work; reconcile the previous session');
       if (!turnEnd) return reset();

@@ -92,6 +92,11 @@ pub fn checkpoint(prefix: &[ModelInput], provider: &str) -> Result<Checkpoint, M
             _ => continue,
         };
         let (before, later) = prefix.split_at(index.saturating_add(1));
+        if let Checkpoint::Interrupted { call: Some(id), .. } = &checkpoint
+            && held_call(before) != Some(id.as_str())
+        {
+            return Err(invalid_compaction());
+        }
         return earlier(checkpoint, before, later);
     }
     Ok(Checkpoint::Imported)
@@ -145,6 +150,19 @@ pub fn hidden_call(prefix: &[ModelInput], delta: &[ModelInput]) -> Option<usize>
         .min()
 }
 
+fn held_call(prefix: &[ModelInput]) -> Option<&str> {
+    match prefix.last()? {
+        ModelInput::Assistant((_, output)) => output.iter().find_map(|block| match block {
+            ModelOutput::ToolCall(call) if !call.is_async => Some(call.id.as_str()),
+            _ => None,
+        }),
+        ModelInput::Compaction((_, checkpoint)) => {
+            checkpoint.attestation.as_deref()?.strip_prefix("agy:call:")
+        }
+        _ => None,
+    }
+}
+
 pub fn interrupted_call<'a>(
     prefix: &[ModelInput],
     delta: &'a [ModelInput],
@@ -180,6 +198,15 @@ pub fn interrupted_call<'a>(
                 "ambiguous tool results before agy interruption",
             ));
         }
+    }
+    if let Some(held) = held_call(prefix) {
+        if call != Some(held) {
+            return Err(crate::stall("mismatched interrupted agy tool call"));
+        }
+    } else if call.is_some()
+        && matches!(prefix.last(), Some(ModelInput::Compaction((_, saved))) if saved.content.is_some())
+    {
+        return Err(invalid_compaction());
     }
     Ok(call)
 }
@@ -257,7 +284,7 @@ pub fn compact(
         if matches!(prefix.last(), Some(ModelInput::Assistant((source, _))) if source.provider_id == provider)
             && delta
                 .iter()
-                .any(|item| matches!(item, ModelInput::TurnEnd(_)))
+                .any(|item| !matches!(item, ModelInput::User(_)))
         {
             interrupted_call(prefix, delta)?;
         }
@@ -268,13 +295,18 @@ pub fn compact(
         if prefix.is_empty() {
             return Ok(input);
         }
+        let saved = checkpoint(prefix, provider)?;
+        let call = match &saved {
+            Checkpoint::Interrupted { call, .. } => call.as_deref(),
+            Checkpoint::Native(_) | Checkpoint::Rebuild => held_call(prefix),
+            _ => None,
+        };
         let checkpoint = ModelCompaction {
             content: Some(transcript(prefix, provider)?),
             redacted_content: Some(
-                serde_json::to_string(&checkpoint(prefix, provider)?)
-                    .expect("checkpoints contain only strings"),
+                serde_json::to_string(&saved).expect("checkpoints contain only strings"),
             ),
-            attestation: None,
+            attestation: call.map(|id| format!("agy:call:{id}")),
         };
         let source = ModelProvenance {
             provider_id: provider.into(),
