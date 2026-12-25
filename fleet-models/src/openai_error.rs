@@ -38,12 +38,12 @@ impl OpenAiError {
 
     pub(crate) fn source(
         message: &'static str,
-        source: impl core::error::Error + Send + Sync + 'static,
+        source: impl Into<Box<dyn core::error::Error + Send + Sync>>,
     ) -> Self {
         Self {
             kind: ModelsErrorKind::Other,
             recovery: Recovery::Unknown,
-            detail: Detail::Source(message, Box::new(source)),
+            detail: Detail::Source(message, source.into()),
         }
     }
 

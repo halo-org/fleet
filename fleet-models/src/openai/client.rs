@@ -93,7 +93,12 @@ where
         let clock = self.clock;
         let events = sse_stream::SseStream::from_bytes_stream(response.into_body());
         let events = events
-            .map_err(|error| OpenAiError::source("failed to read model response", error))
+            .map_err(|error| match error {
+                sse_stream::Error::Body(source) => {
+                    OpenAiError::source("failed to read model response body", source)
+                }
+                error => OpenAiError::source("failed to read model response", error),
+            })
             .try_filter_map(|event| async move {
                 let Some(data) = event
                     .data
