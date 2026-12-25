@@ -4,10 +4,12 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
 
 const taskDenial = 'manage_task is unavailable. Continue without it. Use Fleet tools if available.';
+const shutdownSignals = ['SIGKILL', 'SIGTERM', 'SIGINT', 'SIGHUP'];
 const metadataUpdates = ['available_commands_update', 'session_info_update', 'config_option_update'];
 
 const profile = webSearch => `---
@@ -70,6 +72,20 @@ export function validSession(id) {
 }
 
 export class ResumeRejected extends Stall {}
+export class TransportLoss extends Error {}
+
+function streamFailure(error) {
+  return ['EPIPE', 'ECONNRESET', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_PREMATURE_CLOSE', 'ERR_STREAM_WRITE_AFTER_END']
+    .includes(error.code) ? new TransportLoss('agy stream closed', { cause: error }) : error;
+}
+
+function write(stream, data) {
+  try {
+    stream.write(data);
+  } catch (error) {
+    throw streamFailure(error);
+  }
+}
 
 function reply(event, id, method) {
   check(event.jsonrpc === '2.0' && event.id === id, 'wrong agy ACP reply');
@@ -127,12 +143,12 @@ export class Job {
     this.child = child;
     this.exited = new Promise(resolve => {
       child.once('exit', resolve);
-      child.on('error', () => {
+      child.on('error', error => {
         if (!child.pid) resolve(null);
-        this.fail();
+        this.fail(streamFailure(error));
       });
     });
-    child.stdin.on('error', () => this.fail());
+    child.stdin.on('error', error => this.fail(streamFailure(error)));
     const output = frames(child.stdout, 'agy output');
     const setup = async (id, method, params) => {
       this.send(id, method, params);
@@ -181,7 +197,7 @@ export class Job {
   }
 
   send(id, method, params) {
-    this.child.stdin.write(packet({ jsonrpc: '2.0', id, method, params }));
+    write(this.child.stdin, packet({ jsonrpc: '2.0', id, method, params }));
   }
 
   update(event) {
@@ -203,16 +219,25 @@ export class Job {
         else if (!this.events.write({ event })) await once(this.events, 'drain');
       }
     } catch (error) {
-      this.fail(error);
+      this.fail(streamFailure(error));
     } finally {
       this.events.end();
     }
   }
 
-  fail(error) {
-    if (this.failed) return;
-    this.failed = error ?? new Error('agy job stopped');
+  fail(error = new TransportLoss('agy job stopped')) {
+    if (this.failed) {
+      if (this.failed instanceof TransportLoss && !(error instanceof TransportLoss)) this.failed = error;
+      return;
+    }
+    this.failed = error;
     this.kill();
+  }
+
+  lostTransport(error) {
+    return error instanceof TransportLoss && (!this.failed || this.failed instanceof TransportLoss) &&
+      this.child?.exitCode == null && (!this.child?.signalCode || shutdownSignals.includes(this.child.signalCode)) &&
+      !this.denial && (!this.stop || this.stop === 'NO_TOOL_CALL');
   }
 
   kill() {
@@ -238,11 +263,11 @@ export class Job {
         if (reply && !socket.write(packet(reply))) await once(socket, 'drain');
         if (reply && request.method === 'tools/list') this.listed.resolve(true);
       }
-      check(this.pending?.socket !== socket, 'lost MCP callback');
+      if (this.pending?.socket === socket) throw new TransportLoss('lost MCP callback');
       socket.end();
     } catch (error) {
       socket.end(packet({ decision: 'deny', reason: 'Invalid Fleet hook or MCP request' }));
-      this.fail(error);
+      this.fail(streamFailure(error));
     }
   }
 
@@ -468,7 +493,7 @@ export class Job {
       this.pending = null;
       this.announced.expectedStatus = result.error ? 'failed' : 'completed';
       reply.result = { content: [{ type: 'text', text: result.text }, ...result.media], isError: result.error };
-      socket.write(packet(reply));
+      write(socket, packet(reply));
     }
 
     const before = this.usage;
@@ -512,7 +537,13 @@ export class Job {
     if (this.failed) throw this.failed;
     if (!call) {
       check(this.stop !== 'ERROR', 'agy root Stop reported ERROR');
-      check(final && await this.exited === 0 && !this.failed && this.stop === 'NO_TOOL_CALL' && this.invocations &&
+      // stdout can close before the exit signal arrives. Do not wait indefinitely on a broken ACP peer.
+      const code = final ? await this.exited : await Promise.race([this.exited, delay(1000, null, { ref: false })]);
+      if (this.failed) throw this.failed;
+      if (!final && !this.stop && shutdownSignals.includes(this.child.signalCode)) {
+        throw new TransportLoss('agy process killed');
+      }
+      check(final && code === 0 && this.stop === 'NO_TOOL_CALL' && this.invocations &&
         !this.pending && !this.guard && !this.searches.size && !this.steering.length && !this.expectedUsers.length &&
         !this.announced && !this.denial, 'incomplete agy task');
     } else {
