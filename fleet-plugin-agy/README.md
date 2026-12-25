@@ -351,15 +351,23 @@ result. The first turn end closes the checkpoint's turn. Only input after
 the last turn end belongs to the new prompt.
 
 Fleet can consume a message from a tool before its result, for example a
-queued send to the same agent. Fleet can also wrap a detached call's late
-result as a tool message. agy quotes standalone text with the originating
-call ID as untrusted JSON. It can arrive alone or alongside a client request.
-At `ready` it joins the pending prompt. At a held callback it accompanies
-the real MCP reply. It never supplies a callback result or client steering.
-Pending messages committed immediately before their own final result stay
-in that result. Tool messages with attachments and raw late results still
-stall. Reconcile effects and switch providers to use unsupported data, or
-[interrupt and give a new client prompt](#when-recovery-stalls).
+queued Code Mode `agent.send` to the same agent. A detached call can finish
+after an interrupt or normal completion, or while agy holds another callback.
+The Fleet server [wraps the result as a tool message](../fleet/README.md#message-origins)
+when the detach is visible. Raw results can also arrive, for example from
+an earlier async call or when compaction hid a detach.
+
+Only the matching final result or detach can answer a held callback. It
+need not be the first input. Pending messages immediately before their own
+final callback result stay in that reply. Other tool messages and verified
+background results travel in order as untrusted JSON, never as client
+steering or extra callback replies. At `ready` they join the pending prompt.
+At a callback they accompany the actual reply. After normal completion or a
+[verified interruption](#when-recovery-stalls) they can start a prompt alone
+or alongside client input. Raw background results include call ID, text
+blocks, error flag and any structured output. For wrapped messages agy
+receives only the ID and supplied blocks. Both forms require text blocks.
+Unsupported attachments still stall.
 
 - **No boundary:** client text after a `ready` checkpoint or a matching held
   result automatically steers the active turn. The next root `PreInvocation`
@@ -416,9 +424,8 @@ stall. Reconcile effects and switch providers to use unsupported data, or
   per pipe and worker input lines to 16 MiB. JSON numbers outside JavaScript's
   safe integer range are rejected, including in tool schemas and native events.
   There is no exactly-once billing or effect guarantee.
-- A turn end does not resolve a cached response ahead of Fleet, an unmatched
-  callback or a divergent retry. Keep the journal and native
-  home intact. Do not delete files to force another attempt. An accidental
+- A turn end alone does not resolve a lost delivery. Keep the journal and
+  native home intact. Do not delete files to force another attempt. An accidental
   context change during a held call can be reverted before resuming. For an
   unsupported late result, switch providers after reconciling effects.
 
@@ -459,16 +466,24 @@ New segments also record their checkpoint as opaque output. For compaction,
 checkpoint and a readable bounded transcript, leaving the subsequent results,
 boundaries and other input intact. A held call ID identifies its compaction
 so an interrupted result can still be checked without the native journal.
-Rebuild older compactions that lack that ID. If a late result in that suffix needs
-an earlier detach or async call for identification, compact only up to a
-response before that evidence. A late result may also cause Fleet to omit
-the latest continuation. If a wrapped late result arrives at `ready`, the
-session ID must match the unsubmitted journal and the context must still
-match. For an interrupted `ready` or a reset at `ready`, the interrupted
-session ID can identify the checkpoint in the journal.
-If a prior compaction makes results ambiguous, ask Fleet to rebuild before
-recompacting. This shortens Fleet input, not native
-context. No custom summarization or changes to stored messages. When switching
+Rebuild older compactions that lack that ID. When identifying a late result
+or tool message needs an earlier detach or async call, keep the Fleet input
+intact. Shortening just the prefix before that call can lose another result's
+origin or an interrupted session anchor. Each raw late result needs its own
+outstanding async call or detach. A tool message, its text or a different
+call ID is not proof. When a continuation or compaction obscures that
+evidence, ask Fleet for more history before delivery. Unknown, duplicate and
+ambiguous results in the live input still stall with full history.
+
+A late result may also cause Fleet to omit the latest continuation. If a late
+result arrives at `ready`, the session ID must match the unsubmitted journal
+and the context must still match. The journal can retain the ready token to
+request the same history on retry. The token alone cannot authorize delivery
+or return a cached answer. For an interrupted `ready` or a reset at `ready`,
+the interrupted session ID can identify the checkpoint in the journal.
+
+Compaction shortens Fleet input, not native context. No custom summarization
+or changes to stored messages. When switching
 back from another provider, a matching earlier completed agy checkpoint can
 verify the journal, but the new session must include the intervening Fleet
 conversation. An unverified earlier session is not safe to replace.
@@ -480,13 +495,35 @@ legacy rebuild against an existing journal to the validated live request.
 There is no repair of a native session that successfully resumes but has
 already lost context.
 
-If the old journal is absent, a new client request after a turn boundary can
+If the old journal is absent, new input after a turn boundary can
 still start fresh without resuming the old task. Keep the journal and its
 separate `<key>.delivery` file together. Before submission the worker records
 `pending` there. A held call stays pending. A safe checkpoint records only
 the digest of its token. If the journal disappears, a pending or mismatched
 receipt blocks replay. Old deployments have no such receipt. Loss of both
 files can erase evidence of a delivery.
+
+### Delivery and retries
+
+The journal can be one step ahead of Fleet. Before `session/prompt` or an
+MCP reply, save the **input** checkpoint, call ID if any, boundary and minimum
+interrupt count for a replacement. Keep that evidence with the output until
+Fleet advances. An interrupt already in the request does not count again.
+
+| Last durable state | Exact retry | Interrupt at the input checkpoint |
+| --- | --- | --- |
+| `ready`, no submission | Return the same checkpoint. Once committed, submit the saved input, reattaching a stopped job if needed. | Retire the unsubmitted job. |
+| Delivery in flight, no response | Report uncertain delivery. Never send again. | No retry needed before interrupting. |
+| Reset after delivery | Report the same failure. | Do not resume the uncertain session. |
+| Segment not committed by Fleet | Return the cached answer or identical call, not another inference. | Discard the uncommitted output, even a newly held callback. |
+
+For a replacement after delivery, verify the journal against the checkpoint
+Fleet actually committed, **not** the undelivered response. One new
+interrupt and new input allow a fresh start from Fleet history. Do not
+answer a discarded call or reuse the uncertain session. If Fleet committed
+the output instead, its token selects normal continuation. A closed ACP
+output or dead process before a callback reply follows [lost callback
+recovery](#lost-fleet-callbacks), not the uncertain-delivery path.
 
 ### When recovery stalls
 
@@ -501,8 +538,8 @@ same error without repeating delivery. Tool errors use fixed labels, not
 arbitrary names, IDs or arguments. Fleet commits neither partial previews
 nor a response or turn end for the failure.
 
-After checking for effects, **interrupt the stalled turn** and provide a new
-prompt with the interrupt or afterwards. Resuming, steering or queuing alone
+After checking for effects, **interrupt the stalled turn**. New input can
+arrive with the interrupt or afterwards. Resuming, steering or queuing alone
 does not start a new turn. The worker checks the last committed checkpoint,
 any call ID and a new interruption since the failure before opening a fresh
 session. If another provider answered in between, agy keeps that interruption
@@ -510,16 +547,27 @@ and the earlier checkpoint (or the session ID for `ready`) through compaction.
 The worker must still match them to any surviving journal. Earlier input can appear as
 quoted context, not as the live request.
 
+After a verified interruption, a queued tool notification can start the
+new turn by itself. Only messages after the last boundary are live. Send
+the notification as untrusted data, not client steering or permission to
+resume the old task. The notification cannot substitute for the interruption
+or answer a held callback. No extra client message is required.
+
+If an older adapter stalled on `expected a new turn after agy reset` or
+`agy cannot deliver late or unmatched tool output` **after** the required
+interrupt, check effects and [resume the stalled agent](../fleet/README.md#stalled-agents)
+with the updated adapter and unchanged request. Do not repeat the tool,
+delete the journal or interrupt again just to clear a late result. A fresh
+delivery uncertainty still requires reconciliation and a new interrupt.
+
 After moving agy to a fresh Sprite, fence the old worker and check Fleet
 history and tool-side receipts for effects. If the journal is missing or the
-old callback is gone, **interrupt the agent and send a new client request**
-with the interrupt or afterwards. A tool message alone cannot authorize
-abandoning the callback. Fleet supplies the available history as quoted
-context. The worker checkpoints a fresh session before submitting the new
-request. It does not answer the old callback, submit its result or replay the
-old prompt. A surviving callback journal must match the checkpoint, context
-and call ID. A pending or mismatched delivery receipt without a journal still
-blocks recovery.
+old callback is gone, **interrupt the agent** before continuing. Fleet
+supplies the available history as quoted context. The worker checkpoints
+a fresh session before submitting the new input. It does not answer the old
+callback, submit its result or replay the old prompt. A surviving callback
+journal must match the checkpoint, context and call ID. A pending or
+mismatched delivery receipt without a journal still blocks recovery.
 
 `interrupted agy generation, delivery uncertain` means the worker found a
 matching in-flight journal but no live job or saved response. It recorded
@@ -527,9 +575,12 @@ intent before sending the prompt or tool result. That cannot tell us whether
 agy received it. The retry records a reset, not a native resume. Further
 retries return the same reset. Check effects and interrupt as above.
 
-For an older in-flight journal, drain the old worker before upgrading and
-resume the stalled agent **without changing the request** to let the worker
-record the reset. An inconsistent journal, unmatched result or divergent
+Older in-flight journals and cached segments lack the input checkpoint.
+Drain the old worker before upgrading. Resume **without changing the
+request** to record a reset or retrieve the cached segment before interrupting.
+Without a stored count, an interrupt can make even identical input ambiguous.
+If the request already changed, the old digest alone cannot prove which
+checkpoint to retire. An inconsistent journal, unmatched result or divergent
 retry still requires reconciliation. Do not remove a journal to force
 recovery: absent evidence cannot prove non-delivery.
 
@@ -557,7 +608,10 @@ idempotent. Missing journals, mismatches and failures during delivery retain
 the safeguards above.
 
 The recovery tests (`node --test fleet-plugin-agy/tests/recovery.mjs`) use
-a disposable directory and a mock job. No CLI or account is needed.
+a disposable directory and a mock job. With Node 24+ and Unix sockets, run
+`cargo test --locked -p fleet-plugin-agy encoded_tool_input -- --ignored`
+to exercise the Rust request encoder and response decoder against the worker.
+Neither test needs a CLI or account.
 
 ## Offline verification
 

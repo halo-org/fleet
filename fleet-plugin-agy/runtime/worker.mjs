@@ -53,6 +53,7 @@ function save(key, state) {
 }
 
 const live = new Map();
+const rejected = new Map();
 const tasks = new Map();
 let stopping = false;
 let workspaceLock;
@@ -132,6 +133,54 @@ function resumeTask(history, tool, call, result, messages) {
   }
 }
 
+function checkIntent(state, retry, checkpoint) {
+  const { readyToken, ...intent } = state;
+  const { session, replaces, request, interrupts } = intent;
+  check(validSession(session), 'invalid session for interrupted agy generation');
+  if (!replaces) {
+    check(retry && Object.keys(intent).length === 3 && (readyToken === undefined ||
+      (typeof readyToken === 'string' && readyToken && checkpoint?.ready === session)),
+      'divergent or invalid interrupted agy generation');
+    return;
+  }
+  check(Number.isSafeInteger(interrupts) && interrupts >= 0 && /^[0-9a-f]{64}$/.test(request) &&
+    (readyToken === undefined || (readyToken === replaces.token && replaces.session === session)),
+    'invalid interrupted agy generation');
+}
+
+function checkJournal(state, job) {
+  const previous = state?.response;
+  const required = state?.replaces;
+  if (required && !state.opening && previous?.type !== 'ready' && state.interrupts !== undefined) {
+    check(required.interrupts === state.interrupts + 1 &&
+      (required.reason === 'completed' || required.reason === 'interrupted') &&
+      (required.call === null || (typeof required.call === 'string' && required.call)),
+      'invalid agy delivery boundary');
+    if (previous?.type !== 'reset') {
+      check(typeof required.token === 'string' && required.token &&
+        (required.session === undefined || required.session === state.session), 'invalid agy delivery checkpoint');
+    }
+  }
+  if (!previous || previous.type === 'reset') {
+    check(!job, 'unexpected live agy job');
+    return;
+  }
+  const { token, call } = previous;
+  check(validSession(state.session) && typeof token === 'string' && token &&
+    (!job || job.session === state.session), 'missing or mismatched agy session');
+  if (previous.type === 'ready') {
+    check(!call && previous.session === state.session && state.initial?.length && !job?.prompted && !job?.pending,
+      'invalid unsubmitted agy session');
+  } else {
+    check(previous.type === 'segment' && (call || !job), 'invalid agy segment');
+    if (call) {
+      check(typeof call.id === 'string' && call.id && Number.isSafeInteger(call.index) &&
+        call.index >= 0 && call.input && typeof call.input === 'object' && !Array.isArray(call.input),
+        'invalid agy callback checkpoint');
+    }
+  }
+}
+
 async function step(key, request, preview, unavailable = false) {
   check(!stopping, 'agy worker stopping');
   // Count boundaries separately so existing request digests still match.
@@ -158,20 +207,37 @@ async function step(key, request, preview, unavailable = false) {
     throw new Stall('missing agy journal with unconfirmed delivery; reconcile before recovery');
   }
   const previous = state?.response;
+  const required = state?.replaces;
+  const pending = state && !previous && !state.opening;
+  const changed = state?.scope !== scope;
+  const count = state?.interrupts ?? (previous?.type === 'reset' && required ? required.interrupts - 1 : 0);
+  const retry = (state?.request === id || state?.resultRequest === id) && count === interrupts;
+  checkJournal(state, job);
+  const call = previous?.call;
+  const lost = call && !job?.holding(call);
+  if (job && (lost || (job.stopped && !(job.failed instanceof Stall)))) {
+    await close(key, job);
+    job = null;
+  }
+  if (retry && previous && (previous.type !== 'reset' || required)) {
+    check(!changed, 'mismatched agy retry context');
+    return previous;
+  }
   // Older responses lack an opaque token. Only the exact delta we invalidated may rebuild them.
   const rebuild = state?.rebuild;
-  const rebuilding = history && rebuild && rebuild.request === digest({ ...delta, token: null });
-  if (checkpoint === 'rebuild' && (previous || rebuild) && state.request !== id) {
+  const rebuilding = history && rebuild && (rebuild.interrupts ?? interrupts) === interrupts &&
+    rebuild.request === digest({ ...delta, token: null });
+  if (checkpoint === 'rebuild' && (previous || rebuild) && !retry) {
     const unanchored = previous?.type === 'reset' && state.replaces?.token === null;
     check(rebuilding || unanchored, 'missing or divergent agy rebuild; reconcile Fleet history and journal');
   }
   let token = delta.token ?? (rebuilding ? rebuild.token : null);
-  if (checkpoint?.ready !== undefined && state?.request !== id) {
+  if (checkpoint?.ready !== undefined && retry) {
+    token = state.readyToken ?? null;
+  } else if (checkpoint?.ready !== undefined) {
     const anchor = checkpoint.ready;
     check(history && !turnEnd && !result && messages.some(message => message.tool) &&
-      previous?.type === 'ready' && !previous.call && previous.token && state.scope === scope &&
-      validSession(anchor) && previous.session === anchor && state.session === anchor &&
-      (!job || job.session === anchor) && confirmed(key, previous.token),
+      previous?.type === 'ready' && !changed && state.session === anchor && confirmed(key, previous.token),
       'missing or mismatched unsubmitted agy session');
     token = previous.token;
   }
@@ -179,90 +245,73 @@ async function step(key, request, preview, unavailable = false) {
     token, call: interrupted.call, reason: interrupted.completed ? 'completed' : 'interrupted',
     interrupts: interrupted.interrupts + interrupts,
   } : token || turnEnd ? { token, call: turnEnd?.call ?? null, reason: turnEnd?.reason, interrupts } : null;
+  // Until Fleet commits the response, only a new interrupt at the input checkpoint can retire delivery.
+  const retirement = pending && retry && required ? required : {
+    token, session: token?.startsWith('agy:') ? undefined : state?.session,
+    call: result?.id ?? turnEnd?.call ?? null,
+    reason: turnEnd?.reason ?? 'interrupted', interrupts: interrupts + 1,
+  };
   function reset(reason, legacyToken) {
     const response = { type: 'reset', reason, token: legacyToken };
-    // A stall commits no checkpoint. Require a new interrupt at the last committed one.
-    const next = {
-      token, session: token?.startsWith('agy:') ? undefined : state?.session,
-      call: result?.id ?? turnEnd?.call ?? null,
-      reason: turnEnd?.reason ?? 'interrupted', interrupts: interrupts + 1,
-    };
-    save(key, { scope, request: id, response, replaces: next });
+    save(key, { scope, request: id, interrupts, response, replaces: retirement });
     return response;
   }
   function requestHistory() {
     if (!result || !token.startsWith('agy:')) {
-      const pending = state ?? { opening: true, replaces };
-      save(key, { ...pending, rebuild: { token, request: digest({ ...delta, token: null }) } });
+      const journal = state ?? { opening: true, replaces };
+      save(key, { ...journal, rebuild: { token, interrupts, request: digest({ ...delta, token: null }) } });
     }
     return { type: legacy ? 'invalid_compaction' : 'invalid_continuation' };
   }
-  const restart = turnEnd && replaces.reason === 'interrupted' && replaces.interrupts > 0 &&
-    !result && messages.some(message => !message.tool);
-  const sameSession = interrupted && validSession(token) && token === state?.replaces?.session;
-  const required = state?.replaces;
-  const canOpen = required
+  const interruptedTurn = turnEnd && replaces.reason === 'interrupted' && replaces.interrupts > 0 &&
+    !result && messages.length > 0;
+  const sameSession = interrupted && validSession(token) && token === required?.session;
+  const matchesReplacement = required
     ? (replaces?.token === required.token || sameSession) && replaces.call === required.call &&
-      (!required.call || restart) &&
+      (!required.call || interruptedTurn) &&
       replaces.reason === (required.reason ?? 'interrupted') && replaces.interrupts >= (required.interrupts ?? 0)
     : token === null && !turnEnd?.call;
-  const changed = state?.scope !== scope;
   const active = !turnEnd && (token || (history && checkpoint !== 'summary'));
-  const abandonedReady = interrupted && !interrupted.completed && interrupted.call === null &&
-    turnEnd?.reason === 'interrupted' && turnEnd.call === null && interrupts > 0 && history && messages.length &&
-    validSession(token) && token === state?.session && token === previous?.session && state.initial?.length &&
-    previous.token && !previous.call && (!job || job.session === token);
-  const supersede = previous?.type === 'ready' && !state.resultRequest && state.request !== id && !active &&
-    (canOpen || abandonedReady);
-  const earlierCall = interrupted?.call && interrupted.interrupts > 0 && history && restart;
+  const abandonedReady = previous?.type === 'ready' && interruptedTurn && history &&
+    interrupted?.call === null && token === state.session;
+  const supersede = previous?.type === 'ready' && !active && !result &&
+    (abandonedReady || (matchesReplacement && (!state.resultRequest || (required?.call && !changed))));
+  const earlierCall = interrupted?.call && interrupted.interrupts > 0 && history && interruptedTurn;
+  const uncommitted = pending || (previous && previous.type !== 'ready' && previous.token !== token);
+  if (previous?.type === 'reset' && retry) return reset(previous.reason, previous.token);
+  if (summary && (previous || pending)) return { type: 'invalid_compaction' };
   if (interrupted && !earlierCall) {
-    check(turnEnd && !result && (interrupted.completed || previous?.type === 'reset' || previous?.type === 'ready'),
+    check(turnEnd && !result && !interrupted.call && (interrupted.completed || uncommitted || supersede),
       'cannot switch back to unfinished agy work');
   }
-  // A continuation can hide an older async call whose result arrived before the interrupt.
-  if (!history && turnEnd?.reason === 'interrupted' && turnEnd.call && interrupts > 0 && token &&
-      ((previous?.type === 'reset' && required?.token === token && required.call === null) ||
-       (previous?.type === 'ready' && previous.token === token))) {
+  // A continuation can hide the earlier async call that produced this result.
+  const atReady = previous?.type === 'ready' && previous.token === token;
+  const fromReady = uncommitted && required?.token === token && required.call === null &&
+    required.reason === 'interrupted';
+  const apparentCall = turnEnd ? turnEnd.reason === 'interrupted' && turnEnd.call && interrupts > 0 : result;
+  const retryReady = state?.readyToken === token && (apparentCall || interruptedTurn);
+  if (!history && token && (retryReady || (apparentCall && (atReady || fromReady)))) {
     return { type: legacy ? 'invalid_compaction' : 'invalid_continuation' };
   }
-  if (!previous) {
-    if (state && !state.opening) {
-      check(!job && state.scope === scope && state.request === id && validSession(state.session) &&
-        Object.keys(state).length === 3, 'divergent or invalid interrupted agy generation');
-      return reset('interrupted agy generation, delivery uncertain');
-    }
-    const abandonCall = restart && (token || (checkpoint === 'rebuild' && history));
-    check(!job && !result && (state ? canOpen : !replaces?.call || abandonCall),
-      'missing agy session state; reconcile effects and interrupt with a new client request');
+  if (pending) {
+    checkIntent(state, retry, checkpoint);
+    check(!changed, 'mismatched interrupted agy generation');
+    if (retry) return reset('interrupted agy generation, delivery uncertain');
+  }
+  if (uncommitted) {
+    check(required && matchesReplacement && (previous?.type === 'reset' || !changed) &&
+      turnEnd && !result && messages.length,
+      'stale or divergent agy request; check effects and interrupt the turn before new input');
+  } else if (!previous) {
+    const abandonCall = interruptedTurn && (token || (checkpoint === 'rebuild' && history));
+    check(!job && !result && (state ? matchesReplacement : !replaces?.call || abandonCall),
+      'missing agy session state; reconcile effects and interrupt before new input');
     if (active || (!state && !turnEnd && lstatSync(root, { throwIfNoEntry: false }))) {
       return reset();
     }
-  } else if (previous.type === 'reset' && previous.token !== token) {
-    if (state.request === id && !state.replaces) return reset(previous.reason, previous.token);
-    if (state.request === id && !canOpen) return previous;
-    if (summary) return { type: 'invalid_compaction' };
-    check(state.replaces && canOpen && !job && !result && messages.length, 'expected a new turn after agy reset');
   } else if (!supersede) {
     session = state.session ?? null;
-    check(session || previous.type === 'reset', 'missing agy session id; reconcile the journal');
-    const { call } = previous;
-    let lost = false;
-    if (call) {
-      check(previous.type === 'segment' && validSession(session) && typeof previous.token === 'string' &&
-        previous.token && typeof call.id === 'string' && call.id && Number.isSafeInteger(call.index) &&
-        call.index >= 0 && call.input && typeof call.input === 'object' && !Array.isArray(call.input),
-        'invalid agy callback checkpoint');
-      check(!job || job.session === session, 'mismatched agy callback session');
-      lost = !job?.holding(call);
-      if (lost && job) {
-        await close(key, job);
-        job = null;
-      }
-    }
-    if (state.request === id || state.resultRequest === id) return previous;
-    check(!lost || !turnEnd || (restart && !changed), 'lost agy callback with mismatched request');
-    if (summary) return { type: 'invalid_compaction' };
-    check(!changed || previous.token === token, 'agy context changed; reconcile the previous session');
+    check(!call || !turnEnd || (interruptedTurn && !changed), 'agy callback with mismatched request');
     check(previous.token === token, 'stale or divergent agy request');
     if (earlierCall) {
       check(!changed && call?.id === interrupted.call, 'mismatched earlier agy callback');
@@ -290,10 +339,9 @@ async function step(key, request, preview, unavailable = false) {
           session = null;
         }
       } else {
-        check(!result && previous.session === session, 'unexpected initial result');
+        check(!result, 'unexpected initial result');
         initial = state.initial;
         transcript = state.history;
-        check(initial?.length, 'missing unsubmitted agy input');
         if (changed || unavailable) {
           if (state.reopened) {
             if (job) await close(key, job);
@@ -317,15 +365,23 @@ async function step(key, request, preview, unavailable = false) {
     if (token && !initial && !history) return requestHistory();
     if (initial) initial = initial.concat(messages);
     else transcript = history;
-    if (!previous || (previous.call && !result)) save(key, { opening: true, replaces, rebuild });
+    if (!uncommitted && (!previous || (call && !result))) save(key, { opening: true, replaces, rebuild });
     if (job) await close(key, job);
     job = null;
   }
 
-  state = { scope, session, request: id };
+  // A retry can start at the original continuation, before Fleet rebuilt the ready input.
+  const readyToken = supersede ? state.readyToken : undefined;
+  state = { scope, session, request: id, interrupts, readyToken };
+  if (checkpoint?.ready !== undefined) state.readyToken = token;
+  else if (abandonedReady) state.readyToken = previous.token;
+  else if (sameSession) state.readyToken = required.token;
   try {
     if (!job) {
       check(!stopping, 'agy worker stopping');
+      const failure = rejected.get(key);
+      rejected.delete(key);
+      if (session && failure?.session === session) throw failure.error;
       job = new Job(root, context);
       live.set(key, job);
       const launch = setTimeout(() => job.fail(), 60_000);
@@ -341,10 +397,16 @@ async function step(key, request, preview, unavailable = false) {
       } finally {
         clearTimeout(launch);
       }
-      job.exited.then(() => schedule(key, () => close(key, job)));
+      job.exited.then(() => schedule(key, () => {
+        if (live.get(key) === job && !job.prompted && job.failed instanceof Stall) {
+          rejected.set(key, { session: job.session, error: job.failed });
+        }
+        return close(key, job);
+      }));
       state.session = job.session;
     }
-    if (job.failed) throw job.failed;
+    if (job.failed instanceof Stall) throw job.failed;
+    if (job.stopped) throw new LaunchError('agy stopped before delivery');
     for (const message of initial ?? messages) {
       for (const block of message.media) {
         const capability = block.type === 'resource' ? 'embeddedContext' : block.type;
@@ -358,7 +420,7 @@ async function step(key, request, preview, unavailable = false) {
       else if (initial) state.reopened = true;
       state.history = transcript;
       state.rebuild = rebuild;
-      state.replaces = replaces;
+      state.replaces = initial ? retirement : replaces;
       state.initial = initial ?? messages;
       response = { type: 'ready', token: next, session: job.session };
     } else {
@@ -378,6 +440,7 @@ async function step(key, request, preview, unavailable = false) {
       const input = (initial ?? messages).map((message, i, all) => !message.tool && all[i - 1]?.tool
         ? { ...message, text: `Client message:\n${message.text}` } : message);
       const prompt = history ? bootstrap(history, input) : input;
+      state.replaces = retirement;
       save(key, state);
       let output;
       try {

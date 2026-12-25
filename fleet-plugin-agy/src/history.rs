@@ -1,11 +1,11 @@
 use crate::{
     ModelCompaction, ModelContinuation, ModelInput, ModelsError, ModelsErrorKind,
     bindings::fleet::providers::types::{
-        ContentBlock, MessageOrigin, ModelOutput, ModelProvenance, TurnEnd,
+        ContentBlock, MessageOrigin, ModelOutput, ModelProvenance, ToolResult, TurnEnd,
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const LIMIT: usize = 32 * 1024;
 const BLOCK_LIMIT: usize = 4 * 1024;
@@ -51,6 +51,12 @@ pub enum Checkpoint {
     Summary,
     EarlierSummary,
     Imported,
+}
+
+impl Checkpoint {
+    pub const fn accepts_callback(&self) -> bool {
+        matches!(self, Self::Native(_) | Self::Rebuild)
+    }
 }
 
 pub fn interrupts(input: &[ModelInput]) -> usize {
@@ -112,19 +118,19 @@ pub fn ready_session(prefix: &[ModelInput]) -> Option<&str> {
     }
 }
 
-fn background(prefix: &[ModelInput]) -> BTreeMap<&str, usize> {
-    let mut calls = BTreeMap::new();
-    for (index, item) in prefix.iter().enumerate() {
+fn background(prefix: &[ModelInput]) -> BTreeSet<&str> {
+    let mut calls = BTreeSet::new();
+    for item in prefix {
         match item {
             ModelInput::ToolCallDetached(result) => {
-                calls.insert(result.call_id.as_str(), index);
+                calls.insert(result.call_id.as_str());
             }
             ModelInput::Assistant((_, output)) => {
                 for block in output {
                     if let ModelOutput::ToolCall(call) = block
                         && call.is_async
                     {
-                        calls.insert(call.id.as_str(), index);
+                        calls.insert(call.id.as_str());
                     }
                 }
             }
@@ -135,19 +141,6 @@ fn background(prefix: &[ModelInput]) -> BTreeMap<&str, usize> {
         }
     }
     calls
-}
-
-/// The earliest background call behind a late result or tool message in the delta.
-pub fn hidden_call(prefix: &[ModelInput], delta: &[ModelInput]) -> Option<usize> {
-    let calls = background(prefix);
-    delta
-        .iter()
-        .filter_map(|item| match item {
-            ModelInput::ToolResult(result) => calls.get(result.call_id.as_str()).copied(),
-            ModelInput::User((MessageOrigin::ToolCall(id), _)) => calls.get(id.as_str()).copied(),
-            _ => None,
-        })
-        .min()
 }
 
 fn held_call(prefix: &[ModelInput]) -> Option<&str> {
@@ -163,52 +156,97 @@ fn held_call(prefix: &[ModelInput]) -> Option<&str> {
     }
 }
 
-pub fn interrupted_call<'a>(
+pub struct Callback<'a> {
+    pub index: usize,
+    pub result: &'a ToolResult,
+    pub detached: bool,
+}
+
+pub struct ToolInput<'a> {
+    pub callback: Option<Callback<'a>>,
+    /// Identifying background input requires evidence before the delta.
+    pub needs_prefix: bool,
+}
+
+/// Only the checkpoint turn can supply a callback. A detach answers it once and
+/// leaves the final result outstanding, even across a turn boundary.
+pub fn tool_input<'a>(
     prefix: &[ModelInput],
     delta: &'a [ModelInput],
-) -> Result<Option<&'a str>, ModelsError> {
-    let mut call = None;
-    let mut background = background(prefix);
-    for item in delta {
+    native: bool,
+) -> Result<ToolInput<'a>, ModelsError> {
+    let ambiguous = || {
+        if native && prefix.is_empty() {
+            crate::invalid_continuation()
+        } else if prefix
+            .iter()
+            .any(|item| matches!(item, ModelInput::Compaction(_)))
+        {
+            invalid_compaction()
+        } else {
+            crate::stall(
+                "ambiguous or unmatched agy tool results; reconcile effects before continuing",
+            )
+        }
+    };
+    let mut calls = background(prefix);
+    let needs_prefix = delta.iter().any(|item| match item {
+        ModelInput::ToolResult(result) => calls.contains(result.call_id.as_str()),
+        ModelInput::User((MessageOrigin::ToolCall(id), _)) => calls.contains(id.as_str()),
+        _ => false,
+    });
+    let mut callback = None;
+    let mut checkpoint_turn = native;
+    let boundary = delta
+        .iter()
+        .rposition(|item| matches!(item, ModelInput::TurnEnd(_)));
+    for (index, item) in delta.iter().enumerate() {
         let result = match item {
-            ModelInput::User(_) => continue,
-            ModelInput::ToolResult(result)
-                if background.remove(result.call_id.as_str()).is_some() =>
-            {
+            ModelInput::TurnEnd(_) => {
+                checkpoint_turn = false;
                 continue;
             }
-            ModelInput::ToolResult(result) => result,
-            ModelInput::ToolCallDetached(result) => {
-                background.insert(result.call_id.as_str(), 0);
+            ModelInput::User(_) => continue,
+            ModelInput::ToolResult(result) => {
+                if calls.remove(result.call_id.as_str()) {
+                    continue;
+                }
                 result
             }
-            _ => break,
+            ModelInput::ToolCallDetached(result) => {
+                if !calls.insert(result.call_id.as_str()) {
+                    return Err(ambiguous());
+                }
+                result
+            }
+            ModelInput::Assistant(_) | ModelInput::Compaction(_) => break,
         };
-        if call.replace(result.call_id.as_str()).is_some() || ready_session(prefix).is_some() {
-            if prefix.is_empty() {
-                return Err(crate::invalid_continuation());
-            }
-            if prefix
-                .iter()
-                .any(|item| matches!(item, ModelInput::Compaction(_)))
-            {
-                return Err(invalid_compaction());
-            }
-            return Err(crate::stall(
-                "ambiguous tool results before agy interruption",
-            ));
+        if !checkpoint_turn && boundary.is_some_and(|end| index < end) {
+            continue;
         }
-    }
-    if let Some(held) = held_call(prefix) {
-        if call != Some(held) {
-            return Err(crate::stall("mismatched interrupted agy tool call"));
+        if !checkpoint_turn || callback.is_some() {
+            return Err(ambiguous());
         }
-    } else if call.is_some()
-        && matches!(prefix.last(), Some(ModelInput::Compaction((_, saved))) if saved.content.is_some())
-    {
-        return Err(invalid_compaction());
+        callback = Some(Callback {
+            index,
+            result,
+            detached: matches!(item, ModelInput::ToolCallDetached(_)),
+        });
     }
-    Ok(call)
+    let held = held_call(prefix);
+    if let Some(reply) = &callback {
+        let opaque = prefix.is_empty()
+            || matches!(prefix.last(), Some(ModelInput::Compaction((_, saved))) if saved.content.is_none());
+        if !opaque && held != Some(reply.result.call_id.as_str()) {
+            return Err(ambiguous());
+        }
+    } else if held.is_some() && (native || boundary.is_none()) {
+        return Err(crate::stall("unresolved tool call before agy recovery"));
+    }
+    Ok(ToolInput {
+        callback,
+        needs_prefix,
+    })
 }
 
 fn earlier(
@@ -250,7 +288,13 @@ fn earlier(
     let call = if completed {
         None
     } else {
-        interrupted_call(prefix, later)?.map(str::to_owned)
+        let first = later
+            .split(|item| matches!(item, ModelInput::TurnEnd(_)))
+            .next()
+            .unwrap_or_default();
+        tool_input(prefix, first, true)?
+            .callback
+            .map(|call| call.result.call_id.clone())
     };
     Ok(Checkpoint::Interrupted {
         anchor,
@@ -267,7 +311,10 @@ pub fn compact(
     mut input: Vec<ModelInput>,
 ) -> Result<Vec<ModelInput>, ModelsError> {
     let (source, checkpoint) = if let Some(previous) = continuation {
-        if previous.provenance.provider_id != provider || previous.token.starts_with("agy:") {
+        if previous.provenance.provider_id != provider
+            || previous.token.starts_with("agy:")
+            || !split(&input).0.is_empty()
+        {
             return Err(crate::invalid_continuation());
         }
         // Older responses have no replayable checkpoint in their output.
@@ -281,21 +328,13 @@ pub fn compact(
         )
     } else {
         let (prefix, delta) = split(&input);
-        if matches!(prefix.last(), Some(ModelInput::Assistant((source, _))) if source.provider_id == provider)
-            && delta
-                .iter()
-                .any(|item| !matches!(item, ModelInput::User(_)))
+        let saved = checkpoint(prefix, provider)?;
+        if prefix.is_empty()
+            || (!delta.is_empty()
+                && tool_input(prefix, delta, saved.accepts_callback())?.needs_prefix)
         {
-            interrupted_call(prefix, delta)?;
-        }
-        let prefix = hidden_call(prefix, delta).map_or(prefix, |index| {
-            let (before, _) = prefix.split_at(index);
-            split(before).0
-        });
-        if prefix.is_empty() {
             return Ok(input);
         }
-        let saved = checkpoint(prefix, provider)?;
         let call = match &saved {
             Checkpoint::Interrupted { call, .. } => call.as_deref(),
             Checkpoint::Native(_) | Checkpoint::Rebuild => held_call(prefix),

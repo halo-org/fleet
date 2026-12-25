@@ -375,10 +375,13 @@ export class Job {
     return reply;
   }
 
+  get stopped() {
+    return !!this.failed || this.events.writableEnded || this.child?.exitCode != null || this.child?.signalCode != null;
+  }
+
   holding(call) {
     check(equal(call, this.pending?.call), 'mismatched agy callback');
-    return !this.failed && this.child.exitCode === null && this.child.signalCode === null &&
-      this.pending.socket.writable && !this.pending.socket.readableEnded;
+    return !this.stopped && this.pending.socket.writable && !this.pending.socket.readableEnded;
   }
 
   observe(update) {
