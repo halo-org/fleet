@@ -314,8 +314,9 @@ new yield budget. A non-progressing provider can starve queued input.
    tool announcements can affect attribution. This is not a billing ledger.
 5. One outstanding prompt per process. Require `end_turn`, clean exit and a
    matching idle root `Stop` hook with `terminationReason: NO_TOOL_CALL`.
-   `ERROR` or incomplete evidence after delivery stalls the agent with a
-   model error. agy can stream warnings as ordinary text.
+   `ERROR` or incomplete evidence after delivery stalls the agent unless
+   the worker can establish [transport loss](#lost-generations).
+   agy can stream warnings as ordinary text.
    Neither text nor usage determines success. A normal Stop can complete without text and
    cannot prove a complete upstream stream or distinguish discarded attempts.
 
@@ -510,8 +511,8 @@ Fleet advances. An interrupt already in the request does not count again.
 | Last durable state | Exact retry | Interrupt at the input checkpoint |
 | --- | --- | --- |
 | `ready`, no submission | Return the same checkpoint. Once committed, submit the saved input, reattaching a stopped job if needed. | Retire the unsubmitted job. |
-| Delivery in flight, worker lost | Regenerate from Fleet on a fresh session. | No retry needed before interrupting. |
-| Reset after delivery | Regenerate only for the matching worker-loss reset. Otherwise report the same failure. | Do not resume the uncertain session. |
+| Delivery in flight, worker or transport lost | Regenerate from Fleet on a fresh session. | No retry needed before interrupting. |
+| Reset after delivery | Report the same failure except for [matching legacy resets](#lost-generations). | Do not resume the uncertain session. |
 | Segment not committed by Fleet | Return the cached answer or identical call, not another inference. | Discard the uncommitted output, even a newly held callback. |
 
 For a replacement after delivery, verify the journal against the checkpoint
@@ -524,12 +525,28 @@ recovery](#lost-fleet-callbacks), not the uncertain-delivery path.
 
 ### Lost generations
 
-**Already stalled on `interrupted agy generation, delivery uncertain`?**
-Drain the old worker and install the updated agy plugin with the same private
-workspace, journal, account, role and tools. [Resume the stalled agent](../fleet/README.md#stalled-agents)
-once, unchanged. Do not interrupt, resend the prompt, repeat the tool or edit
-files. New worker losses use Fleet's existing relay retry and backoff without
-manual intervention.
+**Already stalled during an upgrade?** Check the worker shutdown, Fleet events
+and tool receipts for effects. Drain the old worker and install the updated
+agy plugin with the same private workspace, journal, `.delivery` file,
+account, role and tools. For these legacy resets, [Resume](../fleet/README.md#stalled-agents)
+once, unchanged. Do not interrupt, resend the prompt, repeat the tool or edit files.
+
+- `interrupted agy generation, delivery uncertain` after losing the worker.
+- `agy delivery uncertain` **only** for the old callback reset with a pending
+  receipt, an `agy:` segment token, a matching committed Fleet call and result,
+  and no intervening interrupt. Not a first prompt, follow-up, or arbitrary
+  native failure. The old journal cannot prove shutdown caused the error or
+  exclude unrecorded native activity. If effects are in doubt, reconcile them
+  before resuming.
+
+New shutdowns, native termination by `SIGKILL`, `SIGTERM`, `SIGINT` or
+`SIGHUP` during inference, and broken pipes leave the delivery intent intact
+unless there is evidence of a native failure. A disconnected relay or a
+retry frame uses Fleet's existing backoff. No local resend. Allow two fresh
+sessions without a segment. Another loss exhausts automatic recovery and
+requires [reconciliation and an interrupt](#when-recovery-stalls). Resume
+cannot reset that limit: the worker cannot distinguish it from an automatic
+retry after a dropped stall response.
 
 The old worker recorded intent to send a prompt or MCP result but no model response.
 It may have written a reset on retry. Neither state proves whether the native
@@ -556,10 +573,11 @@ call with a new ID. Recovery cannot observe native activity lost before the
 worker saw or journaled it. Older workers did not record outstanding native
 denials. Keep the environment isolated as described above.
 
-The request, scope, checkpoint, call and interrupt count must agree. Changed
-live input is not an exact retry. Other errors, including `agy delivery uncertain`,
-an unverified native tool or a missing journal, do not authorize regeneration.
-Inspect the journal, Fleet events and tool receipts before repeating an action.
+The pending receipt, request, scope, checkpoint, call and interrupt count
+must agree. Changed live input is not an exact retry. New resets preserve
+whether a native tool was unverified. A denial without proof, a protocol
+violation, an ordinary CLI error, an unclassified failure or a missing
+journal does not authorize regeneration.
 
 ### When recovery stalls
 
@@ -568,8 +586,8 @@ If there is no safe prompt to submit, report a Fleet model error (`Other`,
 callback or result. If an unsubmitted session keeps disappearing, allow one
 replacement, then stall rather than yielding forever.
 
-Once prompt or result delivery starts, native failure (including an unverified
-tool denial) retires the job and journals a reset. An exact retry reports the
+Once prompt or result delivery starts, a native failure other than transport
+loss (including an unverified tool denial) retires the job and journals a reset. An exact retry reports the
 same error without repeating delivery. Tool errors use fixed labels, not
 arbitrary names, IDs or arguments. Fleet commits neither partial previews
 nor a response or turn end for the failure.
@@ -640,8 +658,9 @@ The recovery tests (`node --test fleet-plugin-agy/tests/recovery.mjs`) use
 a disposable directory and a mock job. With Node 24+ and Unix sockets, run
 `cargo test --locked -p fleet-plugin-agy encoded_tool_input -- --ignored`
 to exercise the Rust request encoder and response decoder against the worker.
-This includes killing the worker during native writes and retrying with both
-in-flight and saved reset journals. Neither test needs a CLI or account.
+This includes killing or stopping the worker during native writes, broken
+pipes and retrying with both in-flight and saved reset journals. Neither
+test needs a CLI or account.
 
 ## Offline verification
 

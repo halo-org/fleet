@@ -12,19 +12,23 @@ import { start } from '../runtime/worker.mjs';
 const [, , mode, saved, owner] = process.argv;
 const callback = mode === 'callback';
 
-// Use the real Job.advance writes, killing the entire worker before it can save an outcome.
+// Fail at the real Job.advance writes, after recording what the peer received.
 if (owner) {
   Job.prototype.start = async function (resume) {
     assert.equal(resume, null);
     this.session = randomUUID();
     this.exited = new Promise(resolve => { this.close = resolve; });
     const record = data => appendFileSync('writes', JSON.stringify({ session: this.session, ...data }) + '\n');
-    const die = () => process.kill(process.pid, 'SIGKILL');
+    const lose = () => {
+      if (saved === 'shutdown') return void stop().then(() => process.disconnect());
+      if (saved === 'pipe') throw Object.assign(new Error('broken pipe'), { code: 'EPIPE' });
+      process.kill(process.pid, 'SIGKILL');
+    };
     const respond = line => {
       const { method, params } = JSON.parse(line);
       assert.equal(method, 'session/prompt');
       record({ prompt: params.prompt[0].text, steering: this.steering });
-      if (owner === 'first' && !callback) die();
+      if (owner === 'first' && !callback) return lose();
       const root = { conversationId: this.session, rootConversationId: this.session, modelName: 'native-low' };
       this.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
       if (owner === 'first') {
@@ -34,14 +38,17 @@ if (owner) {
         const _meta = { 'antigravity.google/conversation_id': this.session,
           'antigravity.google/root_conversation_id': this.session };
         this.mcp({ method: 'tools/call', id: 7, params: { _meta, name: 'kit__find', arguments: { n: 1 } } }, {
-          writable: true, write: reply => { record({ reply: JSON.parse(reply) }); die(); },
+          writable: true, write: reply => { record({ reply: JSON.parse(reply) }); lose(); },
         });
       } else {
         this.hook({ ...root, hookEventName: 'Stop', fullyIdle: true, terminationReason: 'NO_TOOL_CALL' });
         this.events.end({ event: { jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } } });
       }
     };
-    this.child = { stdin: { write: respond, end: () => this.close(0) } };
+    this.child = {
+      stdin: { write: respond, end: () => this.close(0) },
+      stdout: { destroy: () => this.events.end() }, kill: () => this.close(null),
+    };
   };
   const stop = await start(owner);
   process.on('disconnect', stop);
@@ -63,14 +70,30 @@ if (owner) {
       let output = '';
       for await (const chunk of relay.stdout) output += chunk;
       assert.deepEqual(await closed, [0, null]);
-      if (!output) {
-        assert.deepEqual(await current.exit, [null, 'SIGKILL']);
+      if (!output || JSON.parse(output).type === 'retry') {
+        if (output) {
+          assert.equal(saved, 'pipe');
+          current.worker.disconnect();
+        }
+        const killed = saved !== 'shutdown' && saved !== 'pipe';
+        assert.deepEqual(await current.exit, killed ? [null, 'SIGKILL'] : [0, null]);
         const path = join(cwd, readdirSync(cwd).find(file => file.endsWith('.json')));
         const { scope, request, interrupts, replaces, response } = JSON.parse(readFileSync(path));
         assert.equal(response, undefined);
-        if (saved === 'reset') {
-          const response = { type: 'reset', reason: 'interrupted agy generation, delivery uncertain' };
-          writeFileSync(path, JSON.stringify({ scope, request, interrupts, response, replaces }));
+        if (saved === 'reset' || saved === 'generic') {
+          const reason = saved === 'generic' ? 'agy delivery uncertain' : 'interrupted agy generation, delivery uncertain';
+          const response = { type: 'reset', reason };
+          // Before b657128 the interrupt count was stored only on the replacement boundary.
+          const reset = { scope, request, response, replaces };
+          if (callback) reset.interrupts = interrupts;
+          writeFileSync(path, JSON.stringify(reset));
+          if (saved === 'generic') {
+            assert.equal(interrupts, 0);
+            assert.match(replaces.call, /^[0-9a-f]{32}$/);
+            assert.match(replaces.token, /^agy:[0-9a-f]{64}$/);
+            assert.deepEqual(replaces, { token: replaces.token, call: replaces.call, reason: 'interrupted', interrupts: 1 });
+            output = JSON.stringify(response) + '\n';
+          }
         }
         current = await launch('fresh');
       }

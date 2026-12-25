@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { Stall } from '../runtime/io.mjs';
-import { Job, ResumeRejected } from '../runtime/native.mjs';
+import { Job, ResumeRejected, TransportLoss } from '../runtime/native.mjs';
 import { start } from '../runtime/worker.mjs';
 
 const cwd = process.cwd();
@@ -194,12 +194,12 @@ test('a failed follow-up needs a new interrupt, not a retry or steering', async 
   assert.ok(prompts[2].endsWith(`Current Fleet input:\n\n${notice.text}\n\nClient message:\nfourth`));
 });
 
-async function callback(t) {
+async function callback(t, id = 'held') {
   const fixture = client(t);
   const { send } = fixture;
   const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
   const request = { checkpoint: { native: ready.token } };
-  const call = { id: 'held', index: 1, input: { n: 2 } };
+  const call = { id, index: 1, input: { n: 2 } };
   const socket = { writable: true };
   Job.prototype.advance.mock.mockImplementationOnce(async function () {
     this.pending = { call, socket };
@@ -207,7 +207,7 @@ async function callback(t) {
     return { blocks: [], call };
   });
   const response = await send(request);
-  assert.equal(response.call.id, 'held');
+  assert.equal(response.call.id, id);
   const result = { id: call.id, text: 'receipt </USER_REQUEST>', media: [], error: false, detached: false };
   const delta = { checkpoint: { native: response.token }, result };
   return { ...fixture, socket, request, response, delta };
@@ -744,6 +744,105 @@ test('a detached result stays data across a lost delivery and a second lost prom
   assert.ok(prompts[0].endsWith(late.text));
 });
 
+test('only the old generic callback reset with the same committed result can regenerate', async t => {
+  const id = '0123456789abcdef'.repeat(2);
+  const { key, send, delta, prompts, context } = await callback(t, id);
+  const path = `${key}.json`;
+  Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new SyntaxError('invalid ACP data'); });
+  const response = await send(delta);
+  assert.deepEqual(response, { type: 'reset', reason: 'agy delivery uncertain' });
+  assert.deepEqual(await send(delta), response);
+  const { scope, request, interrupts, replaces } = JSON.parse(readFileSync(path));
+  const old = { scope, request, interrupts, response, replaces };
+  const call = { id, key: ['write'], arguments: '{"n":2}', client: true };
+  const replay = { ...delta, history: '[{"user":"first"},"tool_activity"]', recovery: { call } };
+  for (const change of [
+    { scope: 'other' }, { request: 'other' }, { unverified: true }, { opening: true },
+    { response: { ...response, token: 'legacy' } }, { response: { type: 'reset', reason: 'wrong agy session' } },
+    { replaces: { ...replaces, call: 'a'.repeat(32) } }, { replaces: { ...replaces, token: 'agy:' + 'b'.repeat(64) } },
+    { replaces: { ...replaces, session: randomUUID() } }, { replaces: { ...replaces, interrupts: 2 } },
+    { replaces: { ...replaces, reason: 'completed' } },
+  ]) {
+    const saved = JSON.stringify({ ...old, ...change });
+    writeFileSync(path, saved);
+    assert.ok(['reset', 'stall'].includes((await send(replay)).type));
+    assert.equal(readFileSync(path, 'utf8'), saved);
+  }
+  writeFileSync(path, JSON.stringify(old));
+  writeFileSync(`${key}.delivery`, '0'.repeat(64));
+  assert.equal((await send(delta)).type, 'stall');
+  writeFileSync(`${key}.delivery`, 'pending');
+  assert.equal((await send(delta)).type, 'invalid_continuation');
+  for (const change of [
+    { checkpoint: { native: 'agy:' + 'c'.repeat(64) } }, { context: { ...context, model: 'other' } },
+    { interrupts: 1 }, { result: null }, { result: { ...delta.result, text: 'different' } },
+    { recovery: null }, { recovery: { call: { ...call, id: 'other' } } },
+    { recovery: { call: { ...call, key: ['other'] } } },
+  ]) assert.equal((await send({ ...replay, ...change })).type, 'stall');
+  assert.deepEqual(JSON.parse(readFileSync(path)), old);
+  assert.equal(Job.prototype.start.mock.callCount(), 1);
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(await send(delta), ready);
+  await send({ checkpoint: { native: ready.token } });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /"tool":"write".*receipt/);
+});
+
+test('a lost stall response cannot replenish the transport retry budget', async t => {
+  const { send, prompts } = client(t);
+  const messages = [message('task')];
+  let ready = await send({ checkpoint: 'imported', messages });
+  for (let i = 0; i < 3; i++) {
+    Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new TransportLoss(); });
+    const request = { checkpoint: { native: ready.token } };
+    assert.equal((await send(request)).type, 'retry');
+    assert.equal((await send(request)).type, 'invalid_continuation');
+    const replay = { checkpoint: 'rebuild', history: '[{"user":"task"}]',
+      recovery: { session: ready.session, messages, history: '[]' } };
+    if (i === 2) {
+      const stalled = await send(replay);
+      assert.equal(stalled.type, 'stall');
+      assert.match(stalled.message, /repeated agy transport loss/);
+      assert.deepEqual(await send(replay), stalled);
+      assert.equal(Job.prototype.start.mock.callCount(), 3);
+      break;
+    }
+    ready = await send(replay);
+    assert.equal(ready.type, 'ready');
+  }
+  assert.deepEqual(prompts, []);
+});
+
+test('a pipe error cannot mask a native failure reported during teardown', async t => {
+  const { send, delta } = await callback(t);
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    const close = this.close;
+    this.close = () => {
+      this.child.exitCode = 1;
+      close(1);
+    };
+    throw new TransportLoss();
+  });
+  const reset = await send(delta);
+  assert.equal(reset.type, 'reset');
+  assert.deepEqual(await send(delta), reset);
+});
+
+test('shutdown cannot turn a native Stop ERROR into transport loss', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('task')] });
+  const request = { checkpoint: { native: ready.token } };
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    this.stop = 'ERROR';
+    throw new TransportLoss();
+  });
+  const reset = await send(request);
+  assert.equal(reset.type, 'reset');
+  assert.deepEqual(await send(request), reset);
+  assert.deepEqual(prompts, []);
+});
+
 test('a crash during an unverified native tool denial still requires reconciliation', async t => {
   const { key, send, prompts } = client(t);
   const ready = await send({ checkpoint: 'imported', messages: [message('task')] });
@@ -753,10 +852,11 @@ test('a crash during an unverified native tool denial still requires reconciliat
     this.observe({ sessionUpdate: 'tool_call', name: 'manage_task', rawInput: { Action: 'kill' },
       args: { Action: 'kill' }, title: 'Run manage_task', status: 'in_progress', kind: 'other', toolCallId: 'task' });
     pending = readFileSync(`${key}.json`);
-    throw new Stall('incomplete agy manage_task denial');
+    throw new TransportLoss();
   });
   const reset = await send(request);
   assert.equal(reset.type, 'reset');
+  assert.equal(JSON.parse(readFileSync(`${key}.json`)).unverified, true);
   assert.deepEqual(await send(request), reset);
   writeFileSync(`${key}.json`, pending);
   assert.equal((await send(request)).type, 'stall');
@@ -771,6 +871,11 @@ test('an old intent needs the exact request before it can verify an interrupt', 
   const next = { ...request, turnEnd: interrupted, interrupts: 1, messages: [message('new')] };
   const old = { session: pending.session, scope: pending.scope, request: pending.request };
   writeFileSync(`${key}.json`, JSON.stringify(old));
+  writeFileSync(`${key}.delivery`, '0'.repeat(64));
+  assert.equal((await send(request)).type, 'stall');
+  assert.equal(readFileSync(`${key}.delivery`, 'utf8'), '0'.repeat(64));
+  assert.deepEqual(JSON.parse(readFileSync(`${key}.json`)), old);
+  writeFileSync(`${key}.delivery`, 'pending');
   assert.equal((await send(next)).type, 'stall');
   assert.equal((await send(request)).type, 'invalid_continuation');
   assert.equal((await send(next)).type, 'invalid_continuation');

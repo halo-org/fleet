@@ -3,12 +3,14 @@ import {
   closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, parse, Stall } from './io.mjs';
 import { Job, ResumeRejected, validSession } from './native.mjs';
 
 class LaunchError extends Error {}
 
-const interruptedGeneration = 'interrupted agy generation, delivery uncertain';
+const maxRegenerations = 2;
+const pendingReceipt = 'pending';
 
 // The provider and agent digest locates the existing journal, including undelivered work.
 function canonical(value) {
@@ -27,6 +29,13 @@ function confirmed(key, token) {
   return !last || (last.isFile() && last.size === 64 && readFileSync(receipt, 'utf8') === digest(token));
 }
 
+function checkPending(key) {
+  const receipt = `${key}.delivery`;
+  const file = lstatSync(receipt, { throwIfNoEntry: false });
+  check(file?.isFile() && file.size === pendingReceipt.length && readFileSync(receipt, 'utf8') === pendingReceipt,
+    'missing or mismatched agy delivery receipt');
+}
+
 function load(key) {
   const path = `${key}.json`;
   const file = lstatSync(path, { throwIfNoEntry: false });
@@ -41,7 +50,7 @@ function save(key, state) {
   const data = packet(state);
   check(Buffer.byteLength(data) <= 2 * LIMIT, 'agy journal too large');
   if (!state.opening) {
-    const receipt = state.response?.token && !state.response.call ? digest(state.response.token) : 'pending';
+    const receipt = state.response?.token && !state.response.call ? digest(state.response.token) : pendingReceipt;
     writeFileSync(`${key}.delivery`, receipt, { flush: true });
   }
   writeFileSync(`${key}.tmp`, data, { flush: true });
@@ -150,7 +159,7 @@ function recoverPrompt(context, history, result, messages, recovery, required) {
   const { call, messages: prior = [] } = recovery;
   check(call?.id === result.id && Array.isArray(call.key), 'mismatched committed agy call');
   const tool = context.tools.find(tool => canonical(tool.key) === canonical(call.key));
-  check(tool && typeof call.arguments === 'string', 'unknown committed agy tool');
+  check(tool && typeof call.arguments === 'string' && typeof call.client === 'boolean', 'unknown committed agy tool');
   const initial = resumeTask(history, tool, call, result, prior.concat(messages));
   return { initial: initial.concat(prior) };
 }
@@ -170,6 +179,20 @@ function checkIntent(state, retry, checkpoint) {
     'invalid interrupted agy generation');
 }
 
+// Only older workers collapsed worker loss and native failures into a reset.
+function legacyLoss(state) {
+  const { scope, request, interrupts, response, replaces } = state;
+  if (response?.type !== 'reset') return false;
+  const { reason } = response;
+  const legacy = { scope, request, response: { type: 'reset', reason }, replaces };
+  if (interrupts !== undefined) legacy.interrupts = interrupts;
+  if (!equal(state, legacy)) return false;
+  if (reason === 'interrupted agy generation, delivery uncertain') return true;
+  const { token, call } = replaces;
+  return reason === 'agy delivery uncertain' && interrupts === 0 && /^agy:[0-9a-f]{64}$/.test(token) &&
+    /^[0-9a-f]{32}$/.test(call) && equal(replaces, { token, call, reason: 'interrupted', interrupts: 1 });
+}
+
 function retirement(token, session, result, turnEnd, interrupts) {
   return {
     token, session: token?.startsWith('agy:') ? undefined : session,
@@ -181,6 +204,10 @@ function retirement(token, session, result, turnEnd, interrupts) {
 function checkJournal(state, job) {
   const previous = state?.response;
   const required = state?.replaces;
+  if (state?.regenerations !== undefined) {
+    check(Number.isSafeInteger(state.regenerations) && state.regenerations >= 0 &&
+      state.regenerations <= maxRegenerations, 'invalid agy regeneration count');
+  }
   if (required && !state.opening && previous?.type !== 'ready' && state.interrupts !== undefined) {
     check(required.interrupts === state.interrupts + 1 &&
       (required.reason === 'completed' || required.reason === 'interrupted') &&
@@ -250,6 +277,7 @@ async function step(key, request, preview, unavailable = false) {
     job = null;
   }
   if (state?.unverified && (!turnEnd || count === interrupts)) {
+    if (retry && previous?.type === 'reset') return previous;
     throw new Stall('unverified native agy tool; check effects and interrupt before new input');
   }
   if (pending) {
@@ -259,12 +287,12 @@ async function step(key, request, preview, unavailable = false) {
       // Bind an older intent to its exact continuation before asking for history.
       const anchor = delta.token ?? state.readyToken;
       check(anchor, 'missing interrupted agy checkpoint');
+      checkPending(key);
       required = retirement(anchor, state.session, result, turnEnd, interrupts);
       save(key, { ...state, interrupts, replaces: required });
     }
   }
-  const uncertain = previous?.type === 'reset' && previous.reason === interruptedGeneration && !previous.token;
-  const recoverable = (pending || uncertain) && required && count === interrupts && !changed;
+  const recoverable = required && count === interrupts && !changed && (pending || legacyLoss(state));
   // Rebuilding can reveal the ready session ID instead of its continuation token.
   const regenerate = recoverable && (state.request === id ||
     (history && state.request === digest({ ...delta, token: required.token })));
@@ -302,7 +330,7 @@ async function step(key, request, preview, unavailable = false) {
   const retire = retirement(token, state?.session, result, turnEnd, interrupts);
   function reset(reason, legacyToken) {
     const response = { type: 'reset', reason, token: legacyToken };
-    save(key, { scope, request: id, interrupts, response, replaces: retire });
+    save(key, { scope, request: id, interrupts, response, replaces: retire, unverified: !!state?.unverified });
     return response;
   }
   function requestHistory() {
@@ -343,7 +371,9 @@ async function step(key, request, preview, unavailable = false) {
     return { type: legacy ? 'invalid_compaction' : 'invalid_continuation' };
   }
   if (regenerate) {
-    check(token && token === required.token && required.interrupts === interrupts + 1 &&
+    checkPending(key);
+    check(Number.isSafeInteger(interrupts) && interrupts >= 0 && token && token === required.token &&
+      required.interrupts === interrupts + 1 &&
       required.call === (result?.id ?? null) && required.reason === (turnEnd?.reason ?? 'interrupted') &&
       !earlier && (!turnEnd || (turnEnd.reason === 'completed' && !result && messages.length)),
       'unverified or mismatched interrupted agy generation');
@@ -353,6 +383,9 @@ async function step(key, request, preview, unavailable = false) {
       check(recovery, 'missing agy recovery input');
       ({ initial, transcript } = recoverPrompt(context, history, result, messages, recovery, required));
     }
+    // An automatic retry after a lost stall frame is indistinguishable from Resume.
+    check((state.regenerations ?? 0) < maxRegenerations,
+      'repeated agy transport loss; check the worker and effects, then interrupt before new input');
   } else if (uncommitted) {
     check(required && matchesReplacement && (previous?.type === 'reset' || !changed) &&
       turnEnd && !result && messages.length,
@@ -428,7 +461,9 @@ async function step(key, request, preview, unavailable = false) {
   // A retry can start at the original continuation, before Fleet rebuilt the ready input.
   const readyToken = supersede ? state.readyToken : undefined;
   const original = state?.request;
-  state = { scope, session, request: id, interrupts, readyToken };
+  const regenerations = regenerate ? (state.regenerations ?? 0) + 1 :
+    previous?.type === 'ready' && !supersede ? state.regenerations : undefined;
+  state = { scope, session, request: id, interrupts, readyToken, regenerations };
   if (checkpoint?.ready !== undefined) state.readyToken = token;
   else if (abandonedReady) state.readyToken = previous.token;
   else if (sameSession) state.readyToken = required.token;
@@ -511,6 +546,9 @@ async function step(key, request, preview, unavailable = false) {
         output = await job.advance(reply, prompt, preview);
       } catch (error) {
         await close(key, job);
+        if (!state.unverified && job.lostTransport(error)) {
+          return { type: 'retry', message: 'lost agy transport during generation' };
+        }
         const reason = error instanceof Stall ? error.message : 'agy delivery uncertain';
         return reset(reason);
       }

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { LIMIT } from '../runtime/io.mjs';
-import { Job, ResumeRejected } from '../runtime/native.mjs';
+import { Job, ResumeRejected, TransportLoss } from '../runtime/native.mjs';
 
 const init = {
   protocolVersion: 1,
@@ -15,7 +15,7 @@ const init = {
   },
 };
 
-function server(hello, earlyText, error) {
+function server(hello, earlyText, error, exit) {
   const sessionId = randomUUID();
   return spawn(process.execPath, ['--input-type=module', '-e', `
     import { createInterface } from 'node:readline';
@@ -27,6 +27,10 @@ function server(hello, earlyText, error) {
         break;
       }
       if (method === 'session/prompt') {
+        const exit = ${JSON.stringify(exit)};
+        if (exit === 'kill') process.kill(process.pid, 'SIGKILL');
+        if (exit === 'crash') process.kill(process.pid, 'SIGUSR2');
+        if (exit === 'error') process.exit(1);
         const params = { sessionId, update: { sessionUpdate: 'invalid' } };
         const update = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params });
         process.stdout.write((update + '\\n').repeat(20000));
@@ -117,6 +121,19 @@ test('a rejected update cannot block teardown behind unread stdout', { timeout: 
     await job.close();
   }
   assert.equal(child.stdout.destroyed, true);
+});
+
+test('a killed ACP process is transport loss, not an ordinary CLI failure', { timeout: 5000 }, async () => {
+  for (const exit of ['kill', 'error', 'crash']) {
+    const job = new Job('.', { tools: [], model: 'test' });
+    try {
+      await job.initialize(server(init, null, null, exit), null);
+      await assert.rejects(job.advance(null, [{ text: 'start', media: [] }]),
+        exit === 'kill' ? TransportLoss : /incomplete agy task/);
+    } finally {
+      await job.close();
+    }
+  }
 });
 
 test('end_turn and usage cannot replace the root Stop hook', async () => {

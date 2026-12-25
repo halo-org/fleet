@@ -695,7 +695,10 @@ fn commit(input: &mut Vec<ModelInput>, chunk: Chunk) -> ModelContinuation {
 #[ignore = "requires Node 24+ and Unix sockets"]
 fn encoded_tool_input_recovers_after_worker_loss_without_an_interrupt() {
     for mode in ["prompt", "callback"] {
-        for saved in ["pending", "reset"] {
+        for saved in ["pending", "reset", "shutdown", "pipe", "generic"] {
+            if saved == "generic" && mode != "callback" {
+                continue;
+            }
             with_worker(&["tests/loss.mjs", mode, saved], |send| {
                 let mut history = vec![user("TASK_723_LOOKUP")];
                 let ready = send(None, &history).unwrap();
@@ -715,8 +718,18 @@ fn encoded_tool_input_recovers_after_worker_loss_without_an_interrupt() {
                     delta.push(tool_message("background"));
                 }
                 let lost = send(Some(previous.clone()), &delta).unwrap_err();
-                assert_matches!(lost.recovery, Recovery::Unknown);
-                assert_eq!(lost.message, "incomplete agy response");
+                if saved == "generic" {
+                    assert_matches!(lost.recovery, Recovery::Never);
+                    assert!(lost.message.starts_with("agy delivery uncertain;"));
+                } else {
+                    assert_matches!(lost.recovery, Recovery::Unknown);
+                    let message = if saved == "pipe" {
+                        "lost agy transport during generation"
+                    } else {
+                        "incomplete agy response"
+                    };
+                    assert_eq!(lost.message, message);
+                }
                 let retry = send(Some(previous.clone()), &delta).unwrap_err();
                 assert_matches!(retry.kind, ModelsErrorKind::InvalidContinuation);
                 history.extend_from_slice(&delta);
