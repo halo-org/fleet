@@ -370,8 +370,8 @@ stall. Reconcile effects and switch providers to use unsupported data, or
   intervening interrupted turns are omitted, even after multiple interrupts.
   Ambiguous results still stall.
   The worker receives no immediate cancellation signal: without another
-  generation a job may remain until shutdown. If a held RPC
-  has already been lost by then, even an interrupt cannot bypass reconciliation.
+  generation a job may remain until shutdown. If the held RPC has been lost,
+  [check effects before starting over](#when-recovery-stalls).
   Before delivery, a changed request can supersede an unsubmitted replacement
   only for the same interrupted token and call.
 - The per-agent/provider journal contains sensitive data. It records intent
@@ -439,7 +439,9 @@ title model too.
 New segments also record their checkpoint as opaque output. For compaction,
 `InvalidContinuation` asks Fleet for history including this output. Keep the
 checkpoint and a readable bounded transcript, leaving the subsequent results,
-boundaries and other input intact. If a late result in that suffix needs
+boundaries and other input intact. A held call ID identifies its compaction
+so an interrupted result can still be checked without the native journal.
+Rebuild older compactions that lack that ID. If a late result in that suffix needs
 an earlier detach or async call for identification, compact only up to a
 response before that evidence. A late result may also cause Fleet to omit
 the latest continuation. If a wrapped late result arrives at `ready`, the
@@ -487,8 +489,19 @@ does not start a new turn. The worker checks the last committed checkpoint,
 any call ID and a new interruption since the failure before opening a fresh
 session. If another provider answered in between, agy keeps that interruption
 and the earlier checkpoint (or the session ID for `ready`) through compaction.
-The worker must still match them to the journal. Earlier input can appear as
+The worker must still match them to any surviving journal. Earlier input can appear as
 quoted context, not as the live request.
+
+After moving agy to a fresh Sprite, fence the old worker and check Fleet
+history and tool-side receipts for effects. If the journal is missing or the
+old callback is gone, **interrupt the agent and send a new client request**
+with the interrupt or afterwards. A tool message alone cannot authorize
+abandoning the callback. Fleet supplies the available history as quoted
+context. The worker checkpoints a fresh session before submitting the new
+request. It does not answer the old callback, submit its result or replay the
+old prompt. A surviving callback journal must match the checkpoint, context
+and call ID. A pending or mismatched delivery receipt without a journal still
+blocks recovery.
 
 For an older in-flight journal, drain the old worker before upgrading and
 resume the stalled agent **without changing the request**. A matching scope

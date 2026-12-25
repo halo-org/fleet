@@ -497,7 +497,107 @@ test('an unfinished foreign task does not make its input a new agy request', asy
   assert.deepEqual(prompts, ['first']);
 });
 
-test('missing callbacks and uncertain delivery never authorize a new session', async t => {
+for (const scenario of ['missing journal', 'lost callback', 'restored journal without a live job']) {
+  test(`only an interrupt and new client request can abandon a call: ${scenario}`, async t => {
+    const cold = scenario === 'restored journal without a live job';
+    const { send, prompts, context, socket, delta, key } = scenario === 'missing journal' ? client(t) : await callback(t);
+    if (cold) {
+      Job.prototype.start.mock.calls[0].this.close();
+      t.mock.method(Job.prototype, 'holding');
+    } else if (socket) {
+      socket.writable = false;
+    }
+    const checkpoint = delta?.checkpoint ?? { native: 'agy:old' };
+    const next = { checkpoint, interrupts: 1, turnEnd: { ...interrupted, call: 'held' }, messages: [message('new')] };
+    const history = '[{"user":"old"},{"assistant":"working"},"tool_activity","interrupted"]';
+    const before = Job.prototype.advance.mock.callCount();
+    for (const change of [
+      { interrupts: 0 }, { messages: [] }, { messages: [notice] }, { result: { id: 'held' } },
+    ]) {
+      assert.equal((await send({ ...next, ...change })).type, 'stall');
+    }
+    if (delta) {
+      const saved = readFileSync(`${key}.json`);
+      for (const change of [
+        { context: { ...context, model: 'changed' } }, { checkpoint: { native: 'stale' } },
+        { turnEnd: completed }, { turnEnd: interrupted }, { turnEnd: { ...interrupted, call: 'other' } },
+      ]) {
+        assert.equal((await send({ ...next, ...change })).type, 'stall');
+      }
+      assert.deepEqual(readFileSync(`${key}.json`), saved);
+    }
+    assert.deepEqual(await send(next), { type: 'invalid_continuation' });
+    const replay = { ...next, history };
+    for (const change of [
+      { checkpoint: { native: 'stale' } }, { turnEnd: { ...interrupted, call: 'other' } }, { messages: [notice] },
+    ]) {
+      assert.equal((await send({ ...replay, ...change })).type, 'stall');
+    }
+    const ready = await send(replay);
+    assert.equal(ready.type, 'ready');
+    assert.deepEqual(await send(replay), ready);
+    assert.equal(Job.prototype.start.mock.calls.at(-1).arguments[0], null);
+    assert.equal(Job.prototype.advance.mock.callCount(), before);
+    if (cold) assert.equal(Job.prototype.holding.mock.callCount(), 0);
+    const submit = { checkpoint: { native: ready.token } };
+    const answer = await send(submit);
+    assert.equal(answer.type, 'segment');
+    assert.deepEqual(await send(submit), answer);
+    assert.equal(Job.prototype.advance.mock.callCount(), before + 1);
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].endsWith(`${history}\nEnd of history. Current user request:\n\nnew`));
+    assert.doesNotMatch(prompts[0], /held|receipt/);
+  });
+}
+
+for (const lost of [false, true]) {
+  test(`an interrupted call before a foreign answer with ${lost ? 'a lost callback' : 'no journal'}`, async t => {
+    const { send, prompts, socket, delta } = lost ? await callback(t) : client(t);
+    if (lost) socket.writable = false;
+    const anchor = delta?.checkpoint.native ?? 'agy:old';
+    const next = { turnEnd: completed, messages: [message('new')],
+      history: '[{"user":"old"},"tool_activity","interrupted",{"assistant":"foreign"}]' };
+    const resume = change => send({ ...next, checkpoint: {
+      interrupted: { anchor, completed: false, call: 'held', interrupts: 1, ...change },
+    } });
+    assert.equal((await resume({ interrupts: 0 })).type, 'stall');
+    if (lost) assert.equal((await resume({ call: 'other' })).type, 'stall');
+    const ready = await resume();
+    assert.equal(ready.type, 'ready');
+    assert.deepEqual(await resume(), ready);
+    await send({ checkpoint: { native: ready.token } });
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].endsWith(`${next.history}\nEnd of history. Current user request:\n\nnew`));
+  });
+}
+
+test('an interrupted legacy call without a journal requires the same rebuilt request', async t => {
+  const { send, prompts } = client(t);
+  const next = { turnEnd: { ...interrupted, call: 'held' }, interrupts: 1, messages: [message('new')] };
+  const first = await send({ ...next, checkpoint: { native: 'legacy' }, legacy: true });
+  assert.equal(first.type, 'invalid_compaction');
+  const replay = { ...next, checkpoint: 'rebuild', history: '[{"user":"old"},"tool_activity","interrupted"]' };
+  assert.equal((await send({ ...replay, messages: [message('different')] })).type, 'stall');
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  await send({ checkpoint: { native: ready.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('Current user request:\n\nnew'));
+});
+
+test('an interruption cannot override an unconfirmed receipt without a journal', async t => {
+  const { key, send } = client(t);
+  const next = { checkpoint: { native: 'agy:old' }, turnEnd: { ...interrupted, call: 'held' },
+    interrupts: 1, messages: [message('new')], history: '[]' };
+  for (const receipt of ['pending', '0'.repeat(64)]) {
+    writeFileSync(`${key}.delivery`, receipt);
+    assert.equal((await send(next)).type, 'stall');
+    assert.equal(readFileSync(`${key}.delivery`, 'utf8'), receipt);
+  }
+  assert.equal(Job.prototype.start.mock.callCount(), 0);
+});
+
+test('missing callbacks and uncertain delivery alone never authorize a new session', async t => {
   const { key, send, prompts } = client(t);
   const checkpoint = { native: 'old' };
   const result = await send({ checkpoint, result: { id: 'held' } });
