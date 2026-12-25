@@ -720,16 +720,20 @@ where
 
             let model = self.model(&agent_role).await?;
 
-            let compaction_threshold = agent_role
-                .role
-                .compaction
-                .as_ref()
-                .and_then(|compaction| compaction.threshold)
-                .unwrap_or(model.compaction_threshold);
+            let should_compact = if let Some(default) = model.compaction_threshold {
+                let threshold = agent_role
+                    .role
+                    .compaction
+                    .as_ref()
+                    .and_then(|compaction| compaction.threshold)
+                    .unwrap_or(default);
 
-            let should_compact = match event_log.last_token_count().await {
-                Ok(tokens) => tokens.is_some_and(|tokens| tokens >= compaction_threshold),
-                Err(AgentNotFound) => return Ok(ReconcileAction::Stop),
+                match event_log.last_token_count().await {
+                    Ok(tokens) => tokens.is_some_and(|tokens| tokens >= threshold),
+                    Err(AgentNotFound) => return Ok(ReconcileAction::Stop),
+                }
+            } else {
+                false
             };
 
             if !should_compact {

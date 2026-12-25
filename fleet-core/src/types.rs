@@ -136,9 +136,9 @@ pub struct RoleToolkit {
 /// The compaction settings of a role.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoleCompaction {
-    /// The input token count that triggers compaction.
+    /// Overrides the model's proactive compaction threshold.
     ///
-    /// When `None`, [`Model::compaction_threshold`] is used.
+    /// Ignored when [`Model::compaction_threshold`] is `None`.
     pub threshold: Option<u32>,
     /// Custom summarization instructions.
     ///
@@ -155,8 +155,10 @@ pub struct Model {
     pub name: ModelName,
     /// The maximum number of combined input and output tokens this model supports.
     pub context_window: u32,
-    /// The recommended number of input tokens at which to compact this model's input.
-    pub compaction_threshold: u32,
+    /// The default context token count that triggers proactive compaction.
+    ///
+    /// `None` disables proactive compaction, not compaction during error recovery.
+    pub compaction_threshold: Option<u32>,
     /// Additional data not interpreted by core.
     pub extensions: JsonObject,
 }

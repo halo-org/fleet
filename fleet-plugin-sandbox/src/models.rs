@@ -34,7 +34,7 @@ impl Guest for Sandbox {
         Ok((name == MODEL).then(|| Model {
             name,
             context_window: 1_000_000,
-            compaction_threshold: 800_000,
+            compaction_threshold: Some(800_000),
             extensions: serde_json::json!({
                 "fleet.title": "Scripted",
                 "fleet.description": "Follows the script in the latest user message.",

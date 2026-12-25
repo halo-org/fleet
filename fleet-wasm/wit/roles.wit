@@ -53,7 +53,7 @@ interface roles {
 
     /// The compaction settings of a role.
     record role-compaction {
-        /// The input token count that triggers compaction, or none for the model's default.
+        /// Overrides the model's proactive compaction threshold, if the model has one.
         threshold: option<u32>,
         /// Custom summarization instructions, or none for the provider's default.
         instructions: option<string>,

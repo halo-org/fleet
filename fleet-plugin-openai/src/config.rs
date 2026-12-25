@@ -84,7 +84,7 @@ impl From<ModelConfig> for Model {
         Self {
             name: config.name.into(),
             context_window: config.context_window,
-            compaction_threshold: config.compaction_threshold,
+            compaction_threshold: Some(config.compaction_threshold),
             extensions: config.extensions,
         }
     }
