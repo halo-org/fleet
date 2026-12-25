@@ -963,21 +963,39 @@ fn recovered_sessions_yield_only_the_checkpoint() {
     assert_eq!(ready.continuation_token.as_deref(), Some("next"));
 }
 
-#[test]
-fn reset_stalls_without_committing_a_response() {
+fn response_with_preview() -> Response {
     let mut response = Response::default();
     let preview =
         json!({"type": "delta", "index": 0, "block": {"type": "text", "text": "partial"}});
     response
         .push(preview.to_string().as_bytes(), &[], "agy:test", "native")
         .unwrap();
-    let frame = json!({"type": "reset", "reason": "incomplete agy task"});
-    let error = response
+    response
+}
+
+#[test]
+fn relay_eof_before_a_terminal_frame_is_retryable() {
+    for response in [Response::default(), response_with_preview()] {
+        let error = response.finish().unwrap_err();
+        assert_matches!(error.kind, ModelsErrorKind::Other);
+        assert_matches!(error.recovery, Recovery::Unknown);
+        assert_eq!(error.message, "incomplete agy response");
+    }
+}
+
+#[test]
+fn reset_stalls_without_committing_a_response() {
+    let reason = "interrupted agy generation, delivery uncertain";
+    let frame = json!({"type": "reset", "reason": reason});
+    let error = response_with_preview()
         .push(frame.to_string().as_bytes(), &[], "agy:test", "native")
         .unwrap_err();
     assert_matches!(error.kind, ModelsErrorKind::Other);
     assert_matches!(error.recovery, Recovery::Never);
-    assert_eq!(error.message, "incomplete agy task");
+    assert_eq!(
+        error.message,
+        format!("{reason}; check for effects, then interrupt the turn and send a new request")
+    );
 }
 
 #[test]
