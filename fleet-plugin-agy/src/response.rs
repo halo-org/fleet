@@ -125,9 +125,10 @@ impl Response {
             Frame::Stall { message } => return Err(crate::stall(message)),
             Frame::Delta { index, block } => return Ok(self.delta(index, block)),
             Frame::Reset { reason } => {
-                return Err(crate::stall(
-                    reason.unwrap_or_else(|| "lost agy context".into()),
-                ));
+                let reason = reason.as_deref().unwrap_or("lost agy context");
+                return Err(crate::stall(format!(
+                    "{reason}; check for effects, then interrupt the turn and send a new request"
+                )));
             }
             Frame::Ready { token, session } => {
                 if self.preview.is_some() || token.is_empty() || session.is_empty() {
@@ -204,6 +205,6 @@ impl Response {
 
     pub fn finish(self) -> Result<Chunk, ModelsError> {
         self.terminal
-            .ok_or_else(|| crate::stall("incomplete agy response"))
+            .ok_or_else(|| crate::error("incomplete agy response"))
     }
 }

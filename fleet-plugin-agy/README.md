@@ -389,8 +389,16 @@ stall. Reconcile effects and switch providers to use unsupported data, or
   even after a successful write. Inspect Fleet events, native status and
   tool-side receipts before asking to repeat an action. A [reset](#when-recovery-stalls)
   cannot undo effects, repair a lost RPC or prove delivery.
-  Transport retries can reconnect; dropping a stream does not cancel a job.
-  The worker allows 30 seconds to receive the request and 60 seconds for native
+  Dropping a stream does not cancel a job.
+- `incomplete agy response` means the relay exited successfully without a
+  terminal frame, even if it sent previews. Fleet retries with backoff so
+  the worker can check the journal. This is not permission to repeat a native
+  prompt or tool result. If a chat is still stalled on this error, check for
+  effects, then [resume](../fleet/README.md#stalled-agents) without changing
+  the request. If the retry reports `interrupted agy generation, delivery
+  uncertain`, [interrupt after checking effects](#when-recovery-stalls)
+  instead of resuming again.
+- The worker allows 30 seconds to receive the request and 60 seconds for native
   startup. Fleet sets no deadline for a job, generation or relay. A hung step
   can block even a replacement after an interrupt: requests for the same agent
   run serially. An abandoned callback can keep the CLI alive until shutdown.
@@ -503,12 +511,17 @@ old prompt. A surviving callback journal must match the checkpoint, context
 and call ID. A pending or mismatched delivery receipt without a journal still
 blocks recovery.
 
+`interrupted agy generation, delivery uncertain` means the worker found a
+matching in-flight journal but no live job or saved response. It recorded
+intent before sending the prompt or tool result. That cannot tell us whether
+agy received it. The retry records a reset, not a native resume. Further
+retries return the same reset. Check effects and interrupt as above.
+
 For an older in-flight journal, drain the old worker before upgrading and
-resume the stalled agent **without changing the request**. A matching scope
-and request digest with no live job records a reset and stalls, not a native
-resume. Then interrupt as above. An inconsistent journal, unmatched result or
-divergent retry still requires reconciliation. Do not remove a journal to
-force recovery: absent evidence cannot prove non-delivery.
+resume the stalled agent **without changing the request** to let the worker
+record the reset. An inconsistent journal, unmatched result or divergent
+retry still requires reconciliation. Do not remove a journal to force
+recovery: absent evidence cannot prove non-delivery.
 
 ### Lost Fleet callbacks
 
