@@ -1978,6 +1978,26 @@ mod tests {
     }
 
     #[test]
+    fn generate_reports_a_stream_body_error_once() {
+        use core::error::Error as _;
+
+        let response = Response::new(stream::iter(vec![Err(io::Error::other("stream reset"))]));
+        let models = models(TestHttp::new([response]));
+
+        let error = futures_executor::block_on(
+            models
+                .generate(&context(), None, &[])
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap_err();
+        let source = error.source().unwrap();
+
+        assert_eq!(error.recovery(), Recovery::Unknown);
+        assert_eq!(error.to_string(), "failed to read model response body");
+        assert_eq!(source.to_string(), "stream reset");
+    }
+
+    #[test]
     fn generate_preserves_http_error_details() {
         for body in [
             json!({
