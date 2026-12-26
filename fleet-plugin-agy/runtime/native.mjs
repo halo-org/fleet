@@ -8,7 +8,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
 
-const taskDenial = 'manage_task is unavailable. Continue without it. Use Fleet tools if available.';
+const disabledHelpers = new Map([
+  ['manage_task', args => ['list', 'status', 'kill', 'send_input'].includes(args?.Action) &&
+    stringArgs(args, ['Action', 'TaskId', 'Input'])],
+  ['list_resources', args => stringArgs(args, ['ServerName']) && !!args.ServerName],
+  ['read_resource', args => stringArgs(args, ['ServerName', 'Uri'])],
+]);
 const taskGuidance = 'Fleet: Server restart notices from agy apply only to agy-native tasks (manage_task is disabled). ' +
   'They are never evidence that Fleet or MCP work stopped, including Code Mode tasks and background subagents. ' +
   'Before restarting, use authoritative read-only status or receipts to confirm a restart is needed. ' +
@@ -66,8 +71,17 @@ function counters(tokens) {
   };
 }
 
+function stringArgs(args, keys) {
+  return args && typeof args === 'object' && !Array.isArray(args) &&
+    Object.keys(args).every(key => keys.includes(key) && typeof args[key] === 'string');
+}
+
+function denialReason(name) {
+  return `${name} is unavailable. Continue without it. Use Fleet tools if available.`;
+}
+
 function toolLabel(name) {
-  if (['search_web', 'list_resources', 'read_resource', 'manage_task'].includes(name)) return name;
+  if (name === 'search_web' || disabledHelpers.has(name)) return name;
   return typeof name === 'string' && name.startsWith('mcp_fleet_') ? 'Fleet MCP' : 'unknown tool';
 }
 
@@ -303,9 +317,9 @@ export class Job {
     const { name, args, id } = event.toolCall ?? {};
     check(event.hookEventName === 'PreToolUse' && this.invocations && typeof id === 'string' && id,
       'invalid agy PreToolUse');
-    if (name === 'manage_task') {
-      this.denyTask(id, args, 'PreToolUse');
-      return { decision: 'deny', reason: taskDenial };
+    if (disabledHelpers.has(name)) {
+      this.denyHelper(name, id, args, 'PreToolUse');
+      return { decision: 'deny', reason: denialReason(name) };
     }
     this.requireTool(name, 'PreToolUse');
     check(!this.pending && !this.guard, `overlapping agy PreToolUse: ${toolLabel(name)}`);
@@ -330,35 +344,36 @@ export class Job {
   }
 
   requireTool(name, phase) {
-    check(!this.denial, 'incomplete agy manage_task denial');
+    check(!this.denial, 'incomplete agy helper denial');
     check(this.offered(name), `disallowed native tool at ${phase}: ${toolLabel(name)}`);
   }
 
-  denyTask(id, args, phase) {
-    check(!this.guard && !this.pending && !this.announced && !this.searches.size, 'overlapping agy manage_task');
-    check(['list', 'status', 'kill', 'send_input'].includes(args?.Action) && Object.keys(args).every(key =>
-      ['Action', 'TaskId', 'Input'].includes(key) && typeof args[key] === 'string'),
-      `disallowed native tool at ${phase}: manage_task`);
-    const denial = this.denial ??= { id, args };
-    check(!denial[phase] && denial.id === id && equal(denial.args, args), 'mismatched agy manage_task denial');
+  denyHelper(name, id, args, phase) {
+    check(!this.guard && !this.pending && !this.announced && !this.searches.size, `overlapping agy ${name}`);
+    check(disabledHelpers.get(name)(args), `disallowed native tool at ${phase}: ${name}`);
+    const denial = this.denial ??= { name, id, args };
+    check(!denial[phase] && denial.name === name && denial.id === id && equal(denial.args, args),
+      `mismatched agy ${name} denial`);
     denial[phase] = true;
   }
 
-  observeTask(update) {
-    const { sessionUpdate, toolCallId, rawInput } = update;
+  observeDenial(update) {
+    const { sessionUpdate, toolCallId, name, rawInput } = update;
+    const read = name === 'read_resource';
     const expected = {
-      sessionUpdate, toolCallId, name: 'manage_task', args: rawInput, rawInput,
-      kind: 'other', title: 'Run manage_task', status: 'in_progress',
+      sessionUpdate, toolCallId, name, args: rawInput, rawInput, status: 'in_progress',
+      kind: read ? 'read' : 'other', title: read ? `Resource ${rawInput?.Uri ?? ''}` : `Run ${name}`,
     };
     if (sessionUpdate === 'tool_call') {
-      check(equal(update, expected), 'unexpected agy manage_task announcement');
-      this.denyTask(toolCallId, rawInput, 'tool_call');
+      check(equal(update, expected), `unexpected agy ${name} announcement`);
+      this.denyHelper(name, toolCallId, rawInput, 'tool_call');
     } else {
-      const text = `tool call denied by pre-tool hook: ${taskDenial}`;
-      check(this.denial?.PreToolUse && this.denial.tool_call && this.denial.id === toolCallId &&
-        equal(this.denial.args, rawInput) && equal(update, {
+      const text = `tool call denied by pre-tool hook: ${denialReason(name)}`;
+      const denial = this.denial;
+      check(denial?.PreToolUse && denial.tool_call && denial.name === name && denial.id === toolCallId &&
+        equal(denial.args, rawInput) && equal(update, {
           ...expected, status: 'failed', rawOutput: text, content: [{ type: 'content', content: { type: 'text', text } }],
-        }), 'unverified agy manage_task denial');
+        }), `unverified agy ${name} denial`);
       this.denial = null;
       this.unverified?.(false);
     }
@@ -448,7 +463,7 @@ export class Job {
         const { name, rawInput: args, toolCallId: id } = update;
         this.trackTool(name);
         check(typeof id === 'string' && id, 'invalid agy tool_call ID');
-        if (name === 'manage_task') return this.observeTask(update);
+        if (disabledHelpers.has(name)) return this.observeDenial(update);
         this.requireTool(name, 'tool_call');
         check(!['failed', 'completed'].includes(update.status), `unverified terminal tool_call: ${toolLabel(name)}`);
         if (name === 'search_web') {
@@ -462,7 +477,7 @@ export class Job {
       case 'tool_call_update': {
         const { name, toolCallId: id, status } = update;
         this.trackTool(name);
-        if (name === 'manage_task') return this.observeTask(update);
+        if (disabledHelpers.has(name)) return this.observeDenial(update);
         const terminal = ['completed', 'failed'].includes(status);
         if (name === 'search_web') {
           const search = this.searches.get(id);

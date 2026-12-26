@@ -371,12 +371,12 @@ async fn upload(store: &Store, id: u128, bytes: &[u8], media_type: &str) -> Cont
 async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
     let alias = match case {
         "search" | "parallel" | "denied" => "search_web",
-        "task" | "task-neon" => "manage_task",
+        "manage_task" | "list_resources" | "read_resource" => case,
         _ => "square",
     };
     let config = if case == "parallel" {
         json!({"thought_level": "medium", "tools": [{"type": "web_search"}]})
-    } else if matches!(case, "search" | "forbidden") {
+    } else if matches!(case, "search" | "list_resources") {
         json!({"thought_level": "high", "tools": [{"type": "web_search"}]})
     } else {
         json!({"thought_level": "high"})
@@ -385,7 +385,7 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
         name: "probe".into(),
         parameters: BTreeMap::new(),
         model: Configured {
-            name: if matches!(case, "parallel" | "task-neon") {
+            name: if env::var_os("NEON").is_some() {
                 "probe:gemini-4-neon".into()
             } else {
                 "probe:gemini-3.1-pro".into()
@@ -862,7 +862,7 @@ async fn check_native_tools(store: &Store, agent_id: AgentId, case: &str) {
             vec![("query-1", "Search: squares"), ("query-2", "Search: cubes")],
         ),
         "search" => ("search_web", vec![("query-1", "Search: squares")]),
-        _ => ("manage_task", vec![]),
+        _ => (case, vec![]),
     };
     assert_eq!(call.tool, ToolKey::Tool(alias.into()));
     assert_eq!(call.id, result.call_id);
@@ -904,7 +904,7 @@ async fn check_native_tools(store: &Store, agent_id: AgentId, case: &str) {
 async fn check_recovery(store: &Store, agent_id: AgentId, case: &str) {
     let (_, registry) = providers(store.clone());
     let models = registry();
-    let denied = matches!(case, "forbidden" | "denied");
+    let denied = case == "denied";
     if denied {
         let error = ExpectStall("disallowed native tool");
         fleet_core::run(Check, error, store, store, &models, Square(store.clone())).await;
@@ -1005,10 +1005,10 @@ async fn held_callback() {
         "held" | "ready" | "replace" | "steer" | "empty" => {
             return check_interrupt(&store, &context, input, &case).await;
         }
-        "changed" | "missing" | "journal" | "forbidden" | "denied" => {
+        "changed" | "missing" | "journal" | "denied" => {
             return check_recovery(&store, context.agent_id, &case).await;
         }
-        "search" | "parallel" | "task" | "task-neon" => {
+        "search" | "parallel" | "manage_task" | "list_resources" | "read_resource" => {
             return check_native_tools(&store, context.agent_id, &case).await;
         }
         _ => {}

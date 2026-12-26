@@ -229,7 +229,12 @@ def infer(number, request, case):
 CITATION = "http://127.0.0.1:39192/citation"
 
 
-NATIVE_TOOLS = ("search", "parallel", "task", "task-neon")
+DISABLED = {
+    "manage_task": {"Action": "list"},
+    "list_resources": {"ServerName": "PRIVATE_MARK"},
+    "read_resource": {"ServerName": "fleet", "Uri": "test://PRIVATE_MARK"},
+}
+NATIVE_TOOLS = ("search", "parallel", *DISABLED)
 
 
 def check_task_guidance(request, legacy):
@@ -249,22 +254,22 @@ def check_task_guidance(request, legacy):
 def native_tools(number, request, case):
     contents = str(request["contents"])
     assert ("stopped due to server restart" in contents) == (number == 4)
-    task = case in ("task", "task-neon")
-    native = "manage_task" if task else "search_web"
+    native = case if case in DISABLED else "search_web"
     fleet = "mcp_fleet_" + native
     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
-    assert {fleet, native} <= names <= {fleet, native, "list_resources", "read_resource", "manage_task"}
+    assert {fleet, native} <= names <= {fleet, *DISABLED, "search_web"}
+    assert ("search_web" in names) == (case in ("search", "parallel", "list_resources"))
     if number == 1:
-        if task:
-            return {"functionCall": {"name": native, "id": "task-1", "args": {"Action": "list"}}}
+        if case in DISABLED:
+            return {"functionCall": {"name": native, "id": "PRIVATE_MARK", "args": DISABLED[case]}}
         return {"functionCall": {"name": native, "id": "query-1", "args": {"query": "squares"}}}
     results = [part["functionResponse"] for item in request["contents"] for part in item["parts"]
                if "functionResponse" in part]
     count = 2 if case == "parallel" else 1
-    if task:
-        assert results[0]["name"] == native and results[0]["id"] == "task-1"
+    if case in DISABLED:
+        assert results[0]["name"] == native and results[0]["id"] == "PRIVATE_MARK"
         assert results[0]["response"]["error"].endswith(
-            "tool call denied by pre-tool hook: manage_task is unavailable. "
+            f"tool call denied by pre-tool hook: {native} is unavailable. "
             "Continue without it. Use Fleet tools if available.")
     else:
         assert {r["id"] for r in results[:count]} == {f"query-{i+1}" for i in range(count)}
@@ -285,7 +290,7 @@ def native_tools(number, request, case):
     return {"text": "ANSWER"}
 
 
-async def run(case):
+async def run(case, neon=False):
     count = titles = 0
     searches = []
 
@@ -314,7 +319,7 @@ async def run(case):
                 return
             assert ":streamgeneratecontent?alt=sse" in lines[0]
             if request.get("tools"):
-                if case in ("parallel", "task-neon"):
+                if neon:
                     assert "gemini-4-neon:" in lines[0]
                     level = "MEDIUM" if case == "parallel" else "HIGH"
                     assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == level
@@ -324,13 +329,12 @@ async def run(case):
                 check_task_guidance(request, legacy=case == "parallel" and count < 4)
                 if case in NATIVE_TOOLS:
                     part = native_tools(count, request, case)
-                elif case in ("forbidden", "denied"):
+                elif case == "denied":
                     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
-                    assert ("search_web" in names) == (case == "forbidden")
+                    assert "search_web" not in names
                     if count == 1:
-                        name = "list_resources" if case == "forbidden" else "search_web"
-                        args = {"ServerName": "PRIVATE_MARK"} if case == "forbidden" else {"query": "PRIVATE_MARK"}
-                        part = {"functionCall": {"name": name, "id": "PRIVATE_MARK", "args": args}}
+                        part = {"functionCall": {"name": "search_web", "id": "PRIVATE_MARK",
+                                                 "args": {"query": "PRIVATE_MARK"}}}
                     else:
                         assert count == 2
                         check_media(request, [])
@@ -358,7 +362,7 @@ async def run(case):
                 elif "FIRST_MARK" not in str(request["contents"]):
                     check_media(request, MEDIA[:2])
                 else:
-                    assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal", "denied", "forbidden")
+                    assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal", "denied")
                     check_media(request, [])
                 titles += 1
                 part = {"text": "Offline title"}
@@ -411,6 +415,8 @@ async def run(case):
         (home / path).write_text(contents)
     assert set(os.listdir(LAB / "bin")) == {"node", "agy", "python3"}
     env = {"HOME": str(home), "PATH": "/run/lab/bin", "FLEET_TEST_WASM": str(LAB), "CASE": case}
+    if neon:
+        env["NEON"] = "1"
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
         test = await asyncio.create_subprocess_exec(
             str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_process::agy::held_callback",
@@ -422,7 +428,7 @@ async def run(case):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
-        sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "forbidden", "cold") else 1
+        sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "cold") else 1
         assert len({session for session, _ in prompts}) == sessions
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
         if case in ("ready", "replace", "empty"):
@@ -442,8 +448,9 @@ async def run(case):
         await drained()
 
 
-asyncio.run(run("task-neon" if (LAB / "neon").exists() else "task"))
+for case in DISABLED:
+    asyncio.run(run(case, neon=(LAB / "neon").exists()))
 if (LAB / "neon").exists():
-    asyncio.run(run("parallel"))
-for case in ("forbidden", "denied", "empty", "journal", "changed", "missing", "search", "ready", "replace", "steer", "held", "turns", "cold"):
+    asyncio.run(run("parallel", neon=True))
+for case in ("denied", "empty", "journal", "changed", "missing", "search", "ready", "replace", "steer", "held", "turns", "cold"):
     asyncio.run(run(case))
