@@ -863,6 +863,27 @@ test('a crash during an unverified native tool denial still requires reconciliat
   assert.deepEqual(prompts, []);
 });
 
+test('a saved list_resources reset is not proof of a hook denial', async t => {
+  const { send, prompts } = client(t);
+  const ready = await send({ checkpoint: 'imported', messages: [message('original')] });
+  const request = { checkpoint: { native: ready.token } };
+  const reason = 'disallowed native tool at tool_call: list_resources';
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    this.unverified(true);
+    throw new Stall(reason);
+  });
+  const reset = await send(request);
+  assert.deepEqual(reset, { type: 'reset', reason });
+  assert.deepEqual(await send(request), reset);
+  const next = { ...request, messages: [message('new')] };
+  assert.equal((await send(next)).type, 'stall');
+  const fresh = await send({ ...next, interrupts: 1, turnEnd: interrupted, history: '["interrupted"]' });
+  assert.equal(fresh.type, 'ready');
+  await send({ checkpoint: { native: fresh.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('new'));
+});
+
 test('an old intent needs the exact request before it can verify an interrupt', async t => {
   const { key, send } = client(t);
   const ready = await send({ checkpoint: 'imported', messages: [message('original')] });

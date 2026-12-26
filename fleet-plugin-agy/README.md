@@ -106,21 +106,26 @@ Fleet can still rebuild a checkpoint during [recovery](#lossy-recovery). This
 shortens Fleet history sent to the adapter, not the native session. Without
 periodic compaction, recovery may have to read more of the event log.
 
-## Native task management
+## Disabled native helpers
 
-In the offline fixture, stock 1.6.1, 1.6.3 and 1.6.4 declare `manage_task` even
-with `tools: []`. Fleet never grants it. The hook denies the call and directs
-the model to Fleet tools. agy returns the denial to the model in its own loop.
-Fleet emits no tool event or assistant notice for the denial and does not
-retry the prompt. A Fleet alias `manage_task` still requires a separate
-`mcp_fleet_manage_task` callback.
+In the offline fixture, stock 1.6.1, 1.6.3 and 1.6.4 can declare `manage_task`,
+`list_resources` and `read_resource` even with native tools disabled. Fleet
+never grants these helpers or exposes MCP resources. `PreToolUse` denies
+such calls and directs the model to Fleet tools. agy returns the denial to
+the model in its own loop. Fleet emits no tool event or assistant notice for
+the denial and does not retry the prompt. A same-name Fleet alias still
+requires its own `mcp_fleet_` hook and callback.
 
-Before accepting another tool or completing the turn, Fleet requires a
-matching hook and ACP announcement by ID and input, then the exact failed
-update confirming the hook denial. Success, any other failure, missing
-evidence or overlapping tools still stall the job. Other disallowed tools,
-including resource helpers, still stall. Upgrading does not replay an
-[already stalled turn](#when-recovery-stalls).
+Before accepting another tool or completing the turn, Fleet requires the
+hook and ACP announcement to match by name, ID and stock input, then the
+exact failed ACP update confirming that denial. Success, any other failure,
+missing evidence, overlapping tools and other disallowed native calls still
+stall the job.
+
+An older `disallowed native tool at tool_call: list_resources` reset records
+an unverified announcement, not a hook denial or outcome. Upgrading or
+resuming cannot establish what ran. [Check effects, interrupt the stalled
+turn and send a new request](#when-recovery-stalls).
 
 ### Server restart notices
 
@@ -717,14 +722,14 @@ conflicting personal settings and a personal `fleet` profile. They check that
 the personal files survive unchanged and the model sees Fleet's system prompt
 and tool set. They exercise search denial and opt-in, Google grounding delegation
 and a same-name Fleet callback on `gemini-3.1-pro`, plus concurrent searches on
-`gemini-4-neon` / `medium` with 1.6.3 and 1.6.4. They check that a native `manage_task`
-denial reaches the model before a same-name Fleet callback, an answer and a
-follow-up on 3.1 Pro (1.6.1) and Neon (1.6.3 and 1.6.4). The Neon fixture
+`gemini-4-neon` / `medium` with 1.6.3 and 1.6.4. For each disabled native helper
+they check that the denial reaches the model before a same-name Fleet callback,
+an answer and a follow-up on 3.1 Pro (1.6.1) and Neon (1.6.3 and 1.6.4). The Neon fixture
 observes a restart notice in Gemini `contents` on both a client follow-up
 and a queued tool-only turn. It checks that `systemInstruction` includes
 the guidance once, even when resuming a session created without it.
-A disabled search and an unsupported resource helper must both stall without
-assistant text and allow a fresh prompt with bounded history after an interrupt.
+A disabled search must stall without assistant text and allow a fresh prompt
+with bounded history after an interrupt.
 No real account is used. The workspace
 `PATH` contains only Node, Python and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings

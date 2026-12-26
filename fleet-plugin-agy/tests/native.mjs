@@ -176,16 +176,22 @@ function searchJob(webSearch) {
   return { job, guard, call };
 }
 
-const task = {
-  sessionUpdate: 'tool_call', name: 'manage_task', toolCallId: 'one', kind: 'other', title: 'Run manage_task',
-  status: 'in_progress', args: { Action: 'list' }, rawInput: { Action: 'list' },
-};
-const reason = 'manage_task is unavailable. Continue without it. Use Fleet tools if available.';
-const text = `tool call denied by pre-tool hook: ${reason}`;
-const denied = {
-  ...task, sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: text,
-  content: [{ type: 'content', content: { type: 'text', text } }],
-};
+function helper(name, args) {
+  const read = name === 'read_resource';
+  const call = {
+    sessionUpdate: 'tool_call', name, toolCallId: 'one', args, rawInput: args, status: 'in_progress',
+    kind: read ? 'read' : 'other', title: read ? `Resource ${args?.Uri ?? ''}` : `Run ${name}`,
+  };
+  const reason = `${name} is unavailable. Continue without it. Use Fleet tools if available.`;
+  const text = `tool call denied by pre-tool hook: ${reason}`;
+  const denied = {
+    ...call, sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: text,
+    content: [{ type: 'content', content: { type: 'text', text } }],
+  };
+  return { call, reason, denied };
+}
+
+const { call: task, reason, denied } = helper('manage_task', { Action: 'list' });
 
 test('manage_task requires the matching hook denial before another tool can run', () => {
   const { job, guard, call } = searchJob(true);
@@ -219,6 +225,40 @@ test('a failed manage_task update alone is not proof of denial', () => {
     assert.throws(() => job.observe({ ...denied, ...change }), /unverified/);
   }
   assert.equal(job.observe(denied), undefined);
+});
+
+test('resource helpers cannot share denial evidence even with identical IDs and inputs', () => {
+  const { job, guard } = searchJob();
+  const args = { ServerName: 'fleet' };
+  const list = helper('list_resources', args);
+  const read = helper('read_resource', args);
+  assert.deepEqual(guard('list_resources', args), { decision: 'deny', reason: list.reason });
+  assert.throws(() => job.observe(read.call), /mismatched/);
+  job.observe(list.call);
+  assert.throws(() => job.observe(read.denied), /unverified/);
+  assert.throws(() => job.observe({ ...list.denied, status: 'completed' }), /unverified/);
+  assert.equal(job.observe(list.denied), undefined);
+
+  assert.throws(() => job.observe({ ...read.call, title: 'Resource PRIVATE' }),
+    { message: 'unexpected agy read_resource announcement' });
+  job.observe(read.call);
+  assert.throws(() => job.observe(read.denied), /unverified/);
+  assert.throws(() => guard('list_resources', args), /mismatched/);
+  assert.deepEqual(guard('read_resource', args), { decision: 'deny', reason: read.reason });
+  assert.equal(job.observe(read.denied), undefined);
+});
+
+test('only stock resource inputs qualify for a verified denial', () => {
+  for (const [name, args] of [
+    ['list_resources', {}], ['list_resources', { ServerName: '' }],
+    ['list_resources', { ServerName: 'fleet', Uri: 'PRIVATE' }],
+    ['read_resource', { Uri: 1 }], ['read_resource', { uri: 'PRIVATE' }],
+    ['read_resource', []], ['read_resource', null],
+  ]) {
+    const { job, guard } = searchJob();
+    assert.throws(() => guard(name, args), { message: `disallowed native tool at PreToolUse: ${name}` });
+    assert.throws(() => job.observe(helper(name, args).call), { message: `disallowed native tool at tool_call: ${name}` });
+  }
 });
 
 test('native search requires a matching hook and cannot authorize a same-name Fleet tool', () => {
