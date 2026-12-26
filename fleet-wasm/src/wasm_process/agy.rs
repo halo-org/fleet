@@ -605,16 +605,16 @@ async fn check_retries(
         MessageOrigin::Client,
         vec![ContentBlock::Text("queued after interruption".into())],
     )];
-    for (ctx, delta, expected) in [
-        (&changed, &[][..], "changed"),
-        (context, &input[..], "divergent"),
-    ] {
+    for (ctx, delta) in [(&changed, &[][..]), (context, &input[..])] {
         let error = models
             .generate(ctx, Some(&previous), delta)
             .try_collect::<Vec<_>>()
             .await
             .unwrap_err();
-        assert!(error.to_string().contains(expected), "{error:?}");
+        assert!(
+            error.to_string().contains("stale or divergent"),
+            "{error:?}"
+        );
     }
     previous.token = "stale".into();
     let error = models
@@ -1068,7 +1068,9 @@ async fn held_callback() {
             EventPayload::ModelResponse(_), EventPayload::ToolResult(result), EventPayload::Compaction(_),
             EventPayload::Compaction(rebuilt), EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer),
             EventPayload::TurnEnd(TurnEnd::Completed)]
-            if matches!(rebuilt.input.as_slice(), [ModelInput::Compaction(..), ModelInput::ToolResult(saved)] if saved == result)
+            if matches!(rebuilt.input.as_slice(), [ModelInput::User(..), ModelInput::Assistant(..),
+                ModelInput::Assistant(_, call), ModelInput::ToolResult(saved)]
+                if saved == result && matches!(call.last(), Some(ModelOutput::ToolCall(tool)) if tool.id == saved.call_id))
                 && matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)])
                 && answer.output.first() == Some(&ModelOutput::Text("RECOVERED".into())));
         return;
