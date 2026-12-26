@@ -467,7 +467,11 @@ fn only_the_held_result_answers_the_callback_regardless_of_arrival_order() {
             .unwrap()
             .contains(r#""id":"async""#)
     );
-    assert_eq!(request.to_string().matches("receipt").count(), 3);
+    assert_eq!(request["lineage"]["result"]["id"], "old");
+    assert_eq!(
+        request["messages"].to_string().matches("receipt").count(),
+        2
+    );
     let compacted = crate::history::compact("agy:test", "native", None, input).unwrap();
     assert_eq!(encode(&context(), &compacted).unwrap(), request);
 }
@@ -646,7 +650,7 @@ fn a_replacement_ready_after_a_call_restores_the_receipt_not_the_original_reques
 type SendRequest<'a> =
     dyn FnMut(Option<ModelContinuation>, &[ModelInput]) -> Result<Chunk, crate::ModelsError> + 'a;
 
-fn with_worker(args: &[&str], run: impl FnOnce(&mut SendRequest<'_>)) {
+fn with_worker(args: &[&str], context: &ModelContext, run: impl FnOnce(&mut SendRequest<'_>)) {
     use std::{
         io::{BufRead as _, BufReader, Write as _},
         process::{Command, Stdio},
@@ -659,9 +663,8 @@ fn with_worker(args: &[&str], run: impl FnOnce(&mut SendRequest<'_>)) {
         .spawn()
         .unwrap();
     let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
-    let context = context();
     run(&mut |previous, input| {
-        let request = crate::request::encode(&context, "agy:test", previous, input)
+        let request = crate::request::encode(context, "agy:test", previous, input)
             .now_or_never()
             .unwrap()?;
         let stdin = worker.stdin.as_mut().unwrap();
@@ -670,7 +673,12 @@ fn with_worker(args: &[&str], run: impl FnOnce(&mut SendRequest<'_>)) {
         let line = output.next().unwrap().unwrap();
         let mut response = Response::default();
         if !line.is_empty() {
-            response.push(line.as_bytes(), &context.tools, "agy:test", "native")?;
+            response.push(
+                line.as_bytes(),
+                &context.tools,
+                "agy:test",
+                &context.model.name,
+            )?;
         }
         response.finish()
     });
@@ -693,13 +701,95 @@ fn commit(input: &mut Vec<ModelInput>, chunk: Chunk) -> ModelContinuation {
 
 #[test]
 #[ignore = "requires Node 24+ and Unix sockets"]
+fn encoded_tool_input_recovers_a_2126400_callback_after_a_prompt_edit() {
+    let mut context = context();
+    context.system_prompt = "Current prompt".into();
+    context.model.name = "gemini-4-neon".into();
+    context.tools.remove(0);
+    let [tool] = context.tools.as_mut_slice() else {
+        panic!()
+    };
+    tool.key = ToolKey::Tool("write".into());
+    let provenance = ModelProvenance {
+        model_id: context.model.name.clone(),
+        ..provenance()
+    };
+    let id = "a".repeat(32);
+    let token = "agy:78dc67b46bfaac6749af273e383f884f80e30cd521feff5bb882418315c14595";
+    let session = "12345678-1234-4567-8899-123456789012";
+    let previous = ModelContinuation {
+        token: token.into(),
+        provenance: provenance.clone(),
+    };
+    let mut history = vec![
+        user("write once"),
+        ModelInput::Assistant((
+            provenance.clone(),
+            vec![ModelOutput::Opaque(session.into())],
+        )),
+        ModelInput::Assistant((
+            provenance,
+            vec![
+                ModelOutput::Opaque(token.into()),
+                ModelOutput::ToolCall(ToolCall {
+                    id: id.clone(),
+                    tool: tool.key.clone(),
+                    input: r#"{"n":2}"#.into(),
+                    is_async: false,
+                }),
+            ],
+        )),
+    ];
+    let delta = [
+        tool_message(&id),
+        ModelInput::ToolResult(result(&id)),
+        user("then report"),
+    ];
+    history.extend_from_slice(&delta);
+    with_worker(&["tests/edited.mjs"], &context, |send| {
+        let request = send(Some(previous.clone()), &delta).unwrap_err();
+        assert_matches!(request.kind, ModelsErrorKind::InvalidContinuation);
+        assert!(request.message.contains("held callback"));
+        let compacted = [&[old_compacted_call(token, &id)][..], &delta].concat();
+        let error = send(None, &compacted).unwrap_err();
+        assert_matches!(error.kind, ModelsErrorKind::InvalidCompaction);
+        let mut divergent = history.clone();
+        let [_, _, ModelInput::Assistant((_, output)), ..] = divergent.as_mut_slice() else {
+            panic!()
+        };
+        let Some(ModelOutput::ToolCall(call)) = output.last_mut() else {
+            panic!()
+        };
+        call.tool = ToolKey::Tool("other".into());
+        let error = send(None, &divergent).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("mismatched original agy callback tool")
+        );
+        let error = send(None, &history).unwrap_err();
+        assert_matches!(error.recovery, Recovery::Unknown);
+        let ready = send(None, &history).unwrap();
+        let retry = send(Some(previous), &delta).unwrap();
+        assert_matches!((&ready, &retry), (Chunk::Yield(a), Chunk::Yield(b))
+            if a.continuation_token == b.continuation_token && matches!(a.output.as_slice(), [ModelOutput::Opaque(_)]));
+        let next = commit(&mut history, ready);
+        for _ in 0..2 {
+            let answer = send(Some(next.clone()), &[]).unwrap();
+            assert_matches!(answer, Chunk::ResponseEnd(_));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires Node 24+ and Unix sockets"]
 fn encoded_tool_input_recovers_after_worker_loss_without_an_interrupt() {
     for mode in ["prompt", "callback"] {
         for saved in ["pending", "reset", "shutdown", "pipe", "generic"] {
             if saved == "generic" && mode != "callback" {
                 continue;
             }
-            with_worker(&["tests/loss.mjs", mode, saved], |send| {
+            with_worker(&["tests/loss.mjs", mode, saved], &context(), |send| {
                 let mut history = vec![user("TASK_723_LOOKUP")];
                 let ready = send(None, &history).unwrap();
                 let mut previous = commit(&mut history, ready);
@@ -778,7 +868,7 @@ fn encoded_tool_input_recovers_after_interrupted_delivery() {
         } else {
             "prompt"
         };
-        with_worker(&["tests/encoded.mjs", mode], |send| {
+        with_worker(&["tests/encoded.mjs", mode], &context(), |send| {
             let mut history = Vec::new();
             if reply.is_none() {
                 history.extend([
@@ -896,9 +986,17 @@ fn tool_results_must_match_the_stored_agy_call() {
 
     let mut valid = input("held");
     valid.extend(next);
-    let mut saved = compact(valid).unwrap();
+    let saved = compact(valid).unwrap();
     let request = encode(&context(), &saved).unwrap();
     assert_eq!(request["turnEnd"]["call"], "held");
+    let mut saved = [
+        old_compacted_call("agy:call", "held"),
+        ModelInput::ToolResult(result("held")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("new"),
+    ];
+    let request = encode(&context(), &saved).unwrap();
+    assert_eq!(request["recovery"], json!({"compacted": true}));
     let ModelInput::Compaction((_, checkpoint)) = &mut saved[0] else {
         panic!("expected a compaction");
     };
@@ -916,6 +1014,52 @@ fn old_compacted_call(token: &str, id: &str) -> ModelInput {
             attestation: Some(format!("agy:call:{id}")),
         },
     ))
+}
+
+#[test]
+fn optional_lineage_cannot_crowd_out_a_live_callback() {
+    let large = "x".repeat(8 * 1024 * 1024);
+    let input = [
+        held_call("first"),
+        ModelInput::ToolResult(result("first")),
+        user(&large),
+        held_call("second"),
+        ModelInput::ToolResult(result("second")),
+        user(&large),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert!(request["lineage"].is_null());
+    assert_eq!(
+        request["messages"][0]["text"].as_str().unwrap().len(),
+        large.len()
+    );
+    assert_eq!(request["result"]["id"], "second");
+}
+
+#[test]
+fn a_compacted_follow_up_preserves_callback_evidence_through_an_interrupt() {
+    let compact = |input| crate::history::compact("agy:test", "native", None, input).unwrap();
+    let mut input = compact(vec![ModelInput::Assistant((
+        provenance(),
+        vec![ModelOutput::Opaque("agy:prior".into())],
+    ))]);
+    input.extend([
+        ModelInput::TurnEnd(TurnEnd::Completed),
+        user("follow up"),
+        held_call("held"),
+        ModelInput::ToolResult(result("held")),
+    ]);
+    let active = encode(&context(), &input).unwrap();
+    assert_eq!(
+        active["lineage"]["checkpoint"],
+        json!({"native":"agy:prior"})
+    );
+    assert_eq!(active["lineage"]["messages"][0]["text"], "follow up");
+    input.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), user("new")]);
+    let interrupted = encode(&context(), &compact(input)).unwrap();
+    assert_eq!(interrupted["lineage"], active["lineage"]);
+    assert_eq!(interrupted["recovery"]["call"]["id"], "held");
+    assert!(interrupted["result"].is_null());
 }
 
 #[test]

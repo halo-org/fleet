@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -40,6 +40,22 @@ function executable() {
   const path = ['agy', 'antigravity'].flatMap(name => dirs.map(dir => join(dir, name))).find(existsSync);
   if (!path) throw new Error('agy not installed on trusted PATH');
   return realpathSync(path);
+}
+
+// A pre-upgrade callback has only a scope digest and an index. This is a
+// candidate for checking that digest, never configuration for a new job.
+export function savedProfile(root) {
+  const path = join(root, 'work/.agents/agents/fleet.md');
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  check(file?.isFile() && file.size <= 2 * LIMIT, 'missing or invalid saved agy profile');
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path));
+  for (const webSearch of [false, true]) {
+    const header = profile(webSearch);
+    if (text.startsWith(header) && text.endsWith('\n') && text.length > header.length) {
+      return { system: text.slice(header.length, -1), webSearch };
+    }
+  }
+  throw new Stall('unknown saved agy profile');
 }
 
 function configure(root, { system, tools, webSearch }) {
