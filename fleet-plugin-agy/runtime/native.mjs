@@ -9,6 +9,10 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, Stall } from './io.mjs';
 
 const taskDenial = 'manage_task is unavailable. Continue without it. Use Fleet tools if available.';
+const taskGuidance = 'Fleet: Server restart notices from agy apply only to agy-native tasks (manage_task is disabled). ' +
+  'They are never evidence that Fleet or MCP work stopped, including Code Mode tasks and background subagents. ' +
+  'Before restarting, use authoritative read-only status or receipts to confirm a restart is needed. ' +
+  'Never use cancel as a probe or duplicate work. If unsure, ask instead of relaunching.';
 const shutdownSignals = ['SIGKILL', 'SIGTERM', 'SIGINT', 'SIGHUP'];
 const metadataUpdates = ['available_commands_update', 'session_info_update', 'config_option_update'];
 
@@ -164,17 +168,21 @@ export class Job {
       'unsupported agy ACP server');
     const capabilities = init.agentCapabilities;
     const resumeSession = capabilities?.sessionCapabilities?.resume;
+    const antigravity = capabilities?._meta?.antigravity;
     check(resumeSession && typeof resumeSession === 'object' && !Array.isArray(resumeSession) &&
-      capabilities._meta?.antigravity?.turnUsage === true, 'unsupported agy ACP capabilities');
+      antigravity?.turnUsage === true && antigravity.systemPrompt?.append === true, 'unsupported agy ACP capabilities');
     check(Array.isArray(init.authMethods) && init.authMethods.some(method => method?.id === 'oauth-personal'),
       'unsupported agy native login');
     this.capabilities = capabilities.promptCapabilities;
     this.session = resume;
-    const params = { cwd: this.cwd, mcpServers: [] };
+    const params = {
+      cwd: this.cwd, mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: taskGuidance } } },
+    };
     if (this.tools.size) {
       const args = [join(import.meta.dirname, 'relay.mjs'), this.socket];
       params.mcpServers.push({ name: 'fleet', command: process.execPath, args, env: [] });
-      params._meta = { antigravity: { eagerMcpServers: ['fleet'] } };
+      params._meta.antigravity.eagerMcpServers = ['fleet'];
     }
     if (resume) params.sessionId = resume;
     const opened = await setup(2, resume ? 'session/resume' : 'session/new', params);

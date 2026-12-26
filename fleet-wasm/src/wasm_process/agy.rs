@@ -882,7 +882,11 @@ async fn check_native_tools(store: &Store, agent_id: AgentId, case: &str) {
 
     let message = Message {
         id: 2.into(),
-        origin: MessageOrigin::Client,
+        origin: if case == "parallel" {
+            MessageOrigin::ToolCall("background".into())
+        } else {
+            MessageOrigin::Client
+        },
         mode: MessageMode::Queue,
         content: vec![ContentBlock::Text("FOLLOW_UP".into())],
     };

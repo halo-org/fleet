@@ -41,7 +41,7 @@ for a title. That extra request is not included in reported prompt usage.
 - Supply Node 24+ (`node`), Python 3.8+ (`python3` with `fcntl` and `ctypes`)
   and a verified, unmodified Linux x64 CLI (`agy` or `antigravity`) on a
   trusted absolute `PATH`. Keep them immutable. Stock
-  1.6.1 and 1.6.3 are tested below. Verify a new build before rollout. The
+  1.6.1, 1.6.3 and 1.6.4 are tested below. Verify a new build before rollout. The
   runtime checks the protocol and behavior, not a CLI version string.
   Allow `node --input-type=module -e` with the component's bootstrap and relay
   programs in the same writable private root. Do not inherit Node options,
@@ -108,7 +108,7 @@ periodic compaction, recovery may have to read more of the event log.
 
 ## Native task management
 
-In the offline fixture, stock 1.6.1 and 1.6.3 declare `manage_task` even
+In the offline fixture, stock 1.6.1, 1.6.3 and 1.6.4 declare `manage_task` even
 with `tools: []`. Fleet never grants it. The hook denies the call and directs
 the model to Fleet tools. agy returns the denial to the model in its own loop.
 Fleet emits no tool event or assistant notice for the denial and does not
@@ -121,6 +121,25 @@ update confirming the hook denial. Success, any other failure, missing
 evidence or overlapping tools still stall the job. Other disallowed tools,
 including resource helpers, still stall. Upgrading does not replay an
 [already stalled turn](#when-recovery-stalls).
+
+### Server restart notices
+
+For a follow-up turn Fleet starts a fresh `agy acp` process and normally
+resumes the conversation. Mid-turn steering stays in the running process.
+On resume, stock agy can add a `<SYSTEM_MESSAGE>` saying that a server
+restart stopped all subagents and background tasks. This concerns only
+agy-native tasks. It says nothing about Fleet or MCP work, including Code
+Mode tasks and background subagents. Check authoritative read-only status
+or receipts before restarting. Never probe with `cancel`. If the outcome
+is unclear, ask rather than duplicate work.
+
+We found no supported switch to suppress this notice. Fleet appends the
+above guidance to the model's system instructions via ACP
+`_meta.antigravity.systemPrompt.append` on both `session/new` and
+`session/resume`. A resumed session can retain its original agent profile,
+so changing `fleet.md` alone would miss existing conversations. This does
+not filter history, change the role or start a new session. The notice is
+still visible to the model. Instructions cannot enforce deduplication.
 
 ## Web search
 
@@ -269,8 +288,9 @@ new yield budget. A non-progressing provider can starve queued input.
    one request and streams newline-delimited frames. A successful exit and a
    complete terminal frame are both required. The worker outlives the relay and
    generation instance. It requires the Antigravity ACP server, protocol 1,
-   session resume and Antigravity turn usage. With empty client capabilities,
-   it opens `session/new` or `session/resume`, then reapplies and verifies the
+   session resume, turn usage and support for appending system instructions.
+   With empty client capabilities, it opens `session/new` or `session/resume`,
+   then reapplies and verifies the
    model and optional thinking level with `session/set_config_option`.
    It grants no ACP permission requests. **Before the first `session/prompt`**, it saves the
    conversation ID and pending input. Fleet receives a `Yield` with the actual
@@ -686,6 +706,7 @@ verify() {
 }
 verify 1.6.1-5833254750781440 30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
 verify 1.6.3-6436761342181376 f54007ef7aaafea36535459780c4450f86bf37c402503a87d880363645400eab63fda19fcf2deb55e451bbf901968ece1590e648a91e43be3ac072314ce1104f
+verify 1.6.4-4620199824064512 ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
 ```
 
 Only use the launcher. It checks the executable digest, clears the environment,
@@ -696,11 +717,15 @@ conflicting personal settings and a personal `fleet` profile. They check that
 the personal files survive unchanged and the model sees Fleet's system prompt
 and tool set. They exercise search denial and opt-in, Google grounding delegation
 and a same-name Fleet callback on `gemini-3.1-pro`, plus concurrent searches on
-`gemini-4-neon` / `medium` with 1.6.3. They check that a native `manage_task`
+`gemini-4-neon` / `medium` with 1.6.3 and 1.6.4. They check that a native `manage_task`
 denial reaches the model before a same-name Fleet callback, an answer and a
-follow-up on 3.1 Pro (1.6.1) and Neon (1.6.3). A disabled search and an unsupported
-resource helper must both stall without assistant text and allow a fresh
-prompt with bounded history after an interrupt. No real account is used. The workspace
+follow-up on 3.1 Pro (1.6.1) and Neon (1.6.3 and 1.6.4). The Neon fixture
+observes a restart notice in Gemini `contents` on both a client follow-up
+and a queued tool-only turn. It checks that `systemInstruction` includes
+the guidance once, even when resuming a session created without it.
+A disabled search and an unsupported resource helper must both stall without
+assistant text and allow a fresh prompt with bounded history after an interrupt.
+No real account is used. The workspace
 `PATH` contains only Node, Python and the stock CLI. No staged runtime files or running
 worker are provided. A test-only Node preload injects dummy-key Gemini settings
 at subprocess launch. The fixture observes mock SSE requests. It runs
