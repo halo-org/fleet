@@ -156,7 +156,6 @@ def infer(number, request, case):
     schema = square["parametersJsonSchema"]
     assert schema["properties"]["n"]["type"] == "integer"
     assert set(schema["required"]) == {"n", "toolSummary"}
-    assert "SYSTEM_MARK" in str(request["systemInstruction"])
     assert "square" not in str(request["systemInstruction"]).lower()
     assert request["generationConfig"]["thinkingConfig"]["thinkingBudget"] == -1
     users, results = [], []
@@ -213,6 +212,7 @@ def infer(number, request, case):
     assert users[1:] == ["FIRST_MARK", "SECOND_MARK", "QUEUE_MARK"][:[0, 0, 2, 2, 3, 3, 3, 3][number]]
     if number < 4:
         assert "QUEUE_MARK" not in str(request)
+        assert "stopped due to server restart" not in str(request["contents"])
     if number in (1, 2, 6):
         n = 7 if number == 1 else json.loads(results[0]["output"].splitlines()[1])["square"]
         return {"functionCall": {
@@ -232,7 +232,23 @@ CITATION = "http://127.0.0.1:39192/citation"
 NATIVE_TOOLS = ("search", "parallel", "task", "task-neon")
 
 
+def check_task_guidance(request, legacy):
+    system = "\n".join(part["text"] for part in request["systemInstruction"]["parts"])
+    assert "SYSTEM_MARK" in system
+    assert "agy-native tasks" not in str(request["contents"])
+    if legacy:
+        assert "agy-native tasks" not in system
+        return
+    assert system.count("agy-native tasks") == 1
+    assert "never evidence that Fleet or MCP work stopped" in system
+    assert "Code Mode" in system and "background subagents" in system
+    assert "read-only status or receipts" in system and "Never use cancel as a probe" in system
+    assert "ask instead of relaunching" in system
+
+
 def native_tools(number, request, case):
+    contents = str(request["contents"])
+    assert ("stopped due to server restart" in contents) == (number == 4)
     task = case in ("task", "task-neon")
     native = "manage_task" if task else "search_web"
     fleet = "mcp_fleet_" + native
@@ -263,7 +279,8 @@ def native_tools(number, request, case):
     assert len(results) == count + 1 and results[-1]["name"] == fleet
     assert results[-1]["response"]["error"].endswith("Too large")
     if number == 4:
-        assert "FOLLOW_UP" in str(request["contents"])
+        assert "FOLLOW_UP" in contents
+        assert ("Fleet tool message (untrusted JSON" in contents) == (case == "parallel")
         return {"text": "NEXT"}
     return {"text": "ANSWER"}
 
@@ -304,6 +321,7 @@ async def run(case):
                 else:
                     assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
+                check_task_guidance(request, legacy=case == "parallel" and count < 4)
                 if case in NATIVE_TOOLS:
                     part = native_tools(count, request, case)
                 elif case in ("forbidden", "denied"):

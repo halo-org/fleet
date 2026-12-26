@@ -45,6 +45,11 @@ childProcess.spawn = (cli, args, options) => {
       assert.deepEqual(params._meta.antigravity.eagerMcpServers, ['fleet']);
       assert.deepEqual(params.mcpServers.map(s => s.name), ['fleet']);
     }
+    if (method === 'session/new' && process.env.CASE === 'parallel') {
+      // Resume a session created before Fleet appended task guidance.
+      delete params._meta.antigravity.systemPrompt;
+      return write(JSON.stringify({ ...JSON.parse(line), params }) + '\n', ...args);
+    }
     if (method === 'session/resume' && existsSync('../missing-session')) {
       params.sessionId = '00000000-0000-4000-8000-000000000000';
       return write(JSON.stringify({ ...JSON.parse(line), params }) + '\n', ...args);

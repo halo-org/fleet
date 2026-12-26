@@ -11,7 +11,7 @@ const init = {
   authMethods: [{ id: 'oauth-personal' }],
   agentCapabilities: {
     sessionCapabilities: { resume: {} },
-    _meta: { antigravity: { turnUsage: true } },
+    _meta: { antigravity: { turnUsage: true, systemPrompt: { append: true } } },
   },
 };
 
@@ -68,6 +68,7 @@ test('reject incompatible ACP servers before opening a session', async () => {
     { ...init, protocolVersion: 2 },
     { ...init, agentInfo: { name: 'other', version: '1.6.3' } },
     { ...init, agentCapabilities: { ...init.agentCapabilities, sessionCapabilities: {} } },
+    { ...init, agentCapabilities: { ...init.agentCapabilities, _meta: { antigravity: { turnUsage: true } } } },
     { ...init, agentCapabilities: { ...init.agentCapabilities, _meta: {} } },
   ]) {
     await rejectSetup(hello, /unsupported agy ACP/);
