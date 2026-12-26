@@ -28,7 +28,7 @@ function client(t) {
   const agent = randomUUID();
   const key = createHash('sha256').update(`["test", "${agent}"]`).digest('hex');
   const prompts = [];
-  const context = { provider: 'test', agent, tools: [{ index: 1, key: ['write'], mcp: { name: 'write' } }] };
+  const context = { provider: 'test', agent, model: 'native', tools: [{ index: 1, key: ['write'], mcp: { name: 'write' } }] };
   t.mock.method(Job.prototype, 'start', async function (session) {
     this.session = session ?? randomUUID();
     this.exited = new Promise(resolve => { this.close = resolve; });
@@ -504,6 +504,145 @@ test('a matching result continues once in a fresh session with Fleet history and
   assert.doesNotMatch(prompts[0], /<\/USER_REQUEST>|Do not resume/);
   assert.ok(prompts[0].endsWith('\n\nthen report'));
   assert.equal(Job.prototype.advance.mock.callCount(), 2);
+});
+
+async function editedCallback(t) {
+  const fixture = await callback(t, 'a'.repeat(32));
+  const { context, delta } = fixture;
+  const old = Job.prototype.start.mock.calls[0].this;
+  const current = { ...context, system: 'current', role: '{"revision":2}', model: 'new', thoughtLevel: 'high', tools: [
+    { ...context.tools[0], index: 0 }, { index: 1, key: ['other'], mcp: { name: 'other' } },
+  ] };
+  const request = { ...delta, context: current, messages: [notice, message('report')] };
+  const lineage = { model: context.model, checkpoint: { ready: old.session }, interrupts: 0,
+    messages: [], turnEnd: null, result: null };
+  const call = { id: delta.result.id, key: ['write'], arguments: '{"n":2}', client: true };
+  const replay = { ...request, history: '[{"user":"first"},"tool_activity"]', lineage, recovery: { call } };
+  return { ...fixture, old, request, replay };
+}
+
+for (const lost of [false, true]) {
+  test(`an edited role replaces a ${lost ? 'lost' : 'live'} callback without using its old catalog position`, async t => {
+    const { send, request, replay, old, prompts, socket } = await editedCallback(t);
+    const close = t.mock.method(old, 'close');
+    if (lost) socket.writable = false;
+    assert.equal((await send(request)).type, 'invalid_continuation');
+    assert.equal((await send({ ...replay, recovery: { compacted: true } })).type, 'invalid_compaction');
+    assert.equal((await send({ ...replay, result: { ...request.result, error: true } })).type, 'stall');
+    const ready = await send(replay);
+    assert.equal(ready.type, 'ready');
+    assert.equal(close.mock.callCount(), 1);
+    assert.deepEqual(await send(request), ready);
+    assert.deepEqual(await send(replay), ready);
+    assert.equal((await send({ ...replay, lineage: null })).type, 'stall');
+    const fresh = Job.prototype.start.mock.calls[1];
+    assert.equal(fresh.arguments[0], null);
+    assert.deepEqual(fresh.this.context, request.context);
+    const next = { context: request.context, checkpoint: { native: ready.token } };
+    const answer = await send(next);
+    assert.deepEqual(await send(next), answer);
+    assert.deepEqual(Job.prototype.advance.mock.calls.map(c => c.arguments[0]), [null, null]);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /"tool":"write".*receipt/);
+    assert.doesNotMatch(prompts[0], /other|</);
+    assert.ok(prompts[0].endsWith(`${notice.text}\n\nClient message:\nreport`));
+  });
+}
+
+test('a second role edit can discard the prepared receipt but cannot submit it without the tool', async t => {
+  const { send, request, replay, prompts } = await editedCallback(t);
+  assert.equal((await send(request)).type, 'invalid_continuation');
+  const media = [{ type: 'image' }];
+  const badSteer = await send({ checkpoint: request.checkpoint, result: request.result, messages: [{ text: 'steer', media }] });
+  assert.match(badSteer.message, /steering only supports text/);
+  const wrong = await send({ checkpoint: request.checkpoint, result: { id: 'other' } });
+  assert.match(wrong.message, /mismatched/);
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  const context = { ...request.context, tools: [] };
+  const blocked = await send({ context, checkpoint: { native: ready.token } });
+  assert.match(blocked.message, /unknown committed agy tool/);
+  const next = { context, checkpoint: request.checkpoint, interrupts: 1,
+    turnEnd: { ...interrupted, call: request.result.id }, messages: [message('start over')] };
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  const replacement = await send({ ...next, history: '[{"user":"first"},"tool_activity","interrupted"]' });
+  assert.equal(replacement.type, 'ready');
+  await send({ context, checkpoint: { native: replacement.token } });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('start over'));
+  assert.doesNotMatch(prompts[0], /receipt|report/);
+});
+
+test('context drift cannot override conflicting callback evidence', async t => {
+  const { send, key, replay, old } = await editedCallback(t);
+  const close = t.mock.method(old, 'close');
+  const { lineage, context, recovery: { call } } = replay;
+  const path = `${key}.json`;
+  const original = readFileSync(path);
+  const state = JSON.parse(original);
+  for (const change of [
+    { request: 'b'.repeat(64) }, { unverified: true }, { replaces: null }, { callbackProof: null },
+    { replaces: { ...state.replaces, token: 'c'.repeat(64) } },
+  ]) {
+    const saved = JSON.stringify({ ...state, ...change });
+    writeFileSync(path, saved);
+    assert.equal((await send(replay)).type, 'stall');
+    assert.equal(readFileSync(path, 'utf8'), saved);
+  }
+  writeFileSync(path, original);
+  writeFileSync(`${key}.delivery`, 'd'.repeat(64));
+  assert.equal((await send(replay)).type, 'stall');
+  writeFileSync(`${key}.delivery`, 'pending');
+  for (const change of [
+    { checkpoint: { native: 'agy:' + 'e'.repeat(64) } }, { interrupts: 1 }, { result: null },
+    { result: { ...replay.result, id: 'other' } }, { context: { ...context, tools: [context.tools[1]] } },
+    { lineage: null }, { lineage: { ...lineage, checkpoint: { ready: randomUUID() } } },
+    { lineage: { ...lineage, messages: [notice] } }, { recovery: null },
+    ...[{ key: ['other'] }, { arguments: '{"n":3}' }, { id: 'other' }].map(edit => ({ recovery: { call: { ...call, ...edit } } })),
+  ]) assert.equal((await send({ ...replay, ...change })).type, 'stall');
+  assert.deepEqual(readFileSync(path), original);
+  assert.equal(close.mock.callCount(), 0);
+  assert.equal(Job.prototype.advance.mock.callCount(), 1);
+  old.close();
+});
+
+test('a second call needs the exact input that produced it, not just the prior token', async t => {
+  const { send, delta, context, prompts } = await callback(t, 'a'.repeat(32));
+  const id = 'b'.repeat(32);
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    const call = { id, index: 1, input: { n: 3 } };
+    this.pending = { call, socket: { writable: true } };
+    return { blocks: [], call };
+  });
+  const second = await send(delta);
+  const lineage = { ...delta, model: context.model, interrupts: 0, turnEnd: null, messages: [] };
+  const edited = { ...context, webSearch: true };
+  const replay = { checkpoint: { native: second.token }, context: edited, lineage,
+    history: '[{"user":"first"},"tool_activity","tool_activity"]', result: { ...delta.result, id, text: 'last' },
+    recovery: { call: { id, key: ['write'], arguments: '{"n":3}', client: true } } };
+  const changed = { ...lineage, result: { ...delta.result, text: 'different' } };
+  assert.equal((await send({ ...replay, lineage: changed })).type, 'stall');
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  await send({ context: edited, checkpoint: { native: ready.token } });
+  assert.match(prompts[0], /"output":"last"/);
+  assert.doesNotMatch(prompts[0], /receipt|different/);
+});
+
+test('an interrupt with edited permissions discards the verified result and only starts new work', async t => {
+  const { send, request, replay, prompts } = await editedCallback(t);
+  const context = { ...request.context, tools: [] };
+  const next = { context, checkpoint: request.checkpoint, interrupts: 1,
+    turnEnd: { ...interrupted, call: request.result.id }, messages: [message('fresh')] };
+  assert.equal((await send(request)).type, 'invalid_continuation');
+  assert.equal((await send({ ...next, turnEnd: interrupted })).type, 'stall');
+  assert.equal((await send(next)).type, 'invalid_continuation');
+  const ready = await send({ ...replay, ...next, result: null, history: '[{"user":"first"},"tool_activity","interrupted"]' });
+  assert.equal(ready.type, 'ready');
+  await send({ context, checkpoint: { native: ready.token } });
+  assert.deepEqual(Job.prototype.advance.mock.calls.map(c => c.arguments[0]), [null, null]);
+  assert.match(prompts[0], /"interrupted".*\nEnd of history\. Current user request:\n\nfresh$/);
+  assert.doesNotMatch(prompts[0], /receipt|report|status/);
 });
 
 test('legacy callbacks bind a tokenless rebuild to the validated result', async t => {

@@ -27,7 +27,9 @@ enum Frame {
         call: Option<Call>,
         usage: Usage,
     },
-    InvalidContinuation,
+    InvalidContinuation {
+        message: Option<String>,
+    },
     InvalidCompaction,
     Retry {
         message: String,
@@ -119,7 +121,13 @@ impl Response {
             continuation_token: Some(token),
         };
         match frame {
-            Frame::InvalidContinuation => return Err(crate::invalid_continuation()),
+            Frame::InvalidContinuation { message } => {
+                let mut error = crate::invalid_continuation();
+                if let Some(message) = message {
+                    error.message = message;
+                }
+                return Err(error);
+            }
             Frame::InvalidCompaction => return Err(crate::history::invalid_compaction()),
             Frame::Retry { message } => return Err(crate::error(message)),
             Frame::Stall { message } => return Err(crate::stall(message)),

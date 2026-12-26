@@ -14,6 +14,8 @@ use fleet_models::{ToolNameRules, ToolNames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+const LIMIT: usize = 16 * 1024 * 1024;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
@@ -87,12 +89,17 @@ pub async fn encode(
     };
     let callback = tools.callback.filter(|_| end.is_none());
     let (result, messages) = live_input(current, callback).await?;
-    let recovery = if end.is_none() && history.is_some() {
+    let lineage = if native && history.is_some() && call.is_some() {
+        callback_lineage(prefix, provider).await?
+    } else {
+        None
+    };
+    let recovery = if history.is_some() && (end.is_none() || (native && call.is_some())) {
         recovery_input(prefix, provider).await?
     } else {
         None
     };
-    Ok(json!({
+    let mut request = json!({
         "context": scope,
         "checkpoint": checkpoint,
         "turnEnd": end,
@@ -102,9 +109,101 @@ pub async fn encode(
         "history": history,
         "legacy": legacy,
         "recovery": recovery,
-    })
-    .to_string()
-    .into_bytes())
+        "lineage": lineage,
+    });
+    let mut bytes = request.to_string().into_bytes();
+    if bytes.len() > LIMIT {
+        // Optional evidence must not crowd out a request for an unchanged session.
+        let fields = request.as_object_mut().expect("agy request is an object");
+        fields.remove("lineage");
+        if end.is_some() {
+            fields.insert("recovery".into(), Value::Null);
+        }
+        bytes = request.to_string().into_bytes();
+        if bytes.len() > LIMIT {
+            return Err(crate::stall("agy input too large"));
+        }
+    }
+    Ok(bytes)
+}
+
+// Reconstruct the input that produced a held segment, not a prompt to submit.
+// A ready yield records the native session in history instead of its token.
+async fn callback_lineage(
+    prefix: &[ModelInput],
+    provider: &str,
+) -> Result<Option<Value>, ModelsError> {
+    let Some((ModelInput::Assistant((source, output)), before)) = prefix.split_last() else {
+        return Ok(None);
+    };
+    let [
+        blocks @ ..,
+        ModelOutput::Opaque(token),
+        ModelOutput::ToolCall(call),
+    ] = output.as_slice()
+    else {
+        return Ok(None);
+    };
+    if source.provider_id != provider
+        || call.is_async
+        || !token.starts_with("agy:")
+        || blocks
+            .iter()
+            .any(|block| matches!(block, ModelOutput::Opaque(_) | ModelOutput::ToolCall(_)))
+    {
+        return Ok(None);
+    }
+    let (_, remainder) = split_arguments(&call.input);
+    let (prior, delta) = crate::history::split(before);
+    match prior.last() {
+        Some(ModelInput::Assistant((previous, _)))
+            if previous.provider_id == provider && previous.model_id == source.model_id => {}
+        Some(ModelInput::Compaction((previous, _))) if previous.provider_id == provider => {}
+        _ => return Ok(None),
+    }
+    let checkpoint = if let Some(session) = crate::history::ready_session(prior) {
+        Checkpoint::Ready(session.into())
+    } else {
+        crate::history::checkpoint(prior, provider)?
+    };
+    let tools = crate::history::tool_input(prior, delta, true)?;
+    let call = tools
+        .callback
+        .as_ref()
+        .map(|call| call.result.call_id.as_str());
+    let (end, current) = current_turn(delta, provider, call)?;
+    // Historical attachments can already be gone. Do not fetch them to
+    // produce optional evidence for a different generation.
+    if current.iter().any(|item| {
+        let content = match item {
+            ModelInput::User((_, content)) => content,
+            ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) => {
+                &result.output.content
+            }
+            _ => return false,
+        };
+        content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Attachment(_)))
+    }) {
+        return Ok(None);
+    }
+    let (result, messages) = live_input(current, tools.callback.filter(|_| end.is_none())).await?;
+    Ok(Some(json!({
+        "model": source.model_id,
+        "argumentsTail": remainder,
+        "checkpoint": checkpoint,
+        "interrupts": crate::history::interrupts(delta),
+        "turnEnd": end,
+        "result": result,
+        "messages": messages,
+    })))
+}
+
+// Keep the existing prompt excerpt and recovery digest. Only verification
+// needs the rest of the arguments.
+const fn split_arguments(input: &str) -> (&str, &str) {
+    input.split_at(input.floor_char_boundary(32 * 1024))
 }
 
 fn committed_call(prefix: &[ModelInput], provider: &str) -> Option<Value> {
@@ -127,9 +226,7 @@ fn committed_call(prefix: &[ModelInput], provider: &str) -> Option<Value> {
             .rev()
             .take_while(|item| !matches!(item, ModelInput::TurnEnd(_)))
             .any(|item| matches!(item, ModelInput::User((MessageOrigin::Client, _))));
-        let (arguments, _) = call
-            .input
-            .split_at(call.input.floor_char_boundary(32 * 1024));
+        let (arguments, _) = split_arguments(&call.input);
         (!call.is_async)
             .then(|| json!({"id": call.id, "key": key, "arguments": arguments, "client": client}))
     })

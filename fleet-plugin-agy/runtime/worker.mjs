@@ -5,7 +5,7 @@ import {
 import { resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { check, frames, LIMIT, listen, packet, parse, Stall } from './io.mjs';
-import { Job, ResumeRejected, validSession } from './native.mjs';
+import { Job, ResumeRejected, savedProfile, validSession } from './native.mjs';
 
 class LaunchError extends Error {}
 
@@ -161,7 +161,44 @@ function recoverPrompt(context, history, result, messages, recovery, required) {
   const tool = context.tools.find(tool => canonical(tool.key) === canonical(call.key));
   check(tool && typeof call.arguments === 'string' && typeof call.client === 'boolean', 'unknown committed agy tool');
   const initial = resumeTask(history, tool, call, result, prior.concat(messages));
-  return { initial: initial.concat(prior) };
+  return { initial: initial.concat(prior), callbackKey: call.key };
+}
+
+function callbackProof(state, model, key, delta) {
+  const { scope, session, request, interrupts, response } = state;
+  const { token, turnEnd, result, messages } = delta;
+  return digest([scope, session, request, interrupts, response.token, response.call, model, key,
+    { token, turnEnd, result, messages }]);
+}
+
+function verifyCallback(root, state, context, lineage, committed) {
+  const { call } = state.response;
+  check(lineage && typeof lineage.model === 'string' && lineage.interrupts === state.interrupts,
+    'missing or mismatched agy callback lineage');
+  check(committed?.id === call.id && Array.isArray(committed.key) && typeof committed.arguments === 'string' &&
+    equal(parse(Buffer.from(committed.arguments + (lineage.argumentsTail ?? '')), 'committed agy arguments'), call.input),
+    'missing or mismatched committed agy call');
+  const { checkpoint, model, result, messages, turnEnd, interrupts } = lineage;
+  const { token } = state.replaces;
+  const anchored = /^agy:[0-9a-f]{64}$/.test(token) ? checkpoint.native === token :
+    /^[0-9a-f]{64}$/.test(token) && checkpoint.ready === state.session;
+  check(anchored && equal(state.replaces, retirement(token, state.session, result, turnEnd, interrupts)),
+    'mismatched agy callback input checkpoint');
+  const delta = { token, turnEnd, result, messages };
+  const proof = callbackProof(state, model, committed.key, delta);
+  if (state.callbackProof !== undefined) {
+    check(state.callbackProof === proof, 'divergent agy callback history');
+  } else {
+    const { system, webSearch } = savedProfile(root);
+    const prior = { ...context, model, system };
+    if (webSearch) prior.webSearch = true;
+    else delete prior.webSearch;
+    check(state.scope === digest(['acp', prior]) && state.request === digest({ context: prior, ...delta }),
+      'cannot verify original agy callback context or request');
+    const tool = prior.tools.find(tool => tool.index === call.index);
+    check(equal(tool?.key, committed.key), 'mismatched original agy callback tool');
+  }
+  return proof;
 }
 
 function checkIntent(state, retry, checkpoint) {
@@ -195,7 +232,7 @@ function legacyLoss(state) {
 
 function retirement(token, session, result, turnEnd, interrupts) {
   return {
-    token, session: token?.startsWith('agy:') ? undefined : session,
+    token, ...(token?.startsWith('agy:') ? {} : { session }),
     call: result?.id ?? turnEnd?.call ?? null,
     reason: turnEnd?.reason ?? 'interrupted', interrupts: interrupts + 1,
   };
@@ -241,7 +278,7 @@ function checkJournal(state, job) {
 async function step(key, request, preview, unavailable = false) {
   check(!stopping, 'agy worker stopping');
   // Keep supplementary Fleet evidence out of existing request digests.
-  const { interrupts = 0, recovery, ...input } = request;
+  const { interrupts = 0, recovery, lineage, ...input } = request;
   const { history, legacy, checkpoint, ...delta } = input;
   const interrupted = checkpoint?.interrupted;
   const earlier = checkpoint?.earlier ?? interrupted?.anchor;
@@ -256,6 +293,7 @@ async function step(key, request, preview, unavailable = false) {
   let job = live.get(key);
   let session = null;
   let initial;
+  let callbackKey;
   let transcript;
   let state = load(key);
   const summary = checkpoint === 'summary' || checkpoint === 'earlier_summary';
@@ -272,6 +310,7 @@ async function step(key, request, preview, unavailable = false) {
   checkJournal(state, job);
   const call = previous?.call;
   const lost = call && !job?.holding(call);
+  const edited = call && changed;
   if (job && (lost || (job.stopped && !(job.failed instanceof Stall)))) {
     await close(key, job);
     job = null;
@@ -299,6 +338,7 @@ async function step(key, request, preview, unavailable = false) {
   if (retry && previous && !regenerate && (previous.type !== 'reset' || required)) {
     check(!changed, 'mismatched agy retry context');
     if (history && state.recovered) check(state.recovered === digest(recovery ?? null), 'divergent agy recovery');
+    if (history && state.lineage) check(state.lineage === digest(lineage ?? null), 'divergent agy callback lineage');
     return previous;
   }
   // Older responses lack an opaque token. Only the exact delta we invalidated may rebuild them.
@@ -351,8 +391,11 @@ async function step(key, request, preview, unavailable = false) {
   const active = !turnEnd && (token || (history && checkpoint !== 'summary'));
   const abandonedReady = previous?.type === 'ready' && interruptedTurn && history &&
     interrupted?.call === null && token === state.session;
+  const discardCallback = previous?.type === 'ready' && required?.call && interruptedTurn && state.callbackKey &&
+    confirmed(key, previous.token);
   const supersede = previous?.type === 'ready' && !active && !result &&
-    (abandonedReady || (matchesReplacement && (!state.resultRequest || ((required?.call || state.recovered) && !changed))));
+    (abandonedReady || (matchesReplacement && (!state.resultRequest || discardCallback ||
+      ((required?.call || state.recovered) && !changed))));
   const earlierCall = interrupted?.call && interrupted.interrupts > 0 && history && interruptedTurn;
   const uncommitted = pending || (previous && previous.type !== 'ready' && previous.token !== token);
   if (previous?.type === 'reset' && retry && !required) return reset(previous.reason, previous.token);
@@ -381,7 +424,7 @@ async function step(key, request, preview, unavailable = false) {
     if (!turnEnd) {
       if (recovery?.compacted) return { type: 'invalid_compaction' };
       check(recovery, 'missing agy recovery input');
-      ({ initial, transcript } = recoverPrompt(context, history, result, messages, recovery, required));
+      ({ initial, transcript, callbackKey } = recoverPrompt(context, history, result, messages, recovery, required));
     }
     // An automatic retry after a lost stall frame is indistinguishable from Resume.
     check((state.regenerations ?? 0) < maxRegenerations,
@@ -399,9 +442,35 @@ async function step(key, request, preview, unavailable = false) {
     }
   } else if (!supersede) {
     session = state.session ?? null;
-    check(!call || !turnEnd || (interruptedTurn && !changed), 'agy callback with mismatched request');
+    check(!call || !turnEnd || interruptedTurn, 'agy callback with mismatched request');
     check(previous.token === token, 'stale or divergent agy request');
-    if (earlierCall) {
+    if (call && !turnEnd) {
+      check(result?.id === call.id, 'missing or mismatched Fleet result');
+      check(messages.every(message => !message.media.length), 'agy steering only supports text');
+      if (state.callbackRequest !== undefined) {
+        check(state.callbackRequest === digest({ result, messages }), 'divergent agy callback result');
+      }
+    }
+    if (edited) {
+      check(!state.unverified && !state.opening && state.replaces && Number.isSafeInteger(state.interrupts) &&
+        checkpoint?.native === token && /^agy:[0-9a-f]{64}$/.test(token) && /^[0-9a-f]{32}$/.test(call.id) &&
+        (turnEnd ? turnEnd.call === call.id : interrupts === 0),
+        'unverified or mismatched agy held callback');
+      checkPending(key);
+      if (!turnEnd) state.callbackRequest = digest({ result, messages });
+      if (!history || recovery?.compacted) {
+        if (!turnEnd) save(key, state);
+        if (legacy || history) return { type: 'invalid_compaction' };
+        return { type: 'invalid_continuation', message: 'agy needs Fleet history to verify the held callback' };
+      }
+      state.callbackProof = verifyCallback(root, state, context, lineage, recovery?.call);
+      if (!turnEnd) {
+        ({ initial, callbackKey } = recoverPrompt(context, history, result, messages, recovery));
+        // Launch rewrites fleet.md even if the new session fails to start.
+        save(key, state);
+      }
+      session = null;
+    } else if (earlierCall) {
       check(!changed && call?.id === interrupted.call, 'mismatched earlier agy callback');
       session = null;
     } else if (earlier) {
@@ -415,19 +484,22 @@ async function step(key, request, preview, unavailable = false) {
       session = null;
     } else if (previous.type === 'ready' || call) {
       check(!turnEnd, 'unexpected end of active agy task');
-      check(messages.every(message => !message.media.length), 'agy steering only supports text');
       if (call) {
-        check(!changed, 'agy context changed during a held callback; reconcile the committed tool');
-        check(result?.id === call.id, 'missing or mismatched Fleet result');
         if (lost) {
           const tool = context.tools.find(tool => tool.index === call.index);
           check(tool, 'unknown agy callback tool');
           if (!history) return requestHistory();
+          callbackKey = tool.key;
           initial = resumeTask(history, tool, call, result, messages);
           session = null;
         }
       } else {
         check(!result, 'unexpected initial result');
+        check(messages.every(message => !message.media.length), 'agy steering only supports text');
+        callbackKey = state.callbackKey;
+        if (changed && (callbackKey || (state.resultRequest && required?.call))) {
+          check(context.tools.some(tool => equal(tool.key, callbackKey)), 'unknown committed agy tool');
+        }
         initial = state.initial;
         transcript = state.history;
         if (changed || unavailable) {
@@ -510,8 +582,14 @@ async function step(key, request, preview, unavailable = false) {
       if (regenerate) {
         state.recovered = digest(recovery ?? null);
         state.resultRequest = original;
-      } else if (result) state.resultRequest = digest({ ...delta, token });
-      else if (initial) state.reopened = true;
+      } else if (result) {
+        state.resultRequest = digest({ ...delta, token });
+        if (edited) {
+          state.recovered = digest(recovery);
+          state.lineage = digest(lineage);
+        }
+      } else if (initial) state.reopened = true;
+      state.callbackKey = callbackKey;
       state.history = transcript;
       state.rebuild = rebuild;
       state.replaces = regenerate ? required : initial ? retire : replaces;
@@ -556,6 +634,10 @@ async function step(key, request, preview, unavailable = false) {
       if (!response.call) await close(key, job);
     }
     state.response = response;
+    if (response.call) {
+      const tool = context.tools.find(tool => tool.index === response.call.index);
+      state.callbackProof = callbackProof(state, context.model, tool.key, { ...delta, token });
+    }
     save(key, state);
     return response;
   } catch (error) {

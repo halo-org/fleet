@@ -329,12 +329,14 @@ pub fn compact(
     } else {
         let (prefix, delta) = split(&input);
         let saved = checkpoint(prefix, provider)?;
-        // A transcript alone cannot distinguish active client input from past tasks.
+        // A transcript cannot establish client provenance or the input that
+        // produced a held call, even when an interruption discards its result.
         if prefix.is_empty()
             || (!delta.is_empty()
                 && tool_input(prefix, delta, saved.accepts_callback())?.needs_prefix)
+            || (saved.accepts_callback() && held_call(prefix).is_some())
             || (saved.accepts_callback()
-                && (ready_session(prefix).is_some() || held_call(prefix).is_some())
+                && ready_session(prefix).is_some()
                 && !delta
                     .iter()
                     .any(|item| matches!(item, ModelInput::TurnEnd(_))))

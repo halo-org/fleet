@@ -21,9 +21,6 @@ pub async fn run(
 ) -> Result<ModelResponseChunk, ModelsError> {
     let provider = Config::load()?.generation_provider(&context.model.name)?;
     let request = crate::request::encode(context, &provider, continuation, input).await?;
-    if request.len() > 16 * 1024 * 1024 {
-        return Err(crate::stall("agy input too large"));
-    }
     let binding = workspace_access::open()
         .await
         .map_err(|e| crate::error(format!("open private agy workspace: {}", e.message)))?;

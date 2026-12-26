@@ -180,7 +180,8 @@ Fleet callbacks or mixing one with outstanding searches. Search results and
 citations stay in native history unless the model includes them in its answer.
 Like the Fleet tool catalog, the opt-in is part of the checkpoint context.
 Changing it between turns uses [lossy recovery](#lossy-recovery), not the
-old native profile. Changing it during a held callback stalls.
+old native profile. Changing it during a held callback requires
+[verification against Fleet history](#editing-a-role-during-a-fleet-callback).
 
 **This is not a guarantee of hosted execution.** In a loopback Gemini fixture
 with stock 1.6.3, agy declared `search_web` as a function on `gemini-4-neon`.
@@ -448,9 +449,10 @@ Unsupported attachments still stall.
   safe integer range are rejected, including in tool schemas and native events.
   There is no exactly-once billing or effect guarantee.
 - A turn end alone does not resolve a lost delivery. Keep the journal and
-  native home intact. Do not delete files to force another attempt. An accidental
-  context change during a held call can be reverted before resuming. For an
-  unsupported late result, switch providers after reconciling effects.
+  native home intact. Do not delete files to force another attempt. For a
+  [context edit during a callback](#editing-a-role-during-a-fleet-callback),
+  verify the committed call before continuing. For an unsupported late
+  result, switch providers after reconciling effects.
 
 ## Lossy recovery
 
@@ -644,7 +646,8 @@ old callback is gone, **interrupt the agent** before continuing. Fleet
 supplies the available history as quoted context. The worker checkpoints
 a fresh session before submitting the new input. It does not answer the old
 callback, submit its result or replay the old prompt. A surviving callback
-journal must match the checkpoint, context and call ID. A pending or
+journal must match the checkpoint and call ID. A context change needs the
+additional evidence below. A pending or
 mismatched delivery receipt without a journal still blocks recovery.
 
 Older in-flight journals and cached segments lack the input checkpoint.
@@ -655,6 +658,44 @@ If the request already changed, the old digest alone cannot prove which
 checkpoint to retire. An inconsistent journal, unmatched result or divergent
 retry still requires reconciliation. Do not remove a journal to force
 recovery: absent evidence cannot prove non-delivery.
+
+### Editing a role during a Fleet callback
+
+Fleet reloads the role and tools between generations. The agy adapter uses
+that system prompt verbatim. An edit, even to whitespace, changes the session
+context. So can changes to role extensions, the model, thinking level, web
+search or the ordered tool catalog, including descriptions and schemas.
+
+With a committed call and result or detach, request the missing Fleet history
+and verify the pending receipt, segment token, preceding request and checkpoint,
+interrupt count, call ID, tool key and full arguments. The journal has no result
+before Fleet supplies one. Bind that result and accompanying messages across
+the history request. Never answer the old callback. Retire the job, if still
+live, and use the [lost callback prompt](#lost-fleet-callbacks) in a new session
+with **current** instructions and permissions. An explicit interruption instead
+starts only the new work, without quoting the receipt.
+
+New callback journals bind the key to the request and segment. The tool can
+move in the catalog. Continuing the task still requires its key to be offered
+synchronously. The old index does not authorize another tool. Missing or
+ambiguous history, a prior input requiring historical attachments, or a
+conflicting retry can still prevent verification. The previous request is
+verification data only, not another prompt. Worker input limits still apply.
+
+**Already stalled on `agy context changed during a held callback` at `2126400`?**
+Check Fleet events and tool receipts for effects. Drain the old worker and
+upgrade the agy plugin in place. Keep the account, provider ID, private
+workspace, agent directory (including `fleet.md`), journal and pending
+`.delivery` file together. Keep the intended new prompt. [Resume](../fleet/README.md#stalled-agents)
+once without sending input or interrupting. Do not replay the tool or edit files.
+
+That version saved only the tool index. Use the saved profile and historical
+model to reproduce the old context and input request digests **before** checking
+the index. Never load the old prompt or search policy into the new job. This
+requires an intact profile, the original catalog, role extensions and thinking
+setting, and a reproducible continuation request. If verification fails, stop
+and reconcile the discrepancy. Do not restore revoked permissions to force a
+retry.
 
 ### Lost Fleet callbacks
 
