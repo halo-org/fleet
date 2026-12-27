@@ -67,8 +67,9 @@ for a title. That extra request is not included in reported prompt usage.
   The profile excludes default components and disables customization
   inheritance, subagent eligibility and shell automation. Its native tool list
   is empty unless the role opts into [web search](#web-search). The worker
-  denies command, file and URL operations, disables MCP inheritance and
-  allows only listed Fleet calls over MCP. `manage_task` and resource
+  denies command, file and URL operations, disables MCP inheritance by default and
+  allows only listed Fleet calls over MCP. See the separate provisioning rules for
+  [native callbacks](#native-callbacks). `manage_task` and resource
   helpers can still be declared by stock agy. `PreToolUse` denies them.
   **Hooks can fail open.** Do not rely on the profile, tool list or output
   parsing as a security boundary.
@@ -215,6 +216,41 @@ indexes and other shared state. Fleet does not coordinate account writes.
 Drain workers before changing the CLI or account. Native history stays in
 the original home. Fleet does not migrate sessions from another home.
 
+### Native callbacks
+
+**Off by default.** Set `"native_callbacks": true` on the **provider**, not a
+role, only after validating login, isolation and access in a disposable
+provider environment. The worker verifies the Linux x64 1.6.4 executable
+against the digest in the offline launcher on first use. Keep that path and
+binary immutable. The option changes the checkpoint context. Drain first and
+change it between completed turns. A context change can require lossy recovery.
+No change to core, WIT, grants, tool policy or stored Fleet history.
+
+- The default sends Fleet MCP through ACP. On the tested CLI it can time out
+  at 180 seconds. Progress notifications did not prevent cancellation. The
+  opt-in uses `timeoutSeconds: 600` on a private stdio server instead, with
+  `eager: true` and `background: "off"` per synchronous Fleet tool. No ACP
+  servers or eager hint. This is a longer wait, not unlimited time.
+- This requires **MCP inheritance**. Stock can launch arbitrary workspace
+  servers before a hook can deny a tool. Do not point agy at an agent's
+  actual workspace. The worker creates `<key>/native` from scratch, with
+  `work/.agents/agents` and a private `--gemini-dir` at `.gemini`. The path
+  must stay stable on resume. Before reuse it moves any stale tree aside
+  under `retired-*` without loading it. A cleanup warning after exit does
+  not change the delivery outcome. Protect and clean up private remnants
+  after draining. No concurrent writers. Use only trusted, clean
+  ancestor directories. `inheritCustomizations` and default customizations
+  remain off. `.gemini/config/.migrated` is important: without it 1.6.4
+  imported and launched a legacy personal MCP server in an offline test.
+  This is version-specific behavior, not a sandbox.
+- Use a canonical absolute HOME, separate from the agent directory. Keep
+  the worker root outside `$HOME/.gemini`. `--app-data-dir` points back to
+  the original `$HOME/.gemini/antigravity-cli`, with the same `--cli_dir_name`
+  for settings and logs. Fleet does not copy credentials. The offline test
+  exercises unauthenticated startup and shared conversation storage, **not**
+  successful OAuth or refresh. If a login or isolation check fails, do not
+  enable this mode. Never copy tokens into the disposable tree.
+
 ## Worker lifecycle
 
 The first generation connects to one provider-private Wasm worker. It starts a
@@ -307,7 +343,7 @@ new yield budget. A non-progressing provider can starve queued input.
    with no token can supersede an unsubmitted `ready` and gets a new session.
    Once prompt or result delivery begins, even a CLI error may leave effects.
 2. Only visible synchronous tools from `ModelContext` are advertised. Names use
-   Fleet alias and `kit__alias` rules. Each session supplies one stdio MCP
+   Fleet alias and `kit__alias` rules. By default each session supplies one stdio MCP
    server when tools are available and sets `eagerMcpServers: ["fleet"]`.
    The worker waits until it replies to `tools/list`. ACP does not confirm
    that agy has installed the declarations. Each schema becomes a function
@@ -703,8 +739,66 @@ If it disappears before the worker delivers a result, a matching Fleet
 checkpoint, context and committed call result let the task continue. With no
 turn boundary, request Fleet history via `InvalidContinuation` if needed,
 then checkpoint a fresh session before prompting it. Keep the cached call
-until the replacement is ready. Neither retry the tool nor resume a native
-session that may report it as canceled.
+until the replacement is ready. Never retry the tool. By default do not
+resume a native session that may report it as canceled.
+
+With [native callbacks](#native-callbacks), first try to keep actual native
+history after a verified loss. This is not a rollback or an arbitrary cut in
+history. The old job must be closed and the CLI reaped, or the next owner
+must pass the workspace lock and process group check. The worker serializes
+generations per agent. Require the same context and session, pending delivery
+receipt, matching native announcement, committed Fleet call, token, tool,
+arguments, prior input and bound result and messages. Never branch across
+an interrupt, role edit or uncertain delivery. Missing optional lineage,
+older checkpoints and unsupported fork capability use the fresh handoff
+below. Conflicting evidence stalls.
+
+With [web search](#web-search) enabled, only `gemini-4-neon` with explicit
+`thought_level: "xhigh"` is eligible on the pinned CLI. For example, with a
+provider registered as `agy`, use `agy:gemini-4-neon` and
+`{"thought_level":"xhigh","tools":[{"type":"web_search"}]}`. The role name
+is not a grant. Other search-enabled configurations use the fresh handoff.
+Without search the model and thinking level restrictions above do not apply.
+
+1. `session/fork` must return a different session ID. Save that ID against
+   the held call before `session/load` so a failed load can retry on the same
+   child. A crash before saving the ID can leave an unprompted orphan. Check
+   the child via `session/load` before promoting it. Require a unique failed tail matching
+   the held native ID, name and full input, with no output or the stock MCP
+   timeout, no subsequent activity and matching model settings. Replay is
+   local verification only. Do not forward replayed events to Fleet. Save a
+   `ready` checkpoint before prompting. If the worker dies at `ready`, load
+   and check that child again. Never reattach or answer the lost connection.
+2. The native cancellation remains. Send a fixed starter and a single explicit
+   Fleet correction via `PreInvocation`, with native and Fleet IDs, bounded
+   untrusted receipt and any subsequent input, not another transcript. Require
+   its exact ACP echo before accepting model output or yielding another call.
+   Reject duplicate native IDs in the loaded history or running job, and an
+   immediate retry of the lost tool with identical arguments even with a new
+   ID. Hooks can fail open; this gates Fleet effects, not native inference.
+   A legitimate identical poll can stall. Different requests, later proposals
+   and model obedience cannot be deduplicated by these checks.
+3. A prior native search can remain in the fork. Require each replayed
+   `search_web` to be a completed search with matching valid inputs before
+   the failed tail. Bind each search from the held segment to its ID, query
+   and optional domain in the callback and fork proofs. Require all of them
+   on load, including a cold reopen. Earlier searches may also be present.
+   Remember their IDs but do not dispatch them, report them again or treat
+   them as Fleet callbacks. A failed or unfinished search in replay
+   stalls recovery. Unlike Fleet calls, agy can run a search directly after
+   `PreToolUse`. Reject a search hook before the correction echo or with a
+   reused ID. A new search does not lift the identical retry check on the
+   first inference that requests a Fleet tool. This does not prevent a model
+   from proposing the same query with a new ID. Search egress and hook
+   limitations still apply.
+4. `session/load` is not proof that native history is complete or that a
+   model saw the correction. It does not verify search results, citations
+   or the presence of searches from earlier segments. A missing child,
+   unverified tail, changed context at a fork checkpoint or uncertain
+   protocol evidence can require reconciliation. Do not roll back the
+   plugin with active forks. Drain, reconcile effects and finish or interrupt
+   active turns before disabling the option or reverting. Keep the home,
+   journal and receipt together.
 
 The same recovery prompt can also mean a verified context edit or a
 [regeneration](#lost-generations) after delivery. It is **not** generated by
@@ -795,7 +889,18 @@ verify 1.6.3-6436761342181376 f54007ef7aaafea36535459780c4450f86bf37c402503a87d8
 verify 1.6.4-4620199824064512 ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
 ```
 
-Only use the launcher. It checks the executable digest, clears the environment,
+Only use the launcher. Pass `--long-wait` after the pinned 1.6.4 executable
+for a real 185-second held call. That version also tests a cold worker loss
+and an accelerated two-second MCP timeout with a live owner, inert personal
+and stale workspace MCP sentinels, native history including a prior private
+mock result, the canceled record, one correction and no extra title.
+On Neon `xhigh` with search enabled, both losses follow a completed native
+search in the held segment. The fixture checks for one grounding request,
+one Fleet provider tool call and the original mock summary and citation in
+the child request. A separate owner loss with no prior search exercises a
+new search after the correction. These checks cover dummy-key Gemini, not
+OAuth or a live role's prompt, tool catalog or network policy.
+The launcher checks the executable digest, clears the environment,
 uses loopback only and disposable homes and work directories. The native login
 probe checks that concurrent launches use one unauthenticated home, keep
 separate profiles and logs and fail at `session/new`. The Wasm cases supply

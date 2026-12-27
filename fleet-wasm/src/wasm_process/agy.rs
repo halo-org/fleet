@@ -169,6 +169,7 @@ fn providers(store: Store) -> (WasmRegistry, impl Fn() -> WasmRegistry) {
     let component = compile("fleet_plugin_agy");
     let config = json!({
         "provider_id": "fixture",
+        "native_callbacks": env::var_os("NATIVE_CALLBACKS").is_some(),
         "models": [{
             "name": "gemini-4-neon",
             "context_window": 200_000,
@@ -243,6 +244,9 @@ impl Tools for Square {
             let output = if n == 7 {
                 let case = env::var("CASE").unwrap();
                 let interrupt = case == "held";
+                if env::var_os("LONG_WAIT").is_some() {
+                    tokio::time::sleep(core::time::Duration::from_secs(185)).await;
+                }
                 if matches!(case.as_str(), "held" | "turns") {
                     let message = Message {
                         id: 10.into(),
@@ -374,7 +378,9 @@ async fn setup(store: &Store, case: &str) -> (ModelContext, ModelInput) {
         "manage_task" | "list_resources" | "read_resource" => case,
         _ => "square",
     };
-    let config = if case == "parallel" {
+    let config = if env::var_os("FORK_SEARCH").is_some() {
+        json!({"thought_level": "xhigh", "tools": [{"type": "web_search"}]})
+    } else if case == "parallel" {
         json!({"thought_level": "medium", "tools": [{"type": "web_search"}]})
     } else if matches!(case, "search" | "list_resources") {
         json!({"thought_level": "high", "tools": [{"type": "web_search"}]})
@@ -994,6 +1000,43 @@ async fn append_foreign_compaction(store: &Store, agent_id: AgentId) {
         .unwrap();
 }
 
+async fn prior_result(
+    store: &Store,
+    models: &WasmRegistry,
+    context: &ModelContext,
+    previous: &mut ModelContinuation,
+) -> ModelInput {
+    let chunks = models
+        .generate(context, Some(previous), &[])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let [ModelResponseChunk::Yield(first)] = chunks.as_slice() else {
+        panic!("expected first call")
+    };
+    let Some(ModelOutput::ToolCall(tool)) = first.output.last() else {
+        panic!("expected first call")
+    };
+    store
+        .append_model_response(context.agent_id, 1.into(), false, first)
+        .await
+        .unwrap();
+    let result = ToolResult {
+        call_id: tool.id.clone(),
+        output: ToolOutput {
+            content: vec![ContentBlock::Text("PRIVATE_DATABASE_MARK".into())],
+            structured_content: None,
+            is_error: false,
+        },
+    };
+    store
+        .append_tool_result(context.agent_id, &result)
+        .await
+        .unwrap();
+    previous.token = first.continuation_token.clone().unwrap();
+    ModelInput::ToolResult(result)
+}
+
 #[tokio::test]
 #[ignore = "run fleet-plugin-agy/tests/isolated.sh with loopback only"]
 async fn held_callback() {
@@ -1015,24 +1058,29 @@ async fn held_callback() {
     }
     let (mut models, registry) = startup(store.clone(), &context, input.clone(), cold).await;
     if cold {
-        let previous = checkpoint(&store, &models, &context, input).await;
+        let mut previous = checkpoint(&store, &models, &context, input).await;
+        let native = env::var_os("NATIVE_CALLBACKS").is_some();
+        let mut delta = Vec::new();
+        if native {
+            delta.push(prior_result(&store, &models, &context, &mut previous).await);
+        }
+        let current: u128 = if native { 3 } else { 1 };
         let submit = || {
             models
-                .generate(&context, Some(&previous), &[])
+                .generate(&context, Some(&previous), &delta)
                 .try_collect::<Vec<_>>()
         };
         let (chunks, duplicate) = futures_util::future::try_join(submit(), submit())
             .await
             .unwrap();
-        assert_eq!(duplicate, chunks);
-        let [ModelResponseChunk::Yield(call)] = chunks.as_slice() else {
-            panic!("expected a call")
+        let (live, cached) = if chunks.len() > duplicate.len() {
+            (chunks, duplicate)
+        } else {
+            (duplicate, chunks)
         };
-        let [ModelOutput::Opaque(_), ModelOutput::ToolCall(tool)] = call.output.as_slice() else {
-            panic!("expected a call")
-        };
+        let (call, tool) = check_held_call(&live, &cached);
         store
-            .append_model_response(context.agent_id, 1.into(), false, call)
+            .append_model_response(context.agent_id, current.into(), false, call)
             .await
             .unwrap();
         let result = ToolResult {
@@ -1043,18 +1091,22 @@ async fn held_callback() {
             .append_tool_result(context.agent_id, &result)
             .await
             .unwrap();
-        check_retries(&store, &models, &context, previous.clone(), call, &result).await;
-        fixture("crash").await;
-        drop(models);
-        models = registry();
+        if !native {
+            check_retries(&store, &models, &context, previous.clone(), call, &result).await;
+        }
+        fixture("loss").await;
+        if env::var_os("CANCEL").is_none() {
+            drop(models);
+            models = registry();
+        }
         let replay = models
-            .generate(&context, Some(&previous), &[])
+            .generate(&context, Some(&previous), &delta)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(replay, chunks);
+        assert_eq!(replay, cached);
         let error = store
-            .append_model_response(context.agent_id, 3.into(), false, call)
+            .append_model_response(context.agent_id, (current + 2).into(), false, call)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("tool call ID already exists"));
@@ -1068,21 +1120,83 @@ async fn held_callback() {
     let store = Store::open("events.redb").unwrap();
     let events = history(&store).await;
     if cold {
-        core::assert_matches!(events.as_slice(), [EventPayload::Input(..), EventPayload::ModelResponse(_),
-            EventPayload::ModelResponse(_), EventPayload::ToolResult(result), EventPayload::Compaction(_),
-            EventPayload::Compaction(rebuilt), EventPayload::ModelResponse(ready), EventPayload::ModelResponse(answer),
-            EventPayload::TurnEnd(TurnEnd::Completed)]
-            if matches!(rebuilt.input.as_slice(), [ModelInput::User(..), ModelInput::Assistant(..),
-                ModelInput::Assistant(_, call), ModelInput::ToolResult(saved)]
-                if saved == result && matches!(call.last(), Some(ModelOutput::ToolCall(tool)) if tool.id == saved.call_id))
-                && matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)])
-                && answer.output.first() == Some(&ModelOutput::Text("RECOVERED".into())));
+        check_cold(&events);
         return;
     }
     check_turns(&events);
     let agent = store.agent(context.agent_id).await.unwrap().unwrap();
     assert!(agent.extensions.is_empty());
     check_restart(&store, context.agent_id).await;
+}
+
+fn check_held_call<'a>(
+    live: &[ModelResponseChunk],
+    cached: &'a [ModelResponseChunk],
+) -> (&'a ModelResponse, &'a ToolCall) {
+    let [ModelResponseChunk::Yield(call)] = cached else {
+        panic!("expected a cached call")
+    };
+    let [
+        blocks @ ..,
+        ModelOutput::Opaque(_),
+        ModelOutput::ToolCall(tool),
+    ] = call.output.as_slice()
+    else {
+        panic!("expected a call")
+    };
+    if env::var("FORK_SEARCH").as_deref() == Ok("prior") {
+        check_search(blocks);
+        core::assert_matches!(live, [ModelResponseChunk::ProviderToolCallStart(..),
+            ModelResponseChunk::OutputEnd(0, preview), end] if preview == &blocks[0] && end == &cached[0]);
+    } else {
+        assert_eq!(blocks, []);
+        assert_eq!(live, cached);
+    }
+    (call, tool)
+}
+
+fn check_search(blocks: &[ModelOutput]) {
+    core::assert_matches!(blocks, [ModelOutput::ProviderToolCall(search)]
+        if search.name == "search_web".into() && search.call_id == "query-1".into() &&
+        search.content.as_deref() == Some("Search: squares"));
+}
+
+fn check_cold(events: &[EventPayload]) {
+    let expected = if env::var_os("NATIVE_CALLBACKS").is_some() {
+        11
+    } else {
+        9
+    };
+    assert_eq!(events.len(), expected);
+    let [
+        EventPayload::Input(..),
+        EventPayload::ModelResponse(_),
+        ..,
+        EventPayload::ModelResponse(_),
+        EventPayload::ToolResult(result),
+        EventPayload::Compaction(_),
+        EventPayload::Compaction(rebuilt),
+        EventPayload::ModelResponse(ready),
+        EventPayload::ModelResponse(answer),
+        EventPayload::TurnEnd(TurnEnd::Completed),
+    ] = events
+    else {
+        panic!("unexpected recovery history {events:?}")
+    };
+    core::assert_matches!(rebuilt.input.as_slice(), [ModelInput::User(..), ModelInput::Assistant(..), ..,
+        ModelInput::Assistant(_, call), ModelInput::ToolResult(saved)]
+        if saved == result && matches!(call.last(), Some(ModelOutput::ToolCall(tool)) if tool.id == saved.call_id));
+    core::assert_matches!(ready.output.as_slice(), [ModelOutput::Opaque(_)]);
+    let [blocks @ .., ModelOutput::Text(text), ModelOutput::Opaque(_)] = answer.output.as_slice()
+    else {
+        panic!("unexpected answer {answer:?}")
+    };
+    assert_eq!(text, "RECOVERED");
+    if env::var("FORK_SEARCH").as_deref() == Ok("after") {
+        check_search(blocks);
+    } else {
+        assert_eq!(blocks, []);
+    }
 }
 
 fn check_turns(events: &[EventPayload]) {

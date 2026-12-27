@@ -10,9 +10,9 @@ process.chdir(process.env.HOME);
 process.env.PATH = '/run/lab/bin';
 process.umask(0o077);
 
-async function denied(system, webSearch) {
+async function denied(system, webSearch, nativeCallbacks = false) {
   const root = mkdtempSync('/tmp/agent-');
-  const job = new Job(root, { tools: [], model: 'gemini-3.1-pro', system, webSearch });
+  const job = new Job(root, { tools: [], model: 'gemini-3.1-pro', system, webSearch, nativeCallbacks });
   try {
     await assert.rejects(job.start(null), /agy ACP request 2 failed: -32000/);
   } finally {
@@ -29,4 +29,9 @@ for (const [i, root] of roots.entries()) {
   assert.ok(profile.endsWith(`\n${roles[i]}\n`));
   assert.ok(profile.includes(i === 0 ? '\ntools: []\n' : '\ntools: [search_web]\n'));
   assert.ok(existsSync(`${root}/.gemini/antigravity-cli/log`));
+}
+if (existsSync('/run/lab/native')) {
+  const root = await denied('Private', false, true);
+  assert.ok(existsSync(`${root}/.gemini/antigravity-cli/log`));
+  assert.ok(!existsSync(`${root}/.gemini/antigravity-cli/conversations`));
 }

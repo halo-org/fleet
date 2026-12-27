@@ -13,18 +13,36 @@ assert.equal(process.execPath, '/run/lab/bin/node');
 const spawn = childProcess.spawn;
 childProcess.spawn = (cli, args, options) => {
   assert.equal(cli, '/run/lab/bin/agy');
-  const root = resolve(options.cwd, '..');
+  const native = !!process.env.NATIVE_CALLBACKS;
+  const root = resolve(options.cwd, native ? '../..' : '..');
   const config = join(root, '.gemini/antigravity-cli');
   assert.equal(options.env.HOME, process.env.HOME);
+  const flags = [];
+  if (native) {
+    const gemini = resolve(options.cwd, '../.gemini');
+    assert.equal(resolve(gemini, args[8]), resolve(process.env.HOME, '.gemini/antigravity-cli'));
+    flags.push('--gemini-dir', gemini, '--app-data-dir', args[8]);
+    const file = join(gemini, 'config/mcp_config.json');
+    const mcp = JSON.parse(readFileSync(file));
+    assert.deepEqual(mcp.mcpServers, { fleet: {
+      command: process.execPath, args: [join(options.env.PATH, 'relay.mjs'), options.env.FLEET_AGY_HOOK],
+      timeoutSeconds: 600, tools: { square: { eager: true, background: 'off' } },
+    } });
+    if (process.env.CANCEL) {
+      mcp.mcpServers.fleet.timeoutSeconds = 2;
+      writeFileSync(file, JSON.stringify(mcp));
+    }
+  }
   assert.deepEqual(args.slice(0, -1), [
-    'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet', '--cli_dir_name',
+    'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet', ...flags, '--cli_dir_name',
   ]);
   assert.ok(!isAbsolute(args.at(-1)));
   assert.equal(resolve(options.env.HOME, '.gemini/antigravity-cli', args.at(-1)), config);
   assert.deepEqual(Object.keys(options.env).sort(), [
     'AGY_CLI_DISABLE_AUTO_UPDATE', 'AGY_CLI_MODEL_API_MAX_RETRIES', 'FLEET_AGY_HOOK', 'HOME', 'PATH',
   ]);
-  assert.match(options.cwd, /^\/tmp\/[^/]+\/private\/[0-9a-f]{64}\/work$/);
+  assert.match(root, /^\/tmp\/[^/]+\/private\/[0-9a-f]{64}$/);
+  assert.equal(options.cwd, join(root, native ? 'native/work' : 'work'));
   assert.equal(options.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
   assert.match(options.env.PATH, /\/fleet-agy-[0-9a-f]{64}$/);
   if (existsSync('../fail-launch')) {
@@ -40,10 +58,11 @@ childProcess.spawn = (cli, args, options) => {
   const write = child.stdin.write.bind(child.stdin);
   child.stdin.write = (line, ...args) => {
     const { method, params } = JSON.parse(line);
-    if (method === 'session/new' || method === 'session/resume') {
+    if (['session/new', 'session/resume', 'session/fork', 'session/load'].includes(method)) {
       assert.equal(params.cwd, options.cwd);
-      assert.deepEqual(params._meta.antigravity.eagerMcpServers, ['fleet']);
-      assert.deepEqual(params.mcpServers.map(s => s.name), ['fleet']);
+      assert.deepEqual(params._meta.antigravity.eagerMcpServers, native ? undefined : ['fleet']);
+      assert.deepEqual(params.mcpServers.map(s => s.name), native ? [] : ['fleet']);
+      if (method === 'session/fork') writeFileSync('../fork', params.sessionId);
     }
     if (method === 'session/new' && process.env.CASE === 'parallel') {
       // Resume a session created before Fleet appended task guidance.

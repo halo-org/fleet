@@ -19,8 +19,16 @@ pub async fn run(
     input: &[ModelInput],
     writer: &mut Writer,
 ) -> Result<ModelResponseChunk, ModelsError> {
-    let provider = Config::load()?.generation_provider(&context.model.name)?;
-    let request = crate::request::encode(context, &provider, continuation, input).await?;
+    let config = Config::load()?;
+    let provider = config.generation_provider(&context.model.name)?;
+    let request = crate::request::encode(
+        context,
+        &provider,
+        config.native_callbacks,
+        continuation,
+        input,
+    )
+    .await?;
     let binding = workspace_access::open()
         .await
         .map_err(|e| crate::error(format!("open private agy workspace: {}", e.message)))?;

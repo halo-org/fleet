@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { Stall } from '../runtime/io.mjs';
-import { Job, ResumeRejected, TransportLoss } from '../runtime/native.mjs';
+import { ForkUnavailable, Job, ResumeRejected, TransportLoss } from '../runtime/native.mjs';
 import { start } from '../runtime/worker.mjs';
 
 const cwd = process.cwd();
@@ -195,8 +195,10 @@ test('a failed follow-up needs a new interrupt, not a retry or steering', async 
   assert.ok(prompts[2].endsWith(`Current Fleet input:\n\n${notice.text}\n\nClient message:\nfourth`));
 });
 
-async function callback(t, id = 'held') {
+async function callback(t, id = 'held', native, { context, blocks = [] } = {}) {
   const fixture = client(t);
+  Object.assign(fixture.context, context);
+  if (native) fixture.context.nativeCallbacks = true;
   const { send } = fixture;
   const ready = await send({ checkpoint: 'imported', messages: [message('first')] });
   const request = { checkpoint: { native: ready.token } };
@@ -204,8 +206,11 @@ async function callback(t, id = 'held') {
   const socket = { writable: true };
   Job.prototype.advance.mock.mockImplementationOnce(async function () {
     this.pending = { call, socket };
+    this.announced = native;
+    this.level = this.context.thoughtLevel ?? 'low';
+    this.hookModel = `${this.context.model}-${this.level}`;
     this.child = { exitCode: null, signalCode: null };
-    return { blocks: [], call };
+    return { blocks, call };
   });
   const response = await send(request);
   assert.equal(response.call.id, id);
@@ -579,6 +584,181 @@ test('reopening a legacy callback replacement keeps the receipt and image out of
   assert.match(prompt[0].text, /^Fleet session\./);
   assert.doesNotMatch(JSON.stringify(prompt), /receipt|PRIVATE/);
   assert.match(job.steering[0], /receipt[\s\S]*tool image omitted/);
+});
+
+async function lostNative(t, options = {}) {
+  const announced = { id: 'native-1', name: 'mcp_fleet_write', args: { n: 2, toolSummary: 'Write' } };
+  const fixture = await callback(t, 'a'.repeat(32), announced, options);
+  const { delta, socket } = fixture;
+  socket.writable = false;
+  const old = Job.prototype.start.mock.calls[0].this;
+  const lineage = { model: fixture.context.model, checkpoint: { ready: old.session }, interrupts: 0,
+    messages: [], turnEnd: null, result: null };
+  const call = { id: delta.result.id, key: ['write'], arguments: '{"n":2}', client: true };
+  const replay = { ...delta, history: '[{"user":"original"}]', lineage, recovery: { call } };
+  Job.prototype.start.mock.mockImplementation(function (session, lock, fork) {
+    this.session = session ?? randomUUID();
+    this.fork = fork;
+    for (const update of options.searches ?? []) this.replay(update);
+    this.replayed = announced;
+    this.level = old.level;
+    this.exited = new Promise(resolve => { this.close = resolve; });
+  });
+  return { ...fixture, old, replay };
+}
+
+test('a fork must retain held segment searches on load and cold submission', async t => {
+  const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true };
+  const input = { query: 'squares', domain: 'example.org' };
+  const options = { context, blocks: [{ type: 'search', id: 'prior', input }] };
+  const { send, replay, prompts } = await lostNative(t, options);
+  const search = (toolCallId, args) => ({ sessionUpdate: 'tool_call', toolCallId, name: 'search_web',
+    kind: 'search', status: 'completed', rawInput: args, args });
+  for (const searches of [[], [search('other', input)], [search('prior', { ...input, query: 'cubes' })],
+    [search('prior', { query: 'squares' })]]) {
+    options.searches = searches;
+    assert.equal((await send(replay)).type, 'stall');
+  }
+  options.searches = [search('prior', { domain: 'example.org', query: 'squares' })];
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  await Job.prototype.start.mock.calls.at(-1).this.close();
+  options.searches = [];
+  assert.equal((await send({ checkpoint: { native: ready.token } })).type, 'stall');
+  assert.deepEqual(prompts, []);
+});
+
+test('retire before branching, checkpoint before correction and serialize duplicate generations', async t => {
+  const { key, send, old, prompts, delta, replay } = await lostNative(t);
+  const closing = Promise.withResolvers();
+  const retired = Promise.withResolvers();
+  const exit = old.close;
+  old.close = async () => {
+    closing.resolve();
+    await retired.promise;
+    exit();
+  };
+  const pending = Promise.all([send(replay), send(replay)]);
+  await closing.promise;
+  assert.equal(Job.prototype.start.mock.callCount(), 1);
+  retired.resolve();
+  const [ready, duplicate] = await pending;
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(ready, duplicate);
+  assert.deepEqual(await send(delta), ready);
+  assert.equal(Job.prototype.start.mock.callCount(), 2);
+  assert.equal(Job.prototype.start.mock.calls[1].this.fork.source, old.session);
+  assert.notEqual(ready.session, old.session);
+  const path = `${key}.json`;
+  const journal = JSON.parse(readFileSync(path));
+  assert.deepEqual(journal.response, ready);
+  assert.deepEqual(prompts, []);
+  const next = { checkpoint: { native: ready.token } };
+  writeFileSync(path, JSON.stringify({ ...journal, initial: [message('wrong receipt')] }));
+  assert.equal((await send(next)).type, 'stall');
+  writeFileSync(path, JSON.stringify(journal));
+  const answer = await send(next);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(next), answer);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /^Fleet correction:.*Do not repeat/);
+  assert.match(prompts[0], /"nativeId":"native-1".*receipt/);
+  assert.doesNotMatch(prompts[0], /original|<|lossy/);
+});
+
+test('bind lost result, source, lineage and tool to the same pending native call', async t => {
+  const { key, send, delta, replay, prompts } = await lostNative(t);
+  assert.equal((await send(delta)).type, 'invalid_continuation');
+  const path = `${key}.json`;
+  const journal = JSON.parse(readFileSync(path));
+  for (const change of [{ session: randomUUID() }, { nativeCall: { ...journal.nativeCall, id: 'other' } },
+    { callbackProof: null }, { unverified: true }]) {
+    writeFileSync(path, JSON.stringify({ ...journal, ...change }));
+    assert.equal((await send(replay)).type, 'stall');
+  }
+  writeFileSync(path, JSON.stringify(journal));
+  for (const change of [{ messages: [notice] }, { result: { ...delta.result, error: true } },
+    { lineage: { ...replay.lineage, model: 'wrong' } }, { interrupts: 1 },
+    { recovery: { call: { ...replay.recovery.call, arguments: '{}' } } }]) {
+    assert.equal((await send({ ...replay, ...change })).type, 'stall');
+  }
+  rmSync(`${key}.delivery`);
+  assert.equal((await send(replay)).type, 'stall');
+  assert.equal(Job.prototype.start.mock.callCount(), 1);
+  assert.deepEqual(prompts, []);
+});
+
+test('a late protocol failure disqualifies a lost native callback even after retirement', async t => {
+  const { old, send, replay, key } = await lostNative(t);
+  old.child = null;
+  old.fail(new TransportLoss());
+  old.fail(new Stall('wrong MCP session'));
+  await old.close();
+  assert.equal((await send(replay)).type, 'stall');
+  assert.equal(JSON.parse(readFileSync(`${key}.json`)).unverified, true);
+  assert.equal(Job.prototype.start.mock.callCount(), 1);
+});
+
+test('retry a failed load on the same child and reverify it on cold submission', async t => {
+  const { send, replay, key, prompts } = await lostNative(t);
+  const child = randomUUID();
+  Job.prototype.start.mock.mockImplementationOnce(function () {
+    this.onFork(child);
+    throw new TransportLoss();
+  });
+  assert.equal((await send(replay)).type, 'retry');
+  const ready = await send(replay);
+  assert.equal(ready.session, child);
+  const job = Job.prototype.start.mock.calls.at(-1).this;
+  await job.close();
+  const next = { checkpoint: { native: ready.token } };
+  const path = `${key}.json`;
+  const journal = JSON.parse(readFileSync(path));
+  for (const damage of [{ fork: undefined }, { forkProof: undefined }]) {
+    writeFileSync(path, JSON.stringify({ ...journal, ...damage }));
+    assert.equal((await send(next)).type, 'stall');
+  }
+  writeFileSync(path, JSON.stringify(journal));
+  assert.deepEqual(prompts, []);
+  assert.equal((await send(next)).type, 'segment');
+  const reopened = Job.prototype.start.mock.calls.at(-1).this;
+  assert.notEqual(reopened, job);
+  assert.equal(reopened.session, child);
+  assert.deepEqual(reopened.fork, job.fork);
+  assert.equal(prompts.length, 1);
+});
+
+test('a cleanup failure cannot turn a rejected correction into regeneration', async t => {
+  const { send, replay } = await lostNative(t);
+  const ready = await send(replay);
+  const job = Job.prototype.start.mock.calls.at(-1).this;
+  const exit = job.close;
+  job.close = () => {
+    exit();
+    return Job.prototype.close.call(job);
+  };
+  job.launch = 'invalid\0path';
+  const warning = t.mock.method(process, 'emitWarning', () => {});
+  Job.prototype.advance.mock.mockImplementationOnce(() => { throw new Stall('missing agy correction'); });
+  const next = { checkpoint: { native: ready.token } };
+  const reset = await send(next);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.equal(reset.type, 'reset');
+  assert.equal(reset.reason, 'missing agy correction');
+  assert.deepEqual(await send(next), reset);
+});
+
+test('a failed fork cannot authorize a prompt, an unsupported fork uses the fresh handoff', async t => {
+  const { send, prompts, replay } = await lostNative(t);
+  Job.prototype.start.mock.mockImplementationOnce(function () { throw new Error('launch'); });
+  assert.equal((await send(replay)).type, 'retry');
+  Job.prototype.start.mock.mockImplementationOnce(function () { throw new ForkUnavailable(); });
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(prompts, []);
+  await send({ checkpoint: { native: ready.token } });
+  assert.match(prompts[0], /original.*\n.*receipt/);
+  assert.doesNotMatch(prompts[0], /Fleet correction|native-1/);
 });
 
 async function editedCallback(t) {

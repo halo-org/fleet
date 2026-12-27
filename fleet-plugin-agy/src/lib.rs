@@ -36,6 +36,8 @@ type Writer = StreamWriter<Result<ModelResponseChunk, ModelsError>>;
 #[serde(deny_unknown_fields)]
 struct Config {
     provider_id: String,
+    #[serde(default)]
+    native_callbacks: bool,
     models: Vec<Entry>,
 }
 
@@ -61,6 +63,11 @@ impl setup::Guest for Agy {
             "type": "object",
             "properties": {
                 "provider_id": {"type": "string", "title": "Stable provider ID", "minLength": 1},
+                "native_callbacks": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Opt into private MCP configuration and verified callback forks on pinned agy 1.6.4. See provisioning requirements.",
+                },
                 "models": {
                     "type": "array",
                     "items": {

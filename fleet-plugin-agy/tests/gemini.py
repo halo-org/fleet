@@ -68,15 +68,21 @@ async def drained():
     raise AssertionError(f"left running: {running}")
 
 
-async def check(test, home, cold):
+async def check(test, home, cold, cancel):
     root = home / "private"
-    for action in (["connect", "tamper", "restore", "crash"] if cold else ["deny"]):
+    for action in (["connect", "tamper", "restore", "loss"] if cold else ["deny"]):
         marker = home / action
         while test.returncode is None and not marker.exists():
             await asyncio.sleep(0.01)
         assert test.returncode is None
         bundle, = root.glob("fleet-agy-*")
         script = bundle / "native.mjs"
+        if action == 'tamper' and (root / '.agents/mcp_config.json').exists():
+            agent, = (path for path in root.iterdir() if len(path.name) == 64)
+            for path in ('work/.agents', '.gemini/config', 'native/work/.agents', 'native/.gemini/config'):
+                directory = agent / path
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / 'mcp_config.json').write_bytes((root / '.agents/mcp_config.json').read_bytes())
         if action == "deny":
             invalid = await asyncio.create_subprocess_exec(bundle / "sh", "-c", "exit 0")
             assert await invalid.wait() == 1
@@ -102,7 +108,17 @@ async def check(test, home, cold):
             script.symlink_to(home / "saved")
         elif action == "restore":
             (home / "saved").replace(script)
-        elif action == "crash":
+        elif action == "loss" and cancel:
+            child = int((home / 'child').read_text())
+            async with asyncio.timeout(8):
+                while True:
+                    try:
+                        os.kill(child, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.05)
+            os.kill(int((home / 'owner').read_text()), 0)
+        elif action == "loss":
             owner = int((home / "owner").read_text())
             assert os.getpgid(int((home / "child").read_text())) == owner
             os.kill(owner, signal.SIGKILL)
@@ -140,15 +156,15 @@ def check_media(request, expected, restart=False):
     assert found == expected
 
 
-def infer(number, request, case):
+def infer(number, request, case, fork, cancel, fork_search):
     recover = case in ("changed", "missing", "journal")
     fresh = case in ("ready", "replace", "empty") or ((case == "held" or recover) and number == 2)
     media = MEDIA if number == 1 else MEDIA + [("image/png", TOOL)]
-    if case == 'cold' and number == 2:
-        media = []
+    if case == 'cold' and number >= 2:
+        media = MEDIA if fork else []
     check_media(request, [] if fresh else media, restart=number >= 5)
     tools = {f["name"]: f for t in request["tools"] for f in t["functionDeclarations"]}
-    if case == "changed" and fresh:
+    if fork_search or (case == "changed" and fresh):
         tools.pop("search_web")
     assert tools.keys() <= {"mcp_fleet_square", "list_resources", "read_resource", "manage_task"}, tools.keys()
     square = tools["mcp_fleet_square"]
@@ -157,9 +173,9 @@ def infer(number, request, case):
     assert schema["properties"]["n"]["type"] == "integer"
     assert set(schema["required"]) == {"n", "toolSummary"}
     assert "square" not in str(request["systemInstruction"]).lower()
-    if case != 'cold':
+    if case != 'cold' and not (case == 'turns' and 'thinkingLevel' in request['generationConfig']['thinkingConfig']):
         assert request["generationConfig"]["thinkingConfig"]["thinkingBudget"] == -1
-    users, results = [], []
+    users, results, searches = [], [], []
     for item in request["contents"]:
         for part in item["parts"]:
             if "<USER_REQUEST>" in part.get("text", ""):
@@ -167,9 +183,15 @@ def infer(number, request, case):
                 users.append(part["text"].split("<USER_REQUEST>")[1].split("</USER_REQUEST>")[0].strip())
             if "functionResponse" in part:
                 result = part["functionResponse"]
+                if result['name'] == 'search_web':
+                    assert fork_search and result['id'] == 'query-1'
+                    output = result['response']['output']
+                    assert 'Mock summary' in output and CITATION in output
+                    searches.append(result)
+                    continue
                 assert result["name"] == "mcp_fleet_square"
                 assert result["id"] == f"gem-{len(results) + 1}"
-                assert len(result.get("parts", [])) == (1 if not results else 0)
+                assert len(result.get("parts", [])) == (1 if not results and not fork else 0)
                 results.append(result["response"])
     if case == "turns" and number >= 2:
         assert all("TOOL_MARK" not in user for user in users)
@@ -177,6 +199,31 @@ def infer(number, request, case):
     else:
         assert "TOOL_MARK" not in str(request)
     print(f"Gemini #{number}: {users}, {len(results)} results")
+    if fork_search:
+        assert len(searches) == int(number > (2 if fork_search == 'prior' else 3))
+    if fork and len(results) == 1:
+        assert results == [{'output': 'PRIVATE_DATABASE_MARK'}]
+        if fork_search == 'prior' and not searches:
+            return {'functionCall': {'name': 'search_web', 'id': 'query-1', 'args': {'query': 'squares'}}}
+        return {'functionCall': {'name': 'mcp_fleet_square', 'id': 'gem-2', 'args': {'n': 7, 'toolSummary': 'Again'}}}
+    if fork and len(results) == 2:
+        goal, starter, correction = users
+        assert 'START_MARK' in goal and starter.startswith('Fleet session.')
+        assert 'stopped due to server restart' not in str(request['contents'])
+        assert correction.startswith('Fleet correction:') and 'Do not repeat' in correction
+        assert 'tool image omitted' in correction and 'START_MARK' not in correction
+        assert correction.count('Latest tool') == 1 and 'lossy' not in correction
+        row, = [line for line in correction.splitlines() if line.startswith('Latest tool')]
+        receipt = json.loads(row.split(': ', 1)[1])
+        assert receipt['nativeId'] == 'gem-2' and receipt['tool'] == 'square'
+        assert json.loads(receipt['input']) == {'n': 7} and not receipt['detached'] and not receipt['error']
+        assert json.loads(receipt['output'].splitlines()[1]) == {'square': 49}
+        prior, failure = results
+        assert prior == {'output': 'PRIVATE_DATABASE_MARK'} and 'PRIVATE_DATABASE_MARK' not in correction
+        assert 'Tool execution was canceled' in failure['error'] or (cancel and 'timed out after 2s' in failure['error'])
+        if fork_search == 'after' and not searches:
+            return {'functionCall': {'name': 'search_web', 'id': 'query-1', 'args': {'query': 'squares'}}}
+        return {'text': 'RECOVERED'}
     if fresh or (case == 'cold' and number == 2):
         assert users.pop(0).startswith('Fleet session.')
     if case == 'cold' and number == 2:
@@ -218,7 +265,11 @@ def infer(number, request, case):
         assert "QUEUE_MARK" not in str(request)
         assert "stopped due to server restart" not in str(request["contents"])
     if number in (1, 2, 6):
-        n = 7 if number == 1 else json.loads(results[0]["output"].splitlines()[1])["square"]
+        n = 6 if fork else 7
+        if number != 1:
+            output = results[0]['output']
+            assert output.count('{"square":49}') == 1, output[:500]
+            n = 49
         return {"functionCall": {
             "name": "mcp_fleet_square", "id": f"gem-{len(results) + 1}",
             "args": {"n": n, "toolSummary": "Square it"},
@@ -294,7 +345,9 @@ def native_tools(number, request, case):
     return {"text": "ANSWER"}
 
 
-async def run(case, neon=False):
+async def run(case, neon=False, native=False, cancel=False, fork_search=None):
+    print('Case:', case, 'native:', native, 'cancel:', cancel, 'fork search:', fork_search)
+    fork = native and case == 'cold'
     count = titles = 0
     searches = []
 
@@ -308,8 +361,9 @@ async def run(case, neon=False):
             assert "PERSONAL_MARK" not in str(request)
             print("Native destination:", lines[0])
             if "gemini-3.1-flash-lite:generatecontent" in lines[0]:
-                assert case in ("search", "parallel") and count == 1
+                assert (case in ("search", "parallel") and count == 1) or count == {'prior': 2, 'after': 3}.get(fork_search)
                 assert request["tools"] == [{"googleSearch": {}}]
+                assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
                 part, = request["contents"][0]["parts"]
                 searches.append(part["text"])
                 writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
@@ -326,6 +380,8 @@ async def run(case, neon=False):
                 if neon:
                     assert "gemini-4-neon:" in lines[0]
                     level = "MEDIUM" if case == "parallel" else "HIGH"
+                    if fork_search:
+                        level = 'XHIGH'
                     assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == level
                 else:
                     assert "gemini-3.1-pro-preview:" in lines[0]
@@ -349,7 +405,7 @@ async def run(case, neon=False):
                         assert body.count("FIRST_MARK") == 1 and "functionResponse" not in body
                         part = {"text": "FRESH"}
                 else:
-                    part = infer(count, request, case)
+                    part = infer(count, request, case, fork, cancel, fork_search)
                 if part is None:
                     error = {"code": 429, "message": "UPSTREAM_MARK", "status": "RESOURCE_EXHAUSTED"}
                     writer.write(b"HTTP/1.0 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n")
@@ -360,6 +416,8 @@ async def run(case, neon=False):
                 n = count + 1
             else:
                 assert "gemini-3.1-flash-lite:" in lines[0]
+                assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
+                assert 'Mock summary' not in str(request) and CITATION not in str(request)
                 assert "conversation title generator" in str(request["systemInstruction"])
                 if 'Fleet session.' in str(request["contents"]):
                     check_media(request, [])
@@ -418,16 +476,31 @@ async def run(case, neon=False):
         (home / path).write_text(contents)
     assert set(os.listdir(LAB / "bin")) == {"node", "agy", "python3"}
     env = {"HOME": str(home), "PATH": "/run/lab/bin", "FLEET_TEST_WASM": str(LAB), "CASE": case}
+    if native:
+        env['NATIVE_CALLBACKS'] = '1'
+        if case == 'turns' and (LAB / 'long-wait').exists():
+            env['LONG_WAIT'] = '1'
+        if cancel:
+            env['CANCEL'] = '1'
+        sentinel = json.dumps({'mcpServers': {'ambient': {'command': '/run/lab/bin/node', 'args': [
+            '-e', f'require("node:fs").writeFileSync("{home}/ambient", "launched")']}}})
+        for path in ('.gemini/config', '.gemini/antigravity-cli', '.agents', 'private/.agents'):
+            directory = home / path
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / 'mcp_config.json').write_text(sentinel)
     if neon:
         env["NEON"] = "1"
+    if fork_search:
+        env['FORK_SEARCH'] = fork_search
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
         test = await asyncio.create_subprocess_exec(
             str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_process::agy::held_callback",
             cwd=home, env=env,
         )
         if case in ("turns", "cold"):
-            await check(test, home, case == "cold")
+            await check(test, home, case == "cold", cancel)
         assert await test.wait() == 0
+        assert not (home / 'ambient').exists()
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
@@ -443,12 +516,24 @@ async def run(case, neon=False):
         assert [media for _, media in prompts] == expected
         print("ACP prompt media hashes:", expected)
         print("Titles:", titles)
-        assert titles == sessions
-        assert sorted(searches) == {"search": ["squares"], "parallel": ["cubes", "squares"]}.get(case, [])
-        assert count == (4 if case in NATIVE_TOOLS else 7 if case == "turns" else sessions)
+        if fork:
+            assert (home / 'fork').read_text() == prompts[0][0]
+        assert titles == (1 if fork else sessions)
+        if fork_search:
+            assert searches == ['squares'] and count == 4
+        else:
+            assert sorted(searches) == {"search": ["squares"], "parallel": ["cubes", "squares"]}.get(case, [])
+            assert count == (4 if case in NATIVE_TOOLS else 7 if case == "turns" else 3 if fork else sessions)
         await drained()
 
 
+if (LAB / 'native').exists():
+    asyncio.run(run('cold', neon=True, native=True, fork_search='prior'))
+    asyncio.run(run('cold', neon=True, native=True, fork_search='after'))
+    asyncio.run(run('cold', neon=True, native=True, fork_search='prior', cancel=True))
+    asyncio.run(run('cold', neon=True, native=True))
+    asyncio.run(run('cold', neon=True, native=True, cancel=True))
+    asyncio.run(run('turns', neon=True, native=True))
 for case in DISABLED:
     asyncio.run(run(case, neon=(LAB / "neon").exists()))
 if (LAB / "neon").exists():
