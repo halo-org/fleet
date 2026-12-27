@@ -7,7 +7,7 @@ use crate::{
             ModelOutput, ModelTool, ToolKey, ToolResult, TurnEnd,
         },
     },
-    history::{Callback, Checkpoint},
+    history::{Callback, Checkpoint, Handoff},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fleet_models::{ToolNameRules, ToolNames};
@@ -94,12 +94,14 @@ pub async fn encode(
     } else {
         None
     };
-    let recovery = if history.is_some() && (end.is_none() || (native && call.is_some())) {
+    let (recovery, handoff) = if history.is_some() && (end.is_none() || (native && call.is_some()))
+    {
         recovery_input(prefix, provider).await?
     } else {
-        None
+        (None, None)
     };
     let mut request = json!({
+        "handoff": handoff,
         "context": scope,
         "checkpoint": checkpoint,
         "turnEnd": end,
@@ -112,8 +114,15 @@ pub async fn encode(
         "lineage": lineage,
     });
     let mut bytes = request.to_string().into_bytes();
+    // Optional evidence must not crowd out a request for an unchanged session.
     if bytes.len() > LIMIT {
-        // Optional evidence must not crowd out a request for an unchanged session.
+        request
+            .as_object_mut()
+            .expect("agy request is an object")
+            .remove("handoff");
+        bytes = request.to_string().into_bytes();
+    }
+    if bytes.len() > LIMIT {
         let fields = request.as_object_mut().expect("agy request is an object");
         fields.remove("lineage");
         if end.is_some() {
@@ -237,20 +246,21 @@ fn committed_call(prefix: &[ModelInput], provider: &str) -> Option<Value> {
 async fn recovery_input(
     prefix: &[ModelInput],
     provider: &str,
-) -> Result<Option<Value>, ModelsError> {
+) -> Result<(Option<Value>, Option<Handoff>), ModelsError> {
     if prefix
         .iter()
         .rev()
         .take_while(|item| !matches!(item, ModelInput::TurnEnd(_)))
         .any(|item| matches!(item, ModelInput::Compaction(_)))
     {
-        return Ok(Some(json!({"compacted": true})));
+        return Ok((Some(json!({"compacted": true})), None));
     }
     if let Some(call) = committed_call(prefix, provider) {
-        return Ok(Some(json!({"call": call})));
+        let handoff = crate::history::handoff(prefix, provider);
+        return Ok((Some(json!({"call": call})), Some(handoff)));
     }
     let Some(session) = crate::history::ready_session(prefix) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let mut live = Vec::new();
     let mut before = prefix;
@@ -267,17 +277,21 @@ async fn recovery_input(
     live.reverse();
     let call = committed_call(before, provider);
     if matches!(before.last(), Some(ModelInput::Assistant(_))) && call.is_none() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let tools = crate::history::tool_input(before, &live, call.is_some())?;
     let (result, messages) = live_input(&live, tools.callback).await?;
-    Ok(Some(json!({
+    let handoff = call
+        .as_ref()
+        .map(|_| crate::history::handoff(before, provider));
+    let recovery = json!({
         "session": session,
         "history": crate::history::transcript(before, provider)?,
         "call": call,
         "result": result,
         "messages": messages,
-    })))
+    });
+    Ok((Some(recovery), handoff))
 }
 
 async fn live_input(

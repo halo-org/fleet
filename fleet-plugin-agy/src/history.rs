@@ -1,7 +1,8 @@
 use crate::{
     ModelCompaction, ModelContinuation, ModelInput, ModelsError, ModelsErrorKind,
     bindings::fleet::providers::types::{
-        ContentBlock, MessageOrigin, ModelOutput, ModelProvenance, ToolResult, TurnEnd,
+        ContentBlock, MessageOrigin, ModelOutput, ModelProvenance, ToolCall, ToolKey, ToolResult,
+        TurnEnd,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -373,6 +374,130 @@ fn excerpt(text: &str) -> String {
     }
     let (head, _) = text.split_at(text.floor_char_boundary(BLOCK_LIMIT));
     format!("{head}…")
+}
+
+/// Context for a lost callback, never a checkpoint or part of a portable transcript.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handoff {
+    previous_clients: Vec<String>,
+    current_clients: Vec<String>,
+    recent_assistant: Vec<String>,
+    prior_results: usize,
+    prior_errors: usize,
+    database_creations: usize,
+    detached_task_hints: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Execute<'a> {
+    task: &'a str,
+    #[serde(rename = "background_after_ms")]
+    _delay: u32,
+}
+
+impl Handoff {
+    fn record(&mut self, call: &ToolCall, result: &ToolResult, detached: bool) {
+        let name = match &call.tool {
+            ToolKey::Tool(name) | ToolKey::Toolkit((_, name)) => name.as_str(),
+        };
+        if result.output.is_error {
+            self.prior_errors = self.prior_errors.saturating_add(1);
+        } else if detached {
+            if name == "execute"
+                && let Ok(Execute { task, .. }) = serde_json::from_str(&call.input)
+                && !task.is_empty()
+                && task.len() <= 128
+                && task
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+            {
+                recent(&mut self.detached_task_hints, task.into(), 32);
+            }
+        } else {
+            self.prior_results = self.prior_results.saturating_add(1);
+            if name == "create_database" && call.input == "{}" {
+                self.database_creations = self.database_creations.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn recent(lines: &mut Vec<String>, line: String, limit: usize) {
+    if lines.len() == limit {
+        lines.remove(0);
+    }
+    lines.push(line);
+}
+
+/// Keep the start of the assignment and recent corrections independently of tool volume.
+fn client_text(input: &[ModelInput]) -> Vec<String> {
+    let mut texts = Vec::new();
+    for item in input {
+        if let ModelInput::User((MessageOrigin::Client, blocks)) = item {
+            for block in blocks {
+                if let ContentBlock::Text(text) = block
+                    && !text.trim().is_empty()
+                {
+                    if texts.len() == 4 {
+                        texts.remove(1);
+                    }
+                    texts.push(excerpt(text));
+                }
+            }
+        }
+    }
+    texts
+}
+
+pub fn handoff(prefix: &[ModelInput], provider: &str) -> Handoff {
+    let start = prefix.iter().rposition(|item| match item {
+        ModelInput::TurnEnd(end) => !matches!(end, TurnEnd::Completed),
+        ModelInput::Assistant((source, _)) => source.provider_id != provider,
+        ModelInput::Compaction(_) => true,
+        _ => false,
+    });
+    let (_, input) = prefix.split_at(start.map_or(0, |i| i.saturating_add(1)));
+    let turn = input
+        .iter()
+        .rposition(|item| matches!(item, ModelInput::TurnEnd(_)));
+    let (previous, current) = input.split_at(turn.map_or(0, |i| i.saturating_add(1)));
+    let mut context = Handoff {
+        previous_clients: client_text(previous),
+        current_clients: client_text(current),
+        ..Handoff::default()
+    };
+    let mut pending = None;
+    for item in input {
+        match item {
+            ModelInput::Assistant((_, output)) => {
+                pending = None;
+                for block in output {
+                    match block {
+                        ModelOutput::Text(text) if !text.trim().is_empty() => {
+                            recent(&mut context.recent_assistant, excerpt(text), 3);
+                        }
+                        ModelOutput::ToolCall(call) if !call.is_async => pending = Some(call),
+                        _ => {}
+                    }
+                }
+            }
+            ModelInput::TurnEnd(_) => pending = None,
+            ModelInput::ToolResult(result) | ModelInput::ToolCallDetached(result) => {
+                let Some(call) = pending.filter(|call| call.id == result.call_id) else {
+                    continue;
+                };
+                pending = None;
+                context.record(
+                    call,
+                    result,
+                    matches!(item, ModelInput::ToolCallDetached(_)),
+                );
+            }
+            _ => {}
+        }
+    }
+    context
 }
 
 const fn reserve(remaining: &mut usize, line: &str) -> bool {

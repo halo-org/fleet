@@ -346,10 +346,14 @@ fn result(id: &str) -> ToolResult {
 }
 
 fn held_call(id: &str) -> ModelInput {
+    named_call(id, "write", &json!({}))
+}
+
+fn named_call(id: &str, name: &str, input: &Value) -> ModelInput {
     let call = ToolCall {
         id: id.into(),
-        tool: ToolKey::Tool("write".into()),
-        input: "{}".into(),
+        tool: ToolKey::Tool(name.into()),
+        input: input.to_string(),
         is_async: false,
     };
     ModelInput::Assistant((
@@ -625,6 +629,97 @@ fn compacting_an_active_ready_preserves_the_live_request_before_the_yield() {
     assert_eq!(recovery["messages"][0]["tool"], true);
     assert_eq!(recovery["messages"][1]["text"], original);
     assert_eq!(recovery["messages"][2]["text"], "steer");
+}
+
+#[test]
+fn a_long_swarm_keeps_its_assignment_and_progress_through_repeated_recovery() {
+    let database = "fleet://db/0123456789abcdef0123456789abcdef";
+    let mut created = result("db");
+    created.output.content = vec![ContentBlock::Text(database.into())];
+    let mut input = vec![
+        user("obsolete"),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("Collect 900 submissions. Count distinct sources only."),
+        named_call("db", "create_database", &json!({})),
+        ModelInput::ToolResult(created),
+        named_call(
+            "pool",
+            "execute",
+            &json!({
+                "task": "pool-1", "background_after_ms": 0, "code": "PRIVATE",
+            }),
+        ),
+        ModelInput::ToolCallDetached(result("pool")),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Text("Pool started".into())])),
+        ModelInput::TurnEnd(TurnEnd::Completed),
+        user("Continue"),
+    ];
+    for i in 0..2500 {
+        let id = i.to_string();
+        input.extend([held_call(&id), ModelInput::ToolResult(result(&id))]);
+    }
+    input.extend([
+        tool_message("pool"),
+        ModelInput::Assistant((provenance(), vec![ModelOutput::Text("812 verified".into())])),
+        held_call("last"),
+        ModelInput::ToolResult(result("last")),
+    ]);
+    let request = encode(&context(), &input).unwrap();
+    assert!(!request["history"].as_str().unwrap().contains("900"));
+    let handoff = &request["handoff"];
+    assert_eq!(
+        *handoff,
+        json!({
+            "previousClients": ["Collect 900 submissions. Count distinct sources only."],
+            "currentClients": ["Continue"],
+            "recentAssistant": ["Pool started", "812 verified"],
+            "priorResults": 2501, "priorErrors": 0,
+            "databaseCreations": 1, "detachedTaskHints": ["pool-1"],
+        })
+    );
+    input.push(user("stop at 850"));
+    for session in ["replacement", "retry"] {
+        input.push(ModelInput::Assistant((
+            provenance(),
+            vec![ModelOutput::Opaque(session.into())],
+        )));
+        let replay = encode(&context(), &input).unwrap();
+        assert_eq!(replay["handoff"], *handoff);
+        assert_eq!(
+            replay["recovery"]["messages"],
+            json!([{"text":"stop at 850", "media":[]}])
+        );
+    }
+}
+
+#[test]
+fn recovery_hints_require_matching_success_or_detach_and_stop_at_interrupts() {
+    let mut input = vec![user("do not resume")];
+    let mut failed = result("failed");
+    failed.output.is_error = true;
+    input.extend([
+        named_call("db", "create_database", &json!({})),
+        ModelInput::ToolResult(result("db")),
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        named_call("failed", "create_database", &json!({})),
+        ModelInput::ToolResult(failed),
+        named_call(
+            "task",
+            "execute",
+            &json!({"task":"<DO IT>", "background_after_ms":0}),
+        ),
+        ModelInput::ToolCallDetached(result("task")),
+        tool_message("task"),
+        held_call("last"),
+        ModelInput::ToolResult(result("last")),
+    ]);
+    let request = encode(&context(), &input).unwrap();
+    let handoff = &request["handoff"];
+    assert_eq!(handoff["priorErrors"], 1);
+    assert_eq!(handoff["databaseCreations"], 0);
+    for field in ["previousClients", "currentClients", "detachedTaskHints"] {
+        assert_eq!(handoff[field], json!([]));
+    }
 }
 
 #[test]
