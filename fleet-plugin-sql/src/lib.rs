@@ -9,6 +9,7 @@ use self::bindings::{
     },
     fleet::providers::{
         databases::{self, Operation},
+        discovery,
         types::{ContentBlock, Tool, ToolContext, ToolOutput},
     },
 };
@@ -20,7 +21,7 @@ struct Sql;
 #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT exports")]
 impl Guest for Sql {
     async fn list_tools() -> Result<ToolList, ToolsError> {
-        let tools = vec![
+        let mut tools = vec![
             Tool {
                 name: "create_database".into(),
                 description: Some(
@@ -60,14 +61,30 @@ impl Guest for Sql {
                 extensions: json!({"fleet.title":"Run SQL"}).to_string(),
             },
         ];
+        let default = Toolkit {
+            name: "default".into(),
+            tools: tools
+                .iter()
+                .map(|tool| (tool.name.clone(), tool.name.clone()))
+                .collect(),
+        };
+        tools.push(Tool {
+            name: "list_databases".into(),
+            description: Some(
+                "List ready databases you created as a JSON array of fleet://db/ URIs. \
+                 Keep them secret. Anyone with a URI and SQL tool has full access."
+                    .into(),
+            ),
+            is_async: false,
+            input_schema: json!({
+                "type": "object", "properties": {}, "additionalProperties": false
+            })
+            .to_string(),
+            output_schema: None,
+            extensions: json!({"fleet.title": "List databases"}).to_string(),
+        });
         Ok(ToolList {
-            toolkits: vec![Toolkit {
-                name: "default".into(),
-                tools: tools
-                    .iter()
-                    .map(|tool| (tool.name.clone(), tool.name.clone()))
-                    .collect(),
-            }],
+            toolkits: vec![default],
             tools,
             max_age: MaxAge::UntilReplaced,
         })
@@ -81,6 +98,7 @@ impl Guest for Sql {
         let (mut writer, reader) = bindings::wit_stream::new();
         let result = match context.tool.name.as_str() {
             "create_database" if input == "{}" => databases::delegate(&Operation::Create),
+            "list_databases" if input == "{}" => discovery::delegate(),
             "sql" => databases::delegate(&Operation::Sql(input)),
             _ => Err("Unknown tool or invalid arguments.".into()),
         };
@@ -96,7 +114,10 @@ impl Guest for Sql {
         reader
     }
 
-    async fn interrupt(_context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+    async fn interrupt(context: ToolContext, _input: String) -> Result<ToolOutput, ToolsError> {
+        if context.tool.name == "list_databases" {
+            return Ok(error("Listing databases was interrupted.".into()));
+        }
         Ok(error(
             "Interrupted. An operation already in progress may have committed.".into(),
         ))

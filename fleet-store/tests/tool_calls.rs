@@ -294,12 +294,11 @@ fn handles_resolve_among_calls_in_context_since_the_latest_compaction() {
             .unwrap();
 
         let statuses = statuses(&store, "e", &["a", "b", "c", "d", "e", "f", "g"]).await;
-        let state = store
-            .tool_call_access(1.into(), "e".into())
-            .state(None, &[], &BTreeMap::new())
-            .await
-            .unwrap();
+        let access = store.tool_call_access(1.into(), "e".into());
+        let state = access.state(None, &[], &BTreeMap::new()).await.unwrap();
+        let tasks = access.list_tasks().await.unwrap();
 
+        assert_eq!(tasks, ["b", "c", "e", "f"]);
         assert_eq!(
             statuses,
             handles(&[
@@ -342,7 +341,13 @@ fn handles_are_bound_to_one_unresolved_call() {
             .unwrap();
         bind(&store, "c", "y").await.unwrap();
         let reused = statuses(&store, "drive", &["x", "y"]).await;
+        let tasks = store
+            .tool_call_access(1.into(), "drive".into())
+            .list_tasks()
+            .await
+            .unwrap();
 
+        assert_eq!(tasks, ["x"]);
         assert_matches!(taken, StoreError::TaskHandleInUse);
         assert_matches!(closed, StoreError::ScopeClosed);
         assert_eq!(
@@ -790,6 +795,8 @@ fn access_closes_once_the_driving_call_is_interrupted() {
         access.interrupt("stop", &["a".into()]).await.unwrap();
         let error = access.interrupt("stop", &[]).await.unwrap_err();
         assert_matches!(error, StoreError::IdempotencyConflict);
+        let error = access.list_tasks().await.unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
         let error = access.interrupt("again", &["a".into()]).await.unwrap_err();
         assert_matches!(error, StoreError::ScopeClosed);
 

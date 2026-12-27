@@ -188,7 +188,8 @@ optional `name`:
 ```
 
 `requirements` has the shape of `capabilities`, except that `filesystem` mounts have
-only a `guest_path` and `read_only`, and `workspace` and `workspaces` are booleans.
+only a `guest_path` and `read_only`, `workspace` and `workspaces` are booleans, and
+[discovery grants](#opt-in-discovery) are omitted.
 The administrator chooses the host paths, the [provider workspace](#provider-workspaces)
 for models and workers and the workspace providers available to tools. With the `name` of a stored
 provider of the same plugin, write-only properties the config omits are first taken
@@ -1993,6 +1994,35 @@ subscriptions end, and reads of a deleted agent return 404.
 
 The deleted rows are removed, not hidden. The database does not overwrite freed pages, so their
 bytes can remain in `fleet.db` until the pages are reused.
+
+## Opt-in discovery
+
+An agent can recover handles after losing tool output without replaying calls.
+Approve either capability **manually** on a trusted provider and select the tool
+explicitly under `tools` in the role. Neither is in a default toolkit or proposed
+by setup. `tool_calls` and `databases` do not imply discovery, or vice versa.
+
+- `"list_tasks": true` for [tasks](../fleet-plugin-tasks#optional-discovery):
+  `list_tasks({})` lists bound unresolved names in the driving call's context.
+- `"list_databases": true` for [SQL](../fleet-plugin-sql#optional-discovery):
+  `list_databases({})` lists **all ready bearer URIs created by this agent**,
+  including before the grant. Anyone with a URI and SQL access can use it.
+
+The [host](../fleet-wasm/wit/discovery.wit) checks the provider's tool name, not
+its role alias, and supplies a JSON array directly as the tool result. No list is
+injected into prompts. `hidden: true` permits use through Code Mode without direct
+model calls. Any provider with `tool_access` can call hidden tools in that role.
+Trust the model and these providers with the results. Revoking a grant does not
+revoke a URI or erase tool history, receipts or logs. These are snapshots. Use a
+fresh call for a new lookup; nested calls still follow tool access replay rules.
+
+Deploy the server first. Existing components and grants keep working. Rebuild the
+SQL and tasks plugins to use discovery and the registry plugin for its updated
+capability schema. Update remote pins and locks as needed. No store migration is
+required. Before rolling back, remove discovery tools from roles, including hidden
+entries, then remove the new grants and revert the plugins. Code Mode cannot load
+a role's tools if one is no longer listed. Older servers cannot read providers
+with the new grants or load components that import discovery.
 
 ## Agent databases
 

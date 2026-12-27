@@ -1,0 +1,15 @@
+/// Read-only discovery during execution of an explicitly selected tool.
+interface discovery {
+    /// Supply the final result after the tool closes its empty execution stream.
+    /// The host selects the list by the configured tool name, not its role alias.
+    /// Only direct role entries with empty input and a matching grant qualify.
+    /// The result is a JSON array of strings as text and structured content:
+    /// bound unresolved names in the driving call's context for list_tasks, or
+    /// ready database bearer URIs created by the calling agent for list_databases.
+    /// The component itself does not receive the list.
+    delegate: func() -> result<_, string>;
+}
+
+world discovery-host {
+    import discovery;
+}

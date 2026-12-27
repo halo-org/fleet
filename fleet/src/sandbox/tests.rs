@@ -2018,6 +2018,43 @@ fn code_binds_before_detaching_and_cancels_while_asleep() {
 }
 
 #[test]
+fn code_lists_only_bound_unfinished_tasks_with_a_separate_grant() {
+    run_config(codemode_config(), async |fleet, _| {
+        let provider = json!({ "plugin": "tasks", "capabilities": { "list_tasks": true } });
+        let (status, _) = put_provider(fleet, "running", None, &provider).await;
+        assert_eq!(status, StatusCode::CREATED);
+        put_coder(
+            fleet,
+            &[
+                ("denied", "tasks:list_tasks"),
+                ("list_tasks", "running:list_tasks"),
+            ],
+        )
+        .await;
+        let execute = |code: &str| json!({ "tool_calls": [{ "tool": "execute", "input": { "code": code } }] });
+        let list = execute("return (await tools.list_tasks({})).join(',') || 'empty'");
+        let script = json!({ "steps": [
+            { "tool_calls": [{ "tool": "execute", "input": {
+                "code": "await sleep(60000)", "task": "timer", "background_after_ms": 0
+            } }] },
+            execute("return await tools.denied({})"),
+            list,
+            { "tool_calls": [{ "tool": "tasks__cancel", "input": { "tasks": ["timer"] } }] },
+            list,
+            { "text": "Done." }
+        ] });
+
+        start(fleet, "coder", &script).await;
+        let results = code_results(fleet, 5).await;
+
+        assert!(results[0].is_error);
+        assert_eq!(text(&results[1]), "timer");
+        assert_eq!(text(&results[3]), "Stopped: timer.");
+        assert_eq!(text(&results[4]), "empty");
+    });
+}
+
+#[test]
 fn code_requires_a_task_and_delay_together() {
     run_config(codemode_config(), async |fleet, _| {
         put_coder(fleet, &[]).await;
@@ -5646,7 +5683,13 @@ fn registry_tools_have_precise_input_schemas() {
             ])
         );
         let capabilities = &schemas["write_provider"]["properties"]["capabilities"];
-        let sandbox = provider(fleet, "sandbox").await.unwrap();
+        let config = json!({
+            "plugin": "tasks",
+            "capabilities": { "list_tasks": true, "list_databases": true },
+        });
+        let (status, _) = put_provider(fleet, "discovery", None, &config).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let discovery = provider(fleet, "discovery").await.unwrap();
         assert_eq!(
             capabilities["properties"]["workspace"]["required"],
             json!(["name"])
@@ -5657,7 +5700,7 @@ fn registry_tools_have_precise_input_schemas() {
             .keys()
             .filter(|key| *key != "workspace")
             .collect();
-        let granted: Vec<_> = sandbox["capabilities"]
+        let granted: Vec<_> = discovery["capabilities"]
             .as_object()
             .unwrap()
             .keys()

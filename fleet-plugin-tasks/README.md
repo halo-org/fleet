@@ -53,6 +53,30 @@ call the model could see takes the name, or a role or tool change makes such a c
 declare it. Arrived messages stay counted, so a retried wait also returns, unless a
 message was withdrawn before it was consumed.
 
+## Optional discovery
+
+`list_tasks({})` returns a sorted JSON array of names bound to unfinished calls
+in the same context as `wait` and `cancel`. It does not wait for declarations to
+bind. It includes the driving call's own bound names, even though a call cannot
+wait for or cancel itself. A long-running script cannot see later calls or their
+reused names. Start a new `execute` for a fresh view. A name can finish or be
+reused between discovery and a later call.
+
+This tool is outside `default`. For example, create a separate provider with
+`PUT /providers/running`:
+
+```json
+{
+  "plugin": "tasks",
+  "capabilities": { "list_tasks": true }
+}
+```
+
+Add `list_tasks: { name: running:list_tasks, hidden: true }` under `tools` in
+an approved role. In [Code Mode](../fleet-plugin-codemode), use
+`return await tools.list_tasks({})`. The grant is separate from `tool_calls`
+and [must be set manually](../fleet/README.md#opt-in-discovery).
+
 ## Build
 
 From the repository root, with `wasm32-unknown-unknown` installed:

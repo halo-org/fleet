@@ -55,6 +55,44 @@ tools:
 The worker needs only `sql: { name: db:sql }` under `tools`. It calls `sql`
 directly. No `message_agent` is needed.
 
+## Optional discovery
+
+`list_databases({})` returns a sorted JSON array of **secret bearer URIs** for
+ready databases created by this agent, including in earlier calls or turns. It
+never lists databases merely used by the agent, even a parent's or child's.
+There are no labels or creation times. Do not assume the first is the right one.
+
+This tool is outside `default`. To opt in, for example, create a separate provider
+with `PUT /providers/catalog`:
+
+```json
+{
+  "plugin": "sql",
+  "capabilities": { "list_databases": true }
+}
+```
+
+Add `list_databases: { name: catalog:list_databases, hidden: true }` under
+`tools` in the trusted creator's role. A new Code Mode call can then find its
+coordination database without printing URIs, for example:
+
+```js
+const matches = [];
+for (const database of await tools.list_databases({})) {
+  const {rows} = await tools.sql({database, sql:
+    "SELECT name FROM sqlite_schema WHERE type='table' AND name='jobs'"});
+  if (rows.length) matches.push(database);
+}
+if (matches.length !== 1) throw new Error('Expected one jobs database');
+return (await tools.sql({database: matches[0], sql: 'SELECT count(*) FROM jobs'})).rows;
+```
+
+`hidden` does not protect against tools with `tool_access`. Trust those tools
+and the model with all the agent's URIs. A direct result or a script that prints
+the list also exposes it to readers of that agent's history, including ancestor
+agents with history access. The grant is separate from `databases`
+and [must be set manually](../fleet/README.md#opt-in-discovery).
+
 ## Example
 
 Use this body in `execute`. Start small before scaling `n` to 1000. Configure

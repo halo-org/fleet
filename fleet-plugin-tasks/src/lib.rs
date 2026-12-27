@@ -1,4 +1,4 @@
-//! WebAssembly tools that wait for and cancel an agent's tasks.
+//! WebAssembly tools that list, wait for and cancel an agent's tasks.
 
 mod bindings;
 
@@ -8,6 +8,7 @@ pub(crate) use self::bindings::{
         tools::{Guest, MaxAge, Recovery, ToolEvent, ToolList, Toolkit, ToolsError},
     },
     fleet::providers::{
+        discovery,
         tool_calls::{
             self, TaskStatus, TaskWait, ToolCallsError, ToolCallsErrorKind, ToolCallsState,
         },
@@ -52,7 +53,7 @@ struct CancelInput {
 impl Guest for Tasks {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn list_tools() -> Result<ToolList, ToolsError> {
-        let tools = vec![
+        let mut tools = vec![
             metadata(
                 "wait",
                 "Wait for tasks",
@@ -78,8 +79,24 @@ impl Guest for Tasks {
                 }),
             ),
         ];
+        let default = toolkit("default", &tools);
+        tools.push(Tool {
+            name: "list_tasks".into(),
+            description: Some(
+                "List bound names of your unfinished tasks as a JSON array. A background \
+                 script sees only tasks in its original context, including itself."
+                    .into(),
+            ),
+            is_async: false,
+            input_schema: json!({
+                "type": "object", "properties": {}, "additionalProperties": false
+            })
+            .to_string(),
+            output_schema: None,
+            extensions: json!({"fleet.title": "List tasks"}).to_string(),
+        });
         Ok(ToolList {
-            toolkits: vec![toolkit("default", &tools)],
+            toolkits: vec![default],
             tools,
             max_age: MaxAge::UntilReplaced,
         })
@@ -91,6 +108,15 @@ impl Guest for Tasks {
         _is_retry: bool,
         input: String,
     ) -> StreamReader<Result<ToolEvent, ToolsError>> {
+        if context.tool.name == "list_tasks" {
+            if input != "{}" {
+                return output_stream(async { Ok(error_output("Expected an empty object.")) });
+            }
+            return match discovery::delegate() {
+                Ok(()) => bindings::wit_stream::new().1,
+                Err(message) => output_stream(async move { Ok(error_output(message)) }),
+            };
+        }
         output_stream(async move {
             let result = match context.tool.name.as_str() {
                 "wait" => wait(&input).await,
@@ -325,6 +351,7 @@ fn tool_calls_error(context: &str, error: &ToolCallsError) -> Error {
 
 fn interrupted(context: &ToolContext) -> ToolOutput {
     error_output(match context.tool.name.as_str() {
+        "list_tasks" => "Listing tasks was interrupted.",
         "cancel" => "The cancellation was interrupted. Some tasks may already be stopping.",
         _ => "The wait was interrupted.",
     })

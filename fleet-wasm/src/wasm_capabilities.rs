@@ -19,6 +19,8 @@ pub struct WasmCapabilities {
     pub blobs: Option<WasmBlobs>,
     /// Database operations available to tools.
     pub databases: Option<crate::WasmDatabases>,
+    /// Discovery grants by provider-local tool name. Toolkit calls do not qualify.
+    pub discovery: std::collections::BTreeMap<String, crate::WasmDiscovery>,
     /// Whether private workers may outlive individual provider calls.
     pub workers: bool,
     /// Origins that outgoing HTTP requests may use.

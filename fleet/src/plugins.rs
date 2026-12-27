@@ -7,7 +7,7 @@ use fleet_core::{ContentBlock, JsonObject, ToolOutput};
 use fleet_store::{DatabaseRequest, DatabaseResult, StoreError};
 use fleet_wasm::{
     DatabaseOperation, Wasm, WasmAgents, WasmBlobs, WasmCallState, WasmCapabilities, WasmCommand,
-    WasmComponent, WasmCredentials, WasmDatabases, WasmError, WasmMount, WasmOrigin,
+    WasmComponent, WasmCredentials, WasmDatabases, WasmDiscovery, WasmError, WasmMount, WasmOrigin,
     WasmPluginRegistry, WasmProcessAccess, WasmProvider, WasmRegistry, WasmRegistryAccess,
     WasmRequirements, WasmRoleAccess, WasmRoles, WasmSkillAccess, WasmSkills, WasmToolAccess,
     WasmToolCalls, WasmWebSocketOrigin, WasmWorkspaceAccess,
@@ -94,6 +94,10 @@ pub struct ProviderCapabilities {
     blobs: bool,
     #[serde(default)]
     databases: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    list_databases: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    list_tasks: bool,
     #[serde(default)]
     http: Vec<String>,
     #[serde(default)]
@@ -654,6 +658,7 @@ pub fn capabilities_for(
         databases: capabilities
             .databases
             .then(|| databases(fleet, nested_calls)),
+        discovery: discovery(fleet, nested_calls, capabilities),
         blobs: capabilities.blobs.then(|| {
             WasmBlobs::new(blob_store.clone())
                 .with_media(fleet_media::Ffmpeg::new(
@@ -933,6 +938,39 @@ fn skills(fleet: &Fleet, provider: &str) -> WasmSkills {
 
 fn registry_access(providers: &WeakProviders) -> WasmPluginRegistry {
     WasmPluginRegistry::new(PluginRegistry::new(providers.clone()))
+}
+
+fn discovery(
+    fleet: &Fleet,
+    calls: &Arc<NestedCalls<WasmRegistry>>,
+    capabilities: &ProviderCapabilities,
+) -> BTreeMap<String, WasmDiscovery> {
+    let mut grants = BTreeMap::new();
+    if capabilities.list_databases {
+        let store = fleet.blob_store().clone();
+        let calls = calls.clone();
+        grants.insert(
+            "list_databases".into(),
+            WasmDiscovery::new(move |agent, call| {
+                let driver = calls.scope(agent, call).call;
+                let store = store.clone();
+                async move { store.list_databases(agent, driver).await }
+            }),
+        );
+    }
+    if capabilities.list_tasks {
+        let store = fleet.blob_store().clone();
+        let calls = calls.clone();
+        grants.insert(
+            "list_tasks".into(),
+            WasmDiscovery::new(move |agent, call| {
+                let driver = calls.scope(agent, call).call;
+                let access = store.tool_call_access(agent, driver);
+                async move { access.list_tasks().await }
+            }),
+        );
+    }
+    grants
 }
 
 fn databases(fleet: &Fleet, calls: &Arc<NestedCalls<WasmRegistry>>) -> WasmDatabases {

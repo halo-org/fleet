@@ -3,13 +3,57 @@
 
 use super::{Caller, DatabaseResult, Executor, Query};
 use crate::{
-    StoreError,
+    Store, StoreError,
     database_records::{self, CLEANUP, CREATED, Cleanup, DATABASE, Operation},
     records::{self, Records},
     scope_records::SCOPES,
 };
+use fleet_core::{AgentId, ToolCallId};
 use redb::{ReadableDatabase as _, ReadableTable};
 use std::fs;
+
+impl Store {
+    /// Lists the bearer URIs of ready databases created by the driving agent.
+    ///
+    /// # Errors
+    /// Returns an error if the driving scope is closed or the catalog cannot be read.
+    pub async fn list_databases(
+        &self,
+        agent: AgentId,
+        driver: ToolCallId,
+    ) -> Result<Vec<String>, StoreError> {
+        let agent = u128::from(agent);
+        self.worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                crate::agent_access::open_scope(
+                    &records,
+                    &transaction.open_table(SCOPES)?,
+                    agent,
+                    driver.as_ref(),
+                )?
+                .ok_or(StoreError::ScopeClosed)?;
+                let mut uris = Vec::new();
+                for id in records.prefix::<u128>(&records::key(CREATED, agent, &[]))? {
+                    let id = id?;
+                    if records
+                        .get::<bool>(&records::key(DATABASE, id, &[]))?
+                        .ok_or(StoreError::UnsupportedFormat)?
+                    {
+                        uris.push(uri(id));
+                    }
+                }
+                uris.sort_unstable();
+                Ok(uris)
+            })
+            .await
+    }
+}
+
+fn uri(id: u128) -> String {
+    format!("fleet://db/{id:032x}")
+}
 
 impl Caller {
     fn check<T: ReadableTable<&'static [u8], &'static [u8]>>(
@@ -91,7 +135,7 @@ impl Executor {
             transaction.commit()?;
             self.connections.insert(id, connection);
         }
-        Ok(DatabaseResult::Created(format!("fleet://db/{id:032x}")))
+        Ok(DatabaseResult::Created(uri(id)))
     }
 
     pub(super) fn active(&self, id: u128) -> Result<bool, StoreError> {

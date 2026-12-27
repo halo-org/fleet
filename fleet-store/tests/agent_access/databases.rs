@@ -54,6 +54,16 @@ fn claims_replay_after_restart_and_receipts_expire_only_with_the_driver() {
             .append_tool_result(1.into(), &result("drive"))
             .await
             .unwrap();
+        let owned = store
+            .list_databases(1.into(), "other".into())
+            .await
+            .unwrap();
+        let closed = store
+            .list_databases(1.into(), "drive".into())
+            .await
+            .unwrap_err();
+        assert_eq!(owned, [database.as_str()]);
+        assert_matches!(closed, StoreError::ScopeClosed);
         let replay = sql(&store, "claim", claim.clone()).await;
         let second = sql(&store, "next", claim).await;
         assert_eq!(first["rows"], json!([[1]]));
@@ -75,6 +85,37 @@ fn claims_replay_after_restart_and_receipts_expire_only_with_the_driver() {
             .query_row("SELECT count(*) FROM receipts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    });
+}
+
+#[test]
+fn a_reserved_database_is_not_listed_until_creation_succeeds() {
+    futures_executor::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let store = Store::open(&path).unwrap();
+        root(&store).await;
+        let databases = path.with_added_extension("databases");
+        std::fs::write(&databases, []).unwrap();
+        let error = store
+            .database(1.into(), "drive".into(), &[], DatabaseRequest::Create)
+            .await
+            .unwrap_err();
+        let before = store
+            .list_databases(1.into(), "other".into())
+            .await
+            .unwrap();
+
+        std::fs::remove_file(databases).unwrap();
+        let database = create(&store).await;
+        let after = store
+            .list_databases(1.into(), "other".into())
+            .await
+            .unwrap();
+
+        assert_matches!(error, StoreError::Io(_));
+        assert_eq!(before, [] as [String; 0]);
+        assert_eq!(after, [database]);
     });
 }
 
@@ -212,7 +253,17 @@ fn deletion_revokes_a_bearer_in_an_unrelated_tree_and_ends_its_wait() {
         )
         .await;
         assert!(wait.as_mut().now_or_never().is_none());
+        let owned = store
+            .list_databases(other.id, "worker".into())
+            .await
+            .unwrap();
+        assert_eq!(owned, [] as [String; 0]);
         store.delete_agent(1.into()).await.unwrap();
+        let deleted = store
+            .list_databases(1.into(), "drive".into())
+            .await
+            .unwrap_err();
+        assert_matches!(deleted, StoreError::AgentNotFound);
         let result = wait.await.unwrap();
         assert_matches!(result, DatabaseResult::Rejected(_));
         let retry = store

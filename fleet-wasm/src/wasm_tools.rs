@@ -4,6 +4,7 @@ use crate::{
         tools::{ToolProviderPre, exports::fleet::providers::tools},
         types,
     },
+    wasm_delegation::{Delegation, Request},
     wasm_tool_list::{Reuse, ToolList},
 };
 use core::{
@@ -11,16 +12,18 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
-use fleet_core::{ContentBlock, JsonObject, Tool, ToolContext, ToolEvent, ToolOutput};
+use fleet_core::{
+    ConfiguredTool, ContentBlock, JsonObject, Tool, ToolContext, ToolEvent, ToolOutput,
+};
 use futures_channel::{mpsc, oneshot};
 use futures_util::{Sink as _, Stream, StreamExt as _, future, stream};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use wasmtime::{
     Store, StoreContextMut,
     component::{InstancePre, Source, StreamConsumer, StreamResult},
 };
 
-const OUTPUT_LIMIT: usize = 128 * 1024;
+pub const OUTPUT_LIMIT: usize = 128 * 1024;
 const MARKER_LIMIT: usize = 64;
 const HEAD_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_ceil(2);
 const TAIL_LIMIT: usize = (OUTPUT_LIMIT - MARKER_LIMIT).div_euclid(2);
@@ -34,6 +37,7 @@ pub struct WasmTools {
     call_state: Option<crate::WasmCallState>,
     list: WasmToolList,
     databases: Option<crate::WasmDatabases>,
+    discovery: Arc<BTreeMap<String, crate::WasmDiscovery>>,
     blobs: Option<crate::WasmBlobs>,
     roles: Option<crate::WasmRoles>,
     skills: Option<crate::WasmSkills>,
@@ -57,6 +61,7 @@ impl WasmTools {
         Ok(Self {
             list: WasmToolList::default(),
             databases: None,
+            discovery: Arc::default(),
             call_state: None,
             blobs: None,
             roles: None,
@@ -74,6 +79,10 @@ impl WasmTools {
 
     pub(crate) fn set_databases(&mut self, databases: Option<crate::WasmDatabases>) {
         self.databases = databases;
+    }
+
+    pub(crate) fn set_discovery(&mut self, discovery: BTreeMap<String, crate::WasmDiscovery>) {
+        self.discovery = Arc::new(discovery);
     }
 
     pub(crate) fn set_blobs(&mut self, blobs: Option<crate::WasmBlobs>) {
@@ -157,6 +166,13 @@ impl WasmTools {
         let tools = self.clone();
         let tool_context = types::ToolContext::new(name, definition, context);
         let mut store = self.call_store(context, true);
+        let mut delegation = Delegation::default();
+        if matches!(context.tool, ConfiguredTool::Tool(_)) && input.is_empty() {
+            delegation.discovery = self.discovery.get(name).cloned();
+        }
+        *store.data_mut().delegation() = Some(delegation);
+        let agent = context.agent_id;
+        let call = context.call_id.clone();
         let input = serde_json::to_string(input);
         let (sender, receiver) = mpsc::channel(0);
         let run = async move {
@@ -190,16 +206,22 @@ impl WasmTools {
                 })
                 .await
                 .map_err(WasmError::runtime)??;
-            let database = store.data_mut().database().take();
+            let request = store
+                .data_mut()
+                .delegation()
+                .take()
+                .and_then(|call| call.request);
             drop(store);
-            match database {
-                Some(call) => call
-                    .execute()
-                    .await
-                    .transpose()
-                    .map(|output| output.map(ToolEvent::Output)),
-                None => Ok(None),
-            }
+            let result = match request {
+                Some(Request::Database(operation)) => tools
+                    .databases
+                    .as_ref()
+                    .expect("database access was granted")
+                    .execute(agent, call, operation),
+                Some(Request::Discovery(host)) => host.execute(agent, call),
+                None => return Ok(None),
+            };
+            result.await.map(|output| Some(ToolEvent::Output(output)))
         };
         let completion = stream::once(run)
             .filter_map(|result| future::ready(result.transpose()))
@@ -285,10 +307,6 @@ impl WasmTools {
         if !executing {
             return store;
         }
-        *store.data_mut().database() = self
-            .databases
-            .as_ref()
-            .map(|host| host.for_call(context.agent_id, context.call_id.clone()));
         store.data_mut().set_roles(
             self.roles
                 .as_ref()
@@ -382,7 +400,7 @@ impl StreamConsumer<WasmState> for EventConsumer {
         let mut event = None;
         source.read(&mut store, &mut event)?;
         if let Some(event) = event {
-            *store.data_mut().database() = None;
+            *store.data_mut().delegation() = None;
             let event = event
                 .map_err(WasmError::from_tool)
                 .and_then(|event| match event {

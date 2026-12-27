@@ -124,6 +124,31 @@ impl ToolCallAccess {
         }
     }
 
+    /// Lists the handles bound to unresolved calls in the driving call's context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ScopeClosed`] once access closes.
+    pub async fn list_tasks(&self) -> Result<Vec<String>, StoreError> {
+        let agent_id = u128::from(self.agent);
+        let call = self.call.to_string();
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                let driver = driving_call(&records, &records.agent(agent_id)?, &call)?;
+                let mut handles = context(&records, agent_id, &driver)?
+                    .into_iter()
+                    .filter(|record| record.resolved_at.is_none())
+                    .flat_map(|record| record.task_handles)
+                    .collect::<Vec<_>>();
+                handles.sort_unstable();
+                Ok(handles)
+            })
+            .await
+    }
+
     /// Returns the other unresolved calls in the driving call's context that have bound no task
     /// handle, in event order.
     ///

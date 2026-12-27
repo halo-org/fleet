@@ -60,6 +60,64 @@ async fn roles(fleet: &Fleet) {
     }
 }
 
+#[test]
+fn code_can_recover_a_database_only_with_a_separate_grant() {
+    run_config(sql_config(), async |fleet, registry| {
+        for (name, grant) in [
+            ("db", "databases"),
+            ("catalog", "list_databases"),
+            ("wrong", "list_tasks"),
+        ] {
+            let provider = json!({ "plugin": "sql", "capabilities": { (grant): true } });
+            let (status, _) = put_provider(fleet, name, None, &provider).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let list = registry.tool_list("catalog").await.unwrap().unwrap();
+        let (_, default) = list
+            .toolkits()
+            .find(|(name, _)| *name == "default")
+            .unwrap();
+        assert_eq!(default.len(), 2);
+        assert!(!default.contains_key(&"list_databases".into()));
+        put_coder(
+            fleet,
+            &[
+                ("create_database", "db:create_database"),
+                ("sql", "db:sql"),
+                ("denied", "db:list_databases"),
+                ("list_tasks", "wrong:list_databases"),
+                ("mine", "catalog:list_databases"),
+            ],
+        )
+        .await;
+        let create = r"
+            const database = await tools.create_database({});
+            await tools.sql({database, sql:'CREATE TABLE jobs AS SELECT 42 AS id'});
+        ";
+        let recover = r"
+            const [database] = await tools.mine({});
+            return (await tools.sql({database, sql:'SELECT id FROM jobs'})).rows;
+        ";
+        let outputs = run_code(
+            fleet,
+            &[
+                create,
+                "return await tools.denied({})",
+                "return await tools.list_tasks({})",
+                "return await tools.mine({agent: 2})",
+                recover,
+            ],
+        )
+        .await;
+
+        assert_eq!(outputs[0]["is_error"], false);
+        assert_eq!(outputs[1]["is_error"], true);
+        assert_eq!(outputs[2]["is_error"], true);
+        assert_eq!(outputs[3]["is_error"], true);
+        assert_eq!(outputs[4]["content"][0]["text"], "[[42]]");
+    });
+}
+
 fn swarm(n: u32) {
     run_with_timeout(sql_config(), Duration::from_secs(420), async |fleet, _| {
         enable_providers(fleet).await;

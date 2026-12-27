@@ -27,6 +27,15 @@ pub mod database_host {
 
 pub use database_host::fleet::providers::databases;
 
+pub mod discovery_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "discovery-host",
+    });
+}
+
+pub use discovery_host::fleet::providers::discovery;
+
 pub mod role_host {
     wasmtime::component::bindgen!({
         path: "wit",

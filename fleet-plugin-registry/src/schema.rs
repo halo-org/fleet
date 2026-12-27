@@ -32,6 +32,8 @@ pub fn capabilities(description: &str) -> Value {
         "description": description,
         "properties": {
             "databases": boolean("Whether tools can create databases and execute SQL with a database URI."),
+            "list_databases": boolean("Allow list_databases to return secret URIs of databases the calling agent created."),
+            "list_tasks": boolean("Allow list_tasks to return bound unfinished task names in the caller's context."),
             "blobs": boolean("Whether model and tool calls can read images and tool calls can create them."),
             "http": strings(
                 "Origins outgoing HTTP requests may use, such as https://api.example.com or \
