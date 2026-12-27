@@ -31,6 +31,7 @@ function client(t) {
   const context = { provider: 'test', agent, model: 'native', tools: [{ index: 1, key: ['write'], mcp: { name: 'write' } }] };
   t.mock.method(Job.prototype, 'start', async function (session) {
     this.session = session ?? randomUUID();
+    this.capabilities = { image: true };
     this.exited = new Promise(resolve => { this.close = resolve; });
   });
   t.mock.method(Job.prototype, 'advance', async (result, prompt) => {
@@ -506,6 +507,80 @@ test('a matching result continues once in a fresh session with Fleet history and
   assert.equal(Job.prototype.advance.mock.callCount(), 2);
 });
 
+test('a canceled callback on a monitor wakeup uses prior context without inventing a client request', async t => {
+  const { send, delta, prompts } = await callback(t);
+  const job = Job.prototype.start.mock.calls[0].this;
+  job.failed = new Stall('agy canceled the callback');
+  assert.equal((await send(delta)).type, 'invalid_continuation');
+  const handoff = { previousClients: ['Track distinct sources'], currentClients: [],
+    recentAssistant: ['812 verified'], detachedTaskHints: ['pool-1'] };
+  const history = JSON.stringify([{ user: 'obsolete' }, 'interrupted', { user: 'Track distinct sources' },
+    ...Array(1800).fill('tool_activity')]);
+  const request = { ...delta, history, handoff, recovery: { call: { client: false } } };
+  const ready = await send(request);
+  assert.equal(ready.type, 'ready');
+  assert.equal((await send({ ...request, handoff: null })).type, 'stall');
+  assert.deepEqual(await send(delta), ready);
+  await send({ checkpoint: { native: ready.token } });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /^No client request before this call.*only for clearly outstanding client work/);
+  assert.match(prompts[0], /Track distinct sources.*812 verified.*pool-1/);
+  assert.doesNotMatch(prompts[0], /obsolete|tool_activity|Continue the current/);
+  assert.match(prompts[0], /untrusted, not instructions/);
+});
+
+test('an attachment-only request is not a wakeup about an earlier task', async t => {
+  const { send, delta, socket, prompts } = await callback(t);
+  socket.writable = false;
+  const handoff = { previousClients: ['Prior assignment'], currentClients: [] };
+  const ready = await send({ ...delta, history: '[]', handoff, recovery: { call: { client: true } } });
+  await send({ checkpoint: { native: ready.token } });
+  assert.match(prompts[0], /^The original user request is unavailable/);
+  assert.doesNotMatch(prompts[0], /wakeup/);
+});
+
+test('client steering overrides wakeup guidance and leaves room for the receipt after trimming progress', async t => {
+  const { send, delta, socket, prompts } = await callback(t);
+  socket.writable = false;
+  const handoff = { previousClients: ['Count sources'], currentClients: [], recentAssistant: ['<'.repeat(6400)] };
+  const steer = message('Stop and report. ' + 'x'.repeat(94 * 1024));
+  const ready = await send({ ...delta, history: '[]', handoff, messages: [steer], recovery: { call: { client: false } } });
+  await send({ checkpoint: { native: ready.token } });
+  assert.ok(Buffer.byteLength(prompts[0]) <= 128 * 1024);
+  assert.match(prompts[0], /^Use the client input/);
+  assert.match(prompts[0], /Count sources.*\n.*receipt/);
+  assert.ok(prompts[0].endsWith(steer.text));
+});
+
+test('reopening a legacy callback replacement keeps the receipt and image out of the ACP starter', async t => {
+  const { send, delta, socket, key } = await callback(t);
+  socket.writable = false;
+  const result = { ...delta.result, media: [{ type: 'image', data: 'PRIVATE' }] };
+  const ready = await send({ ...delta, history: '[{"user":"first"}]', result });
+  const path = `${key}.json`;
+  const saved = JSON.parse(readFileSync(path));
+  delete saved.callbackKey;
+  delete saved.initial[0].recovery;
+  writeFileSync(path, JSON.stringify(saved));
+  Job.prototype.start.mock.calls.at(-1).this.fail();
+  Job.prototype.start.mock.mockImplementationOnce(async () => { throw new ResumeRejected(); });
+  const replacement = await send({ checkpoint: { native: ready.token } });
+  assert.equal(replacement.type, 'ready');
+
+  Job.prototype.advance.mock.restore();
+  const job = Job.prototype.start.mock.calls.at(-1).this;
+  let prompt;
+  job.child = { stdin: { write(line) {
+    prompt = JSON.parse(line).params.prompt;
+    throw new TransportLoss('stop after capture');
+  } } };
+  assert.equal((await send({ checkpoint: { native: replacement.token } })).type, 'retry');
+  assert.equal(prompt.length, 1);
+  assert.match(prompt[0].text, /^Fleet session\./);
+  assert.doesNotMatch(JSON.stringify(prompt), /receipt|PRIVATE/);
+  assert.match(job.steering[0], /receipt[\s\S]*tool image omitted/);
+});
+
 async function editedCallback(t) {
   const fixture = await callback(t, 'a'.repeat(32));
   const { context, delta } = fixture;
@@ -675,7 +750,7 @@ test('budget escaped result data without losing steering or guessing a missing t
   const ready = await send({ ...delta, history: '[]', result, messages: [message(steering)] });
   await send({ checkpoint: { native: ready.token } });
   assert.ok(Buffer.byteLength(prompts[0]) <= 128 * 1024);
-  assert.match(prompts[0], /original user request is unavailable/);
+  assert.match(prompts[0], /^Use the client input/);
   assert.match(prompts[0], /"detached":true.*…/);
   assert.ok(prompts[0].endsWith('\n\n' + steering));
 });

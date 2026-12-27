@@ -145,7 +145,7 @@ def infer(number, request, case):
     fresh = case in ("ready", "replace", "empty") or ((case == "held" or recover) and number == 2)
     media = MEDIA if number == 1 else MEDIA + [("image/png", TOOL)]
     if case == 'cold' and number == 2:
-        media = [("image/png", TOOL)]
+        media = []
     check_media(request, [] if fresh else media, restart=number >= 5)
     tools = {f["name"]: f for t in request["tools"] for f in t["functionDeclarations"]}
     if case == "changed" and fresh:
@@ -157,7 +157,8 @@ def infer(number, request, case):
     assert schema["properties"]["n"]["type"] == "integer"
     assert set(schema["required"]) == {"n", "toolSummary"}
     assert "square" not in str(request["systemInstruction"]).lower()
-    assert request["generationConfig"]["thinkingConfig"]["thinkingBudget"] == -1
+    if case != 'cold':
+        assert request["generationConfig"]["thinkingConfig"]["thinkingBudget"] == -1
     users, results = [], []
     for item in request["contents"]:
         for part in item["parts"]:
@@ -176,8 +177,11 @@ def infer(number, request, case):
     else:
         assert "TOOL_MARK" not in str(request)
     print(f"Gemini #{number}: {users}, {len(results)} results")
+    if fresh or (case == 'cold' and number == 2):
+        assert users.pop(0).startswith('Fleet session.')
     if case == 'cold' and number == 2:
         user, = users
+        assert 'tool image omitted' in user and 'tool_activity' not in user
         assert user.startswith('Continue the current Fleet task') and user.count('START_MARK') == 1
         assert not results and 'Do not repeat' in user
         receipt = json.loads(next(line.split(': ', 1)[1] for line in user.splitlines() if line.startswith('Latest tool')))
@@ -357,13 +361,12 @@ async def run(case, neon=False):
             else:
                 assert "gemini-3.1-flash-lite:" in lines[0]
                 assert "conversation title generator" in str(request["systemInstruction"])
-                if case == 'cold' and 'Continue the current Fleet task' in str(request["contents"]):
-                    check_media(request, [("image/png", TOOL)])
-                elif "FIRST_MARK" not in str(request["contents"]):
-                    check_media(request, MEDIA[:2])
-                else:
-                    assert case in ("held", "ready", "replace", "missing", "changed", "empty", "journal", "denied")
+                if 'Fleet session.' in str(request["contents"]):
                     check_media(request, [])
+                    assert all(mark not in str(request) for mark in (
+                        'START_MARK', 'FIRST_MARK', 'FOLLOW_UP', 'fleet://blob/', 'square', 'untrusted JSON'))
+                else:
+                    check_media(request, MEDIA[:2])
                 titles += 1
                 part = {"text": "Offline title"}
                 n = 11
@@ -433,9 +436,7 @@ async def run(case, neon=False):
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
         if case in ("ready", "replace", "empty"):
             expected = [[]]
-        if case == "cold":
-            expected.append([hashlib.sha256(TOOL).hexdigest()])
-        elif sessions == 2 or case in NATIVE_TOOLS:
+        if sessions == 2 or case in NATIVE_TOOLS:
             expected.append([])
         if case == "turns":
             expected.extend([[], [hashlib.sha256(RESTART).hexdigest()], []])
@@ -453,4 +454,4 @@ for case in DISABLED:
 if (LAB / "neon").exists():
     asyncio.run(run("parallel", neon=True))
 for case in ("denied", "empty", "journal", "changed", "missing", "search", "ready", "replace", "steer", "held", "turns", "cold"):
-    asyncio.run(run(case))
+    asyncio.run(run(case, neon=case == 'cold' and (LAB / 'neon').exists()))

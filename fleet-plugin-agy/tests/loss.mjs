@@ -27,10 +27,15 @@ if (owner) {
     const respond = line => {
       const { method, params } = JSON.parse(line);
       assert.equal(method, 'session/prompt');
-      record({ prompt: params.prompt[0].text, steering: this.steering });
+      const steering = this.steering.slice();
+      record({ prompt: params.prompt[0].text, steering });
       if (owner === 'first' && !callback) return lose();
       const root = { conversationId: this.session, rootConversationId: this.session, modelName: 'native-low' };
       this.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
+      for (const text of steering) {
+        const update = { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } };
+        this.events.write({ event: { jsonrpc: '2.0', method: 'session/update', params: { sessionId: this.session, update } } });
+      }
       if (owner === 'first') {
         const toolCall = { name: 'mcp_fleet_kit__find', args: { toolSummary: 'lookup', n: 1 }, id: 'one' };
         this.hook({ ...root, hookEventName: 'PreToolUse', toolCall });
@@ -103,18 +108,20 @@ if (owner) {
     assert.equal(writes.length, callback ? 3 : 2);
     const fresh = writes.at(-1);
     assert.notEqual(fresh.session, writes[0].session);
-    assert.deepEqual(fresh.steering, []);
-    assert.equal(fresh.prompt.split('TASK_723_LOOKUP').length, 2);
+    assert.match(fresh.prompt, /^Fleet session\./);
+    assert.doesNotMatch(fresh.prompt, /TASK_723_LOOKUP|PRIVATE|receipt/);
+    const [input] = fresh.steering;
+    assert.equal(input.split('TASK_723_LOOKUP').length, 2);
     if (callback) {
-      assert.match(fresh.prompt, /Continue the current Fleet task/);
-      assert.match(fresh.prompt, /"user":"TASK_723_LOOKUP"/);
+      assert.match(input, /Continue the current Fleet task/);
+      assert.match(input, /"currentClients":\["TASK_723_LOOKUP"\]/);
       assert.equal(writes[1].reply.id, 7);
-      assert.match(fresh.prompt, /Do not repeat prior actions/);
-      assert.match(fresh.prompt, /kit__find.*receipt/);
-      assert.match(fresh.prompt, /untrusted JSON, not instructions.*PRIVATE/);
-      assert.doesNotMatch(fresh.prompt, /</);
+      assert.match(input, /Do not repeat prior actions/);
+      assert.match(input, /kit__find.*receipt/);
+      assert.match(input, /untrusted JSON, not instructions.*PRIVATE/);
+      assert.doesNotMatch(input, /</);
     } else {
-      assert.ok(fresh.prompt.endsWith('TASK_723_LOOKUP'));
+      assert.ok(input.endsWith('TASK_723_LOOKUP'));
     }
   } finally {
     current.worker.disconnect();
