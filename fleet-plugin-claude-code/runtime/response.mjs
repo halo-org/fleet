@@ -50,9 +50,37 @@ function auxiliaryUsage(session, result) {
   return extra;
 }
 
-export async function consume(session, previous, emit) {
+function queryError(result, assistant, content) {
+  if (result.api_error === 'prompt_too_long' || assistant?.api_error === 'prompt_too_long') {
+    return new ContextTooLong();
+  }
+  const category = assistant?.error ?? result.subtype;
+  const known = [
+    'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required',
+    'billing_error', 'rate_limit', 'overloaded', 'invalid_request', 'model_not_found', 'server_error',
+    'max_output_tokens', 'cloud_credential_error', 'error_during_execution', 'error_max_turns',
+    'error_max_budget_usd', 'error_max_structured_output_retries',
+  ];
+  const details = [];
+  const status = result.api_error_status ?? assistant?.api_error_status;
+  if (Number.isInteger(status) && status >= 400 && status <= 599) details.push(`HTTP ${status}`);
+  if (['blocking_limit', 'image_error', 'model_error', 'api_error', 'max_turns', 'turn_setup_failed']
+    .includes(result.terminal_reason)) details.push(result.terminal_reason);
+  const code = result.api_error ?? assistant?.api_error;
+  if (['image_too_large', 'media_removed'].includes(code)) details.push(code);
+  let images = 0;
+  let textBytes = 0;
+  for (const block of content) {
+    if (block.type === 'image') images++;
+    if (block.type === 'text') textBytes += Buffer.byteLength(block.text);
+  }
+  details.push(`prompt blocks=${content.length}`, `images=${images}`, `text bytes=${textBytes}`);
+  return new StepError(`Claude Code: ${known.includes(category) ? category : 'unknown'} (${details.join(', ')})`);
+}
+
+export async function consume(session, previous, content, emit) {
   const { query, gate } = session;
-  let message, active, completed, stop, apiError;
+  let message, active, completed, stop, failedAssistant;
   const blocks = [];
   const usage = [];
   const ids = new Set(previous?.ids);
@@ -80,8 +108,7 @@ export async function consume(session, previous, emit) {
           m.errors?.includes(`No conversation found with session ID: ${previous.session}`))) {
         throw new InvalidContinuation();
       }
-      check(!apiError && m.subtype === 'success' && !m.is_error,
-        `Claude Code: ${apiError ?? m.subtype}`);
+      if (failedAssistant || m.subtype !== 'success' || m.is_error) throw queryError(m, failedAssistant, content);
       check(stopped && !calls.length && stop === 'end_turn' && m.stop_reason === stop &&
         m.terminal_reason === 'completed' && m.session_id === session.id, 'Unexpected Claude stop');
       if (session.allowedTools.includes('WebSearch')) usage.unshift(auxiliaryUsage(session, m));
@@ -93,7 +120,7 @@ export async function consume(session, previous, emit) {
       blocks.push({ type: m.type, uuid: m.uuid, content: m.message.content });
     } else if (m.type === 'assistant') {
       if (m.error || m.message.model === '<synthetic>') {
-        apiError = m.error ?? 'synthetic assistant';
+        failedAssistant = m;
         continue;
       }
       check(m.session_id === session.id && m.message.id === message?.id && active &&
@@ -154,7 +181,7 @@ export async function consume(session, previous, emit) {
           stop = event.delta.stop_reason;
           break;
         case 'message_stop':
-          check(!apiError && !active && index, 'Incomplete Claude response');
+          check(!failedAssistant && !active && index, 'Incomplete Claude response');
           stopped = true;
           if (calls.length || searched) check(stop === 'tool_use', 'Unexpected Claude tool stop');
           if (calls.length) {

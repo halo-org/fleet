@@ -222,10 +222,23 @@ A text-only response also requires the SDK's successful end-turn result.
   reasoning and provider payloads. New client input follows the history. This is
   lossy, and labels are not a trust boundary. No stored events are changed.
 - Compaction requests explicit history and uses a fresh, tool-free summary query
-  with the role's instructions. The replacement is a readable summary with a final
-  client message retained separately when summarizing earlier assistant history.
-  Unreadable checkpoints request recompaction. Explicit prompt overflow is reported
-  as `ContextTooLong`; other failures use Fleet's existing recovery behavior.
+  with the role's instructions. Adjacent history entries share a text block,
+  one labeled JSON record per line. Images stay in order. The replacement is a
+  readable summary with a final client message retained separately when summarizing
+  earlier assistant history. Unreadable checkpoints request recompaction.
+- Rebuilding without a foreign checkpoint can expose much more history than the
+  last model's token count suggests. Claude Code can reject it **before HTTP**
+  with `terminal_reason: blocking_limit` and `api_error: prompt_too_long`.
+  An explicit `prompt_too_long` API error or terminal reason maps to `ContextTooLong`.
+  Fleet can then compact or, during compaction, trim tool text and eventually omit
+  older messages from the summary input. Omitted details may be lost to subsequent
+  turns. The original events are unchanged.
+- Neither `blocking_limit` nor `invalid_request` alone triggers input reduction.
+  For other query failures, check the reported HTTP status and error categories
+  when available (for example, `image_error` points to attachments). Counts are
+  for top-level blocks in the composed prompt, not cached session history, system
+  instructions, nested tool results or the final HTTP body. Text bytes are not
+  tokens. The adapter does not log raw provider error text.
 - Explicit PNG, JPEG, GIF and WebP attachments use blob metadata and bounded reads
   (3 MiB each, 8 MiB per input, newest messages first). Error outputs, unsupported,
   missing and over-budget media keep references. Bare blob URIs are never fetched.
