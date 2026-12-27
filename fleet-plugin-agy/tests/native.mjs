@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { LIMIT } from '../runtime/io.mjs';
-import { Job, ResumeRejected, TransportLoss } from '../runtime/native.mjs';
+import { Job, ResumeRejected, TransportLoss, canFork } from '../runtime/native.mjs';
 
 const init = {
   protocolVersion: 1,
@@ -158,6 +158,115 @@ test('a successful Fleet result cannot become a failed native call', async () =>
     jsonrpc: '2.0', method: 'session/update', params: { sessionId: job.session, update },
   } });
   await assert.rejects(job.advance({ text: 'ok', media: [], error: false }), /unexpected agy tool outcome/);
+});
+
+const neon = { nativeCallbacks: true, model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true };
+const query = { query: 'squares' };
+const priorSearch = { sessionUpdate: 'tool_call', toolCallId: 'prior', name: 'search_web', kind: 'search',
+  rawInput: query, args: query, status: 'completed', title: '"squares" on Web' };
+const writeArgs = { n: 7, toolSummary: 'write' };
+const tail = { sessionUpdate: 'tool_call', toolCallId: 'lost', name: 'mcp_fleet_write', args: writeArgs,
+  status: 'failed', title: 'Run mcp_fleet_write', kind: 'other', rawInput: writeArgs };
+
+test('a fork needs a unique failed tail without later activity or an arbitrary tool error', () => {
+  const job = new Job('.', { nativeCallbacks: true, tools: [] });
+  job.replay({ ...tail, toolCallId: 'ok', status: 'completed' });
+  assert.equal(job.replayed, null);
+  job.replay({ ...tail, toolCallId: 'error', rawOutput: 'PRIVATE' });
+  assert.equal(job.replayed, null);
+  job.replay(tail);
+  assert.deepEqual(job.replayed, { id: 'lost', name: tail.name, args: writeArgs });
+  job.replay({ sessionUpdate: 'agent_message_chunk' });
+  assert.equal(job.replayed, null);
+  assert.throws(() => job.replay(tail), /duplicate/);
+});
+
+test('no Fleet call without the correction echo or for repeated IDs or immediate replay', () => {
+  const job = new Job('.', { nativeCallbacks: true, tools: [{ mcp: { name: 'write' } }], model: 'test' });
+  const session = randomUUID();
+  const root = { conversationId: session, rootConversationId: session, modelName: 'test-high' };
+  const { name, args } = tail;
+  job.session = session;
+  job.prompted = true;
+  job.fork = { model: root.modelName };
+  job.correctionPending = true;
+  job.steering = ['receipt'];
+  job.replay(tail);
+  const update = { sessionUpdate: 'tool_call', toolCallId: 'new', name, rawInput: args };
+  const tool = { ...root, hookEventName: 'PreToolUse', toolCall: { name, args, id: 'new' } };
+  assert.throws(() => job.hook(tool), /unexpected agy hook/);
+  const inject = job.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
+  assert.deepEqual(inject, { injectSteps: [{ userMessage: 'receipt' }] });
+  assert.throws(() => job.observe(update), /missing agy correction/);
+  job.observe({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'receipt' } });
+  assert.throws(() => job.observe({ ...update, toolCallId: 'lost' }), /duplicate/);
+  job.observe(update);
+  job.hook(tool);
+  const params = { name: 'write', arguments: { n: 7 }, _meta: {
+    'antigravity.google/conversation_id': session,
+    'antigravity.google/root_conversation_id': session,
+  } };
+  assert.throws(() => job.mcp({ id: 1, method: 'tools/call', params }, {}), /repeated lost agy callback/);
+  assert.ok(!job.pending);
+});
+
+test('only explicit Neon xhigh can fork with search enabled', () => {
+  assert.ok(canFork(neon));
+  for (const change of [{ nativeCallbacks: false }, { model: 'gemini-3.1-pro' },
+    { thoughtLevel: 'high' }, { thoughtLevel: null }]) {
+    assert.ok(!canFork({ ...neon, ...change }));
+  }
+});
+
+test('a replayed search must be completed, consistent and allowed, and cannot follow the lost tail', () => {
+  const disabled = new Job('.', { ...neon, webSearch: false, tools: [] });
+  assert.throws(() => disabled.replay(priorSearch), /unverified agy search/);
+  for (const change of [{ status: 'in_progress' }, { status: 'failed' }, { args: { query: 'other' } },
+    { name: 'mcp_fleet_search_web' }, { kind: 'other' }]) {
+    const job = new Job('.', { ...neon, tools: [] });
+    assert.throws(() => job.replay({ ...priorSearch, ...change }), /unverified agy search/);
+  }
+  const job = new Job('.', { ...neon, tools: [] });
+  job.replay(tail);
+  assert.equal(job.replayed.id, 'lost');
+  job.replay(priorSearch);
+  assert.equal(job.replayed, null);
+  assert.throws(() => job.replay(priorSearch), /duplicate/);
+});
+
+test('a fork gates search at the hook and a new search cannot bypass the lost call guard', () => {
+  const job = new Job('.', { ...neon, tools: [{ mcp: { name: 'search_web' } }] });
+  const session = randomUUID();
+  const root = { conversationId: session, rootConversationId: session, modelName: 'gemini-4-neon-xhigh' };
+  const name = 'mcp_fleet_search_web';
+  const args = { n: 7, toolSummary: 'Write' };
+  job.session = session;
+  job.replay(priorSearch);
+  job.replay({ sessionUpdate: 'tool_call', toolCallId: 'lost', name, args, status: 'failed',
+    title: `Run ${name}`, kind: 'other', rawInput: args });
+  job.fork = { model: root.modelName };
+  job.correctionPending = true;
+  job.steering = ['receipt'];
+  job.prompted = true;
+  job.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
+  const search = id => job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { id, name: 'search_web', args: query } });
+  assert.throws(() => search('fresh'), /missing agy correction/);
+  job.observe({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'receipt' } });
+  assert.throws(() => search('prior'), /duplicate/);
+  assert.throws(() => search('lost'), /duplicate/);
+  const fresh = { ...priorSearch, toolCallId: 'fresh', status: 'in_progress' };
+  job.observe(fresh);
+  search('fresh');
+  const result = job.observe({ ...fresh, sessionUpdate: 'tool_call_update', status: 'completed' });
+  assert.deepEqual(result, { type: 'search', id: 'fresh', input: query });
+  assert.throws(() => search('fresh'), /duplicate/);
+  job.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 1 });
+  job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { id: 'retry', name, args } });
+  const params = { name: 'search_web', arguments: { n: 7 }, _meta: {
+    'antigravity.google/conversation_id': session,
+    'antigravity.google/root_conversation_id': session,
+  } };
+  assert.throws(() => job.mcp({ id: 1, method: 'tools/call', params }, {}), /repeated lost agy callback/);
 });
 
 function searchJob(webSearch) {

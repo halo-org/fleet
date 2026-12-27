@@ -39,10 +39,14 @@ enum Boundary<'a> {
 pub async fn encode(
     context: &ModelContext,
     provider: &str,
+    native_callbacks: bool,
     continuation: Option<ModelContinuation>,
     input: &[ModelInput],
 ) -> Result<Vec<u8>, ModelsError> {
-    let scope = scope(context, provider)?;
+    let mut scope = scope(context, provider)?;
+    if native_callbacks {
+        scope.insert("nativeCallbacks".into(), Value::Bool(true));
+    }
     let (prefix, delta) = crate::history::split(input);
     let mut checkpoint = if let Some(previous) = &continuation {
         if previous.provenance.provider_id != provider || !prefix.is_empty() {

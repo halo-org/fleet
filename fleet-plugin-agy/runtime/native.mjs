@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -26,14 +29,14 @@ const taskGuidance = 'Fleet: Server restart notices from agy apply only to agy-n
 const shutdownSignals = ['SIGKILL', 'SIGTERM', 'SIGINT', 'SIGHUP'];
 const metadataUpdates = ['available_commands_update', 'session_info_update', 'config_option_update'];
 
-const profile = webSearch => `---
+const profile = (webSearch, inheritMcp = false) => `---
 name: fleet
 description: Fleet assistant
 mainAgent: true
 subagent: false
 excludeDefaultComponents: true
 inheritCustomizations: false
-inheritMcp: false
+inheritMcp: ${inheritMcp}
 commandExecutionPolicy: "off"
 tools: [${webSearch === true ? 'search_web' : ''}]
 hooks: [guard.json]
@@ -63,10 +66,51 @@ export function savedProfile(root) {
   throw new Stall('unknown saved agy profile');
 }
 
-function configure(root, { system, tools, webSearch }) {
-  const agents = join(root, 'work/.agents/agents');
+let verified;
+
+async function verifyExecutable(path) {
+  if (verified === path) return;
+  const hash = createHash('sha512');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  check(hash.digest('hex') === '063c2a2209ea0ed54c117a7747232d36dd9c06753ca859abd42df1793d2ee241' +
+    'ccc98369517fd962ef9aeea7901c6266740726fa6ae64f0a54f6e924e2f3d9d5', 'expected pinned agy 1.6.4');
+  verified = path;
+}
+
+function privateLaunch(root) {
+  for (const path of [root, join(root, '.gemini'), join(root, '.gemini/antigravity-cli')]) {
+    const dir = lstatSync(path, { throwIfNoEntry: false });
+    if (!dir) mkdirSync(path, { mode: 0o700 });
+    else check(dir.uid === process.geteuid() && dir.mode === 0o40700, 'unsafe agy agent directory');
+  }
+  const file = lstatSync(join(root, '.gemini/antigravity-cli/settings.json'), { throwIfNoEntry: false });
+  check(!file || (file.isFile() && file.nlink === 1 && file.uid === process.geteuid()), 'unsafe agy settings');
+  const launch = join(root, 'native');
+  if (lstatSync(launch, { throwIfNoEntry: false })) {
+    renameSync(launch, join(mkdtempSync(join(root, 'retired-')), 'native'));
+  }
+  mkdirSync(launch, { mode: 0o700 });
+  return launch;
+}
+
+function privateMcp(launch, tools, args) {
+  const gemini = join(launch, '.gemini');
+  const config = join(gemini, 'config');
+  mkdirSync(config, { recursive: true });
+  // Without this marker 1.6.4 imports legacy MCP servers from the shared app data directory.
+  writeFileSync(join(config, '.migrated'), '');
+  const fleet = {
+    command: process.execPath, args, timeoutSeconds: 600,
+    tools: Object.fromEntries(tools.map(({ mcp }) => [mcp.name, { eager: true, background: 'off' }])),
+  };
+  writeFileSync(join(config, 'mcp_config.json'), packet({ mcpServers: tools.length ? { fleet } : {} }));
+  return gemini;
+}
+
+function configure(root, cwd, { system, tools, webSearch, nativeCallbacks }) {
+  const agents = join(cwd, '.agents/agents');
   mkdirSync(agents, { recursive: true });
-  writeFileSync(join(agents, 'fleet.md'), profile(webSearch) + system + '\n');
+  writeFileSync(join(agents, 'fleet.md'), profile(webSearch, nativeCallbacks) + system + '\n');
   const hook = { type: 'command', command: 'fleet-hook' };
   const fleet = { PreInvocation: [hook], PreToolUse: [{ matcher: '*', hooks: [hook] }], Stop: [hook] };
   writeFileSync(join(agents, 'guard.json'), packet({ fleet }));
@@ -97,6 +141,10 @@ function stringArgs(args, keys) {
     Object.keys(args).every(key => keys.includes(key) && typeof args[key] === 'string');
 }
 
+function validSearch(args) {
+  return typeof args?.query === 'string' && stringArgs(args, ['query', 'domain']);
+}
+
 function denialReason(name) {
   return `${name} is unavailable. Continue without it. Use Fleet tools if available.`;
 }
@@ -106,11 +154,21 @@ function toolLabel(name) {
   return typeof name === 'string' && name.startsWith('mcp_fleet_') ? 'Fleet MCP' : 'unknown tool';
 }
 
+export function canFork({ nativeCallbacks, webSearch, model, thoughtLevel }) {
+  return nativeCallbacks && (!webSearch || (model === 'gemini-4-neon' && thoughtLevel === 'xhigh'));
+}
+
+export function searchDigest(id, { query, domain }) {
+  return createHash('sha256').update(JSON.stringify([id, query, domain])).digest('hex');
+}
+
 export function validSession(id) {
   return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id);
 }
 
+class CallbackTimeout extends Stall {}
 export class ResumeRejected extends Stall {}
+export class ForkUnavailable extends Stall {}
 export class TransportLoss extends Error {}
 
 function streamFailure(error) {
@@ -130,6 +188,7 @@ function reply(event, id, method) {
   check(event.jsonrpc === '2.0' && event.id === id, 'wrong agy ACP reply');
   if ('error' in event) {
     check(Number.isSafeInteger(event.error?.code), 'invalid agy ACP error');
+    if (method === 'session/fork' && event.error.code === -32601) throw new ForkUnavailable();
     if (method === 'session/resume' && event.error.code === -32603 &&
         /^Failed to read session [0-9a-f-]{36}; retry, or load it with session\/load$/.test(event.error.message)) {
       throw new ResumeRejected('agy could not read the session');
@@ -155,19 +214,36 @@ export class Job {
     this.root = root;
     this.cwd = join(root, 'work');
     this.context = context;
+    if (context.nativeCallbacks) this.nativeIds = new Set();
     this.tools = new Map(context.tools.map(tool => [tool.mcp.name, tool]));
   }
 
-  async start(resume, lock) {
+  get relay() {
+    return [join(import.meta.dirname, 'relay.mjs'), this.socket];
+  }
+
+  async start(resume, lock, fork) {
     check(!import.meta.dirname.includes(':'), 'invalid agy hook directory');
     const home = process.env.HOME;
     check(home && isAbsolute(home) && resolve(home) !== this.root, 'expected separate absolute agy HOME');
-    const config = configure(this.root, this.context);
+    const cli = executable();
+    const data = join(home, '.gemini/antigravity-cli');
+    const options = [];
+    if (this.context.nativeCallbacks) {
+      check(realpathSync(home) === home && !home.startsWith(this.root + '/') &&
+        !this.root.startsWith(join(home, '.gemini') + '/'), 'expected disjoint agy state directories');
+      await verifyExecutable(cli);
+      this.launch = privateLaunch(this.root);
+      this.cwd = join(this.launch, 'work');
+      const gemini = privateMcp(this.launch, this.context.tools, this.relay);
+      options.push('--gemini-dir', gemini, '--app-data-dir', relative(gemini, data));
+    }
+    const config = configure(this.root, this.cwd, this.context);
     this.disconnect = await listen(this.socket, socket => this.peer(socket));
     check(!this.failed, 'agy launch interrupted');
-    const child = spawn(executable(), [
+    const child = spawn(cli, [
       'acp', '--disable-telemetry', '--include-default-customizations=false', '--agent', 'fleet',
-      '--cli_dir_name', relative(join(home, '.gemini/antigravity-cli'), config),
+      ...options, '--cli_dir_name', relative(data, config),
     ], {
       cwd: this.cwd, stdio: ['pipe', 'pipe', 'ignore', lock],
       env: {
@@ -175,10 +251,10 @@ export class Job {
         AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_MODEL_API_MAX_RETRIES: '0',
       },
     });
-    await this.initialize(child, resume);
+    await this.initialize(child, resume, fork);
   }
 
-  async initialize(child, resume) {
+  async initialize(child, resume, fork) {
     this.child = child;
     this.exited = new Promise(resolve => {
       child.once('exit', resolve);
@@ -195,12 +271,14 @@ export class Job {
         const { value: event, done } = await output.next();
         if (done) throw new Error('agy exited before initialization');
         if (!('method' in event)) return reply(event, id, method);
-        this.setupUpdate(event);
+        if (method === 'session/load') this.replay(this.update(event));
+        else this.setupUpdate(event);
       }
     };
     const init = await setup(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
     check(init?.protocolVersion === 1 && init.agentInfo?.name === 'Antigravity ACP Server',
       'unsupported agy ACP server');
+    check(!this.context.nativeCallbacks || init.agentInfo.version === '1.6.4', 'unsupported agy callback version');
     const capabilities = init.agentCapabilities;
     const resumeSession = capabilities?.sessionCapabilities?.resume;
     const antigravity = capabilities?._meta?.antigravity;
@@ -214,15 +292,32 @@ export class Job {
       cwd: this.cwd, mcpServers: [],
       _meta: { antigravity: { systemPrompt: { append: taskGuidance } } },
     };
-    if (this.tools.size) {
-      const args = [join(import.meta.dirname, 'relay.mjs'), this.socket];
-      params.mcpServers.push({ name: 'fleet', command: process.execPath, args, env: [] });
+    if (this.tools.size && !this.context.nativeCallbacks) {
+      params.mcpServers.push({ name: 'fleet', command: process.execPath, args: this.relay, env: [] });
       params._meta.antigravity.eagerMcpServers = ['fleet'];
     }
-    if (resume) params.sessionId = resume;
-    const opened = await setup(2, resume ? 'session/resume' : 'session/new', params);
+    let opened;
+    if (fork) {
+      check(canFork(this.context) && validSession(fork.source), 'unsafe agy fork');
+      if (!resume) {
+        if (!capabilities.sessionCapabilities.fork || !capabilities.loadSession) throw new ForkUnavailable();
+        const child = await setup(2, 'session/fork', { ...params, sessionId: fork.source });
+        this.session = child?.sessionId;
+        check(validSession(this.session) && this.session !== fork.source, 'wrong agy fork session');
+        this.onFork(this.session);
+      } else {
+        check(validSession(resume) && resume !== fork.source, 'wrong saved agy fork session');
+      }
+      this.correctionPending = true;
+      opened = await setup(6, 'session/load', { ...params, sessionId: this.session });
+      check(this.replayed && this.replayed.id === fork.id, 'missing or mismatched agy fork tail');
+      this.fork = fork;
+    } else {
+      if (resume) params.sessionId = resume;
+      opened = await setup(2, resume ? 'session/resume' : 'session/new', params);
+    }
     const session = opened.sessionId;
-    check(validSession(session) && (!resume || resume === session), 'wrong agy session');
+    check(validSession(session) && (!this.session || this.session === session), 'wrong agy session');
     this.session = session;
     if (this.tools.size) {
       check(await Promise.race([this.listed.promise, this.exited]) === true, 'agy did not list Fleet tools');
@@ -236,7 +331,44 @@ export class Job {
     check(current('model') === model && typeof level === 'string' && level &&
       (thoughtLevel == null || level === thoughtLevel), 'wrong agy options');
     check(opened.models.availableModels.some(m => m.modelId === `${model}-${level}`), 'unknown agy model');
+    this.level = level;
     this.read(output);
+  }
+
+  replay(update) {
+    const { sessionUpdate, toolCallId: id, name, rawInput: args, status } = update;
+    if (metadataUpdates.includes(sessionUpdate) || sessionUpdate === 'usage_update') return;
+    this.replayed = null;
+    if (sessionUpdate === 'tool_call') {
+      this.remember(id);
+      if (name === 'search_web' || update.kind === 'search') {
+        check(this.context.webSearch === true && name === 'search_web' && update.kind === 'search' &&
+          status === 'completed' && validSearch(args) && equal(args, update.args), 'unverified agy search history');
+        this.replayedSearches ??= new Set();
+        this.replayedSearches.add(searchDigest(id, args));
+        return;
+      }
+      const expected = { sessionUpdate, toolCallId: id, name, args, status, kind: 'other', title: `Run ${name}`, rawInput: args };
+      const text = update.rawOutput;
+      if (typeof text === 'string' && /^MCP tool call to server "fleet" timed out after (?:\d+m)?\d+s: context deadline exceeded$/.test(text)) {
+        expected.rawOutput = text;
+        expected.content = [{ type: 'content', content: { type: 'text', text } }];
+      }
+      if (status === 'failed' && equal(update, expected)) this.replayed = { id, name, args };
+    } else {
+      check(['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk'].includes(sessionUpdate),
+        'unexpected agy fork history');
+    }
+  }
+
+  checkNewId(id) {
+    check(typeof id === 'string' && id && id.length <= 256 && this.nativeIds.size < 65536 && !this.nativeIds.has(id),
+      'duplicate or invalid native agy call ID');
+  }
+
+  remember(id) {
+    this.checkNewId(id);
+    this.nativeIds.add(id);
   }
 
   send(id, method, params) {
@@ -269,12 +401,15 @@ export class Job {
   }
 
   fail(error = new TransportLoss('agy job stopped')) {
-    if (this.failed) {
-      if (this.failed instanceof TransportLoss && !(error instanceof TransportLoss)) this.failed = error;
-      return;
+    if (!this.failed) {
+      this.failed = error;
+      this.kill();
+    } else if (this.failed instanceof TransportLoss && !(error instanceof TransportLoss)) {
+      this.failed = error;
     }
-    this.failed = error;
-    this.kill();
+    if (this.pending && this.context.nativeCallbacks && !(error instanceof TransportLoss || error instanceof CallbackTimeout)) {
+      this.unverified?.(true);
+    }
   }
 
   lostTransport(error) {
@@ -293,6 +428,13 @@ export class Job {
     this.events.destroy();
     this.kill();
     await this.exited;
+    if (this.launch) {
+      try {
+        rmSync(this.launch, { recursive: true, force: true });
+      } catch (error) {
+        process.emitWarning(`could not remove private agy launch directory: ${error.code ?? error.name}`);
+      }
+    }
   }
 
   async peer(socket) {
@@ -320,6 +462,7 @@ export class Job {
       'wrong agy hook session');
     if (event.hookEventName === 'PreInvocation' && !this.invocations) {
       check(event.modelName.startsWith(`${this.context.model}-`), 'wrong agy model family');
+      check(!this.fork || this.fork.model === event.modelName, 'wrong agy fork model');
       this.hookModel = event.modelName;
     }
     check(this.prompted && !this.stop && this.hookModel && event.modelName === this.hookModel,
@@ -345,6 +488,8 @@ export class Job {
     this.requireTool(name, 'PreToolUse');
     check(!this.pending && !this.guard, `overlapping agy PreToolUse: ${toolLabel(name)}`);
     if (name === 'search_web') {
+      check(!this.correctionPending, 'missing agy correction');
+      if (this.fork && !this.searches.has(id)) this.checkNewId(id);
       this.search(id, args, 'PreToolUse');
     } else {
       check(!this.searches.size, 'Fleet PreToolUse during agy search');
@@ -402,8 +547,7 @@ export class Job {
 
   search(id, args, phase) {
     check(!this.announced && !this.guard && !this.pending, 'agy search during Fleet callback');
-    check(typeof args?.query === 'string' && Object.keys(args).every(key =>
-      key === 'query' || (key === 'domain' && typeof args.domain === 'string')), 'unexpected agy search input');
+    check(validSearch(args), 'unexpected agy search input');
     let search = this.searches.get(id);
     if (!search) {
       const bytes = Buffer.byteLength(packet({ id, args }));
@@ -418,6 +562,9 @@ export class Job {
   }
 
   mcp({ id, method, params }, socket) {
+    if (method === 'notifications/cancelled' && this.context.nativeCallbacks && this.pending &&
+        socket === this.pending.socket && params?.requestId === this.pending.reply.id &&
+        params.reason === 'context deadline exceeded') throw new CallbackTimeout('agy callback timed out');
     check(method !== 'notifications/cancelled', 'agy canceled the callback');
     if (id === undefined) return;
     const reply = { jsonrpc: '2.0', id };
@@ -439,6 +586,11 @@ export class Job {
           this.guard?.name === `mcp_fleet_${name}`, 'unexpected MCP request');
         const { toolSummary, ...authorized } = this.guard.args;
         check(equal(input, authorized), 'mismatched MCP arguments');
+        if (this.fork && this.context.webSearch) this.firstFleetInvocation ??= this.invocations;
+        if (this.fork && this.invocations === (this.firstFleetInvocation ?? 1) && this.guard.name === this.replayed.name) {
+          const { toolSummary, ...previous } = this.replayed.args;
+          check(!equal(input, previous), 'repeated lost agy callback');
+        }
         const call = { id: randomBytes(16).toString('hex'), index: this.tools.get(name).index, input };
         this.pending = { call, socket, reply };
         this.events.write({ call });
@@ -463,14 +615,19 @@ export class Job {
   }
 
   observe(update) {
+    if (this.correctionPending) {
+      check(metadataUpdates.includes(update.sessionUpdate) || ['usage_update', 'user_message_chunk'].includes(update.sessionUpdate),
+        'missing agy correction');
+    }
     switch (update.sessionUpdate) {
       case 'agent_thought_chunk':
       case 'agent_message_chunk':
         check(update.content.type === 'text', 'unexpected agy response content');
         return { type: update.sessionUpdate === 'agent_thought_chunk' ? 'reasoning' : 'text', text: update.content.text };
       case 'user_message_chunk':
-        check(update.content.type === 'text' && this.expectedUsers.shift() === update.content.text,
-          'unexpected agy steering echo');
+        check(update.content.type === 'text' && typeof update.content.text === 'string' &&
+          this.expectedUsers.shift() === update.content.text, 'unexpected agy steering echo');
+        this.correctionPending = false;
         break;
       case 'usage_update': {
         const tokens = update._meta?.antigravity?.turnUsage;
@@ -484,6 +641,7 @@ export class Job {
         const { name, rawInput: args, toolCallId: id } = update;
         this.trackTool(name);
         check(typeof id === 'string' && id, 'invalid agy tool_call ID');
+        if (this.nativeIds) this.remember(id);
         if (disabledHelpers.has(name)) return this.observeDenial(update);
         this.requireTool(name, 'tool_call');
         check(!['failed', 'completed'].includes(update.status), `unverified terminal tool_call: ${toolLabel(name)}`);

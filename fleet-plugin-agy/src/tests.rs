@@ -13,7 +13,7 @@ use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 
 fn encode(context: &ModelContext, input: &[ModelInput]) -> Result<Value, crate::ModelsError> {
-    let bytes = crate::request::encode(context, "agy:test", None, input)
+    let bytes = crate::request::encode(context, "agy:test", false, None, input)
         .now_or_never()
         .unwrap()?;
     Ok(serde_json::from_slice(&bytes).unwrap())
@@ -64,6 +64,24 @@ fn the_legacy_threshold_is_optional_but_still_validated() {
         assert!(config(entry.clone()).is_err());
     }
     assert!(config(json!({"name": "native", "context_window": 0})).is_err());
+}
+
+#[test]
+fn native_callbacks_require_provider_opt_in_and_change_the_scope() {
+    let mut raw = json!({"provider_id": "test", "models": []});
+    let default = crate::Config::parse(&raw.to_string()).unwrap();
+    assert!(!default.native_callbacks);
+    raw["native_callbacks"] = json!(true);
+    let enabled = crate::Config::parse(&raw.to_string()).unwrap();
+    let bytes = crate::request::encode(&context(), "agy:test", enabled.native_callbacks, None, &[])
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut expected = encode(&context(), &[]).unwrap();
+    assert!(expected["context"].get("nativeCallbacks").is_none());
+    expected["context"]["nativeCallbacks"] = json!(true);
+    assert_eq!(request, expected);
 }
 
 #[test]
@@ -191,7 +209,7 @@ fn interruption_separates_a_new_prompt_from_the_same_callback_delta() {
             token: "held".into(),
             provenance: provenance(),
         };
-        let bytes = crate::request::encode(&context, "agy:test", Some(previous), delta)
+        let bytes = crate::request::encode(&context, "agy:test", false, Some(previous), delta)
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -759,7 +777,7 @@ fn with_worker(args: &[&str], context: &ModelContext, run: impl FnOnce(&mut Send
         .unwrap();
     let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
     run(&mut |previous, input| {
-        let request = crate::request::encode(context, "agy:test", previous, input)
+        let request = crate::request::encode(context, "agy:test", false, previous, input)
             .now_or_never()
             .unwrap()?;
         let stdin = worker.stdin.as_mut().unwrap();
@@ -1052,7 +1070,7 @@ fn only_the_checkpoint_turn_can_identify_an_interrupted_callback() {
         interrupt,
         user("next"),
     ];
-    let bytes = crate::request::encode(&context(), "agy:test", Some(previous), &input)
+    let bytes = crate::request::encode(&context(), "agy:test", false, Some(previous), &input)
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -1208,16 +1226,22 @@ fn hidden_background_results_request_history_before_delivery() {
         tool_message("held"),
         ModelInput::ToolResult(result("held")),
     ];
-    let bytes = crate::request::encode(&context(), "agy:test", Some(previous.clone()), &delta)
-        .now_or_never()
-        .unwrap()
-        .unwrap();
+    let bytes = crate::request::encode(
+        &context(),
+        "agy:test",
+        false,
+        Some(previous.clone()),
+        &delta,
+    )
+    .now_or_never()
+    .unwrap()
+    .unwrap();
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(request["result"]["id"], "held");
     assert_eq!(request["messages"], json!([{"text": "steer", "media": []}]));
 
     delta.push(ModelInput::ToolResult(result("old")));
-    let error = crate::request::encode(&context(), "agy:test", Some(previous), &delta)
+    let error = crate::request::encode(&context(), "agy:test", false, Some(previous), &delta)
         .now_or_never()
         .unwrap()
         .unwrap_err();
@@ -1466,7 +1490,7 @@ fn native_resume_only_quotes_intervening_interrupted_input() {
         ModelInput::TurnEnd(TurnEnd::Interrupted),
         user("current"),
     ];
-    let bytes = crate::request::encode(&context(), "agy:test", Some(previous), &input)
+    let bytes = crate::request::encode(&context(), "agy:test", false, Some(previous), &input)
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -1829,7 +1853,7 @@ fn foreign_tokens_request_a_rebuild() {
         token: "foreign".into(),
         provenance: provenance(),
     };
-    let error = crate::request::encode(&context(), "agy:other", Some(previous), &[])
+    let error = crate::request::encode(&context(), "agy:other", false, Some(previous), &[])
         .now_or_never()
         .unwrap()
         .unwrap_err();
