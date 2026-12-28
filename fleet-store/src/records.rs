@@ -2,7 +2,7 @@ use crate::{StoreError, data, skill_records::SkillPrecondition};
 use redb::{ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
 pub const AGENT: u8 = 1;
@@ -134,9 +134,42 @@ pub struct ToolCallRecord {
     /// The task handles bound to the call.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub task_handles: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end_probe: Option<TurnEndProbe>,
     /// The call's latest timed suspension, absent in earlier records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspension: Option<ToolCallSuspension>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum TurnEndProbe {
+    Open(Requests),
+    Resolved { active: usize, eligible: bool },
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Requests {
+    pub sticky: bool,
+    pub writes: BTreeMap<String, (String, bool)>,
+    pub names: BTreeSet<String>,
+    pub issued: BTreeMap<String, Ticket>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Ticket {
+    pub token: String,
+    pub withdrawn: bool,
+}
+
+impl Requests {
+    pub fn active(&self) -> usize {
+        self.issued
+            .values()
+            .filter(|ticket| !ticket.withdrawn)
+            .count()
+            .saturating_add(self.names.len())
+            .saturating_add(usize::from(self.sticky))
+    }
 }
 
 /// A tool call's first detach.
@@ -570,7 +603,6 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
 
 impl AgentRecord {
     /// Returns whether a pending interrupt covers the tool call.
-    #[cfg(any(feature = "subagents", feature = "tool-calls", feature = "tool-access"))]
     pub fn interrupts_tool_call(&self, call: &ToolCallRecord) -> bool {
         self.tool_call_interrupt_intents.contains(&call.call.id)
             || (self.interrupt_intent

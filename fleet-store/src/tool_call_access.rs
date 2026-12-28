@@ -113,14 +113,150 @@ impl ToolCallAccess {
             .await
     }
 
-    /// Scratch probe only. Uses a task handle as an observable durable bit on the driver.
-    /// Does not change scheduling. Not a production encoding or namespace.
+    /// Reports the active count and the eligibility sampled at resolution. Probe only.
     ///
     /// # Errors
+    /// Returns an error if the driver cannot be read.
+    pub async fn turn_end_probe(&self) -> Result<(usize, bool), StoreError> {
+        let agent = u128::from(self.agent);
+        let call = self.call.to_string();
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                let record = tool_call(&records, agent, &call)?.ok_or(StoreError::ScopeClosed)?;
+                Ok(match record.turn_end_probe {
+                    None => (0, false),
+                    Some(records::TurnEndProbe::Open(requests)) => (requests.active(), false),
+                    Some(records::TurnEndProbe::Resolved { active, eligible }) => {
+                        (active, eligible)
+                    }
+                })
+            })
+            .await
+    }
+
+    async fn update_requests<T: Send + 'static>(
+        &self,
+        update: impl FnOnce(&mut records::Requests) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let agent = u128::from(self.agent);
+        let call = self.call.to_string();
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_write()?;
+                let value = {
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    let mut driver = driving_call(&records, &records.agent(agent)?, &call)?;
+                    let probe = driver.turn_end_probe.get_or_insert_with(|| {
+                        records::TurnEndProbe::Open(records::Requests::default())
+                    });
+                    let records::TurnEndProbe::Open(requests) = probe else {
+                        return Err(StoreError::ScopeClosed);
+                    };
+                    let value = update(requests)?;
+                    records.put(
+                        &records::key(records::TOOL_CALL, agent, call.as_bytes()),
+                        &driver,
+                    )?;
+                    value
+                };
+                transaction.commit()?;
+                Ok(value)
+            })
+            .await
+    }
+
+    /// Sets the non-withdrawable control bit.
     ///
-    /// Returns the same errors as [`Self::bind`].
+    /// # Errors
+    /// Fails once access closes.
     pub async fn finish_turn(&self) -> Result<(), StoreError> {
-        self.bind(&format!("probe:{}", self.call)).await
+        self.update_requests(|requests| {
+            requests.sticky = true;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Writes a driver-wide slot once per operation.
+    ///
+    /// # Errors
+    /// Fails on key conflict or once access closes.
+    pub async fn set_turn_end(
+        &self,
+        key: &str,
+        name: &str,
+        active: bool,
+    ) -> Result<(), StoreError> {
+        let id = serde_json::to_string(&(&self.keys, key))?;
+        let name = name.to_owned();
+        self.update_requests(move |requests| {
+            if let Some(previous) = requests.writes.get(&id) {
+                return if previous == &(name, active) {
+                    Ok(())
+                } else {
+                    Err(StoreError::IdempotencyConflict)
+                };
+            }
+            if active {
+                requests.names.insert(name.clone());
+            } else {
+                requests.names.remove(&name);
+            }
+            requests.writes.insert(id, (name, active));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Returns a stable token even after withdrawal.
+    ///
+    /// # Errors
+    /// Fails once access closes or if token generation fails.
+    pub async fn request_turn_end(&self, key: &str) -> Result<String, StoreError> {
+        let id = serde_json::to_string(&(&self.keys, key))?;
+        self.update_requests(move |requests| {
+            if let Some(ticket) = requests.issued.get(&id) {
+                return Ok(ticket.token.clone());
+            }
+            loop {
+                let mut bytes = [0; 16];
+                getrandom::fill(&mut bytes).map_err(StoreError::Random)?;
+                let token = format!("{:032x}", u128::from_be_bytes(bytes));
+                if !requests.issued.values().any(|ticket| ticket.token == token) {
+                    requests.issued.insert(
+                        id,
+                        records::Ticket {
+                            token: token.clone(),
+                            withdrawn: false,
+                        },
+                    );
+                    return Ok(token);
+                }
+            }
+        })
+        .await
+    }
+
+    /// Withdraws one request. No operation key is needed.
+    ///
+    /// # Errors
+    /// Fails for an unknown token or once access closes.
+    pub async fn withdraw_turn_end(&self, token: &str) -> Result<(), StoreError> {
+        let token = token.to_owned();
+        self.update_requests(move |requests| {
+            let ticket = requests
+                .issued
+                .values_mut()
+                .find(|ticket| ticket.token == token)
+                .ok_or(StoreError::Conflict("unknown request"))?;
+            ticket.withdrawn = true;
+            Ok(())
+        })
+        .await
     }
 
     /// Signals an independent detach timer for this execution. Nested detaches are ignored.

@@ -122,6 +122,16 @@ interface tool-calls {
     /// Repeated requests for that call have the same effect. Requires tool calls access.
     finish-turn: async func() -> result<_, tool-calls-error>;
 
+    /// Probe A: keys are local to this invocation. Names are shared by the whole driver.
+    set-turn-end: async func(key: string, name: string, active: bool) -> result<_, tool-calls-error>;
+
+    /// Probe B: each invocation-local key issues one independent request. Replaying
+    /// returns the original token even if the request has since been withdrawn.
+    request-turn-end: async func(key: string) -> result<string, tool-calls-error>;
+
+    /// Any granted caller under the same driver can retire the token. Repeats succeed.
+    withdraw-turn-end: async func(token: string) -> result<_, tool-calls-error>;
+
     /// Returns the state once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the requested task handles

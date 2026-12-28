@@ -20,6 +20,20 @@ trait ToolCallsObject: Send + Sync {
     fn bind(&self, task_handle: String) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn detaching(&self);
     fn finish_turn(&self) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
+    fn set_turn_end(
+        &self,
+        key: String,
+        name: String,
+        active: bool,
+    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
+    fn request_turn_end(
+        &self,
+        key: String,
+    ) -> BoxFuture<'_, Result<String, tool_calls::ToolCallsError>>;
+    fn withdraw_turn_end(
+        &self,
+        token: String,
+    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn state(
         &self,
         after: Option<Revision>,
@@ -110,6 +124,41 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
         })
     }
 
+    fn set_turn_end(
+        &self,
+        key: String,
+        name: String,
+        active: bool,
+    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::set_turn_end(self, &key, &name, active)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn request_turn_end(
+        &self,
+        key: String,
+    ) -> BoxFuture<'_, Result<String, tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::request_turn_end(self, &key)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn withdraw_turn_end(
+        &self,
+        token: String,
+    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::withdraw_turn_end(self, &token)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
+
     fn state(
         &self,
         after: Option<Revision>,
@@ -168,6 +217,29 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         store: &Accessor<WasmState, Self>,
     ) -> Result<(), tool_calls::ToolCallsError> {
         granted(store)?.finish_turn().await
+    }
+
+    async fn set_turn_end(
+        store: &Accessor<WasmState, Self>,
+        key: String,
+        name: String,
+        active: bool,
+    ) -> Result<(), tool_calls::ToolCallsError> {
+        granted(store)?.set_turn_end(key, name, active).await
+    }
+
+    async fn request_turn_end(
+        store: &Accessor<WasmState, Self>,
+        key: String,
+    ) -> Result<String, tool_calls::ToolCallsError> {
+        granted(store)?.request_turn_end(key).await
+    }
+
+    async fn withdraw_turn_end(
+        store: &Accessor<WasmState, Self>,
+        token: String,
+    ) -> Result<(), tool_calls::ToolCallsError> {
+        granted(store)?.withdraw_turn_end(token).await
     }
 
     async fn state(
@@ -328,6 +400,23 @@ mod tests {
 
         async fn finish_turn(&self) -> Result<(), Self::Error> {
             self.0.finish_turn().await
+        }
+
+        async fn set_turn_end(
+            &self,
+            key: &str,
+            name: &str,
+            active: bool,
+        ) -> Result<(), Self::Error> {
+            self.0.set_turn_end(key, name, active).await
+        }
+
+        async fn request_turn_end(&self, key: &str) -> Result<String, Self::Error> {
+            self.0.request_turn_end(key).await
+        }
+
+        async fn withdraw_turn_end(&self, token: &str) -> Result<(), Self::Error> {
+            self.0.withdraw_turn_end(token).await
         }
 
         async fn state(

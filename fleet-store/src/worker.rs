@@ -265,6 +265,14 @@ pub fn append_tool_result(
             crate::messages::consume(records, agent, record)?;
         }
     }
+    if let Some(records::TurnEndProbe::Open(requests)) = call.turn_end_probe.take() {
+        let active = requests.active();
+        let eligible = active != 0
+            && !call.is_async()
+            && !agent.interrupts_tool_call(&call)
+            && !result.output.is_error;
+        call.turn_end_probe = Some(records::TurnEndProbe::Resolved { active, eligible });
+    }
     let call_id = result.call_id.clone();
     let cursor = records.append_event(agent, data::EventPayload::ToolResult(result))?;
     call.resolved_at = Some(cursor);

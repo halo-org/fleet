@@ -53,6 +53,26 @@ pub trait ToolCalls {
     /// Repeating the request has the same effect.
     fn finish_turn(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// Sets a driver-wide name once per invocation-local operation key.
+    fn set_turn_end(
+        &self,
+        key: &str,
+        name: &str,
+        active: bool,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Issues one token per invocation-local key. A replay never reactivates it.
+    fn request_turn_end(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+
+    /// Retires a token issued anywhere under this driver. Repeats succeed.
+    fn withdraw_turn_end(
+        &self,
+        token: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     /// Returns the state of the caller's tool calls once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the status of the requested

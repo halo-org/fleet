@@ -389,6 +389,24 @@ impl Handles {
 impl ToolCalls for Handles {
     type Error = Refused;
 
+    fn set_turn_end(
+        &self,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.finish_turn()
+    }
+    fn request_turn_end(
+        &self,
+        _: &str,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send {
+        future::ready(Err(Refused(ToolCallsErrorKind::Other)))
+    }
+    fn withdraw_turn_end(&self, _: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.finish_turn()
+    }
+
     fn finish_turn(&self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         future::ready(Err(Refused(ToolCallsErrorKind::Other)))
     }

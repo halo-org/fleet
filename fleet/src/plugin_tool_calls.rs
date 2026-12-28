@@ -184,6 +184,27 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
             .map_err(PluginToolCallsError::Store)
     }
 
+    async fn set_turn_end(&self, key: &str, name: &str, active: bool) -> Result<(), Self::Error> {
+        self.access
+            .set_turn_end(key, name, active)
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
+    async fn request_turn_end(&self, key: &str) -> Result<String, Self::Error> {
+        self.access
+            .request_turn_end(key)
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
+    async fn withdraw_turn_end(&self, token: &str) -> Result<(), Self::Error> {
+        self.access
+            .withdraw_turn_end(token)
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
     async fn state(
         &self,
         after: Option<Revision>,

@@ -29,14 +29,18 @@ async fn setup(fleet: &Fleet) {
     assert_eq!(status, StatusCode::CREATED);
 }
 
-async fn requested(fleet: &Fleet, id: &Value) -> bool {
+async fn sample(fleet: &Fleet, id: &Value) -> (usize, bool) {
     let call = ToolCallId::from(id.as_str().unwrap());
-    let handles = fleet
+    fleet
         .blob_store()
-        .task_handles(1.into(), [call.clone()].into())
+        .tool_call_access(1.into(), call)
+        .turn_end_probe()
         .await
-        .unwrap();
-    handles[&call].contains(&format!("probe:{call}"))
+        .unwrap()
+}
+
+async fn requested(fleet: &Fleet, id: &Value) -> bool {
+    sample(fleet, id).await.0 != 0
 }
 
 fn execute(code: &str) -> Value {
@@ -103,8 +107,8 @@ fn direct_nested_and_caught_failures() {
         assert_eq!(results[7]["output"]["content"][0]["text"], "caught");
         for (result, (call, signal, failed)) in results.into_iter().zip(cases) {
             assert_eq!(
-                requested(fleet, &result["call_id"]).await,
-                signal,
+                sample(fleet, &result["call_id"]).await,
+                (usize::from(signal), signal && !failed),
                 "{call}: {result}"
             );
             assert_eq!(result["output"]["is_error"], failed, "{call}: {result}");
@@ -138,7 +142,7 @@ fn parallel_calls_are_scoped_and_inner_detach_is_ignored() {
             "await tools.execute({task:'inner',background_after_ms:0,code:'await tools.hidden({})'}); return 'nested'",
         );
         let background = json!({ "tool": "execute", "input": {
-            "task": "outer", "background_after_ms": 0, "code": "await tools.hidden({via:'result'}); return 'late'",
+            "task": "outer", "background_after_ms": 0, "code": "await tools.hidden({request:'r'}); return 'late'",
         } });
         let script =
             json!({ "tool_calls": [parallel, execute("return 'none'"), nested, background] });
@@ -157,7 +161,13 @@ fn parallel_calls_are_scoped_and_inner_detach_is_ignored() {
                 matches!(text, "both" | "none" | "nested" | "late"),
                 "{result}"
             );
-            assert_eq!(requested(fleet, &result["call_id"]).await, text != "none");
+            assert_eq!(
+                sample(fleet, &result["call_id"]).await,
+                (
+                    usize::from(text != "none"),
+                    matches!(text, "both" | "nested")
+                )
+            );
             assert_eq!(detaches[0]["call_id"] == result["call_id"], text == "late");
         }
     });
@@ -203,16 +213,19 @@ fn replay_after_restart_does_not_run_the_requester_again() {
                     let result = &events(&fleet, "1").await[2];
                     assert_eq!(
                         result["output"]["content"][0]["text"],
-                        "requested/requested/denied"
+                        "withdrawn/set/denied"
                     );
-                    assert!(requested(&fleet, &result["call_id"]).await);
+                    assert_eq!(sample(&fleet, &result["call_id"]).await, (1, true));
                 } else {
                     let code = r"
-                        const a = await tools.hidden({});
-                        const b = await tools.hidden({via:'result'});
+                        await tools.hidden({request:'survivor'});
+                        const token = await tools.hidden({request:'r'});
+                        const a = await tools.hidden({withdraw:token});
+                        await tools.hidden({set:['k','slot',true]});
+                        const b = await tools.hidden({set:['k','slot',false]});
                         await sleep(1);
                         try { await tools.guard({}); } catch { return 'caught'; }
-                        const c = await tools.hidden({}).catch(() => 'denied');
+                        const c = await tools.hidden({request:'fresh'}).catch(() => 'denied');
                         return [a,b,c].join('/');
                     ";
                     let script = json!({ "tool_calls": [execute(code)] });
@@ -229,7 +242,10 @@ fn replay_after_restart_does_not_run_the_requester_again() {
                     }
                     let history = events(&fleet, "1").await;
                     assert_eq!(history.len(), 2);
-                    assert!(requested(&fleet, &history[1]["output"][0]["id"]).await);
+                    assert_eq!(
+                        sample(&fleet, &history[1]["output"][0]["id"]).await,
+                        (1, false)
+                    );
                 }
                 fleet.shutdown();
             };
@@ -240,6 +256,8 @@ fn replay_after_restart_does_not_run_the_requester_again() {
         }
     });
 }
+
+mod withdraw;
 
 #[test]
 fn forgetting_a_receipt_does_not_revoke_a_request() {

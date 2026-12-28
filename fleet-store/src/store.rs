@@ -1003,6 +1003,7 @@ impl RuntimeStore for Store {
                                 consumed_messages: agent.consumed_messages,
                                 detach: None,
                                 task_handles: BTreeSet::new(),
+                                turn_end_probe: None,
                                 suspension: None,
                             },
                         )?;

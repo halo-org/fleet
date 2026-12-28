@@ -235,6 +235,57 @@ mod component {
         }
     }
 
+    async fn probe(args: &Value) -> Result<ToolOutput, ToolsError> {
+        let mut results: Vec<String> = Vec::new();
+        let ops = args
+            .get("ops")
+            .and_then(Value::as_array)
+            .map_or_else(|| core::slice::from_ref(args), Vec::as_slice);
+        for op in ops {
+            let result = if let Some(key) = op.get("request").and_then(Value::as_str) {
+                tool_calls::request_turn_end(key.to_owned()).await
+            } else if let Some(token) = op.get("withdraw") {
+                let token = token
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| results.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| token.as_str().unwrap_or_default().to_owned());
+                tool_calls::withdraw_turn_end(token)
+                    .await
+                    .map(|()| "withdrawn".into())
+            } else if let Some([Value::String(key), Value::String(name), Value::Bool(active)]) =
+                op.get("set").and_then(Value::as_array).map(Vec::as_slice)
+            {
+                tool_calls::set_turn_end(key.clone(), name.clone(), *active)
+                    .await
+                    .map(|()| "set".into())
+            } else {
+                tool_calls::finish_turn().await.map(|()| "requested".into())
+            };
+            match result {
+                Ok(value) => results.push(value),
+                Err(error) if matches!(error.kind, tool_calls::ToolCallsErrorKind::Conflict) => {
+                    results.push("conflict".into());
+                }
+                Err(error) if error.message == "this provider was not granted tool calls" => {
+                    let mut output = text(error.message);
+                    output.is_error = true;
+                    return Ok(output);
+                }
+                Err(error) => {
+                    return Err(ToolsError {
+                        recovery: Recovery::Unknown,
+                        message: error.message,
+                    });
+                }
+            }
+        }
+        let mut output = text(results.join("/"));
+        output.is_error = args.get("fail").and_then(Value::as_bool) == Some(true);
+        Ok(output)
+    }
+
     /// Runs the steps of a `compose` call through tool access and returns their results.
     ///
     /// The output's text is a JSON array with a result for each step, followed by the images that
@@ -447,7 +498,12 @@ mod component {
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(|name| tool(name.into(), count))
+                    .map(|name| {
+                        let mut definition = tool(name.into(), count);
+                        definition.is_async =
+                            config.get("async").and_then(Value::as_str) == Some(name);
+                        definition
+                    })
                     .collect(),
                 toolkits: toolkits
                     .into_iter()
@@ -481,18 +537,28 @@ mod component {
             drop(wit_bindgen::spawn_local(async move {
                 let output = match context.tool.name.as_str() {
                     "probe" => {
-                        let args: Value = serde_json::from_str(&input).unwrap();
-                        let mut result = text("requested".into());
-                        result.is_error = args["fail"] == true;
-                        if args["via"] == "result" {
+                        let args: Value = serde_json::from_str(&input).unwrap_or_default();
+                        if args.get("via").and_then(Value::as_str) == Some("result") {
+                            let mut result = text("requested".into());
+                            result.is_error =
+                                args.get("fail").and_then(Value::as_bool) == Some(true);
                             drop(writer.write_one(Ok(ToolEvent::Finish(result))).await);
                             return;
                         }
-                        if let Err(error) = tool_calls::finish_turn().await {
-                            result = text(error.message);
-                            result.is_error = true;
+                        if let Some(retry) = args.get("retry") {
+                            if is_retry {
+                                probe(retry).await
+                            } else {
+                                probe(&args).await.and_then(|_| {
+                                    Err(ToolsError {
+                                        recovery: Recovery::Unknown,
+                                        message: "probe stopped before returning output".into(),
+                                    })
+                                })
+                            }
+                        } else {
+                            probe(&args).await
                         }
-                        Ok(result)
                     }
                     "compose" => Ok(compose(&input).await),
                     "message" => Ok(message(&context, &input).await),
