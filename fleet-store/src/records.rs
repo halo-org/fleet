@@ -2,7 +2,7 @@ use crate::{StoreError, data, skill_records::SkillPrecondition};
 use redb::{ReadableTable, Table, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
 pub const AGENT: u8 = 1;
@@ -128,6 +128,8 @@ pub struct ToolCallRecord {
     pub revision: u128,
     #[serde(default)]
     pub consumed_messages: MessageCounts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turn_end_intents: BTreeMap<u128, crate::TurnEndIntent>,
     /// The call's first detach, absent in earlier records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detach: Option<ToolCallDetach>,
@@ -570,7 +572,6 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
 
 impl AgentRecord {
     /// Returns whether a pending interrupt covers the tool call.
-    #[cfg(any(feature = "subagents", feature = "tool-calls", feature = "tool-access"))]
     pub fn interrupts_tool_call(&self, call: &ToolCallRecord) -> bool {
         self.tool_call_interrupt_intents.contains(&call.call.id)
             || (self.interrupt_intent

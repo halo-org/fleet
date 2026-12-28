@@ -64,7 +64,7 @@ pub trait Models {
     /// Yield at a resumable boundary. The runtime appends the response, runs tools and checks
     /// for steering as usual before generating again. Yielding requests more work immediately.
     /// It must make progress. It is not a way to wait. A blocking tool can still end the turn
-    /// with [`EndTurn`](ToolEvent::EndTurn), just as after a non-yielding response.
+    /// on resolution, just as after a non-yielding response.
     ///
     /// After a yield, even by another provider, input may be empty with a continuation or
     /// end with [`ModelInput::Assistant`] on replay. Compaction may replace the checkpoint
@@ -168,8 +168,8 @@ pub trait Tools {
     /// attempt may still be running or may already have completed. The first execution after a
     /// suspension is not a retry.
     ///
-    /// A successful stream ends with [`Output`](ToolEvent::Output), [`EndTurn`](ToolEvent::EndTurn)
-    /// or [`Suspended`](ToolEvent::Suspended). Ending without one of these means an
+    /// A successful stream emits exactly one [`Output`](ToolEvent::Output) or
+    /// [`Suspended`](ToolEvent::Suspended) as its final item. Ending without either means an
     /// incomplete execution, which the runtime retries. Before the final item, a
     /// [`Detached`](ToolEvent::Detached) lets the call continue in the background. If a blocking
     /// call suspends without a time, the runtime stalls the agent until a client clears the stall.
@@ -634,19 +634,6 @@ pub trait RuntimeStore {
         until: Option<Timestamp>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Resolves a tool call without requesting a turn end.
-    ///
-    /// # Errors
-    ///
-    /// As for [`resolve_tool_call`](Self::resolve_tool_call).
-    fn append_tool_result(
-        &self,
-        agent_id: AgentId,
-        result: &ToolResult,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.resolve_tool_call(agent_id, result, false)
-    }
-
     /// Appends a tool result to the agent's event log.
     ///
     /// The first committed result for a tool call wins. Existing results are never replaced.
@@ -657,15 +644,16 @@ pub trait RuntimeStore {
     /// [inputs](crate::EventPayload::Input) in the store's current queue order immediately before
     /// the result, regardless of mode. Other messages stay pending. This does not clear a stall.
     ///
-    /// If requested, atomically append [`ToolRequested`](crate::TurnEnd::ToolRequested) after
-    /// the result only when all of the following hold. Otherwise commit just as usual.
+    /// Stores that grant tools the ability to request turn completion check for outstanding
+    /// requests from this call in the same transaction. If any remain, append
+    /// [`ToolRequested`](crate::TurnEnd::ToolRequested) immediately after the result only if:
     ///
     /// - The output is not an error and neither the agent nor this call has an interrupt intent.
     /// - This is the only unresolved synchronous call. Detached calls count as async.
     /// - After consuming messages and immediately before the result, the last event is the
     ///   response that made this call and no steering messages are pending.
     ///
-    /// An unrelated pending queued message waits for the next turn.
+    /// Unrelated queued messages wait for the next turn. Resolution closes the request scope.
     ///
     /// # Errors
     ///
@@ -675,11 +663,10 @@ pub trait RuntimeStore {
     ///   - there is no agent with the provided ID.
     ///   - there is no unresolved tool call matching the result's call ID.
     /// - [`Other`](RuntimeStoreErrorKind::Other) when there are any other provider specific errors.
-    fn resolve_tool_call(
+    fn append_tool_result(
         &self,
         agent_id: AgentId,
         result: &ToolResult,
-        request_turn_end: bool,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -1166,15 +1153,6 @@ macro_rules! impl_runtime_store_for_pointer {
                 result: &ToolResult,
             ) -> impl Future<Output = Result<(), Self::Error>> + Send {
                 (**self).append_tool_result(agent_id, result)
-            }
-
-            fn resolve_tool_call(
-                &self,
-                agent_id: AgentId,
-                result: &ToolResult,
-                request_turn_end: bool,
-            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-                (**self).resolve_tool_call(agent_id, result, request_turn_end)
             }
         }
     };

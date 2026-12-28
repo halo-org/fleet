@@ -502,9 +502,6 @@ pub enum ToolEvent {
     Suspended(Option<Timestamp>),
     /// The output of the call, which ends its execution.
     Output(ToolOutput),
-    /// Like `Output`, but requests that the turn end without another generation.
-    /// See [`RuntimeStore::resolve_tool_call`](crate::RuntimeStore::resolve_tool_call).
-    EndTurn(ToolOutput),
 }
 
 // === Toolkits ===

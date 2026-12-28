@@ -1512,253 +1512,6 @@ fn run_resumes_detached_tool_calls_from_compactions() {
 }
 
 #[test]
-fn tool_end_can_override_a_yield() {
-    use fleet_core::{
-        ModelCompactionResponse, ModelContext, ModelContinuation, ModelInput, ModelResponseChunk,
-        Models,
-    };
-    use fleet_simulator::{ModelsSimulator, ModelsSimulatorError};
-
-    struct YieldOnce<'a>(&'a ModelsSimulator<'a>);
-
-    impl Models for YieldOnce<'_> {
-        type Error = ModelsSimulatorError;
-
-        async fn get(&self, name: &ModelName) -> Result<Option<Model>, Self::Error> {
-            self.0.get(name).await
-        }
-
-        fn generate(
-            &self,
-            _: &ModelContext,
-            _: Option<&ModelContinuation>,
-            input: &[ModelInput],
-        ) -> impl Stream<Item = Result<ModelResponseChunk, Self::Error>> + Send {
-            assert_matches!(input, [ModelInput::User(..)]);
-            stream::iter([Ok(ModelResponseChunk::Yield(response_for([tool_call(
-                "call", "tool", false,
-            )])))])
-        }
-
-        async fn compact(
-            &self,
-            context: &ModelContext,
-            continuation: Option<&ModelContinuation>,
-            input: &[ModelInput],
-            instructions: Option<&str>,
-        ) -> Result<ModelCompactionResponse, Self::Error> {
-            self.0
-                .compact(context, continuation, input, instructions)
-                .await
-        }
-    }
-
-    let scheduler = Scheduler::new(0);
-    scheduler.disable_faults();
-    let mut simulator = Simulator::new(&scheduler, 0);
-    let partition = simulator.store.add_partition();
-    let tool = simulator.tools.tool_names()[0].clone();
-    let agent = agent(simulator.roles.role_names()[0].clone());
-    add_tools(&mut simulator, &agent, [("tool", &tool)]);
-    let mut hooks = Hooks::new(&simulator, |_, _| false);
-    hooks.endings.insert("call".into(), vec![Ending::EndTurn]);
-    scheduler.run(async {
-        simulator
-            .store
-            .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
-            .await
-            .unwrap();
-        fleet_core::run(
-            &hooks,
-            &hooks,
-            simulator.store.partition(partition),
-            &simulator.roles,
-            YieldOnce(&simulator.models),
-            &hooks,
-        )
-        .await;
-    });
-    let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
-    assert_eq!(snapshot.events.len(), 4);
-    assert_eq!(
-        snapshot.events[3].payload,
-        EventPayload::TurnEnd(TurnEnd::ToolRequested)
-    );
-}
-
-#[test]
-fn tool_end_skips_generation_only_without_new_input() {
-    use EventPayload::{Input, ModelResponse, ToolResult, TurnEnd as End};
-
-    for (origin, mode) in [
-        (None, MessageMode::Queue),
-        (Some(MessageOrigin::Client), MessageMode::Queue),
-        (Some(MessageOrigin::Client), MessageMode::Steer),
-        (
-            Some(MessageOrigin::ToolCall("call".into())),
-            MessageMode::Queue,
-        ),
-        (
-            Some(MessageOrigin::ToolCall("call".into())),
-            MessageMode::Steer,
-        ),
-    ] {
-        let scheduler = Scheduler::new(0);
-        scheduler.disable_faults();
-        let mut simulator = Simulator::new(&scheduler, 0);
-        let partition = simulator.store.add_partition();
-        let tool = simulator.tools.tool_names()[0].clone();
-        let agent = agent(simulator.roles.role_names()[0].clone());
-        add_tools(&mut simulator, &agent, [("tool", &tool)]);
-        let mut hooks = Hooks::new(&simulator, |_, _| false);
-        hooks
-            .endings
-            .insert("call".into(), vec![Ending::Incomplete, Ending::EndTurn]);
-
-        scheduler.run(async {
-            start_turn(
-                &simulator,
-                partition,
-                &agent,
-                [tool_call("call", "tool", false)],
-            )
-            .await;
-            if let Some(origin) = origin.clone() {
-                let input = Message {
-                    origin,
-                    ..message(1, mode)
-                };
-                simulator
-                    .store
-                    .send_message("new", agent.id, &input)
-                    .await
-                    .unwrap();
-            }
-            hooks.run(partition).await;
-        });
-
-        let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
-        assert_eq!(hooks.executions("call"), [false, true]);
-        assert!(snapshot.pending_messages.is_empty());
-        assert!(is_parked(&simulator, &agent));
-        let tail = snapshot.events[2..]
-            .iter()
-            .map(|e| &e.payload)
-            .collect::<Vec<_>>();
-
-        match (origin, mode) {
-            (None, _) => {
-                assert_matches!(tail.as_slice(), [ToolResult(result), End(TurnEnd::ToolRequested)] if result.output == text("done"));
-            }
-            (Some(MessageOrigin::Client), MessageMode::Queue) => assert_matches!(
-                tail.as_slice(),
-                [
-                    ToolResult(_),
-                    End(TurnEnd::ToolRequested),
-                    Input(..),
-                    ModelResponse(_),
-                    ..
-                ]
-            ),
-            (Some(MessageOrigin::Client), MessageMode::Steer) => assert_matches!(
-                tail.as_slice(),
-                [ToolResult(_), Input(..), ModelResponse(_), ..]
-            ),
-            (Some(MessageOrigin::ToolCall(_)), _) => assert_matches!(
-                tail.as_slice(),
-                [Input(..), ToolResult(_), ModelResponse(_), ..]
-            ),
-        }
-    }
-}
-
-#[test]
-fn tool_end_never_hides_a_sibling_result() {
-    use EventPayload::{Input, ModelResponse, ToolResult, TurnEnd as End};
-
-    for sibling_async in [false, true] {
-        for first in ["call", "sibling"] {
-            let scheduler = Scheduler::new(0);
-            scheduler.disable_faults();
-            scheduler.disable_suspensions();
-            let mut simulator = Simulator::new(&scheduler, 0);
-            let partition = simulator.store.add_partition();
-            let tool = simulator.tools.tool_names()[0].clone();
-            let agent = agent(simulator.roles.role_names()[0].clone());
-            add_tools(&mut simulator, &agent, [("tool", &tool)]);
-            let mut hooks = Hooks::new(&simulator, |hold, _| {
-                matches!(hold, Hold::ToolCall(id) if *id != first.into())
-                    && !has_event(&simulator, &agent, |e| {
-                        matches!(e, EventPayload::ToolResult(_))
-                    })
-            });
-            for id in ["call", "sibling"] {
-                hooks.endings.insert(id.into(), vec![Ending::EndTurn]);
-            }
-            scheduler.run(async {
-                let calls = [
-                    tool_call("call", "tool", false),
-                    tool_call("sibling", "tool", sibling_async),
-                ];
-                start_turn(&simulator, partition, &agent, calls).await;
-                let tick = Message {
-                    origin: MessageOrigin::ToolCall("sibling".into()),
-                    ..message(1, MessageMode::Queue)
-                };
-                simulator
-                    .store
-                    .send_message("tick", agent.id, &tick)
-                    .await
-                    .unwrap();
-                hooks.run(partition).await;
-            });
-
-            let snapshot = simulator.store.snapshot().remove(&agent.id).unwrap();
-            let tail = snapshot.events[2..]
-                .iter()
-                .map(|e| &e.payload)
-                .collect::<Vec<_>>();
-
-            match (sibling_async, first) {
-                (true, "call") => {
-                    assert_matches!(
-                        tail.as_slice(),
-                        [ToolResult(_), End(TurnEnd::ToolRequested), Input(..), ..]
-                    );
-                    let sibling = tail.iter().position(|e| matches!(e, ToolResult(result) if result.call_id == "sibling".into())).unwrap();
-                    assert!(
-                        tail[sibling + 1..]
-                            .iter()
-                            .any(|e| matches!(e, ModelResponse(_)))
-                    );
-                }
-                (false, "call") => assert_matches!(
-                    tail.as_slice(),
-                    [
-                        ToolResult(_),
-                        Input(..),
-                        ToolResult(_),
-                        ModelResponse(_),
-                        ..
-                    ]
-                ),
-                _ => assert_matches!(
-                    tail.as_slice(),
-                    [
-                        Input(..),
-                        ToolResult(_),
-                        ToolResult(_),
-                        ModelResponse(_),
-                        ..
-                    ]
-                ),
-            }
-            assert!(is_parked(&simulator, &agent));
-        }
-    }
-}
-
-#[test]
 fn run_retries_incomplete_output_but_stalls_on_a_missing_suspension_deadline() {
     for seed in 0..10 {
         println!("seed: {seed}");
@@ -2290,7 +2043,6 @@ enum Hold<'a> {
 enum Ending {
     Suspended(Option<Timestamp>),
     Output(&'static str),
-    EndTurn,
     Incomplete,
     IncompleteAfterDetach,
 }
@@ -2433,10 +2185,6 @@ where
             match ending {
                 Some(Ending::Suspended(until)) => return Some(Ok(ToolEvent::Suspended(until))),
                 Some(Ending::Output(output)) => return Some(Ok(ToolEvent::Output(text(output)))),
-                Some(Ending::EndTurn) => {
-                    self.hold(Hold::ToolCall(call_id)).await;
-                    return Some(Ok(ToolEvent::EndTurn(text("done"))));
-                }
                 Some(Ending::Incomplete) => return None,
                 Some(Ending::IncompleteAfterDetach) => {
                     return Some(Ok(ToolEvent::Detached(text("Detached"))));
@@ -2453,7 +2201,7 @@ where
                 {
                     Ok(ToolEvent::Detached(_)) => {}
                     Ok(ToolEvent::Suspended(_)) => unreachable!("simulated tools do not suspend"),
-                    Ok(event @ (ToolEvent::Output(_) | ToolEvent::EndTurn(_))) => break Ok(event),
+                    Ok(ToolEvent::Output(output)) => break Ok(ToolEvent::Output(output)),
                     Err(error) => break Err(error),
                 }
             };
@@ -2594,8 +2342,15 @@ fn tool_call(id: &str, alias: &str, is_async: bool) -> ModelOutput {
     })
 }
 
-fn response_for(output: impl IntoIterator<Item = ModelOutput>) -> ModelResponse {
-    ModelResponse {
+/// Answers a first message with the given output and, if that ends the turn, sends another.
+async fn start_turn(
+    simulator: &Simulator<'_>,
+    partition: PartitionId,
+    agent: &Agent,
+    output: impl IntoIterator<Item = ModelOutput>,
+) {
+    let store = simulator.store.partition(partition);
+    let response = ModelResponse {
         output: output.into_iter().collect(),
         usage: ModelUsage {
             input: 1,
@@ -2609,18 +2364,7 @@ fn response_for(output: impl IntoIterator<Item = ModelOutput>) -> ModelResponse 
             model_id: "model".into(),
         },
         continuation_token: None,
-    }
-}
-
-/// Answers a first message with the given output and, if that ends the turn, sends another.
-async fn start_turn(
-    simulator: &Simulator<'_>,
-    partition: PartitionId,
-    agent: &Agent,
-    output: impl IntoIterator<Item = ModelOutput>,
-) {
-    let store = simulator.store.partition(partition);
-    let response = response_for(output);
+    };
     let ends_turn = !response
         .output
         .iter()

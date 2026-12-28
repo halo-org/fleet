@@ -239,7 +239,6 @@ pub fn append_tool_result(
     records: &mut Records<redb::Table<'_, &[u8], &[u8]>>,
     agent: &mut AgentRecord,
     result: data::ToolResult,
-    request_turn_end: bool,
 ) -> Result<(), StoreError> {
     let key = records::key(
         records::TOOL_CALL,
@@ -269,10 +268,12 @@ pub fn append_tool_result(
         }
     }
     let call_id = result.call_id.clone();
-    let ends_turn = request_turn_end
+    let ends_turn = call
+        .turn_end_intents
+        .values()
+        .any(|intent| *intent == crate::TurnEndIntent::Requested)
         && !result.output.is_error
-        && !agent.interrupt_intent
-        && !agent.tool_call_interrupt_intents.contains(&call_id)
+        && !agent.interrupts_tool_call(&call)
         && !call.is_async()
         && agent.synchronous_tool_calls == 1
         && agent.latest_event == Some(call.created_at)
@@ -284,6 +285,7 @@ pub fn append_tool_result(
             data::EventPayload::TurnEnd(data::TurnEnd::ToolRequested),
         )?;
     }
+    call.turn_end_intents.clear();
     call.resolved_at = Some(cursor);
     records.change(
         agent.agent.id,

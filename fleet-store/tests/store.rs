@@ -7,10 +7,13 @@ use fleet_core::{
     ModelProviderToolCall, ModelReasoning, ModelRefusal, ModelResponse, ModelUsage,
     RuntimeStore as _, StallReason, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
 };
-use fleet_store::{Store, StoreError};
+use fleet_store::{Store, StoreError, TurnEndIntent};
 use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use serde_json::json;
 use std::collections::BTreeSet;
+
+#[path = "store/turn_end.rs"]
+mod turn_end;
 
 fn agent() -> Agent {
     Agent {
@@ -262,7 +265,12 @@ fn tool_end_survives_reopen_and_rejects_late_results() {
         let store = Store::open(&path).unwrap();
         let id = start_calls(&store, &[("a", false)]).await;
         let result = tool_result("a");
-        store.resolve_tool_call(id, &result, true).await.unwrap();
+        store
+            .turn_end_access(id, "a".into())
+            .request(1)
+            .await
+            .unwrap();
+        drop(store.append_tool_result(id, &result).now_or_never());
         drop(store);
 
         let store = Store::open(&path).unwrap();
@@ -303,6 +311,8 @@ fn tool_end_checks_messages_and_interrupts_at_commit() {
             let store = Store::memory().unwrap();
             let id = start_calls(&store, &[("a", false)]).await;
             let mut result = tool_result("a");
+            let access = store.turn_end_access(id, "a".into());
+            assert_eq!(access.request(1).await.unwrap(), TurnEndIntent::Requested);
             match case {
                 "agent interrupt" => store
                     .interrupt_agent("stop", id, false, None)
@@ -328,7 +338,17 @@ fn tool_end_checks_messages_and_interrupts_at_commit() {
                     store.send_message("send", id, &input).await.unwrap();
                 }
             }
-            store.resolve_tool_call(id, &result, true).await.unwrap();
+            if matches!(case, "agent interrupt" | "call interrupt" | "detach") {
+                assert_matches!(
+                    access.request(2).await.unwrap_err(),
+                    StoreError::ScopeClosed
+                );
+                assert_matches!(
+                    access.withdraw(1).await.unwrap_err(),
+                    StoreError::ScopeClosed
+                );
+            }
+            store.append_tool_result(id, &result).await.unwrap();
             let tail = call_events(&store, id).await;
             match case {
                 "queue" => assert_matches!(
@@ -360,9 +380,23 @@ fn tool_end_depends_on_commit_order_only_for_background_work() {
             for order in [["a", "b"], ["b", "a"]] {
                 let store = Store::memory().unwrap();
                 let id = start_calls(&store, &[("a", false), ("b", background)]).await;
+                store
+                    .turn_end_access(id, "a".into())
+                    .request(1)
+                    .await
+                    .unwrap();
+                let sibling = store.turn_end_access(id, "b".into());
+                if background {
+                    assert_matches!(
+                        sibling.request(1).await.unwrap_err(),
+                        StoreError::ScopeClosed
+                    );
+                } else {
+                    sibling.request(1).await.unwrap();
+                }
                 for name in order {
                     store
-                        .resolve_tool_call(id, &tool_result(name), true)
+                        .append_tool_result(id, &tool_result(name))
                         .await
                         .unwrap();
                 }

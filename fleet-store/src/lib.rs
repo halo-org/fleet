@@ -97,6 +97,7 @@ mod tool_access;
 mod tool_access_records;
 #[cfg(feature = "tool-calls")]
 mod tool_call_access;
+mod turn_end;
 #[cfg(feature = "usage")]
 mod usage;
 mod usage_records;
@@ -130,4 +131,8 @@ pub use self::{
     skill_records::SkillPrecondition,
     skills::{MAX_SKILL_FILE_BYTES, Skill},
 };
-pub use self::{store::Store, store_error::StoreError};
+pub use self::{
+    store::Store,
+    store_error::StoreError,
+    turn_end::{TurnEndAccess, TurnEndIntent},
+};

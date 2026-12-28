@@ -791,11 +791,10 @@ impl RuntimeStore for StorePartition<'_, '_> {
             .await
     }
 
-    async fn resolve_tool_call(
+    async fn append_tool_result(
         &self,
         agent_id: AgentId,
         result: &ToolResult,
-        request_turn_end: bool,
     ) -> Result<(), Self::Error> {
         self.store
             .scheduler
@@ -804,7 +803,7 @@ impl RuntimeStore for StorePartition<'_, '_> {
                 StoreSimulatorError::random,
                 async {
                     self.store
-                        .mutate(|state| state.resolve_tool_call(agent_id, result, request_turn_end))
+                        .mutate(|state| state.append_tool_result(agent_id, result))
                 },
             )
             .await
@@ -1517,11 +1516,10 @@ impl State {
         Ok(())
     }
 
-    fn resolve_tool_call(
+    fn append_tool_result(
         &mut self,
         agent_id: AgentId,
         result: &ToolResult,
-        request_turn_end: bool,
     ) -> Result<(), RuntimeError> {
         let agent = self
             .agents
@@ -1532,33 +1530,11 @@ impl State {
             return Err(RuntimeError::conflict("tool call does not exist"));
         }
 
-        let Some(call) = agent.unresolved_tool_calls.get(&result.call_id) else {
+        if !agent.unresolved_tool_calls.contains_key(&result.call_id) {
             return Err(RuntimeError::conflict("tool call is already resolved"));
-        };
-
-        let eligible = request_turn_end
-            && !result.output.is_error
-            && !agent.interrupt_intent
-            && !agent.tool_call_interrupt_intents.contains(&result.call_id)
-            && !call.is_async
-            && !agent
-                .pending_messages
-                .iter()
-                .any(|message| message.mode == MessageMode::Steer);
-        agent.append_tool_result(result);
-        if eligible
-            && agent
-                .unresolved_tool_calls
-                .values()
-                .all(|call| call.is_async)
-            && let Some([previous, _]) = agent.events.last_chunk()
-            && let EventPayload::ModelResponse(response) = &previous.payload
-            && response.output.iter().any(
-                |output| matches!(output, ModelOutput::ToolCall(call) if call.id == result.call_id),
-            )
-        {
-            agent.append_event(EventPayload::TurnEnd(TurnEnd::ToolRequested));
         }
+
+        agent.append_tool_result(result);
 
         Ok(())
     }
@@ -2402,7 +2378,7 @@ mod tests {
             let store = populated_store(&scheduler);
             let compaction = compaction(1, &[("a", true), ("b", true)]);
             store
-                .mutate(|state| state.resolve_tool_call(0.into(), &tool_result("a"), false))
+                .mutate(|state| state.append_tool_result(0.into(), &tool_result("a")))
                 .unwrap();
             store
                 .mutate(|state| {
@@ -2436,7 +2412,7 @@ mod tests {
             assert_eq!(after.parked_at, Some(1.into()));
 
             store
-                .mutate(|state| state.resolve_tool_call(0.into(), &tool_result("c"), false))
+                .mutate(|state| state.append_tool_result(0.into(), &tool_result("c")))
                 .unwrap();
             assert!(
                 !store.snapshot()[&0.into()]
@@ -2550,10 +2526,10 @@ mod tests {
         let scheduler = Scheduler::new(0);
         let store = populated_store(&scheduler);
         store
-            .mutate(|state| state.resolve_tool_call(0.into(), &tool_result("a"), false))
+            .mutate(|state| state.append_tool_result(0.into(), &tool_result("a")))
             .unwrap();
         store
-            .mutate(|state| state.resolve_tool_call(0.into(), &tool_result("b"), false))
+            .mutate(|state| state.append_tool_result(0.into(), &tool_result("b")))
             .unwrap();
         store
             .mutate(|state| {
@@ -2579,7 +2555,7 @@ mod tests {
         assert_eq!(store.snapshot(), before);
 
         store
-            .mutate(|state| state.resolve_tool_call(0.into(), &tool_result("sync"), false))
+            .mutate(|state| state.append_tool_result(0.into(), &tool_result("sync")))
             .unwrap();
         let before = store.snapshot();
         assert!(
@@ -2637,7 +2613,7 @@ mod tests {
         }
 
         store
-            .mutate(|state| state.resolve_tool_call(id, &tool_result("a"), false))
+            .mutate(|state| state.append_tool_result(id, &tool_result("a")))
             .unwrap();
         let late = store
             .mutate(|state| state.interrupt_agent(id, true, Some(&tick(6, "a"))))
@@ -2688,7 +2664,7 @@ mod tests {
         );
 
         store
-            .mutate(|state| state.resolve_tool_call(id, &tool_result("a"), false))
+            .mutate(|state| state.append_tool_result(id, &tool_result("a")))
             .unwrap();
 
         store
@@ -2737,7 +2713,7 @@ mod tests {
 
         assert!(
             store
-                .mutate(|state| state.resolve_tool_call(id, &tool_result("a"), false))
+                .mutate(|state| state.append_tool_result(id, &tool_result("a")))
                 .is_err()
         );
     }
@@ -2759,7 +2735,7 @@ mod tests {
             .mutate(|state| state.prepare_tool_call(id, &"a".into()))
             .unwrap();
         store
-            .mutate(|state| state.resolve_tool_call(id, &tool_result("a"), false))
+            .mutate(|state| state.append_tool_result(id, &tool_result("a")))
             .unwrap();
         store
             .mutate(|state| {
@@ -3059,44 +3035,6 @@ mod tests {
         assert_eq!(
             store.state.lock().unwrap().idempotency_keys,
             BTreeMap::from([("create".into(), request)])
-        );
-    }
-
-    #[test]
-    fn tool_end_survives_a_lost_commit_acknowledgment() {
-        let scheduler = Scheduler::new(0);
-        let mut store = store(&scheduler);
-        store.config.append_tool_result = WrapConfig {
-            suspend_before: Probability::NEVER,
-            suspend_after: Probability::NEVER,
-            error: Probability::ALWAYS,
-            error_after: Probability::ALWAYS,
-        };
-        let id = AgentId::from(0);
-        store.mutate(|state| {
-            state.create_agent(&agent(0), Some(&message(0))).unwrap();
-            state.consume_messages(id, None, true).unwrap();
-            state
-                .append_model_response(id, 0.into(), false, &response(&[("a", false)]))
-                .unwrap();
-        });
-        let partition = store.partition(store.add_partition());
-        let result = tool_result("a");
-        let lost = scheduler
-            .run(partition.resolve_tool_call(id, &result, true))
-            .unwrap_err();
-        assert_eq!(lost.kind(), RuntimeStoreErrorKind::Other);
-        scheduler.disable_faults();
-        let retry = scheduler
-            .run(partition.resolve_tool_call(id, &result, true))
-            .unwrap_err();
-        assert_eq!(retry.kind(), RuntimeStoreErrorKind::Conflict);
-        let snapshot = store.snapshot().remove(&id).unwrap();
-        assert_eq!(snapshot.events.len(), 4);
-        assert_eq!(snapshot.events[2].payload, EventPayload::ToolResult(result));
-        assert_eq!(
-            snapshot.events[3].payload,
-            EventPayload::TurnEnd(TurnEnd::ToolRequested)
         );
     }
 

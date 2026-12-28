@@ -479,6 +479,7 @@ fn detach_synchronous_tool_call(
         .expect("synchronous call is pending");
     let event =
         records.append_event(agent, data::EventPayload::ToolCallDetached(call_id, detach))?;
+    record.turn_end_intents.clear();
     record.detach = Some(records::ToolCallDetach { event: Some(event) });
     records.change(
         agent.agent.id,
@@ -809,7 +810,7 @@ impl RuntimeStore for Store {
                         ));
                     }
                     for result in results {
-                        crate::worker::append_tool_result(records, agent, result, false)?;
+                        crate::worker::append_tool_result(records, agent, result)?;
                     }
                     records.append_event(
                         agent,
@@ -1003,6 +1004,7 @@ impl RuntimeStore for Store {
                                 consumed_messages: agent.consumed_messages,
                                 detach: None,
                                 task_handles: BTreeSet::new(),
+                                turn_end_intents: BTreeMap::new(),
                                 suspension: None,
                             },
                         )?;
@@ -1263,17 +1265,16 @@ impl RuntimeStore for Store {
             .await
     }
 
-    async fn resolve_tool_call(
+    async fn append_tool_result(
         &self,
         agent_id: AgentId,
         result: &ToolResult,
-        request_turn_end: bool,
     ) -> Result<(), StoreError> {
         let result: data::ToolResult = result.clone().into();
         self.worker()
             .call(move |worker| {
                 worker.mutate(agent_id.into(), |records, agent| {
-                    crate::worker::append_tool_result(records, agent, result, request_turn_end)
+                    crate::worker::append_tool_result(records, agent, result)
                 })?;
                 #[cfg(feature = "databases")]
                 worker.databases.cleanup();
