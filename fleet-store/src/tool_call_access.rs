@@ -113,6 +113,16 @@ impl ToolCallAccess {
             .await
     }
 
+    /// Scratch probe only. Uses a task handle as an observable durable bit on the driver.
+    /// Does not change scheduling. Not a production encoding or namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::bind`].
+    pub async fn finish_turn(&self) -> Result<(), StoreError> {
+        self.bind(&format!("probe:{}", self.call)).await
+    }
+
     /// Signals an independent detach timer for this execution. Nested detaches are ignored.
     pub fn detaching(&self) {
         if self.keys.is_empty() {

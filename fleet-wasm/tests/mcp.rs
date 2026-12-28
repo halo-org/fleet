@@ -389,6 +389,10 @@ impl Handles {
 impl ToolCalls for Handles {
     type Error = Refused;
 
+    fn finish_turn(&self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        future::ready(Err(Refused(ToolCallsErrorKind::Other)))
+    }
+
     fn bind(&self, task_handle: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
         if task_handle == "taken" {
             return future::ready(Err(Refused(ToolCallsErrorKind::HandleInUse)));

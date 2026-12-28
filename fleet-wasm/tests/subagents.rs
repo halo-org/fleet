@@ -193,6 +193,9 @@ impl WorkspaceProcess for Providers {
 
 impl ToolCalls for Handles {
     type Error = Infallible;
+    fn finish_turn(&self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
     fn bind(&self, _: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
         ready(Ok(()))
     }

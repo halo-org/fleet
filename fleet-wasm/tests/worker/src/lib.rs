@@ -27,7 +27,7 @@ mod component {
         },
         fleet::providers::{
             agents::{self, AgentsErrorKind, MessageId},
-            blobs, call_state, configuration, tool_access,
+            blobs, call_state, configuration, tool_access, tool_calls,
             types::{
                 Attachment, ContentBlock, Prompt, PromptContext, PromptOutput, PromptResponse,
                 Tool, ToolAccessErrorKind, ToolContext, ToolKey, ToolOutput,
@@ -480,6 +480,20 @@ mod component {
             let (mut writer, reader) = bindings::wit_stream::new();
             drop(wit_bindgen::spawn_local(async move {
                 let output = match context.tool.name.as_str() {
+                    "probe" => {
+                        let args: Value = serde_json::from_str(&input).unwrap();
+                        let mut result = text("requested".into());
+                        result.is_error = args["fail"] == true;
+                        if args["via"] == "result" {
+                            drop(writer.write_one(Ok(ToolEvent::Finish(result))).await);
+                            return;
+                        }
+                        if let Err(error) = tool_calls::finish_turn().await {
+                            result = text(error.message);
+                            result.is_error = true;
+                        }
+                        Ok(result)
+                    }
                     "compose" => Ok(compose(&input).await),
                     "message" => Ok(message(&context, &input).await),
                     "detach" => {

@@ -49,6 +49,10 @@ pub trait ToolCalls {
     /// Signal before starting any waits, on each attempt. Nested calls cannot detach.
     fn detaching(&self) {}
 
+    /// Requests no further inference if the driving call succeeds in the foreground.
+    /// Repeating the request has the same effect.
+    fn finish_turn(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     /// Returns the state of the caller's tool calls once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the status of the requested

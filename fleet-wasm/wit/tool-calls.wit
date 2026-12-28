@@ -118,6 +118,10 @@ interface tool-calls {
     /// Signal before starting any waits, on each attempt. Ignored for nested calls.
     detaching: async func() -> result<_, tool-calls-error>;
 
+    /// Requests no further inference after the outermost foreground call succeeds.
+    /// Repeated requests for that call have the same effect. Requires tool calls access.
+    finish-turn: async func() -> result<_, tool-calls-error>;
+
     /// Returns the state once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the requested task handles

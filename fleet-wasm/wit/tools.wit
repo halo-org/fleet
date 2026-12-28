@@ -69,6 +69,8 @@ interface tools {
         suspended(option<u64>),
         /// The output of the call, which ends its execution.
         output(tool-output),
+        /// Like output, requesting no further inference on success. Needs tool calls access.
+        finish(tool-output),
     }
 
     /// Returns all of the provider's tools and toolkits.
@@ -86,7 +88,7 @@ interface tools {
     /// A retry can start after a checkpoint but before the host records a detach or suspension.
     /// Repeat the scheduling decision if it still applies.
     ///
-    /// A successful stream emits exactly one output or suspended as its final item. Before it,
+    /// A successful stream emits exactly one output, finish or suspended as its final item. Before it,
     /// detached lets the call continue in the background. Ending without either means an
     /// incomplete execution unless the plugin delegated the result to the databases host. An error ends the stream.
     /// Tool outputs with is-error set are successful results and should not be retried.

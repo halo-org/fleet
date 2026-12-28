@@ -43,8 +43,13 @@ pub struct WasmTools {
     workers: Option<WasmWorkers>,
 }
 
+enum Emission {
+    Ordinary(ToolEvent),
+    Finish(ToolOutput),
+}
+
 struct EventConsumer {
-    sender: mpsc::Sender<Result<ToolEvent, WasmError>>,
+    sender: mpsc::Sender<Result<Emission, WasmError>>,
     done: Option<oneshot::Sender<()>>,
 }
 
@@ -157,6 +162,7 @@ impl WasmTools {
         let tools = self.clone();
         let tool_context = types::ToolContext::new(name, definition, context);
         let mut store = self.call_store(context, true);
+        let calls = store.data().tool_calls();
         let input = serde_json::to_string(input);
         let (sender, receiver) = mpsc::channel(0);
         let run = async move {
@@ -197,7 +203,7 @@ impl WasmTools {
                     .execute()
                     .await
                     .transpose()
-                    .map(|output| output.map(ToolEvent::Output)),
+                    .map(|output| output.map(ToolEvent::Output).map(Emission::Ordinary)),
                 None => Ok(None),
             }
         };
@@ -210,15 +216,32 @@ impl WasmTools {
         stream::select(receiver, completion).then(move |event| {
             let tools = tools.clone();
             let context = context.clone();
+            let calls = calls.clone();
             async move {
                 match event? {
-                    ToolEvent::Detached(output) => Ok(ToolEvent::Detached(
+                    Emission::Finish(output) => {
+                        let output = tools
+                            .validate_output(&context, limit_output(output))
+                            .await?;
+                        if !output.is_error {
+                            calls
+                                .ok_or_else(|| {
+                                    WasmError::provider("tool calls unavailable".into())
+                                })?
+                                .finish_turn()
+                                .await?;
+                        }
+                        Ok(ToolEvent::Output(output))
+                    }
+                    Emission::Ordinary(ToolEvent::Detached(output)) => Ok(ToolEvent::Detached(
                         tools
                             .validate_output(&context, limit_output(output))
                             .await?,
                     )),
-                    ToolEvent::Suspended(until) => Ok(ToolEvent::Suspended(until)),
-                    ToolEvent::Output(output) => Ok(ToolEvent::Output(
+                    Emission::Ordinary(ToolEvent::Suspended(until)) => {
+                        Ok(ToolEvent::Suspended(until))
+                    }
+                    Emission::Ordinary(ToolEvent::Output(output)) => Ok(ToolEvent::Output(
                         tools
                             .validate_output(&context, limit_output(output))
                             .await?,
@@ -386,18 +409,20 @@ impl StreamConsumer<WasmState> for EventConsumer {
             let event = event
                 .map_err(WasmError::from_tool)
                 .and_then(|event| match event {
-                    tools::ToolEvent::Detached(detach) => {
-                        detach.try_into().map(ToolEvent::Detached)
-                    }
-                    tools::ToolEvent::Suspended(until) => {
-                        Ok(ToolEvent::Suspended(until.map(Into::into)))
-                    }
-                    tools::ToolEvent::Output(output) => output.try_into().map(ToolEvent::Output),
+                    tools::ToolEvent::Detached(detach) => detach
+                        .try_into()
+                        .map(ToolEvent::Detached)
+                        .map(Emission::Ordinary),
+                    tools::ToolEvent::Suspended(until) => Ok(Emission::Ordinary(
+                        ToolEvent::Suspended(until.map(Into::into)),
+                    )),
+                    tools::ToolEvent::Output(output) => output
+                        .try_into()
+                        .map(ToolEvent::Output)
+                        .map(Emission::Ordinary),
+                    tools::ToolEvent::Finish(output) => output.try_into().map(Emission::Finish),
                 });
-            let finished = matches!(
-                &event,
-                Ok(ToolEvent::Suspended(_) | ToolEvent::Output(_)) | Err(_)
-            );
+            let finished = !matches!(&event, Ok(Emission::Ordinary(ToolEvent::Detached(_))));
             if Pin::new(&mut this.sender).start_send(event).is_err() || finished {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             }

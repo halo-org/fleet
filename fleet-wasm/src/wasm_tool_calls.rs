@@ -19,6 +19,7 @@ type ToolCallsFactory = dyn Fn(AgentId, ToolCallId) -> Arc<dyn ToolCallsObject> 
 trait ToolCallsObject: Send + Sync {
     fn bind(&self, task_handle: String) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn detaching(&self);
+    fn finish_turn(&self) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn state(
         &self,
         after: Option<Revision>,
@@ -59,6 +60,20 @@ impl WasmToolCalls {
         !self.bind_only
     }
 
+    pub(crate) async fn finish_turn(&self) -> Result<(), crate::WasmError> {
+        let access = self
+            .access
+            .as_ref()
+            .filter(|_| self.grants())
+            .ok_or_else(|| {
+                crate::WasmError::provider("finish requires tool calls access".into())
+            })?;
+        access
+            .finish_turn()
+            .await
+            .map_err(|error| crate::WasmError::provider(error.message))
+    }
+
     pub(crate) fn for_call(&self, agent: AgentId, call: ToolCallId) -> Self {
         Self {
             factory: self.factory.clone(),
@@ -85,6 +100,14 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
 
     fn detaching(&self) {
         ToolCalls::detaching(self);
+    }
+
+    fn finish_turn(&self) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::finish_turn(self)
+                .await
+                .map_err(|source| error(&source))
+        })
     }
 
     fn state(
@@ -139,6 +162,12 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         store: &Accessor<WasmState, Self>,
     ) -> impl Future<Output = Result<(), tool_calls::ToolCallsError>> + Send {
         core::future::ready(host(store).map(|access| access.detaching()))
+    }
+
+    async fn finish_turn(
+        store: &Accessor<WasmState, Self>,
+    ) -> Result<(), tool_calls::ToolCallsError> {
+        granted(store)?.finish_turn().await
     }
 
     async fn state(
@@ -295,6 +324,10 @@ mod tests {
 
         fn detaching(&self) {
             self.0.detaching();
+        }
+
+        async fn finish_turn(&self) -> Result<(), Self::Error> {
+            self.0.finish_turn().await
         }
 
         async fn state(

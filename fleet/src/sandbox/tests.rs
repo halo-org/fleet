@@ -35,6 +35,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
 mod agent_tasks;
 mod databases;
+mod finish_probe;
 mod provider_workspaces;
 
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";

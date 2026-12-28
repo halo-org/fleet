@@ -177,6 +177,13 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
         self.access.detaching();
     }
 
+    async fn finish_turn(&self) -> Result<(), Self::Error> {
+        self.access
+            .finish_turn()
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
     async fn state(
         &self,
         after: Option<Revision>,
