@@ -66,7 +66,7 @@ struct Runtime<I, E, S, R, M, T> {
 struct ReconcileState {
     cursor: Option<EventCursor>,
     tool_calls: BTreeMap<ToolCallId, ToolCallTask>,
-    tool_results: BTreeMap<ToolCallId, ToolResult>,
+    tool_results: BTreeMap<ToolCallId, PendingToolResult>,
 }
 
 struct ToolCallTask {
@@ -112,8 +112,13 @@ enum Outcome<T> {
 }
 
 enum ToolCallEnd {
-    Result(ToolResult),
+    Result(PendingToolResult),
     Unresolved(ToolCallId),
+}
+
+struct PendingToolResult {
+    result: ToolResult,
+    request_turn_end: bool,
 }
 
 struct ToolCallFailure {
@@ -604,7 +609,7 @@ where
             }
 
             match state.tool_results.get(&task.call.id) {
-                Some(tool_result) => tool_results.push(tool_result),
+                Some(pending) => tool_results.push(&pending.result),
                 None => is_ready = false,
             }
         }
@@ -637,9 +642,14 @@ where
         agent_id: AgentId,
         state: &ReconcileState,
     ) -> ReconcileAction {
-        future::join_all(state.tool_results.values().map(|tool_result| {
+        future::join_all(state.tool_results.values().map(|pending| {
+            let tool_result = &pending.result;
             self.retry(agent_id, async || {
-                match self.store.append_tool_result(agent_id, tool_result).await {
+                match self
+                    .store
+                    .resolve_tool_call(agent_id, tool_result, pending.request_turn_end)
+                    .await
+                {
                     Err(error) if error.kind() == RuntimeStoreErrorKind::Conflict => Ok(()),
                     result => result.map_err(|source| OperationError::AppendToolResult {
                         call_id: tool_result.call_id.clone(),
@@ -813,6 +823,7 @@ where
 
             let context = agent_role.tool_context(&tool_call)?;
 
+            let mut request_turn_end = false;
             let output = if let Some(context) = context {
                 let Outcome::Completed(is_retry) =
                     self.prepare_tool_call(agent_id, &tool_call.id).await
@@ -847,6 +858,10 @@ where
                             )));
                         }
                         Some(Ok(ToolEvent::Output(output))) => break output,
+                        Some(Ok(ToolEvent::EndTurn(output))) => {
+                            request_turn_end = true;
+                            break output;
+                        }
                         Some(Err(source)) => {
                             return Err(OperationError::ExecuteTool {
                                 tool: context.tool.clone(),
@@ -873,9 +888,12 @@ where
                     })?
             };
 
-            Ok(Outcome::Completed(ToolCallEnd::Result(ToolResult {
-                call_id: tool_call.id.clone(),
-                output,
+            Ok(Outcome::Completed(ToolCallEnd::Result(PendingToolResult {
+                result: ToolResult {
+                    call_id: tool_call.id.clone(),
+                    output,
+                },
+                request_turn_end,
             })))
         })
         .await
@@ -918,9 +936,12 @@ where
                     })?
             };
 
-            Ok(Outcome::Completed(ToolCallEnd::Result(ToolResult {
-                call_id: tool_call.id.clone(),
-                output,
+            Ok(Outcome::Completed(ToolCallEnd::Result(PendingToolResult {
+                result: ToolResult {
+                    call_id: tool_call.id.clone(),
+                    output,
+                },
+                request_turn_end: false,
             })))
         })
         .await
@@ -1535,12 +1556,12 @@ impl ReconcileState {
 
     fn record_tool_outcome(&mut self, tool_outcome: Result<Outcome<ToolCallEnd>, ToolCallFailure>) {
         match tool_outcome {
-            Ok(Outcome::Completed(ToolCallEnd::Result(result)))
-                if self.tool_calls.contains_key(&result.call_id) =>
+            Ok(Outcome::Completed(ToolCallEnd::Result(pending)))
+                if self.tool_calls.contains_key(&pending.result.call_id) =>
             {
                 self.tool_results
-                    .entry(result.call_id.clone())
-                    .or_insert(result);
+                    .entry(pending.result.call_id.clone())
+                    .or_insert(pending);
             }
             Ok(Outcome::Completed(ToolCallEnd::Unresolved(call_id))) => {
                 if let Some(task) = self.tool_calls.get_mut(&call_id) {

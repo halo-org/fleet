@@ -214,6 +214,172 @@ fn open_preserves_message_origins_and_compacted_turn_ends() {
     std::fs::remove_file(path).unwrap();
 }
 
+async fn start_calls(store: &Store, calls: &[(&str, bool)]) -> AgentId {
+    let agent = agent();
+    let id = agent.id;
+    let output = calls
+        .iter()
+        .map(|(name, background)| ModelOutput::ToolCall(tool_call(name, *background)))
+        .collect();
+    store
+        .create_agent("create", &agent, Some(&message(0, MessageMode::Queue)))
+        .await
+        .expect("agent created");
+    store
+        .consume_messages(id, None, true)
+        .await
+        .expect("input consumed");
+    store
+        .append_model_response(id, 0.into(), false, &response(output))
+        .await
+        .expect("calls appended");
+    id
+}
+
+async fn call_events(store: &Store, id: AgentId) -> Vec<EventPayload> {
+    let latest = store
+        .agent_state(id)
+        .await
+        .expect("state loaded")
+        .expect("agent exists")
+        .latest_event
+        .expect("turn started");
+    let mut tail = store
+        .events(id, latest, Some(1.into()))
+        .map_ok(|event| event.payload)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("events loaded");
+    tail.reverse();
+    tail
+}
+
+#[test]
+fn tool_end_survives_reopen_and_rejects_late_results() {
+    futures_executor::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn.redb");
+        let store = Store::open(&path).unwrap();
+        let id = start_calls(&store, &[("a", false)]).await;
+        let result = tool_result("a");
+        store.resolve_tool_call(id, &result, true).await.unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let duplicate = store.append_tool_result(id, &result).await.unwrap_err();
+        assert_matches!(duplicate, StoreError::Conflict(_));
+        let stale = store
+            .append_model_response(id, 2.into(), true, &response(vec![]))
+            .await
+            .unwrap_err();
+        assert_matches!(stale, StoreError::Conflict(_));
+        let tail = call_events(&store, id).await;
+        assert_eq!(
+            tail,
+            [
+                EventPayload::ToolResult(result),
+                EventPayload::TurnEnd(TurnEnd::ToolRequested)
+            ]
+        );
+        #[cfg(feature = "notifications")]
+        assert_eq!(store.next_notification().await.unwrap(), None);
+    });
+}
+
+#[test]
+fn tool_end_checks_messages_and_interrupts_at_commit() {
+    use EventPayload::{Input, ToolCallDetached, ToolResult, TurnEnd as End};
+
+    futures_executor::block_on(async {
+        for case in [
+            "queue",
+            "own queue",
+            "steer",
+            "agent interrupt",
+            "call interrupt",
+            "error",
+            "detach",
+        ] {
+            let store = Store::memory().unwrap();
+            let id = start_calls(&store, &[("a", false)]).await;
+            let mut result = tool_result("a");
+            match case {
+                "agent interrupt" => store
+                    .interrupt_agent("stop", id, false, None)
+                    .await
+                    .unwrap(),
+                "call interrupt" => store
+                    .interrupt_tool_calls("stop", id, &["a".into()])
+                    .await
+                    .unwrap(),
+                "error" => result.output.is_error = true,
+                "detach" => store
+                    .detach_tool_call(id, &result.call_id, &result.output)
+                    .await
+                    .unwrap(),
+                _ => {
+                    let mut input = message(1, MessageMode::Queue);
+                    if case == "own queue" {
+                        input.origin = MessageOrigin::ToolCall("a".into());
+                    }
+                    if case == "steer" {
+                        input.mode = MessageMode::Steer;
+                    }
+                    store.send_message("send", id, &input).await.unwrap();
+                }
+            }
+            store.resolve_tool_call(id, &result, true).await.unwrap();
+            let tail = call_events(&store, id).await;
+            match case {
+                "queue" => assert_matches!(
+                    tail.as_slice(),
+                    [ToolResult(_), End(TurnEnd::ToolRequested)]
+                ),
+                "own queue" => assert_matches!(tail.as_slice(), [Input(..), ToolResult(_)]),
+                "detach" => assert_matches!(tail.as_slice(), [ToolCallDetached(..), ToolResult(_)]),
+                _ => assert_eq!(tail, [ToolResult(result)]),
+            }
+            if case == "agent interrupt" {
+                store
+                    .settle_interrupt(id, Some(2.into()), &[])
+                    .await
+                    .unwrap();
+                let tail = call_events(&store, id).await;
+                assert_matches!(tail.as_slice(), [ToolResult(_), End(TurnEnd::Interrupted)]);
+            }
+        }
+    });
+}
+
+#[test]
+fn tool_end_depends_on_commit_order_only_for_background_work() {
+    use EventPayload::{ToolResult, TurnEnd as End};
+
+    futures_executor::block_on(async {
+        for background in [false, true] {
+            for order in [["a", "b"], ["b", "a"]] {
+                let store = Store::memory().unwrap();
+                let id = start_calls(&store, &[("a", false), ("b", background)]).await;
+                for name in order {
+                    store
+                        .resolve_tool_call(id, &tool_result(name), true)
+                        .await
+                        .unwrap();
+                }
+                let tail = call_events(&store, id).await;
+                if background && order[0] == "a" {
+                    assert_matches!(
+                        tail.as_slice(),
+                        [ToolResult(_), End(TurnEnd::ToolRequested), ToolResult(_)]
+                    );
+                } else {
+                    assert_matches!(tail.as_slice(), [ToolResult(_), ToolResult(_)]);
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn append_tool_result_preserves_structured_content() {
     let store = Store::memory().unwrap();

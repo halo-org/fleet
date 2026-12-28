@@ -493,7 +493,7 @@ mod tests {
                     .await
                     .expect("execution ends with an output")?
                 {
-                    ToolEvent::Output(output) => return Ok(output),
+                    ToolEvent::Output(output) | ToolEvent::EndTurn(output) => return Ok(output),
                     ToolEvent::Detached(_) => {}
                     ToolEvent::Suspended(_) => unreachable!("simulated tools do not suspend"),
                 }

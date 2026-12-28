@@ -809,7 +809,7 @@ impl RuntimeStore for Store {
                         ));
                     }
                     for result in results {
-                        crate::worker::append_tool_result(records, agent, result)?;
+                        crate::worker::append_tool_result(records, agent, result, false)?;
                     }
                     records.append_event(
                         agent,
@@ -1263,16 +1263,17 @@ impl RuntimeStore for Store {
             .await
     }
 
-    async fn append_tool_result(
+    async fn resolve_tool_call(
         &self,
         agent_id: AgentId,
         result: &ToolResult,
+        request_turn_end: bool,
     ) -> Result<(), StoreError> {
         let result: data::ToolResult = result.clone().into();
         self.worker()
             .call(move |worker| {
                 worker.mutate(agent_id.into(), |records, agent| {
-                    crate::worker::append_tool_result(records, agent, result)
+                    crate::worker::append_tool_result(records, agent, result, request_turn_end)
                 })?;
                 #[cfg(feature = "databases")]
                 worker.databases.cleanup();
