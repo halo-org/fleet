@@ -339,3 +339,136 @@ fn scheduling_preserves_the_calls_checkpoint() {
         assert_eq!(checkpoint, [0, 255]);
     });
 }
+
+// Simulate the host accepting one plugin's terminal result.
+async fn finish(scope: &ToolAccessScope, key: &str, ok: bool, changes: &[(&str, bool)]) {
+    let (_, gen_no) = scope
+        .start(key, &tool(), &input(key), BUDGET)
+        .await
+        .unwrap();
+    let mut data = output(key);
+    data.is_error = !ok;
+    let local: Vec<_> = changes
+        .iter()
+        .map(|(id, active)| ((*id).to_owned(), *active))
+        .collect();
+    scope
+        .complete_with_votes(key, gen_no, &tool(), &input(key), &data, &local)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_failed_or_unfinished_wrapper_has_no_vote() {
+    futures_executor::block_on(async {
+        for leaf in [true, false] {
+            for wrapper in [true, false] {
+                let store = Store::memory().unwrap();
+                agent(&store).await;
+                let root = store.tool_access_scope(1.into(), "drive".into());
+                root.start("a", &tool(), &input("a"), BUDGET).await.unwrap();
+                let a = root.clone().nested(vec![(0, "a".into())]);
+                finish(&a, "leaf", leaf, &[("t", true)]).await;
+                assert_eq!(a.votes().await.unwrap().len(), usize::from(leaf));
+                assert!(root.votes().await.unwrap().is_empty());
+                a.checkpoint(b"progress", &["leaf".into()], BUDGET)
+                    .await
+                    .unwrap();
+                assert!(a.pending().await.unwrap().is_empty());
+                finish(&root, "a", wrapper, &[]).await;
+                assert_eq!(
+                    root.votes().await.unwrap().len(),
+                    usize::from(leaf && wrapper)
+                );
+                assert!(a.votes().await.unwrap().is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn only_winning_results_propagate_and_withdrawal_wins_in_either_order() {
+    futures_executor::block_on(async {
+        for revoke_first in [true, false] {
+            let store = Store::memory().unwrap();
+            agent(&store).await;
+            let root = store.tool_access_scope(1.into(), "drive".into());
+            for revoke in [revoke_first, !revoke_first] {
+                let key = if revoke { "withdraw" } else { "request" };
+                finish(&root, key, true, &[("t", !revoke)]).await;
+                finish(&root, key, true, &[("duplicate", true)]).await;
+                finish(&root, "independent", true, &[("u", true)]).await;
+            }
+            assert_eq!(root.votes().await.unwrap(), ["u"]);
+            root.checkpoint(b"progress", &["request".into(), "withdraw".into()], BUDGET)
+                .await
+                .unwrap();
+            root.complete_with_votes(
+                "request",
+                0,
+                &tool(),
+                &input("request"),
+                &output("late"),
+                &[("late".into(), true)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(root.votes().await.unwrap(), ["u"]);
+            finish(&root, "request", true, &[("v", true)]).await;
+            assert_eq!(root.votes().await.unwrap(), ["u", "v"]);
+            store
+                .append_tool_result(
+                    1.into(),
+                    &ToolResult {
+                        call_id: "drive".into(),
+                        output: output("done"),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(root.votes().await.unwrap().is_empty());
+        }
+    });
+}
+
+#[test]
+fn pending_branch_survives_reopen_without_replaying_the_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("probe.redb");
+    futures_executor::block_on(async {
+        {
+            let store = Store::open(&file).unwrap();
+            agent(&store).await;
+            let root = store.tool_access_scope(1.into(), "drive".into());
+            root.start("branch", &tool(), &input("branch"), BUDGET)
+                .await
+                .unwrap();
+            let child = root.clone().nested(vec![(0, "branch".into())]);
+            finish(
+                &child,
+                "request",
+                true,
+                &[("first", true), ("second", true)],
+            )
+            .await;
+            child
+                .checkpoint(b"done", &["request".into()], BUDGET)
+                .await
+                .unwrap();
+            assert!(root.votes().await.unwrap().is_empty());
+        }
+        {
+            let store = Store::open(&file).unwrap();
+            let root = store.tool_access_scope(1.into(), "drive".into());
+            let child = root.clone().nested(vec![(0, "branch".into())]);
+            assert_eq!(child.votes().await.unwrap(), ["first", "second"]);
+            finish(&child, "withdraw", true, &[("first", false)]).await;
+            finish(&root, "branch", true, &[]).await;
+        }
+        let store = Store::open(&file).unwrap();
+        let root = store.tool_access_scope(1.into(), "drive".into());
+        assert_eq!(root.votes().await.unwrap(), ["second"]);
+        finish(&root, "branch", true, &[("duplicate", true)]).await;
+        assert_eq!(root.votes().await.unwrap(), ["second"]);
+    });
+}

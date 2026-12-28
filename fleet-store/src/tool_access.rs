@@ -193,6 +193,56 @@ impl ToolAccessScope {
         input: &JsonObject,
         output: &ToolOutput,
     ) -> Result<ToolOutput, StoreError> {
+        self.complete_with_votes(key, generation, tool, input, output, &[])
+            .await
+    }
+
+    /// Probe only: observe accepted requests without scheduling anything.
+    ///
+    /// # Errors
+    /// Returns an error when the probe state cannot be read.
+    pub async fn votes(&self) -> Result<Vec<String>, StoreError> {
+        let key = tool_access_records::key(
+            self.agent.into(),
+            &(&self.call.as_ref(), "turn", &self.keys),
+        )?;
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_read()?;
+                let records = Records(transaction.open_table(records::RECORDS)?);
+                let all = records.get::<Votes>(&key)?.unwrap_or_default();
+                Ok(all
+                    .into_iter()
+                    .filter_map(|(id, active)| active.then_some(id))
+                    .collect())
+            })
+            .await
+    }
+
+    /// Probe only: simulate an invocation's local requests and withdrawals, supplied
+    /// by the host alongside its final output. False is an irrevocable withdrawal.
+    ///
+    /// # Errors
+    /// As for `complete`.
+    pub async fn complete_with_votes(
+        &self,
+        key: &str,
+        generation: u64,
+        tool: &ToolKey,
+        input: &JsonObject,
+        output: &ToolOutput,
+        local: &[(String, bool)],
+    ) -> Result<ToolOutput, StoreError> {
+        let local = local.to_vec();
+        let mut child = self.keys.clone();
+        child.push((generation, key.to_owned()));
+        let child =
+            tool_access_records::key(self.agent.into(), &(&self.call.as_ref(), "turn", child))?;
+        let parent = tool_access_records::key(
+            self.agent.into(),
+            &(&self.call.as_ref(), "turn", &self.keys),
+        )?;
         let (agent, call, key) = self.receipt_key(key)?;
         let request = request(tool, input)?;
         let output = data::ToolOutput::from(output.clone());
@@ -211,6 +261,15 @@ impl ToolAccessScope {
                     }
                     if let Some(output) = previous.output {
                         return Ok(output.into());
+                    }
+                    let nested = records.get::<Votes>(&child)?.unwrap_or_default();
+                    records.remove(&child)?;
+                    if !(output.is_error || nested.is_empty() && local.is_empty()) {
+                        let mut votes = records.get::<Votes>(&parent)?.unwrap_or_default();
+                        for (id, active) in nested.into_iter().chain(local) {
+                            *votes.entry(id).or_insert(true) &= active;
+                        }
+                        records.put(&parent, &votes)?;
                     }
                     let value = serde_json::to_vec(&Receipt {
                         request,
@@ -402,3 +461,5 @@ impl fleet_core::Error<ToolAccessErrorKind> for StoreError {
         }
     }
 }
+
+type Votes = std::collections::BTreeMap<String, bool>;
