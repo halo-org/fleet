@@ -100,7 +100,7 @@ function privateMcp(launch, tools, args) {
   // Without this marker 1.6.4 imports legacy MCP servers from the shared app data directory.
   writeFileSync(join(config, '.migrated'), '');
   const fleet = {
-    command: process.execPath, args, timeoutSeconds: 600,
+    command: process.execPath, args, timeoutSeconds: 3600,
     tools: Object.fromEntries(tools.map(({ mcp }) => [mcp.name, { eager: true, background: 'off' }])),
   };
   writeFileSync(join(config, 'mcp_config.json'), packet({ mcpServers: tools.length ? { fleet } : {} }));
@@ -350,7 +350,7 @@ export class Job {
       }
       const expected = { sessionUpdate, toolCallId: id, name, args, status, kind: 'other', title: `Run ${name}`, rawInput: args };
       const text = update.rawOutput;
-      if (typeof text === 'string' && /^MCP tool call to server "fleet" timed out after (?:\d+m)?\d+s: context deadline exceeded$/.test(text)) {
+      if (typeof text === 'string' && /^MCP tool call to server "fleet" timed out after (?:1h0m0s|(?:\d+m)?\d+s): context deadline exceeded$/.test(text)) {
         expected.rawOutput = text;
         expected.content = [{ type: 'content', content: { type: 'text', text } }];
       }

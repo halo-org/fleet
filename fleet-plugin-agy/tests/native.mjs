@@ -181,6 +181,15 @@ test('a fork needs a unique failed tail without later activity or an arbitrary t
   assert.throws(() => job.replay(tail), /duplicate/);
 });
 
+test('a fork recognizes the one-hour Fleet timeout and earlier timeout formats', () => {
+  for (const duration of ['1h0m0s', '10m0s', '2s']) {
+    const job = new Job('.', { nativeCallbacks: true, tools: [] });
+    const text = `MCP tool call to server "fleet" timed out after ${duration}: context deadline exceeded`;
+    job.replay({ ...tail, rawOutput: text, content: [{ type: 'content', content: { type: 'text', text } }] });
+    assert.deepEqual(job.replayed, { id: 'lost', name: tail.name, args: writeArgs });
+  }
+});
+
 test('no Fleet call without the correction echo or for repeated IDs or immediate replay', () => {
   const job = new Job('.', { nativeCallbacks: true, tools: [{ mcp: { name: 'write' } }], model: 'test' });
   const session = randomUUID();

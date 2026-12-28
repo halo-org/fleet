@@ -26,7 +26,7 @@ childProcess.spawn = (cli, args, options) => {
     const mcp = JSON.parse(readFileSync(file));
     assert.deepEqual(mcp.mcpServers, { fleet: {
       command: process.execPath, args: [join(options.env.PATH, 'relay.mjs'), options.env.FLEET_AGY_HOOK],
-      timeoutSeconds: 600, tools: { square: { eager: true, background: 'off' } },
+      timeoutSeconds: 3600, tools: { square: { eager: true, background: 'off' } },
     } });
     if (process.env.CANCEL) {
       mcp.mcpServers.fleet.timeoutSeconds = 2;

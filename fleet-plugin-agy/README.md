@@ -228,9 +228,13 @@ No change to core, WIT, grants, tool policy or stored Fleet history.
 
 - The default sends Fleet MCP through ACP. On the tested CLI it can time out
   at 180 seconds. Progress notifications did not prevent cancellation. The
-  opt-in uses `timeoutSeconds: 600` on a private stdio server instead, with
-  `eager: true` and `background: "off"` per synchronous Fleet tool. No ACP
-  servers or eager hint. This is a longer wait, not unlimited time.
+  opt-in sets `timeoutSeconds: 3600` on the private stdio server. This gives
+  every exposed Fleet tool a one-hour foreground wait, with `eager: true`
+  and `background: "off"`. No ACP servers or eager hint.
+- The MCP wait starts before the tool runs and includes result delivery.
+  It does not extend tool or workspace limits. A command with its own
+  one-hour deadline can outlast the callback. Leave time for startup and
+  delivery or use a background task. An MCP timeout does not cancel Fleet work.
 - This requires **MCP inheritance**. Stock can launch arbitrary workspace
   servers before a hook can deny a tool. Do not point agy at an agent's
   actual workspace. The worker creates `<key>/native` from scratch, with
@@ -805,10 +809,10 @@ The same recovery prompt can also mean a verified context edit or a
 native compaction, normal completion or a monitor wakeup alone. A worker
 can stay up while one CLI loses its callback. In particular, stock 1.6.4
 sent MCP `notifications/cancelled` after **180 seconds** in a loopback Neon
-probe, with or without progress notifications. A foreground SQL wait or
-join can exceed that without any user interruption. Prefer named background
-work for new long waits where available. Do not restart an existing wait
-just because the connection closed.
+probe using the default ACP path, with or without progress notifications.
+A foreground SQL wait or join can exceed that without any user interruption.
+Prefer named background work for new long waits where available. Do not
+restart an existing wait just because the connection closed.
 
 On an unchanged callback, use the Fleet events up to the committed call,
 not an earlier synthetic prompt. Stop at the last interrupt, refusal, other
@@ -889,11 +893,16 @@ verify 1.6.3-6436761342181376 f54007ef7aaafea36535459780c4450f86bf37c402503a87d8
 verify 1.6.4-4620199824064512 ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
 ```
 
-Only use the launcher. Pass `--long-wait` after the pinned 1.6.4 executable
-for a real 185-second held call. That version also tests a cold worker loss
-and an accelerated two-second MCP timeout with a live owner, inert personal
-and stale workspace MCP sentinels, native history including a prior private
-mock result, the canceled record, one correction and no extra title.
+Only use the launcher. With pinned 1.6.4 the fixture checks the generated
+`timeoutSeconds: 3600` and runs Neon callbacks with that setting. It does
+not verify a full hour. Pass `--long-wait` after the executable for a real
+185-second held call. Only the accelerated timeout cases override the wait
+to two seconds.
+
+The fixture tests both cold worker loss and MCP timeout with a live owner.
+It checks for inert personal and stale workspace MCP sentinels, native history
+including a prior private mock result, the canceled record, one correction
+and no extra title.
 On Neon `xhigh` with search enabled, both losses follow a completed native
 search in the held segment. The fixture checks for one grounding request,
 one Fleet provider tool call and the original mock summary and citation in
