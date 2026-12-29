@@ -306,6 +306,38 @@ def check_task_guidance(request, legacy):
     assert "ask instead of relaunching" in system
 
 
+def edited(number, request, receipts):
+    system = str(request['systemInstruction'])
+    body = str(request['contents'])
+    policies = ['OLD_POLICY', 'NEW_POLICY', 'LAST_POLICY']
+    expected = policies[0 if number <= 3 else 1 if number <= 5 else 2]
+    assert system.count(expected) == 1 and expected not in body
+    assert all(policy not in str(request) for policy in policies if policy != expected)
+    assert 'UNSUBMITTED_POLICY' not in str(request)
+    assert 'Lossy Fleet' not in body and 'Fleet correction:' not in body
+    assert body.count('ORIGINAL_GOAL') == 1
+    if number == 1:
+        return {'functionCall': {'name': 'mcp_fleet_square', 'id': 'gem-1', 'args': {'n': 6, 'toolSummary': 'Square'}}}
+    results = [part['functionResponse'] for item in request['contents'] for part in item['parts']
+               if 'functionResponse' in part]
+    assert len(results) == (1 if number == 2 else 2)
+    assert results[0]['name'] == 'mcp_fleet_square' and results[0]['id'] == 'gem-1'
+    receipt = results[0]['response']['output']
+    assert 'PRIVATE_DATABASE_MARK' in receipt and body.count('PRIVATE_DATABASE_MARK') == 1
+    assert len(receipt) < 12000
+    receipts.add(receipt)
+    if number == 2:
+        return {'functionCall': {'name': 'search_web', 'id': 'query-1', 'args': {'query': 'squares'}}}
+    assert results[1]['name'] == 'search_web' and results[1]['id'] == 'query-1'
+    output = results[1]['response']['output']
+    assert 'Mock summary' in output and CITATION in output and body.count('Mock summary') == 1
+    answers = ['PRIOR_ANSWER', 'NEW_ANSWER', 'MORE_ANSWER', 'LAST_ANSWER']
+    for i, prompt in enumerate(['FOLLOW_UP', 'CONTINUE_MARK', 'LAST_MARK'], 3):
+        assert body.count(prompt) == body.count(answers[i - 3]) == int(number > i)
+    print('Completed edit inference:', number, expected)
+    return {'text': answers[number - 3]}
+
+
 def native_tools(number, request, case):
     contents = str(request["contents"])
     assert ("stopped due to server restart" in contents) == (number == 4)
@@ -350,6 +382,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
     fork = native and case == 'cold'
     count = titles = 0
     searches = []
+    receipts = set()
 
     async def gemini(reader, writer):
         nonlocal count, titles
@@ -387,7 +420,9 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                     assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
                 check_task_guidance(request, legacy=case == "parallel" and count < 4)
-                if case in NATIVE_TOOLS:
+                if case == 'edit':
+                    part = edited(count, request, receipts)
+                elif case in NATIVE_TOOLS:
                     part = native_tools(count, request, case)
                 elif case == "denied":
                     names = {f["name"] for t in request["tools"] for f in t["functionDeclarations"]}
@@ -419,7 +454,9 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                 assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
                 assert 'Mock summary' not in str(request) and CITATION not in str(request)
                 assert "conversation title generator" in str(request["systemInstruction"])
-                if 'Fleet session.' in str(request["contents"]):
+                if case == 'edit':
+                    assert 'ORIGINAL_GOAL' in str(request) and 'PRIOR_ANSWER' not in str(request)
+                elif 'Fleet session.' in str(request["contents"]):
                     check_media(request, [])
                     assert all(mark not in str(request) for mark in (
                         'START_MARK', 'FIRST_MARK', 'FOLLOW_UP', 'fleet://blob/', 'square', 'untrusted JSON'))
@@ -442,7 +479,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                 body["candidates"][0]["content"]["parts"].append({"functionCall": {
                     "name": "search_web", "id": "query-2", "args": {"query": "cubes"},
                 }})
-            if n == 7:
+            if n == 7 and case == 'turns':
                 body["candidates"][0]["content"]["parts"].append({"functionCall": {
                     "name": "mcp_fleet_square", "id": "gem-4",
                     "args": {"n": 49, "toolSummary": "Square another"},
@@ -493,10 +530,13 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
     if fork_search:
         env['FORK_SEARCH'] = fork_search
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
-        test = await asyncio.create_subprocess_exec(
-            str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_process::agy::held_callback",
-            cwd=home, env=env,
-        )
+        if case == 'edit':
+            test = await asyncio.create_subprocess_exec(LAB / 'bin/node', LAB / 'tests/completed.mjs', cwd=root, env=env)
+        else:
+            test = await asyncio.create_subprocess_exec(
+                str(LAB / "test"), "--ignored", "--nocapture", "--exact", "wasm_process::agy::held_callback",
+                cwd=home, env=env,
+            )
         if case in ("turns", "cold"):
             await check(test, home, case == "cold", cancel)
         assert await test.wait() == 0
@@ -504,6 +544,12 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
+        if case == 'edit':
+            assert searches == ['squares'] and titles == 1 and count == 6 and len(receipts) == 1
+            first, child, resumed, last = [session for session, _ in prompts]
+            assert child == resumed and len({first, child, last}) == 3
+            assert (home / 'fork').read_text().splitlines() == [first, child, child]
+            return await drained()
         sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "cold") else 1
         assert len({session for session, _ in prompts}) == sessions
         expected = [[hashlib.sha256(data).hexdigest() for _, data in MEDIA]]
@@ -517,7 +563,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
         print("ACP prompt media hashes:", expected)
         print("Titles:", titles)
         if fork:
-            assert (home / 'fork').read_text() == prompts[0][0]
+            assert (home / 'fork').read_text().splitlines() == [prompts[0][0]]
         assert titles == (1 if fork else sessions)
         if fork_search:
             assert searches == ['squares'] and count == 4
@@ -528,6 +574,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
 
 
 if (LAB / 'native').exists():
+    asyncio.run(run('edit', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='after'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='prior', cancel=True))

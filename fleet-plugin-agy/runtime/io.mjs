@@ -1,7 +1,19 @@
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 
 export const LIMIT = 16 * 1024 * 1024;
+
+// The provider and agent digest locates the existing journal, including undelivered work.
+export function canonical(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(', ') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(k => `${canonical(k)}: ${canonical(value[k])}`).join(', ') + '}';
+  }
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+export const digest = value => createHash('sha256').update(canonical(value)).digest('hex');
 export class Stall extends Error {}
 
 export function check(condition, message) {

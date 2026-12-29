@@ -586,6 +586,155 @@ test('reopening a legacy callback replacement keeps the receipt and image out of
   assert.match(job.steering[0], /receipt[\s\S]*tool image omitted/);
 });
 
+async function completedEdit(t) {
+  const fixture = client(t);
+  const { context, send, key } = fixture;
+  Object.assign(context, { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, nativeCallbacks: true,
+    system: 'old', role: '{}' });
+  const search = { sessionUpdate: 'tool_call', toolCallId: 'query', name: 'search_web', status: 'completed',
+    kind: 'search', args: { query: 'example' }, rawInput: { query: 'example' } };
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    this.hookModel = 'gemini-4-neon-xhigh';
+    this.level = 'xhigh';
+    this.transcript.chunk('user', 'first');
+    this.transcript.tool('query', 'search_web', search.args);
+    this.transcript.chunk('assistant', 'done');
+    return { blocks: [{ type: 'search', id: 'query', input: search.args }, { type: 'text', text: 'done' }] };
+  });
+  const token = await complete(send);
+  const path = `${key}.json`;
+  const journal = JSON.parse(readFileSync(path));
+  const edit = { context: { ...context, system: 'new' }, checkpoint: { native: token }, directCompletion: true,
+    turnEnd: completed, messages: [message('next')] };
+  const replay = [
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'first' } }, search,
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+  ];
+  Job.prototype.start.mock.mockImplementation(function (session, lock, fork) {
+    this.session = session ?? randomUUID();
+    this.exited = new Promise(resolve => { this.close = resolve; });
+    if (!fork) return;
+    this.onFork?.(this.session);
+    this.fork = fork;
+    this.level = 'xhigh';
+    for (const update of replay) this.replay(update);
+  });
+  return { ...fixture, journal, path, edit, replay };
+}
+
+test('only a system edit on a proven completed boundary can branch', async t => {
+  const { edit, send, journal, path, prompts } = await completedEdit(t);
+  for (const change of [{ model: 'other' }, { thoughtLevel: 'high' }, { webSearch: false }, { nativeCallbacks: false },
+    { role: '{"revision":1}' }, { tools: [] }, { tools: [{ ...edit.context.tools[0], index: 0 }] }]) {
+    const reply = await send({ ...edit, context: { ...edit.context, ...change } });
+    assert.equal(reply.type, 'invalid_continuation');
+  }
+  for (const change of [{ directCompletion: false }, { interrupts: 1 }, { turnEnd: { ...completed, missed: '[]' } }]) {
+    assert.equal((await send({ ...edit, ...change })).type, 'invalid_continuation');
+  }
+  const { completed: evidence, completionProof, ...legacy } = journal;
+  writeFileSync(path, JSON.stringify(legacy));
+  assert.equal((await send(edit)).type, 'invalid_continuation');
+  const ready = await send({ ...edit, history: '[{"user":"first"}]' });
+  await send({ context: edit.context, checkpoint: { native: ready.token } });
+  assert.match(prompts[0], /^Lossy Fleet conversation history .*first.*\nEnd of history.*\n\nnext$/s);
+});
+
+test('a completed fork requires intact evidence, token and confirmed delivery', async t => {
+  const { send, edit, journal, path, key } = await completedEdit(t);
+  assert.equal((await send({ ...edit, checkpoint: { native: 'agy:stale' } })).type, 'stall');
+  for (const change of [{ session: randomUUID() }, { scope: 'other' }, { completed: undefined },
+    { completionProof: undefined }, { unverified: true }, { opening: true }, { request: 'other' },
+    { completed: { ...journal.completed, trace: 'wrong' } }]) {
+    writeFileSync(path, JSON.stringify({ ...journal, ...change }));
+    assert.equal((await send(edit)).type, 'stall');
+  }
+  writeFileSync(path, JSON.stringify(journal));
+  writeFileSync(`${key}.delivery`, 'pending');
+  assert.equal((await send(edit)).type, 'stall');
+  rmSync(`${key}.delivery`);
+  assert.equal((await send(edit)).type, 'stall');
+  assert.equal(Job.prototype.start.mock.callCount(), 1);
+});
+
+test('bind a child before load and recheck history after losing the ready job', async t => {
+  const { send, edit, journal, path, prompts, replay } = await completedEdit(t);
+  const child = randomUUID();
+  Job.prototype.start.mock.mockImplementationOnce(function () {
+    this.onFork(child);
+    throw new TransportLoss();
+  });
+  assert.equal((await send(edit)).type, 'retry');
+  const saved = JSON.parse(readFileSync(path));
+  assert.equal(saved.editBranch.session, child);
+  for (const change of [{ messages: [notice] }, { interrupts: 1 }, { directCompletion: false },
+    { context: { ...edit.context, system: 'different' } }]) {
+    assert.equal((await send({ ...edit, ...change })).type, 'stall');
+  }
+  writeFileSync(path, JSON.stringify({ ...saved, editBranch: { ...saved.editBranch, session: randomUUID() } }));
+  assert.equal((await send(edit)).type, 'stall');
+  writeFileSync(path, JSON.stringify(saved));
+  const [ready, retry] = await Promise.all([send(edit), send(edit)]);
+  assert.deepEqual(ready, retry);
+  assert.equal(ready.session, child);
+  const job = Job.prototype.start.mock.calls.at(-1).this;
+  assert.equal(job.fork.source, journal.session);
+  await job.close();
+  const submit = { context: edit.context, checkpoint: { native: ready.token } };
+  const checkpoint = JSON.parse(readFileSync(path));
+  writeFileSync(path, JSON.stringify({ ...checkpoint, initial: [notice] }));
+  assert.equal((await send(submit)).type, 'stall');
+  writeFileSync(path, JSON.stringify(checkpoint));
+  const [search] = replay.splice(1, 1);
+  assert.equal((await send(submit)).type, 'stall');
+  replay.splice(1, 0, search);
+  replay.at(-1).content.text = 'different';
+  assert.equal((await send(submit)).type, 'stall');
+  replay.at(-1).content.text = 'done';
+  assert.deepEqual(prompts, []);
+  const answer = await send(submit);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send(submit), answer);
+  assert.deepEqual(prompts, ['next']);
+});
+
+for (const atReady of [false, true]) {
+  test(`an interrupt retires a failed edit load at ${atReady ? 'ready' : 'completion'}`, async t => {
+    const { send, edit, prompts, replay } = await completedEdit(t);
+    const context = { ...edit.context, system: 'latest' };
+    const checkpoint = atReady ? { native: (await send(edit)).token } : edit.checkpoint;
+    replay.pop();
+    const pending = atReady ? { context, checkpoint } : edit;
+    assert.equal((await send(pending)).type, 'stall');
+    assert.equal((await send(pending)).type, 'stall');
+    const interrupt = { context, checkpoint, interrupts: 1, turnEnd: atReady ? interrupted : completed,
+      messages: [message('fresh')] };
+    assert.equal((await send({ ...interrupt, checkpoint: { native: 'stale' } })).type, 'stall');
+    assert.equal((await send(interrupt)).type, 'invalid_continuation');
+    const ready = await send({ ...interrupt, checkpoint: atReady ? 'rebuild' : checkpoint,
+      history: '[{"user":"next"},"interrupted"]' });
+    assert.equal(ready.type, 'ready');
+    assert.equal(Job.prototype.start.mock.calls.at(-1).arguments[2], undefined);
+    assert.equal((await send({ context, checkpoint: { native: ready.token } })).type, 'segment');
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].endsWith('Current user request:\n\nfresh'));
+  });
+}
+
+test('a second edit before Fleet commits ready branches from the completed source again', async t => {
+  const { send, edit, journal, prompts } = await completedEdit(t);
+  const ready = await send(edit);
+  const context = { ...edit.context, system: 'last' };
+  assert.equal((await send({ ...edit, context, messages: [notice] })).type, 'stall');
+  const last = await send({ ...edit, context });
+  assert.equal(last.type, 'ready');
+  assert.notEqual(last.session, ready.session);
+  assert.equal(Job.prototype.start.mock.calls.at(-1).this.fork.source, journal.session);
+  assert.equal((await send({ context, checkpoint: { native: ready.token } })).type, 'stall');
+  assert.equal((await send({ context, checkpoint: { native: last.token } })).type, 'segment');
+  assert.deepEqual(prompts, ['next']);
+});
+
 async function lostNative(t, options = {}) {
   const announced = { id: 'native-1', name: 'mcp_fleet_write', args: { n: 2, toolSummary: 'Write' } };
   const fixture = await callback(t, 'a'.repeat(32), announced, options);

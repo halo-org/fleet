@@ -442,8 +442,9 @@ Unsupported attachments still stall.
   prompt races inference. This checks local handoff, not obedience or
   exactly-once delivery. No steering during an in-flight inference.
 - **Completed:** the previous prompt finished. Resume its session for a new
-  `session/prompt`, including across worker restarts. Queued messages wait
-  for Fleet to consume them.
+  `session/prompt`, including across worker restarts. A verified
+  [system prompt edit](#editing-the-system-prompt-between-turns) can fork
+  instead. Queued messages wait for Fleet to consume them.
 - **Tool requested:** Fleet ends the turn without running agy. On the next
   inference, answer the matching held callback with the committed result and
   an explicit turn boundary. New client text uses live steering. Tool notices
@@ -502,9 +503,54 @@ Unsupported attachments still stall.
   verify the committed call before continuing. For an unsupported late
   result, switch providers after reconciling effects.
 
+## Editing the system prompt between turns
+
+For **pinned 1.6.4 with native callbacks, `gemini-4-neon`, explicit `xhigh`
+and web search enabled**, a system-prompt-only edit can keep native history.
+This is automatic within that opt-in. On this build a resume or load of the
+original session can keep the old profile. Appending instructions does not
+replace it. Fork directly from the completed session under the new profile,
+then load the child. Do not resume the source first.
+
+- Require the committed segment token immediately followed by a completed
+  Fleet boundary, confirmed delivery, clean native completion and no held
+  call, live job, missed input or intervening interrupt. Keep the full scope
+  digest. A separate digest excludes **only** the system prompt. Provider,
+  agent, model, thinking, role extensions, callback mode, search and the
+  ordered visible tool catalog must still match. Edits during a callback
+  still take the [verified handoff](#editing-a-role-during-a-fleet-callback).
+- Record a rolling digest of user text, visible answers, successful text MCP
+  calls and native replies, and completed searches (IDs and inputs). Match
+  text across ACP chunk boundaries. agy may truncate a large MCP reply. Bind
+  the text agy retained, not the original Fleet output. Require the same
+  sequence on load. Replay produces no Fleet outputs, MCP calls or
+  searches. Remember replayed IDs. The digest does not cover reasoning,
+  search results or citations. ACP cannot prove what inference saw or what
+  native compaction retained. A new model proposal with a new ID can still
+  repeat work. Native history can include private results and earlier
+  instructions in messages. Editing the prompt is **not** a privacy reset.
+- Save the child against the source proof, target scope and exact request
+  before load. Retry on that child. Yield `ready` before submission and
+  recheck replay on cold load. Another system edit at `ready` forks again
+  from the original completed source, not the unsubmitted child. A divergent
+  retry of a pending load, a conflicting receipt, an incompatible fork
+  checkpoint or mismatched replay stalls. A verified interruption can
+  retire an unsubmitted child after a failed load. A crash before recording
+  a child can leave an unprompted orphan.
+- With no evidence, use [lossy recovery](#lossy-recovery) on an edit. This
+  includes older sessions, media, tool errors, denied helpers, lost-callback
+  forks and sessions without a visible final answer. Unchanged native resume
+  cannot reconstruct an untracked prefix. Other configurations and catalog
+  edits retain the existing recovery rules. No migration or history rewrite.
+
+Drain workers and update the agy plugin in place. Preserve the account, home,
+private workspace, journals and delivery receipts. Finish or reconcile active
+forks before rollback or changing the opt-in. Verify the pinned loopback case
+and provider isolation before rollout. No new permissions are needed.
+
 ## Lossy recovery
 
-Prefer native resume. After an interruption, a change of context between
+Prefer native resume. After an interruption, an incompatible change of context between
 turns (including enabling or disabling web search), or stock agy's specific
 `session/resume` failure to read the session, open a new session with Fleet
 context. An unsubmitted `ready` already has its pending input in the journal.
@@ -906,6 +952,14 @@ Only use the launcher. With pinned 1.6.4 the fixture checks the generated
 not verify a full hour. Pass `--long-wait` after the executable for a real
 185-second held call. Only the accelerated timeout cases override the wait
 to two seconds.
+
+The completed-edit case drives the staged worker directly. It inspects the
+first loopback Neon inference after a cold `ready` reopen for only the new
+system marker, the original `/plan` goal, a private synthetic MCP output
+truncated by agy, mock search summary and citation, prior answer and new
+input. It checks ordinary resume,
+another edit superseded before submission, one grounding request, one title
+and no duplicate previews or outputs. The other cases exercise the Wasm path.
 
 The fixture tests both cold worker loss and MCP timeout with a live owner.
 It checks for inert personal and stale workspace MCP sentinels, native history

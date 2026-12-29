@@ -1,27 +1,22 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { check, frames, LIMIT, listen, packet, parse, Stall } from './io.mjs';
-import { ForkUnavailable, Job, ResumeRejected, canFork, savedProfile, searchDigest, validSession } from './native.mjs';
+import { canonical, check, digest, frames, LIMIT, listen, packet, parse, Stall } from './io.mjs';
+import {
+  ForkUnavailable, Job, ResumeRejected, canEdit, canFork, savedProfile, searchDigest, validSession,
+} from './native.mjs';
 
 class LaunchError extends Error {}
 
 const maxRegenerations = 2;
 const pendingReceipt = 'pending';
 
-// The provider and agent digest locates the existing journal, including undelivered work.
-function canonical(value) {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(', ') + ']';
-  if (value && typeof value === 'object') {
-    return '{' + Object.keys(value).sort().map(k => `${canonical(k)}: ${canonical(value[k])}`).join(', ') + '}';
-  }
-  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+function compatibility({ system, ...rest }) {
+  return digest(['acp', rest]);
 }
-
-const digest = value => createHash('sha256').update(canonical(value)).digest('hex');
 
 function confirmed(key, token, allowMissing = true) {
   const receipt = `${key}.delivery`;
@@ -225,8 +220,17 @@ function verifyCallback(root, state, context, lineage, committed) {
   return proof;
 }
 
+function completionProof({ scope, session, request, interrupts, response, replaces, completed }) {
+  const { token, blocks, usage } = response;
+  return digest([scope, session, request, interrupts, replaces, token, blocks, usage ?? null, completed]);
+}
+
+function editProof(state, { session, scope, request, token }) {
+  return digest([state.completionProof ?? state.forkProof, session, scope, request, token]);
+}
+
 function forkProof({ fork, scope, session, request, response, initial, callbackKey, replaces }) {
-  return digest([fork, scope, session, request, response, initial, callbackKey, replaces]);
+  return digest([fork, scope, session, request, response, initial, callbackKey ?? null, replaces]);
 }
 
 function checkIntent(state, retry, checkpoint) {
@@ -266,8 +270,18 @@ function retirement(token, session, result, turnEnd, interrupts) {
   };
 }
 
-function checkJournal(state, job) {
+function checkJournal(key, state, job) {
   const previous = state?.response;
+  if (state?.completed !== undefined || state?.completionProof !== undefined) {
+    check(state.completed && previous?.type === 'segment' && !previous.call && !job && !state.opening &&
+      !state.unverified && /^agy:[0-9a-f]{64}$/.test(previous.token) && confirmed(key, previous.token, false) &&
+      state.completionProof === completionProof(state), 'unverified completed agy session');
+  }
+  if (state?.fork?.completed) {
+    check(previous?.type === 'ready' && !state.opening && !state.unverified && !state.callbackKey && !state.history &&
+      !state.resultRequest && state.interrupts === 0 && confirmed(key, previous.token, false) &&
+      state.forkProof === forkProof(state), 'unverified completed agy fork checkpoint');
+  }
   const required = state?.replaces;
   if (state?.regenerations !== undefined) {
     check(Number.isSafeInteger(state.regenerations) && state.regenerations >= 0 &&
@@ -306,7 +320,7 @@ function checkJournal(state, job) {
 async function step(key, request, preview, unavailable = false) {
   check(!stopping, 'agy worker stopping');
   // Keep supplementary Fleet evidence out of existing request digests.
-  const { interrupts = 0, recovery, lineage, handoff, ...input } = request;
+  const { interrupts = 0, recovery, lineage, handoff, directCompletion, ...input } = request;
   const { history, legacy, checkpoint, ...delta } = input;
   const interrupted = checkpoint?.interrupted;
   const completedCall = checkpoint?.tool_requested;
@@ -338,7 +352,17 @@ async function step(key, request, preview, unavailable = false) {
   const changed = state?.scope !== scope;
   const count = state?.interrupts ?? (previous?.type === 'reset' && required ? required.interrupts - 1 : 0);
   const retry = (state?.request === id || state?.resultRequest === id) && count === interrupts;
-  checkJournal(state, job);
+  checkJournal(key, state, job);
+  const edit = state?.editBranch;
+  const retireEdit = edit && Number.isSafeInteger(interrupts) && interrupts > 0 && !directCompletion &&
+    turnEnd && !turnEnd.call && !result && messages.length;
+  if (edit !== undefined) {
+    check(edit && (state.completed || state.fork?.completed) && validSession(edit.session) &&
+      edit.proof === editProof(state, edit) && (retireEdit ||
+        (!unavailable && edit.scope === scope && edit.request === id && interrupts === 0)), 'divergent pending agy edit');
+  }
+  const direct = directCompletion === true && interrupts === 0 && !legacy && !earlier &&
+    checkpoint?.native && equal(turnEnd, { reason: 'completed' });
   const call = previous?.call;
   const ended = result?.turnEnd === 'tool_requested';
   const restart = ended && messages.some(message => message.media.length);
@@ -370,6 +394,7 @@ async function step(key, request, preview, unavailable = false) {
     (history && state.request === digest({ ...delta, token: required.token })));
   if (retry && previous && !regenerate && (previous.type !== 'reset' || required)) {
     check(!changed, 'mismatched agy retry context');
+    if (state.fork?.completed && turnEnd) check(direct, 'divergent agy edit boundary');
     if (history && state.recovered) check(state.recovered === digest(recovery ?? null), 'divergent agy recovery');
     if (history && state.lineage) check(state.lineage === digest(lineage ?? null), 'divergent agy callback lineage');
     if (history && state.handoff) check(state.handoff === digest(handoff ?? null), 'divergent agy handoff');
@@ -451,7 +476,11 @@ async function step(key, request, preview, unavailable = false) {
   if (!history && token && (retryReady || (apparentCall && (atReady || fromReady)))) {
     return { type: legacy ? 'invalid_compaction' : 'invalid_continuation' };
   }
-  if (regenerate) {
+  if (retireEdit) {
+    const ready = previous.type === 'ready' && edit.token === previous.token;
+    check((token === edit.token || (ready && abandonedReady)) && turnEnd.reason === (ready ? 'interrupted' : 'completed'),
+      'mismatched interruption of pending agy edit');
+  } else if (regenerate) {
     checkPending(key);
     check(Number.isSafeInteger(interrupts) && interrupts >= 0 && token && token === required.token &&
       required.interrupts === interrupts + 1 &&
@@ -478,6 +507,10 @@ async function step(key, request, preview, unavailable = false) {
     if (active || (!state && !turnEnd && lstatSync(root, { throwIfNoEntry: false }))) {
       return reset();
     }
+  } else if (supersede && state.fork?.completed && !interruptedTurn && !interrupts) {
+    check(changed && direct && checkpoint.native === required.token && equal(messages, state.initial),
+      'divergent agy edit before submission');
+    fork = state.fork;
   } else if (!supersede) {
     session = state.session ?? null;
     check(!call || !turnEnd || interruptedTurn || completedCall, 'agy callback with mismatched request');
@@ -558,7 +591,10 @@ async function step(key, request, preview, unavailable = false) {
         check(messages.every(message => !message.media.length), 'agy steering only supports text');
         callbackKey = state.callbackKey;
         fork = state.fork;
-        if (fork !== undefined || state.forkProof !== undefined) {
+        if (fork?.completed) {
+          check(!unavailable && interrupts === 0 && (checkpoint?.native === token || checkpoint?.ready === session),
+            'unverified agy edit submission');
+        } else if (fork !== undefined || state.forkProof !== undefined) {
           check(fork && !changed && !unavailable && confirmed(key, token, false) && callbackKey && !state.history &&
             state.forkProof === forkProof(state), 'unverified agy fork checkpoint');
         }
@@ -580,8 +616,18 @@ async function step(key, request, preview, unavailable = false) {
     } else {
       check(turnEnd?.reason === 'completed' && !job && !result, 'expected a new agy task');
       if (!messages.length) return reset();
+      if (changed && direct && !unavailable && state.completed && canEdit(context) &&
+        state.completed.compatibility === compatibility(context)) {
+        fork = { source: session, completed: state.completionProof, ...state.completed };
+      }
       if (changed || unavailable || (rebuilding && rebuild.token === token)) session = null;
     }
+  }
+  if (edit && !retireEdit) check(fork?.completed && !session && token === edit.token, 'unverified pending agy edit');
+  if (fork?.completed) {
+    check(canEdit(context) && fork.compatibility === compatibility(context) && !unavailable,
+      'incompatible agy edit checkpoint');
+    branch = state.editBranch;
   }
   if (!session) {
     check(!result || initial, 'unexpected initial agy result');
@@ -589,9 +635,9 @@ async function step(key, request, preview, unavailable = false) {
       if (job) await close(key, job);
       return reset();
     }
-    if (token && !initial && !history) return requestHistory();
+    if (token && !initial && !history && !fork) return requestHistory();
     if (initial) initial = initial.concat(messages);
-    else transcript = history;
+    else if (!fork) transcript = history;
     if (!uncommitted && (!previous || (call && !result))) save(key, { opening: true, replaces, rebuild });
     if (job) await close(key, job);
     job = null;
@@ -601,6 +647,7 @@ async function step(key, request, preview, unavailable = false) {
   const readyToken = supersede ? state.readyToken : undefined;
   const original = state?.request;
   const source = !session && fork ? state : null;
+  const resumed = previous?.type === 'segment' && state.completed;
   const regenerations = regenerate ? (state.regenerations ?? 0) + 1 :
     previous?.type === 'ready' && !supersede ? state.regenerations : undefined;
   state = { scope, session, request: id, interrupts, readyToken, regenerations };
@@ -614,7 +661,18 @@ async function step(key, request, preview, unavailable = false) {
       rejected.delete(key);
       if (session && failure?.session === session) throw failure.error;
       job = new Job(root, context);
-      if (source) {
+      if (session && !fork && previous.type === 'segment' && job.transcript) {
+        if (resumed) job.transcript.hash = resumed.trace;
+        else job.transcript = null;
+      }
+      if (source && fork.completed && !branch) {
+        job.onFork = child => {
+          check(child !== source.session, 'reused agy fork session');
+          const editBranch = { session: child, scope, request: id, token };
+          editBranch.proof = editProof(source, editBranch);
+          save(key, { ...source, editBranch });
+        };
+      } else if (source && !fork.completed) {
         const proof = child => digest([source.callbackProof, source.callbackRequest, child, lineage, recovery]);
         if (branch) {
           check(validSession(branch.session) && branch.proof === proof(branch.session), 'unverified pending agy fork');
@@ -646,9 +704,14 @@ async function step(key, request, preview, unavailable = false) {
       state.session = job.session;
     }
     if (fork) {
-      check(job.session !== fork.source && equal(job.fork, fork) && job.level === fork.level &&
-        job.replayed && digest(job.replayed) === fork.announcement, 'unverified agy fork history or options');
-      if (context.webSearch) {
+      check(job.session !== fork.source && equal(job.fork, fork) && job.level === fork.level,
+        'unverified agy fork session or options');
+      if (fork.completed) {
+        check(job.transcript?.finish() === fork.trace, 'unverified completed agy history');
+      } else {
+        check(job.replayed && digest(job.replayed) === fork.announcement, 'unverified agy fork tail');
+      }
+      if (!fork.completed && context.webSearch) {
         check(Array.isArray(fork.searches) && fork.searches.every(hash => job.replayedSearches?.has(hash)),
           'missing or mismatched agy fork search');
       }
@@ -673,7 +736,7 @@ async function step(key, request, preview, unavailable = false) {
           state.recovered = digest(recovery);
           state.lineage = digest(lineage);
         }
-      } else if (initial) state.reopened = true;
+      } else if (initial && !fork) state.reopened = true;
       if (callbackKey && !edited && handoff) state.handoff = digest(handoff);
       state.callbackKey = callbackKey;
       state.history = transcript;
@@ -721,6 +784,13 @@ async function step(key, request, preview, unavailable = false) {
       if (!response.call) await close(key, job);
     }
     state.response = response;
+    if (response.type === 'segment' && !response.call && job.transcript?.role === 'assistant' && !interrupts &&
+      !state.unverified) {
+      state.completed = {
+        compatibility: compatibility(context), trace: job.transcript.finish(), level: job.level, model: job.hookModel,
+      };
+      state.completionProof = completionProof(state);
+    }
     if (fork && response.type === 'ready') {
       state.fork = fork;
       state.forkProof = forkProof(state);
