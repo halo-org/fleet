@@ -290,14 +290,15 @@ impl Guest for Sprites {
                 "the command may already have run",
             ));
         }
-        let (config, sprite) = load(&context)?;
+        let (config, sprite, provider) = parse(&context)?;
+        config.check(&provider)?;
         command.env.splice(0..0, env(&config).await?);
         command.id = execution(&context, &command.id);
         let cwd = crate::config::path(
             &config.directory(&context.id),
             command.cwd.as_deref().unwrap_or(""),
         )?;
-        sprite.spawn(command, &cwd).await
+        sprite.spawn(command, &cwd, provider.reattach_piped).await
     }
 
     async fn cancel(context: WorkspaceContext, id: String) -> Result<(), WorkspacesError> {

@@ -191,7 +191,34 @@ output. A successful write means a transport flush, not application receipt.
 Each send or receive has a 60-second transport limit. The supervisor sends
 keepalives even when the command is silent. A stall is an error, not a command
 timeout. Fleet requires both the command result and a successful wrapper status.
-It never replays a launch or input, reconnects or reattaches after disconnect.
+Fleet never replays a launch, stdin or EOF. By default a disconnect ends the
+read, even for a running command.
+
+**Optional reattachment** is for long-lived workers. Set `"reattach_piped": true`
+in the **provider** config with `"api_beta": "2026-12-01"`. This applies only
+when stdin is piped and there is no command timeout. It needs no new grants.
+Install the updated plugin before setting the option and remove the option
+before downgrading. Existing sessions cannot opt in mid-command.
+
+After the supervisor is ready, a receive transport failure or WebSocket close
+1012 or 1013 allows one attempt to attach to the same session. The attempt has
+20 seconds for credentials, upgrade, matching non-TTY `session_info` and the first
+verified record. A second disconnect within a minute of the new greeting fails.
+The API's 30-second window starts at the last socket close, not when Fleet
+notices it. Stalls, protocol errors, a changed key, an active or interrupted
+write, EOF and loss of the final wrapper status do not trigger reattachment.
+A send during recovery fails rather than being queued. A successful flush still
+does not prove the command received the input.
+
+Fleet requests `id` and `output_offset` only. It counts wrapper stdout bytes,
+including `ready`, heartbeats and partial records, excluding WebSocket stream
+tags. Both child pipes travel inside that one stream. The API does not specify
+replay buffer limits or how gaps are reported. For opted-in commands the
+supervisor chains a SHA-256 checksum from a fresh random seed through every
+record, including heartbeats and exit. Missing, duplicated or misaligned bytes
+fail verification rather than silently changing the output. This adds 65 bytes
+per record and hashing on both sides. A lost process or expired session cannot
+be recovered. Reattachment does not restart a command or replace cancellation.
 
 **Sprites 1** still runs the supervisor in an HTTP exec. With closed stdin it
 starts the program at EOF. With piped stdin each write uses another HTTP exec

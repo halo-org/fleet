@@ -34,6 +34,22 @@ def receive(server, stdin):
                 conn.sendall(b'1')
 
 
+class Records(collections.deque):
+    def __init__(self, reattach):
+        self.digest = os.urandom(32).hex().encode() if reattach else None
+        super().__init__([b'ready ' + self.digest + b'\n' if reattach else b'ready\n'])
+
+    def chain_record(self, line):
+        if self.digest is None:
+            return line
+        import hashlib
+        self.digest = hashlib.sha256(self.digest + line).hexdigest().encode()
+        return self.digest + b' ' + line
+
+    def append(self, line):
+        super().append(self.chain_record(line))
+
+
 class Pipe:
     def __init__(self, channel, limit):
         self.channel = channel
@@ -112,6 +128,9 @@ def launch():
     else:
         header = sys.stdin.buffer.read()
     timeout, mode, cwd, count, *args, key, stdin = header.split(b'\0')
+    reattach = stream and stdin == b'reattach'
+    if reattach:
+        stdin = b'piped'
     if stdin not in (b'closed', b'piped') or not re.fullmatch(b'[0-9a-f]{32}-[0-9a-f]{64}', key):
         raise ValueError
     if stream and stdin == b'closed' and sys.stdin.buffer.read(1):
@@ -153,7 +172,7 @@ def launch():
                 if server is not None:
                     sender = os.fdopen(writer, 'wb')
                     threading.Thread(target=receive, args=(server, sender), daemon=True).start()
-                pending = collections.deque([b'ready\n'])
+                pending = Records(reattach)
                 pipes = {child.stdout: Pipe(b'1 ', limit), child.stderr: Pipe(b'2 ', limit)}
                 code = supervise(child, deadline, stop, pipes, pending, limit >= 0)
             finally:
@@ -182,8 +201,8 @@ def launch():
         sys.stdout.buffer.write(line)
     for output in pipes.values():
         for line in output.finish():
-            sys.stdout.buffer.write(line)
-    sys.stdout.buffer.write(b'exit %d\n' % (128 - code if code < 0 else code))
+            sys.stdout.buffer.write(pending.chain_record(line))
+    sys.stdout.buffer.write(pending.chain_record(b'exit %d\n' % (128 - code if code < 0 else code)))
     sys.stdout.buffer.flush()
 
 
