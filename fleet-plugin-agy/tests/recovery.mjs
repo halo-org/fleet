@@ -6,7 +6,7 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { Stall } from '../runtime/io.mjs';
+import { digest, Stall } from '../runtime/io.mjs';
 import { ForkUnavailable, Job, ResumeRejected, TransportLoss } from '../runtime/native.mjs';
 import { start } from '../runtime/worker.mjs';
 
@@ -586,11 +586,15 @@ test('reopening a legacy callback replacement keeps the receipt and image out of
   assert.match(job.steering[0], /receipt[\s\S]*tool image omitted/);
 });
 
+const tool = (index, name) => ({ index, key: [name], mcp: {
+  name, description: `Test ${name}`, inputSchema: { type: 'object', properties: { n: { type: 'integer' } } },
+} });
+
 async function completedEdit(t) {
   const fixture = client(t);
   const { context, send, key } = fixture;
   Object.assign(context, { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, nativeCallbacks: true,
-    system: 'old', role: '{}' });
+    system: 'old', role: '{}', tools: [tool(0, 'read'), tool(2, 'write')] });
   const search = { sessionUpdate: 'tool_call', toolCallId: 'query', name: 'search_web', status: 'completed',
     kind: 'search', args: { query: 'example' }, rawInput: { query: 'example' } };
   Job.prototype.advance.mock.mockImplementationOnce(async function () {
@@ -619,13 +623,104 @@ async function completedEdit(t) {
     this.level = 'xhigh';
     for (const update of replay) this.replay(update);
   });
-  return { ...fixture, journal, path, edit, replay };
+  const tools = [tool(0, 'list'), tool(1, 'read'), tool(2, 'copy'), tool(4, 'write')];
+  const addition = { ...edit, context: { ...context, tools } };
+  return { ...fixture, journal, path, edit, addition, replay };
 }
 
-test('only a system edit on a proven completed boundary can branch', async t => {
+test('only insertions preserve a completed catalog, including across gaps for hidden tools', async t => {
+  const { send, addition } = await completedEdit(t);
+  const [list, read, copy, write] = addition.context.tools;
+  const update = change => send({ ...addition, context: { ...addition.context, ...change } });
+  for (const change of [{ system: 'new' }, { role: '{"revision":1}' }, { model: 'other' }, { thoughtLevel: 'high' },
+    { nativeCallbacks: false }, { webSearch: false }, { tools: [read, write] }, { tools: [list, copy, write] },
+    { tools: [list, tool(1, 'write'), copy, tool(4, 'read')] }]) {
+    assert.equal((await update(change)).type, 'invalid_continuation');
+  }
+  for (const change of [{ key: ['kit', 'read'] }, { mcp: { ...read.mcp, name: 'other' } },
+    { mcp: { ...read.mcp, description: 'other' } }, { mcp: { ...read.mcp, inputSchema: { type: 'object' } } }]) {
+    assert.equal((await update({ tools: [list, { ...read, ...change }, copy, write] })).type, 'invalid_continuation');
+  }
+  for (const conflict of [{ key: read.key }, { mcp: read.mcp }, { index: read.index }]) {
+    assert.equal((await update({ tools: [{ ...list, ...conflict }, read, write] })).type, 'stall');
+  }
+  for (const change of [{ legacy: true }, { directCompletion: false }, { interrupts: 1 }]) {
+    const reply = await send({ ...addition, ...change });
+    assert.equal(reply.type, change.legacy ? 'invalid_compaction' : 'invalid_continuation');
+  }
+  assert.equal(Job.prototype.start.mock.callCount(), 1);
+  assert.equal((await send(addition)).type, 'ready');
+});
+
+test('a ready catalog can only grow again from the same completion', async t => {
+  const { send, context, addition, journal, prompts } = await completedEdit(t);
+  const ready = await send(addition);
+  assert.equal(ready.type, 'ready');
+  assert.deepEqual(await send(addition), ready);
+  const next = { ...addition.context, tools: [...addition.context.tools, tool(5, 'append')] };
+  const checkpoint = { native: ready.token };
+  const [, read, copy, write] = addition.context.tools;
+  for (const invalid of [context, { ...context, system: 'new' }, { ...next, system: 'new' },
+    { ...context, tools: [read, copy, write] }, { ...context, tools: [tool(0, 'other'), read, copy, write] }]) {
+    assert.equal((await send({ context: invalid, checkpoint })).type, 'stall');
+  }
+  const last = await send({ context: next, checkpoint });
+  assert.equal(last.type, 'ready');
+  assert.notEqual(last.session, ready.session);
+  assert.equal(Job.prototype.start.mock.calls.at(-1).this.fork.source, journal.session);
+  assert.equal((await send({ context: next, checkpoint: { native: last.token } })).type, 'segment');
+  assert.deepEqual(prompts, ['next']);
+});
+
+test('an interrupted load binds even the positions in the new catalog until retirement', async t => {
+  const { send, addition, path, prompts } = await completedEdit(t);
+  const { context, checkpoint } = addition;
+  const child = randomUUID();
+  Job.prototype.start.mock.mockImplementationOnce(function () {
+    this.onFork(child);
+    throw new TransportLoss();
+  });
+  assert.equal((await send(addition)).type, 'retry');
+  const tools = context.tools.map(tool => ({ ...tool, index: tool.index + 1 }));
+  assert.equal((await send({ ...addition, context: { ...context, tools } })).type, 'stall');
+  const ready = await send(addition);
+  assert.equal(ready.session, child);
+  await Job.prototype.start.mock.calls.at(-1).this.close();
+  const saved = readFileSync(path);
+  const state = JSON.parse(saved);
+  state.fork.target.fingerprints.reverse();
+  writeFileSync(path, JSON.stringify(state));
+  assert.equal((await send({ context, checkpoint: { native: ready.token } })).type, 'stall');
+  writeFileSync(path, saved);
+  const interrupt = { context, checkpoint, messages: [message('fresh')], interrupts: 1, turnEnd: completed };
+  assert.equal((await send(interrupt)).type, 'invalid_continuation');
+  const fresh = await send({ ...interrupt, history: '[{"user":"next"},"interrupted"]' });
+  assert.equal(fresh.type, 'ready');
+  assert.ok(!Job.prototype.start.mock.calls.at(-1).this.fork);
+  assert.equal((await send({ context, checkpoint: { native: fresh.token } })).type, 'segment');
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('Current user request:\n\nfresh'));
+});
+
+test('a prompt-only journal cannot prove an insertion', async t => {
+  const { send, edit, addition, journal, path } = await completedEdit(t);
+  const { scope, session, request, interrupts, replaces, response, completed } = journal;
+  delete completed.catalog;
+  writeFileSync(path, JSON.stringify(journal));
+  assert.equal((await send(addition)).type, 'stall');
+  journal.completionProof = digest([scope, session, request, interrupts, replaces,
+    response.token, response.blocks, response.usage ?? null, completed]);
+  writeFileSync(path, JSON.stringify(journal));
+  assert.equal((await send(addition)).type, 'invalid_continuation');
+  const ready = await send(edit);
+  assert.equal(ready.type, 'ready');
+  assert.equal((await send({ context: edit.context, checkpoint: { native: ready.token } })).type, 'segment');
+});
+
+test('only a system edit on a proven completed boundary can change the prompt', async t => {
   const { edit, send, journal, path, prompts } = await completedEdit(t);
   for (const change of [{ model: 'other' }, { thoughtLevel: 'high' }, { webSearch: false }, { nativeCallbacks: false },
-    { role: '{"revision":1}' }, { tools: [] }, { tools: [{ ...edit.context.tools[0], index: 0 }] }]) {
+    { role: '{"revision":1}' }, { tools: [] }, { tools: [tool(1, 'read'), tool(2, 'write')] }]) {
     const reply = await send({ ...edit, context: { ...edit.context, ...change } });
     assert.equal(reply.type, 'invalid_continuation');
   }
@@ -908,6 +1003,19 @@ test('a failed fork cannot authorize a prompt, an unsupported fork uses the fres
   await send({ checkpoint: { native: ready.token } });
   assert.match(prompts[0], /original.*\n.*receipt/);
   assert.doesNotMatch(prompts[0], /Fleet correction|native-1/);
+});
+
+test('an insertion after a lost native call still requires a verified fresh handoff', async t => {
+  const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, tools: [tool(1, 'write')] };
+  const { send, delta, replay, old, prompts } = await lostNative(t, { context });
+  const current = { ...old.context, tools: [tool(1, 'read'), tool(2, 'write')] };
+  assert.equal((await send({ ...delta, context: current })).type, 'invalid_continuation');
+  const ready = await send({ ...replay, context: current });
+  assert.equal(ready.type, 'ready');
+  assert.equal(Job.prototype.start.mock.calls.at(-1).arguments[2], undefined);
+  assert.equal((await send({ context: current, checkpoint: { native: ready.token } })).type, 'segment');
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /"tool":"write".*receipt/);
 });
 
 async function editedCallback(t) {

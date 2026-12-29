@@ -182,7 +182,8 @@ test('a fork needs a unique failed tail without later activity or an arbitrary t
 });
 
 test('a completed fork checks historical MCP without dispatch and accepts only new call IDs', () => {
-  const job = new Job('.', { ...neon, tools: [{ index: 1, mcp: { name: 'write' } }] });
+  const tools = [{ index: 0, mcp: { name: 'list' } }, { index: 1, mcp: { name: 'write' } }];
+  const job = new Job('.', { ...neon, tools });
   job.session = randomUUID();
   const root = { conversationId: job.session, rootConversationId: job.session, modelName: 'gemini-4-neon-xhigh' };
   job.fork = { completed: 'proof', model: root.modelName };
@@ -208,7 +209,12 @@ test('a completed fork checks historical MCP without dispatch and accepts only n
     'antigravity.google/conversation_id': job.session,
     'antigravity.google/root_conversation_id': job.session,
   } };
-  job.mcp({ id: 1, method: 'tools/call', params }, {});
+  const invoke = change => job.mcp({ id: 1, method: 'tools/call', params: { ...params, ...change } }, {});
+  assert.throws(() => invoke({ name: 'list' }), /unexpected MCP/);
+  assert.throws(() => invoke({ arguments: { n: 8 } }), /mismatched MCP/);
+  assert.ok(!job.pending);
+  invoke({});
+  assert.equal(job.pending.call.index, 1);
   assert.deepEqual(job.pending.call.input, { n: 7 });
 });
 
