@@ -49,6 +49,21 @@ pub trait ToolCalls {
     /// Signal before starting any waits, on each attempt. Nested calls cannot detach.
     fn detaching(&self) {}
 
+    /// Requests turn completion on successful foreground resolution. The key is local
+    /// to this invocation. Replays return the original ID without reactivating it.
+    /// Nested edits reach the caller only with a successful output.
+    fn request_turn_end(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+
+    /// Withdraws an ID from any invocation under this driving call. Repeats succeed.
+    /// Unknown IDs conflict.
+    fn withdraw_turn_end(
+        &self,
+        token: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     /// Returns the state of the caller's tool calls once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the status of the requested

@@ -61,6 +61,46 @@ From the repository root, with `wasm32-unknown-unknown` installed:
 cargo build -p fleet-plugin-tasks --release --target wasm32-unknown-unknown
 ```
 
+## Silent turn completion
+
+Opt in with `tasks:turns` or individual aliases. `tasks:default` still has only
+`wait` and `cancel`. For a monitor that coordinates work through Code Mode, add
+these hidden tools and instructions to its role:
+
+```yaml
+tools:
+  execute:
+    name: codemode:execute
+  yield:
+    name: tasks:yield
+    hidden: true
+  withdraw_yield:
+    name: tasks:withdraw_yield
+    hidden: true
+system_prompt: |
+  After arranging a wakeup, if no reply is needed, call await tools.yield()
+  in a single foreground execute. This requests a silent end, not a pause.
+  The script continues. Withdraw the request if you need another inference.
+  Do not yield if you still owe the user a response.
+```
+
+```js
+const id = await tools.yield();
+// The ID is an opaque string. The script can still log, call tools or return.
+await tools.withdraw_yield({id});
+```
+
+Each call creates an independent request. Withdraw all of them to cancel the
+request to end the turn. Withdrawal is repeatable within the same outer call.
+A failed nested script contributes neither requests nor withdrawals, even if
+its caller catches the error. If you prefer a hidden toolkit named `turns`,
+use `tools.turns.yield()` and `tools.turns.withdraw_yield({id})` instead.
+
+Fleet [checks eligibility](../fleet/README.md#tool-calls) when the outer call
+finishes. An error, interruption, detach, parallel foreground call, intervening
+event or pending steering leaves inference enabled. Yield does not cancel
+background tasks or wait for them. Queued input can start the next turn.
+
 ## Configure
 
 Copy `target/wasm32-unknown-unknown/release/fleet_plugin_tasks.wasm` into Fleet's

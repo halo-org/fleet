@@ -345,7 +345,7 @@ async fn response(agent: AgentId, message: agents::MessageId) -> Result<ToolOutp
             _ => agents_error("failed to wait for agent", &error),
         })?;
     let text = match end.payload {
-        TurnEnd::Completed => {
+        TurnEnd::Completed | TurnEnd::ToolRequested => {
             let events = agents::events(
                 agent,
                 EventQuery {

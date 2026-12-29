@@ -49,6 +49,30 @@ async fn children(fleet: &Fleet, state: &str, count: usize) -> Vec<Value> {
 }
 
 #[test]
+fn a_tool_ended_child_completes_without_text() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let prompt = json!({ "tool_calls": [{ "tool": "yield" }] }).to_string();
+        let script = json!({ "tool_calls": [spawn(), ask(&prompt)] });
+        let end = start(fleet, "coder", &script).await;
+        assert_eq!(end.payload, TurnEnd::Completed);
+        let parent = events(fleet, "1").await;
+        let result = parent
+            .iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(result["output"]["is_error"], false);
+        assert_eq!(
+            result["output"]["content"][0]["text"],
+            "The agent finished without a text response."
+        );
+        let child = &children(fleet, "idle", 1).await[0];
+        let history = events(fleet, child["id"].as_str().unwrap()).await;
+        assert_eq!(history.last().unwrap()["reason"], "tool_requested");
+    });
+}
+
+#[test]
 fn a_refusal_fails_the_message_but_keeps_the_child_available() {
     run_config(codemode_config(), async |fleet, _| {
         setup(fleet).await;

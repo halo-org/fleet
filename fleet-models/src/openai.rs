@@ -817,6 +817,41 @@ mod tests {
     }
 
     #[test]
+    fn tool_end_preserves_the_result_before_the_next_request() {
+        let context = context();
+        for provider in [models(TestHttp::default()), codex(TestHttp::default())] {
+            let input = [
+                ModelInput::Assistant(
+                    provider.provenance(&context),
+                    vec![ModelOutput::ToolCall(ToolCall {
+                        id: "call-run".into(),
+                        tool: ToolKey::Tool("run".into()),
+                        is_async: false,
+                        input: JsonObject::new(),
+                    })],
+                ),
+                ModelInput::ToolResult(ToolResult {
+                    call_id: "call-run".into(),
+                    output: ToolOutput {
+                        content: vec![ContentBlock::Text("Done".into())],
+                        structured_content: None,
+                        is_error: false,
+                    },
+                }),
+                ModelInput::TurnEnd(fleet_core::TurnEnd::ToolRequested),
+                ModelInput::User(
+                    MessageOrigin::Client,
+                    vec![ContentBlock::Text("Next".into())],
+                ),
+            ];
+            let (request, _) = provider.request(&context, None, &input).unwrap();
+            let items = Value::from(request.input);
+            assert_eq!(items[1]["type"], "function_call_output");
+            assert_eq!(items[2]["role"], "user");
+        }
+    }
+
+    #[test]
     fn request_replays_late_async_results_after_user_messages() {
         let models = models(TestHttp::default());
         let context = context();

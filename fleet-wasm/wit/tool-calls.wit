@@ -118,6 +118,20 @@ interface tool-calls {
     /// Signal before starting any waits, on each attempt. Ignored for nested calls.
     detaching: async func() -> result<_, tool-calls-error>;
 
+    /// An opaque ID valid only within the driving call.
+    type turn-end-id = string;
+
+    /// Requests turn completion on successful foreground resolution. A key is local to
+    /// this invocation. Repeating it returns the original ID even after withdrawal.
+    /// A nested invocation contributes requests and withdrawals to its parent only on
+    /// successful output. Checkpoint local edits with state or repeat them on retry.
+    /// The host can reject new requests with `conflict` at the driving call's limit.
+    request-turn-end: async func(key: string) -> result<turn-end-id, tool-calls-error>;
+
+    /// Withdraws a request from any invocation under this driving call. Repeats succeed.
+    /// Unknown IDs fail with `conflict`. Withdrawal takes precedence over request.
+    withdraw-turn-end: async func(id: turn-end-id) -> result<_, tool-calls-error>;
+
     /// Returns the state once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the requested task handles

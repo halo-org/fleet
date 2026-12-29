@@ -12,6 +12,10 @@ use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+#[cfg(feature = "tool-calls")]
+#[path = "store/turn_end.rs"]
+mod turn_end;
+
 fn agent() -> Agent {
     Agent {
         id: u128::MAX.into(),

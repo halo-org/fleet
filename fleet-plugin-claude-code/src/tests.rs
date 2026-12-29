@@ -100,6 +100,7 @@ fn reconstruction_omits_opaque_history() {
     ];
     let input = [
         ModelInput::Assistant((provenance(), output)),
+        ModelInput::TurnEnd(TurnEnd::ToolRequested),
         ModelInput::TurnEnd(TurnEnd::Interrupted),
         ModelInput::TurnEnd(TurnEnd::Refused(ModelRefusal {
             message: "private".into(),

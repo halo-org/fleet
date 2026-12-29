@@ -268,6 +268,7 @@ impl From<types::TurnEnd> for TurnEnd {
     fn from(value: types::TurnEnd) -> Self {
         match value {
             types::TurnEnd::Completed => Self::Completed,
+            types::TurnEnd::ToolRequested => Self::ToolRequested,
             types::TurnEnd::Interrupted => Self::Interrupted,
             types::TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }
@@ -278,6 +279,7 @@ impl From<TurnEnd> for types::TurnEnd {
     fn from(value: TurnEnd) -> Self {
         match value {
             TurnEnd::Completed => Self::Completed,
+            TurnEnd::ToolRequested => Self::ToolRequested,
             TurnEnd::Interrupted => Self::Interrupted,
             TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }

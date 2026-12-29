@@ -63,7 +63,8 @@ pub trait Models {
     ///
     /// Yield at a resumable boundary. The runtime appends the response, runs tools and checks
     /// for steering as usual before generating again. Yielding requests more work immediately.
-    /// It must make progress. It is not a way to wait.
+    /// It must make progress. It is not a way to wait. A blocking tool can still end the turn
+    /// on resolution, just as after a non-yielding response.
     ///
     /// After a yield, even by another provider, input may be empty with a continuation or
     /// end with [`ModelInput::Assistant`] on replay. Compaction may replace the checkpoint
@@ -642,6 +643,17 @@ pub trait RuntimeStore {
     /// [origin](crate::MessageOrigin::ToolCall) is this call. Appends them as
     /// [inputs](crate::EventPayload::Input) in the store's current queue order immediately before
     /// the result, regardless of mode. Other messages stay pending. This does not clear a stall.
+    ///
+    /// Stores that grant tools the ability to request turn completion check for outstanding
+    /// requests from this call in the same transaction. If any remain, append
+    /// [`ToolRequested`](crate::TurnEnd::ToolRequested) immediately after the result only if:
+    ///
+    /// - The output is not an error and neither the agent nor this call has an interrupt intent.
+    /// - This is the only unresolved synchronous call. Detached calls count as async.
+    /// - After consuming messages and immediately before the result, the last event is the
+    ///   response that made this call and no steering messages are pending.
+    ///
+    /// Unrelated queued messages wait for the next turn. Resolution closes the request scope.
     ///
     /// # Errors
     ///

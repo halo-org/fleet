@@ -525,6 +525,7 @@ mod tests {
         for end in [
             None,
             Some(TurnEnd::Completed),
+            Some(TurnEnd::ToolRequested),
             Some(TurnEnd::Interrupted),
             Some(refused),
         ] {

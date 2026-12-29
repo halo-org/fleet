@@ -66,6 +66,8 @@ interface types {
     variant turn-end {
         /// The agent finished responding.
         completed,
+        /// A tool finished the turn. Its result immediately precedes this event.
+        tool-requested,
         /// The turn was interrupted.
         interrupted,
         /// The model provider refused to generate a response.

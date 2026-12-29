@@ -42,6 +42,10 @@ pub enum Checkpoint {
     Native(String),
     Ready(String),
     Earlier(String),
+    ToolRequested {
+        anchor: String,
+        call: String,
+    },
     Interrupted {
         anchor: String,
         completed: bool,
@@ -99,7 +103,8 @@ pub fn checkpoint(prefix: &[ModelInput], provider: &str) -> Result<Checkpoint, M
             _ => continue,
         };
         let (before, later) = prefix.split_at(index.saturating_add(1));
-        if let Checkpoint::Interrupted { call: Some(id), .. } = &checkpoint
+        if let Checkpoint::Interrupted { call: Some(id), .. }
+        | Checkpoint::ToolRequested { call: id, .. } = &checkpoint
             && held_call(before) != Some(id.as_str())
         {
             return Err(invalid_compaction());
@@ -269,6 +274,16 @@ fn earlier(
             *count = count.saturating_add(interrupts);
             return Ok(checkpoint);
         }
+        Checkpoint::Native(anchor)
+            if matches!(later,
+            [ModelInput::ToolResult(result), ModelInput::TurnEnd(TurnEnd::ToolRequested), ..]
+                if !result.output.is_error && held_call(prefix) == Some(result.call_id.as_str())) =>
+        {
+            return Ok(Checkpoint::ToolRequested {
+                anchor,
+                call: held_call(prefix).expect("matched held call").into(),
+            });
+        }
         Checkpoint::Native(token) | Checkpoint::Earlier(token) if interrupts > 0 => token,
         Checkpoint::Native(token) if completed => return Ok(Checkpoint::Earlier(token)),
         Checkpoint::Native(_) => {
@@ -346,6 +361,7 @@ pub fn compact(
         }
         let call = match &saved {
             Checkpoint::Interrupted { call, .. } => call.as_deref(),
+            Checkpoint::ToolRequested { call, .. } => Some(call.as_str()),
             Checkpoint::Native(_) | Checkpoint::Rebuild => held_call(prefix),
             _ => None,
         };
@@ -452,7 +468,7 @@ fn client_text(input: &[ModelInput]) -> Vec<String> {
 
 pub fn handoff(prefix: &[ModelInput], provider: &str) -> Handoff {
     let start = prefix.iter().rposition(|item| match item {
-        ModelInput::TurnEnd(end) => !matches!(end, TurnEnd::Completed),
+        ModelInput::TurnEnd(end) => !matches!(end, TurnEnd::Completed | TurnEnd::ToolRequested),
         ModelInput::Assistant((source, _)) => source.provider_id != provider,
         ModelInput::Compaction(_) => true,
         _ => false,
@@ -581,7 +597,9 @@ pub fn transcript(input: &[ModelInput], provider: &str) -> Result<String, Models
                 }
             }
             ModelInput::TurnEnd(TurnEnd::Interrupted) => push(Line::Interrupted),
-            ModelInput::TurnEnd(TurnEnd::Completed | TurnEnd::Refused(_))
+            ModelInput::TurnEnd(
+                TurnEnd::Completed | TurnEnd::ToolRequested | TurnEnd::Refused(_),
+            )
             | ModelInput::ToolResult(_)
             | ModelInput::ToolCallDetached(_)
             | ModelInput::User((MessageOrigin::ToolCall(_), _)) => {}
