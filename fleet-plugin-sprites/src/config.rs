@@ -26,6 +26,9 @@ pub struct ProviderConfig {
     /// The Sprites API version. Omit for Sprites 1.
     #[serde(default)]
     pub api_beta: Option<String>,
+    /// Recover disconnected piped commands on Sprites 2.
+    #[serde(default)]
+    pub reattach_piped: bool,
 }
 
 /// An API key connection declared in the provider config.
@@ -104,6 +107,9 @@ impl ProviderConfig {
         {
             return Err("invalid config: api_beta must be a version such as 2026-12-01".into());
         }
+        if config.reattach_piped && config.api_beta.as_deref() != Some("2026-12-01") {
+            return Err("invalid config: reattach_piped requires api_beta 2026-12-01".into());
+        }
         Ok(config)
     }
 }
@@ -144,6 +150,12 @@ fn schema() -> Value {
                 "title": "Beta API",
                 "description": "Uses this Sprites beta API version, such as 2026-12-01 for Sprites 2.",
                 "pattern": "^[!-~]+$",
+            },
+            "reattach_piped": {
+                "type": "boolean",
+                "title": "Reattach piped commands",
+                "description": "Try to resume the same exec after a disconnect for piped commands without a timeout. Requires api_beta 2026-12-01.",
+                "default": false,
             },
         },
         "additionalProperties": false,
@@ -467,6 +479,21 @@ mod tests {
     }
 
     #[test]
+    fn reattachment_requires_the_documented_exec_version() {
+        let config = ProviderConfig::parse(r#"{"api_beta":"2026-12-01"}"#).unwrap();
+        assert!(!config.reattach_piped);
+        let enabled =
+            ProviderConfig::parse(r#"{"api_beta":"2026-12-01","reattach_piped":true}"#).unwrap();
+        assert!(enabled.reattach_piped);
+        for config in [
+            r#"{"reattach_piped":true}"#,
+            r#"{"api_beta":"other","reattach_piped":true}"#,
+        ] {
+            assert!(ProviderConfig::parse(config).is_err());
+        }
+    }
+
+    #[test]
     fn schema_describes_the_provider_config() {
         let schema = schema();
 
@@ -477,7 +504,8 @@ mod tests {
             json!(["title"])
         );
         assert_eq!(schema["properties"]["api_beta"]["type"], "string");
-        assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+        assert_eq!(schema["properties"]["reattach_piped"]["default"], false);
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
     }
 
     #[test]

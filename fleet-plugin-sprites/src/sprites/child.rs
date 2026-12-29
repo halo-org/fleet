@@ -51,6 +51,7 @@ impl Sprite {
         self,
         command: WorkspaceCommand,
         cwd: &str,
+        reattach_piped: bool,
     ) -> Result<Child, WorkspacesError> {
         let key = command.id;
         let timeout_ms = command.timeout_ms;
@@ -66,20 +67,23 @@ impl Sprite {
             },
             cwd,
         )?;
-        header.extend_from_slice(if command.pipe_stdin {
-            b"piped"
-        } else {
-            b"closed"
-        });
         if let Some(version) = &self.api_beta {
-            let exec = self
-                .launch_session(version, &header, command.pipe_stdin)
-                .await?;
+            let stdin = if command.pipe_stdin {
+                websocket::Stdin::piped(reattach_piped, timeout_ms)
+            } else {
+                websocket::Stdin::Closed
+            };
+            let exec = self.launch_session(version, header, stdin).await?;
             return Ok(Child::new(Session {
                 transport: Transport::WebSocket(exec),
                 writable: Cell::new(command.pipe_stdin),
             }));
         }
+        header.extend_from_slice(if command.pipe_stdin {
+            b"piped"
+        } else {
+            b"closed"
+        });
         let request = self.script(PYTHON, LAUNCH, &header, timeout_ms);
         let response = self.send(&request).await?;
         match response.status {
