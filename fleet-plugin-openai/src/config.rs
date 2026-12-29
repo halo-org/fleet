@@ -25,6 +25,8 @@ pub struct Config {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Service {
+    #[serde(rename = "chatgpt")]
+    ChatGpt,
     Codex,
     Api,
 }
@@ -46,10 +48,20 @@ impl Config {
 
     fn parse(config: &str) -> Result<Self, serde_json::Error> {
         let config: Self = serde_json::from_str(config)?;
-        if matches!(config.service, Service::Codex) && config.base_url.is_some() {
-            return Err(serde::de::Error::custom(
-                "Codex uses a fixed endpoint. Omit base_url",
-            ));
+        if config.base_url.is_some() {
+            match config.service {
+                Service::ChatGpt => {
+                    return Err(serde::de::Error::custom(
+                        "ChatGPT uses a fixed endpoint. Omit base_url",
+                    ));
+                }
+                Service::Codex => {
+                    return Err(serde::de::Error::custom(
+                        "Codex uses a fixed endpoint. Omit base_url",
+                    ));
+                }
+                Service::Api => {}
+            }
         }
         Ok(config)
     }
@@ -62,6 +74,9 @@ impl Config {
         let credentials = HostCredentials(self.service);
         let models = self.models.into_iter().map(Into::into).collect();
         match self.service {
+            Service::ChatGpt => {
+                OpenAiModels::chatgpt(WasiHttp, credentials, &self.provider_id, models)
+            }
             Service::Codex => OpenAiModels::codex(WasiHttp, credentials, &self.provider_id, models),
             Service::Api => OpenAiModels::new(
                 WasiHttp,
@@ -110,8 +125,8 @@ fn schema() -> Value {
             "service": {
                 "type": "string",
                 "title": "Service",
-                "enum": ["codex", "api"],
-                "description": "Use Codex with a ChatGPT subscription or the OpenAI API with an API key.",
+                "enum": ["codex", "api", "chatgpt"],
+                "description": "Use your ChatGPT plan, Codex allowance or an OpenAI API key.",
             },
             "base_url": {
                 "type": "string",
@@ -140,7 +155,7 @@ fn schema() -> Value {
             },
         },
         "required": ["service", "provider_id", "models"],
-        "if": { "properties": { "service": { "const": "codex" } } },
+        "if": { "properties": { "service": { "enum": ["codex", "chatgpt"] } } },
         "then": { "not": { "required": ["base_url"] } },
         "additionalProperties": false,
     })
@@ -213,6 +228,10 @@ mod tests {
             schema["required"],
             json!(["service", "provider_id", "models"])
         );
+        assert_eq!(
+            schema["properties"]["service"]["enum"],
+            json!(["codex", "api", "chatgpt"])
+        );
         let model = &schema["properties"]["models"]["items"];
         assert_eq!(model["properties"].as_object().unwrap().len(), 4);
     }
@@ -232,8 +251,20 @@ mod tests {
         let access = requirements(&config.to_string()).unwrap();
         assert_eq!(access.http, ["https://api.openai.com"]);
 
-        config["service"] = json!("codex");
+        config["service"] = json!("chatgpt");
+        let access = requirements(&config.to_string()).unwrap();
+        assert_eq!(access.http, ["https://api.openai.com"]);
+        assert!(access.credentials && access.blobs && access.websockets.is_empty());
+        let provider = Config::parse(&config.to_string())
+            .unwrap()
+            .provider()
+            .unwrap();
+        assert_eq!(provider.base_url(), "https://api.openai.com/v1");
+
         config["base_url"] = json!("https://example.com");
+        let error = requirements(&config.to_string()).unwrap_err();
+        assert_eq!(error, "ChatGPT uses a fixed endpoint. Omit base_url");
+        config["service"] = json!("codex");
         let error = requirements(&config.to_string()).unwrap_err();
         assert_eq!(error, "Codex uses a fixed endpoint. Omit base_url");
     }

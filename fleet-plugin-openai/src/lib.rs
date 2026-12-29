@@ -1,4 +1,5 @@
-//! A WebAssembly plugin for Codex subscriptions and the [OpenAI API](https://platform.openai.com).
+//! A WebAssembly plugin for [ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/),
+//! Codex and the [OpenAI API](https://platform.openai.com).
 
 mod authentication;
 mod bindings;

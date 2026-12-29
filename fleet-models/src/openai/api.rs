@@ -276,6 +276,22 @@ impl ApiError {
         }
     }
 
+    pub fn subscription_recovery(&self, recovery: Recovery) -> Recovery {
+        match self.code.as_deref() {
+            Some("subscription_sharing_usage_limit_exceeded") if recovery == Recovery::Unknown => {
+                Recovery::Never
+            }
+            Some(
+                "subscription_sharing_user_not_eligible"
+                | "subscription_sharing_unsupported_capability"
+                | "subscription_sharing_route_not_supported"
+                | "chatpass_v2_scope_not_authorized"
+                | "chatpass_v2_invalid_authorization_context",
+            ) => Recovery::Never,
+            _ => recovery,
+        }
+    }
+
     /// Returns how retrying relates to a provider limit.
     ///
     /// `status` is `None` for errors in a response stream, and `limit_reached` is the

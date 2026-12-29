@@ -241,6 +241,7 @@ fn persistent_requires_astra_on_the_api_service() {
     other.model.name = "other".into();
     for (provider, context) in [
         (codex(TestHttp::default()), astra()),
+        (chatgpt(TestHttp::default()), astra()),
         (models(TestHttp::default()), other),
     ] {
         let error = futures_executor::block_on(

@@ -1,5 +1,5 @@
 use super::{
-    OpenAiModels, api,
+    OpenAiModels, Service, api,
     client::{Client, RequestScope},
     inline, input,
 };
@@ -28,11 +28,8 @@ where
     let prepared =
         super::video::resolve(&mut request, &models.blobs, models.media.as_deref()).await?;
     let mut retained_prompt = None;
-    let mut response = if scope.codex_session.is_some() {
-        if let Some(instructions) = instructions {
-            request.input.push(input::developer(instructions));
-        }
-        codex(&models.client, request, scope).await?
+    let mut response = if matches!(models.service, Service::ChatGpt | Service::Codex) {
+        trigger(&models.client, request, instructions, scope).await?
     } else {
         let response = models
             .client
@@ -90,22 +87,32 @@ where
     })
 }
 
-async fn codex<H: Http + Sync, C: Credentials + Sync>(
+async fn trigger<H: Http + Sync, C: Credentials + Sync>(
     client: &Client<H, C>,
     mut request: api::Request,
+    instructions: Option<&str>,
     scope: RequestScope,
 ) -> Result<api::CompactResponse, OpenAiError> {
+    if let Some(instructions) = instructions {
+        request.input.push(input::developer(instructions));
+    }
     request.input.push(json!({ "type": "compaction_trigger" }));
     let mut events = client.events(&request, scope).await?;
-    let mut checkpoint = None;
+    let mut checkpoint = Ok(None);
     while let Some(event) = events.next().await {
         match event? {
             api::Event::OutputDone { item, .. }
                 if item.get("type").and_then(Value::as_str) == Some("compaction") =>
             {
-                if checkpoint.is_some() {
-                    return Err(invalid("compaction returned multiple checkpoints"));
-                }
+                checkpoint = match checkpoint {
+                    Ok(None) => Ok(Some(item)),
+                    Ok(Some(_)) => Err(invalid("compaction returned multiple checkpoints")),
+                    Err(error) => Err(error),
+                };
+            }
+            api::Event::Completed { response } if response.error.is_none() => {
+                let item =
+                    checkpoint?.ok_or_else(|| invalid("compaction returned no checkpoint"))?;
                 if item
                     .get("status")
                     .is_some_and(|status| !status.is_null() && status != "completed")
@@ -119,11 +126,6 @@ async fn codex<H: Http + Sync, C: Credentials + Sync>(
                 {
                     return Err(invalid("compaction has no encrypted content"));
                 }
-                checkpoint = Some(item);
-            }
-            api::Event::Completed { response } if response.error.is_none() => {
-                let item =
-                    checkpoint.ok_or_else(|| invalid("compaction returned no checkpoint"))?;
                 let usage = response
                     .usage
                     .ok_or_else(|| invalid("compaction returned no token usage"))?;
@@ -137,7 +139,10 @@ async fn codex<H: Http + Sync, C: Credentials + Sync>(
             | api::Event::Unknown => {}
             api::Event::OutputDone { item, .. }
                 if item.get("type").and_then(Value::as_str) == Some("reasoning") => {}
-            _ => return Err(invalid("unexpected output during compaction")),
+            api::Event::Incomplete { .. } | api::Event::Completed { .. } => {
+                return Err(invalid("unexpected output during compaction"));
+            }
+            _ => checkpoint = Err(invalid("unexpected output during compaction")),
         }
     }
     Err(invalid("compaction stream ended before completion"))

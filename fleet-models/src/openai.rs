@@ -62,6 +62,7 @@ impl Default for OpenAiConfig {
 ///
 /// Model config accepts optional `effort` and `speed` strings. These select the
 /// reasoning effort and service tier. Missing or null values leave them unset.
+/// [`Self::chatgpt`] rejects service tier overrides.
 /// Reasoning summaries are always requested. On the API service, Astra accepts
 /// `persistent` instead of a fixed effort for a 24-hour reasoning window.
 /// The optional `tools` array accepts `web_search` tool definitions.
@@ -74,7 +75,8 @@ impl Default for OpenAiConfig {
 ///
 /// Commentary and token limit continuations are handled within each response.
 /// Compaction retains provider state for later requests. It uses the standalone
-/// compaction endpoint for the API and a streamed checkpoint for [`Self::codex`].
+/// compaction endpoint for the API and a streamed checkpoint for [`Self::chatgpt`]
+/// and [`Self::codex`].
 pub struct OpenAiModels<H, C, B = NoBlobs> {
     blobs: B,
     media: Option<Box<dyn video::Processor>>,
@@ -86,6 +88,7 @@ pub struct OpenAiModels<H, C, B = NoBlobs> {
 #[derive(Clone, Copy)]
 enum Service {
     Api,
+    ChatGpt,
     Codex,
 }
 
@@ -114,6 +117,31 @@ impl<H, C> OpenAiModels<H, C> {
             service: Service::Api,
             blobs: NoBlobs,
             media: None,
+        })
+    }
+
+    /// Creates a stateless provider for [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/).
+    ///
+    /// Credentials supply the OAuth access token as a bearer token.
+    /// Saved state uses `chatgpt:` followed by the provider ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Responses endpoint cannot be constructed.
+    pub fn chatgpt(
+        http: H,
+        credentials: C,
+        provider_id: &str,
+        models: Vec<Model>,
+    ) -> Result<Self, OpenAiError> {
+        let config = OpenAiConfig {
+            provider_id: format!("chatgpt:{provider_id}"),
+            models,
+            ..OpenAiConfig::default()
+        };
+        Ok(Self {
+            service: Service::ChatGpt,
+            ..Self::new(http, credentials, config)?
         })
     }
 
@@ -197,10 +225,8 @@ impl<H, C, B> OpenAiModels<H, C, B> {
     ) -> RequestScope {
         RequestScope {
             operation,
-            codex_session: match self.service {
-                Service::Api => None,
-                Service::Codex => Some(context.agent_id),
-            },
+            service: self.service,
+            agent_id: context.agent_id,
             continuation: continuation.is_some(),
             compaction: input
                 .iter()
@@ -249,6 +275,13 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             )
             .with_recovery(Recovery::Never));
         }
+        if matches!(self.service, Service::ChatGpt) && config.speed.is_some() {
+            return Err(OpenAiError::new(
+                ModelsErrorKind::Other,
+                "ChatGPT does not support a speed override. Omit speed",
+            )
+            .with_recovery(Recovery::Never));
+        }
         let store = self.config.store && !persistent;
         let previous_response_id = self.continuation(context, continuation, store)?;
         let names = ToolNames::new(FUNCTION_NAMES, context.tools.iter().map(|tool| &tool.key))
@@ -260,16 +293,13 @@ impl<H, C, B> OpenAiModels<H, C, B> {
             (prompt, None)
         };
         let prompt_cache_key = match self.service {
-            Service::Api => None,
+            Service::Api | Service::ChatGpt => None,
             Service::Codex => Some(context.agent_id.to_string()),
         };
-        let recordings = if astra {
-            match self.service {
-                Service::Api if self.media.is_some() => input::Recordings::AudioAndVideo,
-                Service::Api | Service::Codex => input::Recordings::Audio,
-            }
-        } else {
-            input::Recordings::ByReference
+        let recordings = match self.service {
+            Service::Api if astra && self.media.is_some() => input::Recordings::AudioAndVideo,
+            Service::Api | Service::Codex if astra => input::Recordings::Audio,
+            _ => input::Recordings::ByReference,
         };
         let input = input::encode(
             input::Format {
@@ -459,6 +489,7 @@ impl ResponseStream<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod chatgpt;
     mod media;
     mod persistent;
     use super::{OpenAiConfig, OpenAiModels};
@@ -544,6 +575,16 @@ mod tests {
             http,
             ApiKey::new("test-key").unwrap(),
             OpenAiConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn chatgpt(http: TestHttp) -> OpenAiModels<TestHttp, ApiKey> {
+        OpenAiModels::chatgpt(
+            http,
+            ApiKey::new("test-token").unwrap(),
+            "openai",
+            Vec::new(),
         )
         .unwrap()
     }
@@ -2104,8 +2145,16 @@ mod tests {
     fn switching_services_replays_tools_but_not_opaque_state() {
         let api = models(TestHttp::default());
         let codex = codex(TestHttp::default());
+        let chatgpt = chatgpt(TestHttp::default());
         let context = context();
-        for (source, target) in [(&api, &codex), (&codex, &api)] {
+        for (source, target) in [
+            (&api, &codex),
+            (&codex, &api),
+            (&api, &chatgpt),
+            (&chatgpt, &api),
+            (&codex, &chatgpt),
+            (&chatgpt, &codex),
+        ] {
             let provenance = source.provenance(&context);
             let history = [
                 ModelInput::Assistant(
@@ -2222,7 +2271,9 @@ mod tests {
         );
         let compact: Value = serde_json::from_slice(requests[0].body()).unwrap();
         let generate: Value = serde_json::from_slice(requests[1].body()).unwrap();
-        assert!(!requests[0].headers().contains_key("session-id"));
+        for request in &requests {
+            assert!(!request.headers().contains_key("session-id"));
+        }
         let developer = json!({
             "type": "message",
             "role": "developer",
