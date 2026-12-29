@@ -1,4 +1,4 @@
-//! WebAssembly tools that wait for and cancel an agent's tasks.
+//! WebAssembly tools for task coordination and turn completion.
 
 mod bindings;
 
@@ -49,16 +49,23 @@ struct CancelInput {
     tasks: BTreeSet<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawInput {
+    id: String,
+}
+
 impl Guest for Tasks {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn list_tools() -> Result<ToolList, ToolsError> {
-        let tools = vec![
+        let mut tools = vec![
             metadata(
                 "wait",
                 "Wait for tasks",
                 "Waits until the named tasks finish or a steering message arrives. Each task's \
                  result arrives as its own tool result. A wait that would create a dependency \
                  cycle, including waiting on your own call, returns an error.",
+                &["tasks"],
                 &json!({
                     "tasks": tasks_schema(),
                     "until": {
@@ -73,13 +80,33 @@ impl Guest for Tasks {
                 "cancel",
                 "Cancel tasks",
                 "Interrupts the named tasks and waits until they stop.",
+                &["tasks"],
                 &json!({
                     "tasks": tasks_schema(),
                 }),
             ),
         ];
+        let turns = [
+            metadata(
+                "yield",
+                "Yield the turn",
+                "Request a silent end to this turn when the enclosing foreground call succeeds. \
+                 Returns a request ID. Execution continues. New activity can require another response.",
+                &[],
+                &json!({}),
+            ),
+            metadata(
+                "withdraw_yield",
+                "Withdraw a yield",
+                "Withdraw one yield by ID during the same enclosing call.",
+                &["id"],
+                &json!({ "id": { "type": "string" } }),
+            ),
+        ];
+        let toolkits = vec![toolkit("default", &tools), toolkit("turns", &turns)];
+        tools.extend(turns);
         Ok(ToolList {
-            toolkits: vec![toolkit("default", &tools)],
+            toolkits,
             tools,
             max_age: MaxAge::UntilReplaced,
         })
@@ -95,6 +122,8 @@ impl Guest for Tasks {
             let result = match context.tool.name.as_str() {
                 "wait" => wait(&input).await,
                 "cancel" => cancel(&input).await,
+                "yield" => request_yield(&input).await,
+                "withdraw_yield" => withdraw_yield(&input).await,
                 _ => return Ok(error_output("The tool is not available.")),
             };
             match result {
@@ -125,6 +154,29 @@ fn output_stream(
         drop(writer.write_one(output.await.map(ToolEvent::Output)).await);
     }));
     reader
+}
+
+async fn request_yield(input: &str) -> Result<String, Error> {
+    if !parse::<serde_json::Map<String, Value>>(input)?.is_empty() {
+        return Err(Error::Input("Yield takes no arguments.".into()));
+    }
+    tool_calls::request_turn_end("yield".into())
+        .await
+        .map_err(|error| match error.kind {
+            ToolCallsErrorKind::Conflict => Error::Input("Turn request limit reached.".into()),
+            _ => tool_calls_error("failed to request turn completion", &error),
+        })
+}
+
+async fn withdraw_yield(input: &str) -> Result<String, Error> {
+    let input: WithdrawInput = parse(input)?;
+    tool_calls::withdraw_turn_end(input.id)
+        .await
+        .map_err(|error| match error.kind {
+            ToolCallsErrorKind::Conflict => Error::Input("Unknown yield ID for this call.".into()),
+            _ => tool_calls_error("failed to withdraw turn completion", &error),
+        })?;
+    Ok("Yield withdrawn.".into())
 }
 
 async fn wait(input: &str) -> Result<String, Error> {
@@ -326,6 +378,7 @@ fn tool_calls_error(context: &str, error: &ToolCallsError) -> Error {
 fn interrupted(context: &ToolContext) -> ToolOutput {
     error_output(match context.tool.name.as_str() {
         "cancel" => "The cancellation was interrupted. Some tasks may already be stopping.",
+        "yield" | "withdraw_yield" => "The turn was interrupted.",
         _ => "The wait was interrupted.",
     })
 }
@@ -349,7 +402,13 @@ fn tasks_schema() -> Value {
     })
 }
 
-fn metadata(name: &str, title: &str, description: &str, properties: &Value) -> Tool {
+fn metadata(
+    name: &str,
+    title: &str,
+    description: &str,
+    required: &[&str],
+    properties: &Value,
+) -> Tool {
     Tool {
         name: name.into(),
         description: Some(description.into()),
@@ -357,7 +416,7 @@ fn metadata(name: &str, title: &str, description: &str, properties: &Value) -> T
         input_schema: json!({
             "type": "object",
             "properties": properties,
-            "required": ["tasks"],
+            "required": required,
             "additionalProperties": false,
         })
         .to_string(),

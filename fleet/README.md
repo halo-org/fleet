@@ -1525,7 +1525,11 @@ They are not messages and do not add text to the prompt. A provider holding a to
 can distinguish same-turn steering from a new request after an interruption, even when the
 tool result is identical.
 
-A turn end has `type: "turn_end"` and a `reason` of `completed`, `interrupted` or `refused`.
+A turn end has `type: "turn_end"` and a `reason` of `completed`, `tool_requested`,
+`interrupted` or `refused`. A [tool request](#tool-calls) can complete a turn without a
+final model response. Its result immediately precedes the boundary. It produces no
+notification. Neither kind of completion stops outstanding background tasks.
+
 When a provider explicitly declines generation, Fleet records the refusal instead of a model
 response. It discards the preview and runs no tool calls from that generation. A refusal does
 not stall the agent or prevent later messages. For example:
@@ -1546,9 +1550,9 @@ Summaries, older compactions and reduced history need not contain every boundary
 does not infer missing boundaries. Providers that depend on them should preserve the
 suffix they need when compacting.
 
-Rebuild the host and plugins together for the updated `turn-end` and `model-response-chunk`
-WIT variants. Existing records remain readable. Older readers cannot read refusals in
-events or compactions.
+Rebuild the host and plugins together for the updated `turn-end` variant and `tool-calls`
+interface. Existing records remain readable. Older readers may not understand new turn
+ends in events or compactions.
 
 ## Pending messages
 
@@ -1758,7 +1762,27 @@ Approve `"tool_calls": true` in a provider's capabilities and import
 unresolved tool calls, wait for that state to change and interrupt them. The driving call is
 excluded from the pending list but its handles still resolve to it. Access closes once the
 driving call is absent, resolved or being interrupted. Any tool call can use `bind` and
-`detaching`. Without approval, `state`, `wait` and `interrupt` are denied.
+`detaching`. All other operations require approval.
+
+A granted plugin can request a silent end to the turn with `request-turn-end(key)`.
+It receives an opaque string ID, not a guarantee. The [tasks plugin](../fleet-plugin-tasks)
+exposes this as an ordinary tool. Keys are local to an invocation, including the entire
+path of tool access keys and generations. Repeating a key returns its original ID, even
+if withdrawn. Any granted invocation within that driving call can `withdraw-turn-end(id)`
+repeatedly. Unknown IDs and new requests beyond 256 distinct keys per driving call
+return `conflict`. Resolution deletes the IDs and receipts.
+
+Driving call edits survive retries and suspension. Nested calls contribute edits to their
+parent only when their first stored output succeeds. Checkpointing saves local edits with
+the invocation's state. Repeat uncheckpointed local operations on retry. Successful child
+edits survive forgetting the child's receipt, but a failed parent still propagates nothing.
+
+With any request left, Fleet commits `tool_requested` together with a successful result
+only for the sole unresolved blocking call, without an interruption or pending steering.
+After consuming the call's own pending messages, the latest event must still be the model
+response that made the call. Parallel blocking calls therefore never qualify. Async and
+detached calls cannot end the turn. Their outstanding work is fine, but a committed result
+is an intervening event. Unrelated queued messages wait for the next turn as usual.
 
 Task handles let a model name its tool calls. A call binds a handle to itself with `bind`, such
 as a name from its input or an ID it receives from a service. Fleet stores the binding with the
@@ -2182,9 +2206,9 @@ deletion before switching over.
 
 ## Notifications
 
-Fleet sends a Web Push notification to every registered device when an agent completes a turn
-with no queued messages. Interrupted and refused turns, snooze expiry and restoring an agent
-do not notify.
+Fleet sends a Web Push notification to every registered device when a model completes a
+top-level turn with no queued messages. Tool-requested, interrupted and refused turns,
+snooze expiry and restoring an agent do not notify.
 The payload is a [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message)
 message such as
 

@@ -1859,3 +1859,74 @@ fn foreign_tokens_request_a_rebuild() {
         .unwrap_err();
     assert_matches!(error.kind, ModelsErrorKind::InvalidContinuation);
 }
+
+#[test]
+fn tool_end_keeps_the_callback_and_separates_the_next_input() {
+    let mut input = vec![
+        user("once"),
+        held_call("held"),
+        ModelInput::ToolResult(result("held")),
+        ModelInput::TurnEnd(TurnEnd::ToolRequested),
+        user("next"),
+        tool_message("sender"),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    assert_eq!(request["result"]["turnEnd"], "tool_requested");
+    assert_eq!(request["result"]["id"], "held");
+    assert_eq!(request["messages"][0]["text"], "next");
+    assert_eq!(request["messages"][1]["tool"], true);
+    let compact = crate::history::compact("agy:test", "native", None, input.clone()).unwrap();
+    assert_eq!(encode(&context(), &compact).unwrap(), request);
+    input.extend([ModelInput::TurnEnd(TurnEnd::Interrupted), user("fresh")]);
+    let retired = encode(&context(), &input).unwrap();
+    assert_eq!(
+        retired["turnEnd"],
+        json!({"reason": "interrupted", "call": "held"})
+    );
+    assert!(retired["result"].is_null());
+    assert_eq!(retired["messages"], json!([{"text": "fresh", "media": []}]));
+}
+
+#[test]
+#[ignore = "requires Node 24+ and Unix sockets"]
+fn encoded_tool_input_delivers_a_tool_end_once_on_the_next_inference() {
+    with_worker(&["tests/encoded.mjs", "turn"], &context(), |send| {
+        let mut history = vec![user("original")];
+        let ready = send(None, &history).unwrap();
+        let previous = commit(&mut history, ready);
+        let call = send(Some(previous), &[]).unwrap();
+        let previous = commit(&mut history, call);
+        let delta = [
+            ModelInput::ToolResult(result("held")),
+            ModelInput::TurnEnd(TurnEnd::ToolRequested),
+            user("next"),
+            tool_message("sender"),
+        ];
+        for _ in 0..2 {
+            let answer = send(Some(previous.clone()), &delta).unwrap();
+            assert_matches!(answer, Chunk::ResponseEnd(_));
+        }
+    });
+}
+
+#[test]
+fn returning_after_a_tool_ended_turn_preserves_the_callback_identity() {
+    let input = vec![
+        user("first"),
+        held_call("held"),
+        ModelInput::ToolResult(result("held")),
+        ModelInput::TurnEnd(TurnEnd::ToolRequested),
+        user("another task"),
+        foreign_async_call("other"),
+        ModelInput::TurnEnd(TurnEnd::Completed),
+        user("now"),
+    ];
+    let request = encode(&context(), &input).unwrap();
+    let compact = crate::history::compact("agy:test", "native", None, input).unwrap();
+    assert_eq!(encode(&context(), &compact).unwrap(), request);
+    assert_eq!(
+        request["checkpoint"],
+        json!({"tool_requested": {"anchor": "agy:call", "call": "held"}})
+    );
+    assert!(request["result"].is_null());
+}

@@ -13,7 +13,7 @@ use futures_util::future::{self, Either};
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// Access to an agent's own tool calls within a driving tool call.
@@ -28,6 +28,7 @@ pub struct ToolCallAccess {
     call: ToolCallId,
     keys: Vec<(u64, String)>,
     timer: Arc<OnceLock<Registration>>,
+    edits: Option<Arc<Mutex<crate::turn_end::Edits>>>,
 }
 
 type ReadRecords = Records<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>;
@@ -43,6 +44,7 @@ impl Store {
             call,
             keys: Vec::new(),
             timer: Arc::default(),
+            edits: None,
         }
     }
 
@@ -78,11 +80,107 @@ impl Store {
 
 impl ToolCallAccess {
     /// Namespaces operation keys by the generations and keys of the tool access calls leading to
-    /// the caller.
+    /// the caller. This does not bind a nested attempt. Use `ToolAccessScope::tool_calls`
+    /// for nested turn requests and withdrawals.
     #[must_use]
     pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {
         self.keys = keys;
+        self.edits = None;
         self
+    }
+
+    #[cfg(feature = "tool-access")]
+    pub(crate) fn with_edits(mut self, edits: Arc<Mutex<crate::turn_end::Edits>>) -> Self {
+        if !self.keys.is_empty() {
+            self.edits = Some(edits);
+        }
+        self
+    }
+
+    /// Requests completion on successful foreground resolution. The same key always
+    /// returns the same ID within this invocation, including after withdrawal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] after 256 distinct requests and
+    /// [`StoreError::ScopeClosed`] once access closes.
+    pub async fn request_turn_end(&self, key: &str) -> Result<String, StoreError> {
+        use sha2::{Digest as _, Sha256};
+        let key = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&self.keys, key))?)
+        );
+        self.edit_turn_end(move |requests, edits| {
+            let id = requests.request(key, edits.is_some())?;
+            if let Some(edits) = edits {
+                edits.request(id.clone());
+            }
+            Ok(id)
+        })
+        .await
+    }
+
+    /// Withdraws an ID under this driving call. Repeated withdrawals succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] for an unknown ID and
+    /// [`StoreError::ScopeClosed`] once access closes.
+    pub async fn withdraw_turn_end(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_owned();
+        self.edit_turn_end(move |requests, edits| {
+            requests.withdraw(&id, edits.is_some())?;
+            if let Some(edits) = edits {
+                edits.withdraw(id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn edit_turn_end<T: Send + 'static>(
+        &self,
+        edit: impl FnOnce(
+            &mut crate::turn_end::Requests,
+            Option<&mut crate::turn_end::Edits>,
+        ) -> Result<T, StoreError>
+        + Send
+        + 'static,
+    ) -> Result<T, StoreError> {
+        let agent = u128::from(self.agent);
+        let call = self.call.to_string();
+        let path = self.keys.clone();
+        let edits = self.edits.clone();
+        if !path.is_empty() && edits.is_none() {
+            return Err(StoreError::ScopeClosed);
+        }
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_write()?;
+                let mut local = crate::turn_end::Edits::default();
+                let value = {
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    driving_call(&records, &records.agent(agent)?, &call)?;
+                    let key = crate::turn_end::key(agent, &call)?;
+                    let mut requests = records.get(&key)?.unwrap_or_default();
+                    if !path.is_empty() {
+                        crate::turn_end::pending(&records, agent, &call, &path)?;
+                    }
+                    let value = edit(&mut requests, edits.as_ref().map(|_| &mut local))?;
+                    records.put(&key, &requests)?;
+                    value
+                };
+                transaction.commit()?;
+                if let Some(edits) = edits {
+                    edits
+                        .lock()
+                        .expect("turn edits lock is not poisoned")
+                        .merge(local);
+                }
+                Ok(value)
+            })
+            .await
     }
 
     /// Binds a task handle to the driving call.

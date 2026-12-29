@@ -273,6 +273,11 @@ async fn recovery_input(
             ModelInput::Assistant((source, _))
                 if source.provider_id == provider
                     && crate::history::ready_session(before).is_some() => {}
+            ModelInput::TurnEnd(TurnEnd::ToolRequested)
+                if matches!(rest.last(), Some(ModelInput::ToolResult(_))) =>
+            {
+                live.push(item.clone());
+            }
             ModelInput::TurnEnd(_) | ModelInput::Assistant(_) | ModelInput::Compaction(_) => break,
             _ => live.push(item.clone()),
         }
@@ -315,8 +320,15 @@ async fn live_input(
             }
             notices.reverse();
         }
-        let result = callback_result(call.result, call.detached, notices).await?;
-        let (_, after) = after.split_at(1);
+        let mut result = callback_result(call.result, call.detached, notices).await?;
+        let (_, mut after) = after.split_at(1);
+        if let [ModelInput::TurnEnd(TurnEnd::ToolRequested), next @ ..] = after {
+            result
+                .as_object_mut()
+                .expect("callback result is an object")
+                .insert("turnEnd".into(), json!("tool_requested"));
+            after = next;
+        }
         (Some(result), before, after)
     } else {
         (None, current, &[][..])
@@ -452,6 +464,17 @@ fn current_turn<'a>(
         return Ok((None, input));
     };
     let (ended, current) = input.split_at(last.saturating_add(1));
+    // The native task is still holding this callback. Answer it on the next inference,
+    // keeping the Fleet boundary on the result, not on the native session.
+    if let [
+        ModelInput::ToolResult(result),
+        ModelInput::TurnEnd(TurnEnd::ToolRequested),
+    ] = ended
+        && call == Some(result.call_id.as_str())
+        && !result.output.is_error
+    {
+        return Ok((None, input));
+    }
     if ended
         .iter()
         .skip(1)
@@ -459,7 +482,16 @@ fn current_turn<'a>(
     {
         return Err(crate::stall("agy completion without an adjacent response"));
     }
-    let end = if matches!(ended.first(), Some(ModelInput::TurnEnd(TurnEnd::Completed))) {
+    let end = if matches!(ended.first(), Some(ModelInput::TurnEnd(TurnEnd::Completed)))
+        || (call.is_none()
+            && matches!(
+                ended,
+                [
+                    ModelInput::ToolResult(_),
+                    ModelInput::TurnEnd(TurnEnd::ToolRequested),
+                    ..
+                ]
+            )) {
         let text = crate::history::transcript(ended, provider)?;
         Boundary::Completed {
             missed: (text != "[]").then_some(text),

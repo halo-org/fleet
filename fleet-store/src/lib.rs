@@ -36,9 +36,9 @@
 //! paths. File contents live in their own table. Skill records and files are preserved with all
 //! feature sets.
 //!
-//! The `notifications` feature claims notifications for completed turns and stores the devices
-//! that receive them. A notification is recorded in the transaction that completes a turn with no
-//! queued messages, with all feature sets.
+//! The `notifications` feature claims notifications and stores the devices that receive them.
+//! With all feature sets, a model completing a top-level turn with no queued messages records a
+//! notification in the same transaction. Tool-requested completions do not.
 //!
 //! The `subagents` feature provides scoped `fleet_kit::Agents` access. Hosts must run
 //! `Store::reconcile_agent_scopes` on startup and after `Store::agent_scopes_changed` to stop
@@ -97,6 +97,7 @@ mod tool_access;
 mod tool_access_records;
 #[cfg(feature = "tool-calls")]
 mod tool_call_access;
+mod turn_end;
 #[cfg(feature = "usage")]
 mod usage;
 mod usage_records;

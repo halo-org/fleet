@@ -689,6 +689,8 @@ pub struct Compaction {
 pub enum TurnEnd {
     /// The agent finished responding.
     Completed,
+    /// A tool finished the turn. Its result immediately precedes this event.
+    ToolRequested,
     /// The turn was interrupted.
     Interrupted,
     /// The model provider refused to generate a response.

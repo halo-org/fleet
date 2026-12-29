@@ -1645,3 +1645,45 @@ test('missing callbacks and uncertain delivery alone never authorize a new sessi
   assert.equal(readFileSync(`${key}.json`, 'utf8'), journal);
   assert.deepEqual(prompts, []);
 });
+
+for (const mode of ['lost', 'media']) {
+  test(`a tool-ended turn with ${mode} starts once with the new input, not the old task`, async t => {
+    const { send, delta, socket, prompts } = await callback(t);
+    socket.writable = mode !== 'lost';
+    const media = mode === 'media' ? [{ type: 'image', data: 'NEW' }] : [];
+    const messages = [{ text: 'next', media }];
+    const result = { ...delta.result, turnEnd: 'tool_requested' };
+    const request = { ...delta, result, messages };
+    assert.equal((await send(request)).type, 'invalid_continuation');
+    const replay = { ...request, history: '[{"user":"original"},"tool_activity"]' };
+    const ready = await send(replay);
+    assert.equal(ready.type, 'ready');
+    assert.deepEqual(await send(request), ready);
+    assert.deepEqual(prompts, []);
+    const next = { checkpoint: { native: ready.token } };
+    const answer = await send(next);
+    assert.equal(answer.type, 'segment');
+    assert.deepEqual(await send(next), answer);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /^The previous Fleet turn ended successfully.*Do not resume it/);
+    assert.match(prompts[0], /receipt/);
+    assert.ok(prompts[0].endsWith('\n\nnext'));
+    assert.deepEqual(Job.prototype.advance.mock.calls.at(-1).arguments[1].at(-1).media, media);
+  });
+}
+
+test('a foreign answer retires only the matching tool-ended callback', async t => {
+  const { send, delta, prompts } = await callback(t);
+  const request = call => ({
+    checkpoint: { tool_requested: { anchor: delta.checkpoint.native, call } },
+    history: '[{"user":"first"},"tool_activity",{"assistant":"foreign answer"}]',
+    turnEnd: completed, messages: [message('next')],
+  });
+  assert.equal((await send(request('wrong'))).type, 'stall');
+  const ready = await send(request('held'));
+  assert.equal(ready.type, 'ready');
+  assert.equal((await send({ checkpoint: { native: ready.token } })).type, 'segment');
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /foreign answer/);
+  assert.doesNotMatch(prompts[0], /receipt/);
+});

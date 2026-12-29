@@ -175,6 +175,7 @@ pub struct ToolDetach {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnEnd {
     Completed,
+    ToolRequested,
     Interrupted,
     Refused(ModelRefusal),
 }
@@ -786,6 +787,7 @@ impl From<fleet_core::TurnEnd> for TurnEnd {
     fn from(value: fleet_core::TurnEnd) -> Self {
         match value {
             fleet_core::TurnEnd::Completed => Self::Completed,
+            fleet_core::TurnEnd::ToolRequested => Self::ToolRequested,
             fleet_core::TurnEnd::Interrupted => Self::Interrupted,
             fleet_core::TurnEnd::Refused(refusal) => Self::Refused(refusal.into()),
         }
@@ -796,6 +798,7 @@ impl From<TurnEnd> for fleet_core::TurnEnd {
     fn from(value: TurnEnd) -> Self {
         match value {
             TurnEnd::Completed => Self::Completed,
+            TurnEnd::ToolRequested => Self::ToolRequested,
             TurnEnd::Interrupted => Self::Interrupted,
             TurnEnd::Refused(refusal) => Self::Refused(fleet_core::ModelRefusal {
                 message: refusal.message,

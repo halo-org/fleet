@@ -171,7 +171,9 @@ impl Guest for ClaudeCode {
         input.retain(|item| {
             !matches!(
                 item,
-                ModelInput::TurnEnd(TurnEnd::Completed | TurnEnd::Interrupted)
+                ModelInput::TurnEnd(
+                    TurnEnd::Completed | TurnEnd::ToolRequested | TurnEnd::Interrupted
+                )
             )
         });
         let latest = if input

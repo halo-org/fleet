@@ -20,6 +20,8 @@ pub struct Receipt {
     pub request: [u8; 32],
     pub generation: u64,
     pub output: Option<data::ToolOutput>,
+    #[serde(default, skip_serializing_if = "crate::turn_end::Edits::is_empty")]
+    pub turn_end: crate::turn_end::Edits,
     /// The key, tool and input needed to interrupt an unfinished invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<data::ToolCall>,

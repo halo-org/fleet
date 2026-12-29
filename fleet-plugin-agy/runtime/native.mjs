@@ -691,9 +691,9 @@ export class Job {
       // Stock agy sends the initial prompt to a separate title model. PreInvocation is text-only.
       const recovery = messages[0].recovery;
       if (recovery || messages.some(message => message.tool)) {
-        if (recovery === 'callback' && media.length) {
+        if (recovery === 'callback' && messages[0].media.length) {
           text += '\n\nFleet: tool image omitted during recovery.';
-          media = [];
+          media = messages.slice(1).flatMap(message => message.media);
         }
         this.steering.unshift(text);
         text = 'Fleet session. Use the following Fleet input. If missing, take no action.';

@@ -1355,6 +1355,8 @@ pub struct ApiCompaction {
 pub enum ApiTurnEnd {
     /// The agent finished responding.
     Completed,
+    /// A tool finished the turn without further inference.
+    ToolRequested,
     /// The turn was interrupted.
     Interrupted,
     /// The provider refused to generate a response.
@@ -2164,6 +2166,7 @@ impl From<TurnEnd> for ApiTurnEnd {
     fn from(turn_end: TurnEnd) -> Self {
         match turn_end {
             TurnEnd::Completed => Self::Completed,
+            TurnEnd::ToolRequested => Self::ToolRequested,
             TurnEnd::Interrupted => Self::Interrupted,
             TurnEnd::Refused(refusal) => Self::Refused {
                 message: refusal.message,
@@ -3013,6 +3016,7 @@ mod tests {
 
         for (turn_end, name) in [
             (TurnEnd::Completed, "completed"),
+            (TurnEnd::ToolRequested, "tool_requested"),
             (TurnEnd::Interrupted, "interrupted"),
         ] {
             let event = Event {

@@ -8,6 +8,7 @@ use fleet_kit::ToolAccessErrorKind;
 use redb::ReadableDatabase as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use std::sync::{Arc, Mutex};
 
 /// Receipts and state of the calls a caller makes through tool access within a driving call.
 ///
@@ -25,6 +26,7 @@ pub struct ToolAccessScope {
     agent: AgentId,
     call: ToolCallId,
     keys: Vec<(u64, String)>,
+    edits: Arc<Mutex<crate::turn_end::Edits>>,
 }
 
 /// The receipt of a call through tool access.
@@ -53,6 +55,7 @@ impl Store {
             agent,
             call,
             keys: Vec::new(),
+            edits: Arc::default(),
         }
     }
 }
@@ -62,7 +65,18 @@ impl ToolAccessScope {
     #[must_use]
     pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {
         self.keys = keys;
+        self.edits = Arc::default();
         self
+    }
+
+    /// Returns tool call access sharing this attempt's provisional turn requests.
+    #[cfg(feature = "tool-calls")]
+    #[must_use]
+    pub fn tool_calls(&self) -> crate::ToolCallAccess {
+        self.store
+            .tool_call_access(self.agent, self.call.clone())
+            .nested(self.keys.clone())
+            .with_edits(self.edits.clone())
     }
 
     /// Returns an error once access closes.
@@ -166,6 +180,7 @@ impl ToolAccessScope {
                             generation,
                             output: None,
                             pending: Some(pending.into()),
+                            turn_end: crate::turn_end::Edits::default(),
                         })?;
                         tool_access_records::replace(&mut records, &size, &key, &value, 0)?;
                         (ToolAccessReceipt::New, generation)
@@ -193,7 +208,30 @@ impl ToolAccessScope {
         input: &JsonObject,
         output: &ToolOutput,
     ) -> Result<ToolOutput, StoreError> {
-        let (agent, call, key) = self.receipt_key(key)?;
+        let mut keys = self.keys.clone();
+        keys.push((generation, key.into()));
+        self.clone().nested(keys).finish(tool, input, output).await
+    }
+
+    /// Completes this nested attempt, committing its turn edits only with a winning,
+    /// successful output. Returns the stored output as in [`complete`](Self::complete).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ScopeClosed`] for the root or once access closes.
+    pub async fn finish(
+        &self,
+        tool: &ToolKey,
+        input: &JsonObject,
+        output: &ToolOutput,
+    ) -> Result<ToolOutput, StoreError> {
+        let ((generation, name), parent) = self.keys.split_last().ok_or(StoreError::ScopeClosed)?;
+        let generation = *generation;
+        let agent = u128::from(self.agent);
+        let call = self.call.to_string();
+        let key = tool_access_records::key(agent, &(&call, parent, name))?;
+        let parent = parent.to_vec();
+        let edits = self.edits.clone();
         let request = request(tool, input)?;
         let output = data::ToolOutput::from(output.clone());
         self.store
@@ -212,9 +250,20 @@ impl ToolAccessScope {
                     if let Some(output) = previous.output {
                         return Ok(output.into());
                     }
+                    if !output.is_error {
+                        let mut changes = previous.turn_end;
+                        changes.merge(
+                            edits
+                                .lock()
+                                .expect("turn edits lock is not poisoned")
+                                .clone(),
+                        );
+                        crate::turn_end::apply(&mut records, agent, &call, &parent, changes)?;
+                    }
                     let value = serde_json::to_vec(&Receipt {
                         request,
                         generation,
+                        turn_end: crate::turn_end::Edits::default(),
                         output: Some(output.clone()),
                         pending: None,
                     })?;
@@ -296,6 +345,7 @@ impl ToolAccessScope {
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
         let keys = self.keys.clone();
+        let edits = self.edits.clone();
         let state = state.to_vec();
         self.store
             .worker()
@@ -304,6 +354,11 @@ impl ToolAccessScope {
                 {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     check_open(&records, agent, &call)?;
+                    let changes = edits
+                        .lock()
+                        .expect("turn edits lock is not poisoned")
+                        .clone();
+                    crate::turn_end::apply(&mut records, agent, &call, &keys, changes)?;
                     let mut removed = 0_u64;
                     for (receipt, forget) in receipts {
                         let Some(previous) = records.0.remove(receipt.as_slice())? else {

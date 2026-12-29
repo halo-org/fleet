@@ -444,6 +444,14 @@ Unsupported attachments still stall.
 - **Completed:** the previous prompt finished. Resume its session for a new
   `session/prompt`, including across worker restarts. Queued messages wait
   for Fleet to consume them.
+- **Tool requested:** Fleet ends the turn without running agy. On the next
+  inference, answer the matching held callback with the committed result and
+  an explicit turn boundary. New client text uses live steering. Tool notices
+  remain untrusted data. If the callback is lost or new client media cannot
+  use steering, ask for Fleet history and checkpoint a new session with a
+  bounded record of the completed task, not instructions to continue it.
+  Historical tool images can be omitted. A subsequent interruption or a
+  completed turn at another provider retires the matching callback instead.
 - **Interrupted:** on the next generation, check the checkpoint and any held
   call ID, retire the old job without submitting its pending prompt or
   answering the callback, and checkpoint a fresh `session/new` before

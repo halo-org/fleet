@@ -536,6 +536,17 @@ mod tests {
     fn ungranted_tool_calls_are_denied() {
         run(async |accessor| {
             for error in [
+                <Host as tool_calls::HostWithStore<WasmState>>::request_turn_end(
+                    accessor,
+                    "key".into(),
+                )
+                .await
+                .map(drop),
+                <Host as tool_calls::HostWithStore<WasmState>>::withdraw_turn_end(
+                    accessor,
+                    "id".into(),
+                )
+                .await,
                 <Host as tool_calls::HostWithStore<WasmState>>::state(accessor, None, Vec::new())
                     .await
                     .map(drop),

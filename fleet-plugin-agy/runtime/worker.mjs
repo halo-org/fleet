@@ -131,7 +131,9 @@ function resumeTask(history, tool, call, result, messages, handoff, fork) {
   contexts.push(clients, null);
   for (const context of contexts) {
     let task;
-    if (clients.length && context) {
+    if (result.turnEnd === 'tool_requested') {
+      task = 'The previous Fleet turn ended successfully with this result. Do not resume it. Use only the new input.';
+    } else if (clients.length && context) {
       task = 'Continue the current Fleet task within the current client instructions. Later corrections take precedence. ' +
         'Resolve references like “Continue” from prior client goals and progress only when unambiguous.';
     } else if (messages.some(message => !message.tool)) {
@@ -307,7 +309,8 @@ async function step(key, request, preview, unavailable = false) {
   const { interrupts = 0, recovery, lineage, handoff, ...input } = request;
   const { history, legacy, checkpoint, ...delta } = input;
   const interrupted = checkpoint?.interrupted;
-  const earlier = checkpoint?.earlier ?? interrupted?.anchor;
+  const completedCall = checkpoint?.tool_requested;
+  const earlier = checkpoint?.earlier ?? interrupted?.anchor ?? completedCall?.anchor;
   delta.token = checkpoint?.native ?? earlier ?? null;
   const { context, turnEnd, messages, result } = delta;
   const root = resolve(key);
@@ -337,6 +340,8 @@ async function step(key, request, preview, unavailable = false) {
   const retry = (state?.request === id || state?.resultRequest === id) && count === interrupts;
   checkJournal(state, job);
   const call = previous?.call;
+  const ended = result?.turnEnd === 'tool_requested';
+  const restart = ended && messages.some(message => message.media.length);
   const lost = call && !job?.holding(call);
   const edited = call && changed;
   if (job && (lost || (job.stopped && !(job.failed instanceof Stall)))) {
@@ -429,6 +434,10 @@ async function step(key, request, preview, unavailable = false) {
   const uncommitted = pending || (previous && previous.type !== 'ready' && previous.token !== token);
   if (previous?.type === 'reset' && retry && !required) return reset(previous.reason, previous.token);
   if (summary && (previous || pending)) return { type: 'invalid_compaction' };
+  if (completedCall) {
+    check(earlier && turnEnd && history && !result && messages.length && completedCall.call,
+      'incomplete history after a tool-ended agy turn');
+  }
   if (interrupted && !earlierCall) {
     check(turnEnd && !result && !interrupted.call && (interrupted.completed || uncommitted || supersede),
       'cannot switch back to unfinished agy work');
@@ -471,16 +480,19 @@ async function step(key, request, preview, unavailable = false) {
     }
   } else if (!supersede) {
     session = state.session ?? null;
-    check(!call || !turnEnd || interruptedTurn, 'agy callback with mismatched request');
+    check(!call || !turnEnd || interruptedTurn || completedCall, 'agy callback with mismatched request');
     check(previous.token === token, 'stale or divergent agy request');
     if (call && !turnEnd) {
       check(result?.id === call.id, 'missing or mismatched Fleet result');
-      check(messages.every(message => !message.media.length), 'agy steering only supports text');
+      check(restart || messages.every(message => !message.media.length), 'agy steering only supports text');
       if (state.callbackRequest !== undefined) {
         check(state.callbackRequest === digest({ result, messages }), 'divergent agy callback result');
       }
     }
-    if (edited) {
+    if (completedCall) {
+      check(!changed && call?.id === completedCall.call, 'mismatched completed agy callback');
+      session = null;
+    } else if (edited) {
       check(!state.unverified && !state.opening && state.replaces && Number.isSafeInteger(state.interrupts) &&
         checkpoint?.native === token && /^agy:[0-9a-f]{64}$/.test(token) && /^[0-9a-f]{32}$/.test(call.id) &&
         (turnEnd ? turnEnd.call === call.id : interrupts === 0),
@@ -514,10 +526,10 @@ async function step(key, request, preview, unavailable = false) {
     } else if (previous.type === 'ready' || call) {
       check(!turnEnd, 'unexpected end of active agy task');
       if (call) {
-        if (lost) {
+        if (lost || restart) {
           const tool = context.tools.find(tool => tool.index === call.index);
           check(tool, 'unknown agy callback tool');
-          const candidate = !unavailable && canFork(context) && state.nativeCall;
+          const candidate = !ended && !unavailable && canFork(context) && state.nativeCall;
           if (candidate) {
             checkPending(key);
             check(!state.opening && state.callbackProof && state.replaces && interrupts === 0 &&
@@ -677,8 +689,9 @@ async function step(key, request, preview, unavailable = false) {
           if (!tool) job.steering.push(text);
         }
         if (initial) initial = initial.concat(notices);
-        else if (notices.length) {
-          const text = [result.text, ...notices.map(message => message.text)].join('\n\n');
+        else if (notices.length || ended) {
+          const boundary = ended ? ['Fleet turn ended. Do not resume it or repeat actions. Subsequent input is a new turn.'] : [];
+          const text = [result.text, ...boundary, ...notices.map(message => message.text)].join('\n\n');
           reply = { ...result, text };
         }
       }
