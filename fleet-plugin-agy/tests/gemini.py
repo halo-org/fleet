@@ -306,11 +306,24 @@ def check_task_guidance(request, legacy):
     assert "ask instead of relaunching" in system
 
 
-def edited(number, request, receipts):
+def edited(number, request, receipts, additive):
+    added = additive and number > 3
+    tools = [f for t in request['tools'] for f in t['functionDeclarations']]
+    names = [f['name'] for f in tools]
+    assert names.count('search_web') == 1
+    expected = ['cube', 'square'] if added else ['square']
+    assert sorted(name for name in names if name.startswith('mcp_')) == ['mcp_fleet_' + name for name in expected]
+    for name in expected:
+        tool = tools[names.index('mcp_fleet_' + name)]
+        assert tool['description'].endswith(name.capitalize() + ' an integer')
+        schema = tool['parametersJsonSchema']
+        assert schema['properties']['n']['type'] == 'integer' and set(schema['required']) == {'n', 'toolSummary'}
     system = str(request['systemInstruction'])
     body = str(request['contents'])
     policies = ['OLD_POLICY', 'NEW_POLICY', 'LAST_POLICY']
     expected = policies[0 if number <= 3 else 1 if number <= 5 else 2]
+    if additive:
+        expected = 'OLD_POLICY' if number <= 7 else 'LAST_POLICY'
     assert system.count(expected) == 1 and expected not in body
     assert all(policy not in str(request) for policy in policies if policy != expected)
     assert 'UNSUBMITTED_POLICY' not in str(request)
@@ -320,7 +333,7 @@ def edited(number, request, receipts):
         return {'functionCall': {'name': 'mcp_fleet_square', 'id': 'gem-1', 'args': {'n': 6, 'toolSummary': 'Square'}}}
     results = [part['functionResponse'] for item in request['contents'] for part in item['parts']
                if 'functionResponse' in part]
-    assert len(results) == (1 if number == 2 else 2)
+    assert len(results) == (min(number - 2, 4) if added else min(number - 1, 2))
     assert results[0]['name'] == 'mcp_fleet_square' and results[0]['id'] == 'gem-1'
     receipt = results[0]['response']['output']
     assert 'PRIVATE_DATABASE_MARK' in receipt and body.count('PRIVATE_DATABASE_MARK') == 1
@@ -331,6 +344,16 @@ def edited(number, request, receipts):
     assert results[1]['name'] == 'search_web' and results[1]['id'] == 'query-1'
     output = results[1]['response']['output']
     assert 'Mock summary' in output and CITATION in output and body.count('Mock summary') == 1
+    if added:
+        assert body.count('PRIOR_ANSWER') == body.count('FOLLOW_UP') == 1
+        for i, (name, n, marker) in enumerate([('cube', 3, 'CUBE_RESULT_27'), ('square', 8, 'SQUARE_RESULT_64')], 4):
+            tool, call = 'mcp_fleet_' + name, f'gem-{i - 2}'
+            if number == i:
+                return {'functionCall': {'name': tool, 'id': call, 'args': {'n': n, 'toolSummary': name}}}
+            result = results[i - 2]
+            assert result['id'] == call and result['name'] == tool
+            assert marker in result['response']['output'] and body.count(marker) == 1
+        number -= 2
     answers = ['PRIOR_ANSWER', 'NEW_ANSWER', 'MORE_ANSWER', 'LAST_ANSWER']
     for i, prompt in enumerate(['FOLLOW_UP', 'CONTINUE_MARK', 'LAST_MARK'], 3):
         assert body.count(prompt) == body.count(answers[i - 3]) == int(number > i)
@@ -380,6 +403,7 @@ def native_tools(number, request, case):
 async def run(case, neon=False, native=False, cancel=False, fork_search=None):
     print('Case:', case, 'native:', native, 'cancel:', cancel, 'fork search:', fork_search)
     fork = native and case == 'cold'
+    edit = case in ('edit', 'add')
     count = titles = 0
     searches = []
     receipts = set()
@@ -420,8 +444,8 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                     assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
                 check_task_guidance(request, legacy=case == "parallel" and count < 4)
-                if case == 'edit':
-                    part = edited(count, request, receipts)
+                if edit:
+                    part = edited(count, request, receipts, case == 'add')
                 elif case in NATIVE_TOOLS:
                     part = native_tools(count, request, case)
                 elif case == "denied":
@@ -454,7 +478,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                 assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
                 assert 'Mock summary' not in str(request) and CITATION not in str(request)
                 assert "conversation title generator" in str(request["systemInstruction"])
-                if case == 'edit':
+                if edit:
                     assert 'ORIGINAL_GOAL' in str(request) and 'PRIOR_ANSWER' not in str(request)
                 elif 'Fleet session.' in str(request["contents"]):
                     check_media(request, [])
@@ -530,7 +554,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
     if fork_search:
         env['FORK_SEARCH'] = fork_search
     async with await asyncio.start_server(gemini, "127.0.0.1", 39192):
-        if case == 'edit':
+        if edit:
             test = await asyncio.create_subprocess_exec(LAB / 'bin/node', LAB / 'tests/completed.mjs', cwd=root, env=env)
         else:
             test = await asyncio.create_subprocess_exec(
@@ -544,8 +568,9 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
-        if case == 'edit':
-            assert searches == ['squares'] and titles == 1 and count == 6 and len(receipts) == 1
+        if edit:
+            assert searches == ['squares'] and titles == 1 and len(receipts) == 1
+            assert count == (8 if case == 'add' else 6)
             first, child, resumed, last = [session for session, _ in prompts]
             assert child == resumed and len({first, child, last}) == 3
             assert (home / 'fork').read_text().splitlines() == [first, child, child]
@@ -575,6 +600,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
 
 if (LAB / 'native').exists():
     asyncio.run(run('edit', neon=True, native=True, fork_search='prior'))
+    asyncio.run(run('add', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='after'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='prior', cancel=True))

@@ -9,6 +9,7 @@ import { frames, packet } from '../runtime/io.mjs';
 const read = name => readFileSync(`/run/lab/runtime/${name}`, 'utf8');
 const files = ['worker.mjs', 'native.mjs', 'io.mjs', 'relay.mjs'];
 const bundle = Object.fromEntries(files.map(name => [name, read(name)]));
+const additive = process.env.CASE === 'add';
 const context = {
   agent: 'test', provider: 'probe', model: 'gemini-4-neon', thoughtLevel: 'xhigh',
   nativeCallbacks: true, webSearch: true, role: '{}', system: 'SYSTEM_MARK OLD_POLICY',
@@ -48,19 +49,40 @@ let worker = await launch();
 try {
   const first = await worker.send('ready', null, '/plan ORIGINAL_GOAL');
   const held = await worker.send('segment', first.token);
+  assert.equal(held.call.index, 0);
   assert.deepEqual(held.call.input, { n: 6 });
   const completed = await worker.send('segment', held.token, null, {
     id: held.call.id, text: 'PRIVATE_DATABASE_MARK' + 'x'.repeat(12000), error: false, detached: false, media: [],
   });
   assert.deepEqual(completed.blocks, [{ type: 'search', id: 'query-1', input: { query: 'squares' } },
     { type: 'text', text: 'PRIOR_ANSWER' }]);
-  context.system = 'SYSTEM_MARK NEW_POLICY';
+  if (additive) {
+    const [square] = context.tools;
+    context.tools = [
+      { index: 0, key: ['cube'], mcp: { ...square.mcp, name: 'cube', description: 'Cube an integer' } },
+      { ...square, index: 1 },
+    ];
+  } else context.system = 'SYSTEM_MARK NEW_POLICY';
   const child = await worker.send('ready', completed.token, 'FOLLOW_UP');
   assert.notEqual(child.session, first.session);
   assert.deepEqual(await worker.send('ready', completed.token, 'FOLLOW_UP'), child);
   await worker.stop();
   worker = await launch();
-  const answer = await worker.send('segment', child.token);
+  let answer = await worker.send('segment', child.token);
+  if (additive) {
+    const ids = new Set([held.call.id]);
+    for (const [index, n, text] of [[0, 3, 'CUBE_RESULT_27'], [1, 8, 'SQUARE_RESULT_64']]) {
+      assert.deepEqual(answer.blocks, []);
+      assert.equal(answer.call.index, index);
+      assert.deepEqual(answer.call.input, { n });
+      assert.ok(!ids.has(answer.call.id));
+      ids.add(answer.call.id);
+      answer = await worker.send('segment', answer.token, null, {
+        id: answer.call.id, text, error: false, detached: false, media: [],
+      });
+    }
+  }
+  assert.ok(!answer.call);
   assert.deepEqual(answer.blocks, [{ type: 'text', text: 'NEW_ANSWER' }]);
   const next = await worker.send('segment', answer.token, 'CONTINUE_MARK');
   assert.deepEqual(next.blocks, [{ type: 'text', text: 'MORE_ANSWER' }]);

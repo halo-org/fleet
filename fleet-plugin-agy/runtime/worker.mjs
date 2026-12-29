@@ -18,6 +18,46 @@ function compatibility({ system, ...rest }) {
   return digest(['acp', rest]);
 }
 
+function catalog({ tools, ...rest }) {
+  const names = new Set();
+  const keys = new Set();
+  let last = -1;
+  const fingerprints = tools.map(({ index, ...tool }) => {
+    const name = tool.mcp.name;
+    const key = canonical(tool.key);
+    check(Number.isSafeInteger(index) && index > last && !names.has(name) && !keys.has(key),
+      'ambiguous agy tool catalog');
+    last = index;
+    names.add(name);
+    keys.add(key);
+    return digest(tool);
+  });
+  return { nonTools: digest(['acp', rest]), fingerprints };
+}
+
+function addsTools(before, after) {
+  if (before.nonTools !== after.nonTools || before.fingerprints.length >= after.fingerprints.length) return false;
+  let matched = 0;
+  for (const tool of after.fingerprints) {
+    if (tool === before.fingerprints[matched]) matched++;
+  }
+  return matched === before.fingerprints.length;
+}
+
+function completedFork(state, context, target) {
+  if (!target) return;
+  const fork = { source: state.session, completed: state.completionProof, ...state.completed };
+  if (fork.compatibility === compatibility(context)) return fork;
+  if (fork.catalog && addsTools(fork.catalog, target)) return { ...fork, target };
+}
+
+function readyFork(fork, context, target, changed) {
+  if (!target) return;
+  if (!fork.target) return fork.compatibility === compatibility(context) ? fork : undefined;
+  if (!addsTools(fork.catalog, target)) return;
+  if (changed ? addsTools(fork.target, target) : equal(fork.target, target)) return { ...fork, target };
+}
+
 function confirmed(key, token, allowMissing = true) {
   const receipt = `${key}.delivery`;
   const last = lstatSync(receipt, { throwIfNoEntry: false });
@@ -329,6 +369,7 @@ async function step(key, request, preview, unavailable = false) {
   const { context, turnEnd, messages, result } = delta;
   const root = resolve(key);
   const scope = digest(['acp', context]);
+  const currentCatalog = canEdit(context) ? catalog(context) : null;
   const id = digest(history ? input : delta);
   for (const { text } of messages) {
     check(text.trim(), 'empty agy input');
@@ -616,17 +657,14 @@ async function step(key, request, preview, unavailable = false) {
     } else {
       check(turnEnd?.reason === 'completed' && !job && !result, 'expected a new agy task');
       if (!messages.length) return reset();
-      if (changed && direct && !unavailable && state.completed && canEdit(context) &&
-        state.completed.compatibility === compatibility(context)) {
-        fork = { source: session, completed: state.completionProof, ...state.completed };
-      }
+      if (changed && direct && !unavailable && state.completed) fork = completedFork(state, context, currentCatalog);
       if (changed || unavailable || (rebuilding && rebuild.token === token)) session = null;
     }
   }
   if (edit && !retireEdit) check(fork?.completed && !session && token === edit.token, 'unverified pending agy edit');
   if (fork?.completed) {
-    check(canEdit(context) && fork.compatibility === compatibility(context) && !unavailable,
-      'incompatible agy edit checkpoint');
+    if (state.fork) fork = readyFork(fork, context, currentCatalog, changed);
+    check(fork && !unavailable, 'incompatible agy edit checkpoint');
     branch = state.editBranch;
   }
   if (!session) {
@@ -787,7 +825,8 @@ async function step(key, request, preview, unavailable = false) {
     if (response.type === 'segment' && !response.call && job.transcript?.role === 'assistant' && !interrupts &&
       !state.unverified) {
       state.completed = {
-        compatibility: compatibility(context), trace: job.transcript.finish(), level: job.level, model: job.hookModel,
+        compatibility: compatibility(context), catalog: currentCatalog,
+        trace: job.transcript.finish(), level: job.level, model: job.hookModel,
       };
       state.completionProof = completionProof(state);
     }
