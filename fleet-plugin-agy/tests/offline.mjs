@@ -62,7 +62,7 @@ childProcess.spawn = (cli, args, options) => {
       assert.equal(params.cwd, options.cwd);
       assert.deepEqual(params._meta.antigravity.eagerMcpServers, native ? undefined : ['fleet']);
       assert.deepEqual(params.mcpServers.map(s => s.name), native ? [] : ['fleet']);
-      if (method === 'session/fork') writeFileSync('../fork', params.sessionId);
+      if (method === 'session/fork') appendFileSync('../fork', params.sessionId + '\n');
     }
     if (method === 'session/new' && process.env.CASE === 'parallel') {
       // Resume a session created before Fleet appended task guidance.

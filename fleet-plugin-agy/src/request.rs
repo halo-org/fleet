@@ -117,6 +117,19 @@ pub async fn encode(
         "recovery": recovery,
         "lineage": lineage,
     });
+    if native_callbacks
+        && native
+        && matches!(delta, [ModelInput::TurnEnd(TurnEnd::Completed), rest @ ..] if rest.len() == current.len())
+    {
+        request
+            .as_object_mut()
+            .expect("agy request is an object")
+            .insert("directCompletion".into(), Value::Bool(true));
+    }
+    serialize(request)
+}
+
+fn serialize(mut request: Value) -> Result<Vec<u8>, ModelsError> {
     let mut bytes = request.to_string().into_bytes();
     // Optional evidence must not crowd out a request for an unchanged session.
     if bytes.len() > LIMIT {
@@ -128,8 +141,9 @@ pub async fn encode(
     }
     if bytes.len() > LIMIT {
         let fields = request.as_object_mut().expect("agy request is an object");
+        fields.remove("directCompletion");
         fields.remove("lineage");
-        if end.is_some() {
+        if fields.get("turnEnd").is_some_and(|end| !end.is_null()) {
             fields.insert("recovery".into(), Value::Null);
         }
         bytes = request.to_string().into_bytes();

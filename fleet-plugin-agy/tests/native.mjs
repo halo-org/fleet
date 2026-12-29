@@ -181,6 +181,53 @@ test('a fork needs a unique failed tail without later activity or an arbitrary t
   assert.throws(() => job.replay(tail), /duplicate/);
 });
 
+test('a completed fork checks historical MCP without dispatch and accepts only new call IDs', () => {
+  const job = new Job('.', { ...neon, tools: [{ index: 1, mcp: { name: 'write' } }] });
+  job.session = randomUUID();
+  const root = { conversationId: job.session, rootConversationId: job.session, modelName: 'gemini-4-neon-xhigh' };
+  job.fork = { completed: 'proof', model: root.modelName };
+  const call = { ...tail, toolCallId: 'done', status: 'completed', rawOutput: 'PRIVATE',
+    content: [{ type: 'content', content: { type: 'text', text: 'PRIVATE' } }] };
+  for (const change of [{ status: 'failed' }, { status: 'in_progress' }, { name: 'run_command' },
+    { rawInput: {} }, { rawOutput: 'different' }]) {
+    assert.throws(() => job.replay({ ...call, toolCallId: randomUUID(), ...change }), /unverified agy Fleet/);
+  }
+  job.replay(call);
+  job.replay(priorSearch);
+  assert.equal(job.events.readableLength, 0);
+  assert.ok(!job.pending);
+  job.prompted = true;
+  job.hook({ ...root, hookEventName: 'PreInvocation', invocationNum: 0 });
+  const guard = (id, name, args) => job.hook({ ...root, hookEventName: 'PreToolUse', toolCall: { id, name, args } });
+  assert.throws(() => guard('prior', 'search_web', query), /duplicate/);
+  const fresh = { ...call, status: 'in_progress' };
+  assert.throws(() => job.observe(fresh), /duplicate/);
+  job.observe({ ...fresh, toolCallId: 'fresh' });
+  guard('fresh', tail.name, writeArgs);
+  const params = { name: 'write', arguments: { n: 7 }, _meta: {
+    'antigravity.google/conversation_id': job.session,
+    'antigravity.google/root_conversation_id': job.session,
+  } };
+  job.mcp({ id: 1, method: 'tools/call', params }, {});
+  assert.deepEqual(job.pending.call.input, { n: 7 });
+});
+
+test('a native empty MCP result must be empty on both completion and replay', () => {
+  const context = { ...neon, tools: [{ mcp: { name: 'write' } }] };
+  const terminal = { ...tail, status: 'completed' };
+  const live = empty => {
+    const job = new Job('.', context);
+    job.announced = { id: tail.toolCallId, name: tail.name, args: tail.args, expectedStatus: 'completed', empty };
+    job.observe({ ...terminal, sessionUpdate: 'tool_call_update' });
+    return job.transcript;
+  };
+  const loaded = new Job('.', context);
+  loaded.fork = { completed: 'proof' };
+  loaded.replay(terminal);
+  assert.equal(live(true).finish(), loaded.transcript.finish());
+  assert.equal(live(false), null);
+});
+
 test('a fork recognizes the one-hour Fleet timeout and earlier timeout formats', () => {
   for (const duration of ['1h0m0s', '10m0s', '2s']) {
     const job = new Job('.', { nativeCallbacks: true, tools: [] });

@@ -27,8 +27,8 @@ cp "$binary" "$lab/test"
 cp target/wasm32-unknown-unknown/release/fleet_plugin_{host,agy}.wasm "$lab/"
 cp fleet-store/tests/fixtures/{image.png,audio.wav,video.mp4} fleet-plugin-agy/tests/{gemini.py,offline.mjs} "$lab/"
 mkdir "$lab/runtime" "$lab/tests"
-cp fleet-plugin-agy/runtime/{native,io}.mjs "$lab/runtime/"
-cp fleet-plugin-agy/tests/login.mjs "$lab/tests/"
+cp fleet-plugin-agy/runtime/* "$lab/runtime/"
+cp fleet-plugin-agy/tests/{login,completed}.mjs "$lab/tests/"
 cd "$lab"
 env -i PATH=/usr/bin:/usr/sbin:/bin unshare -Urnmpf --kill-child bash -eu -c '
     ip link set lo up

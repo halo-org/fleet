@@ -256,6 +256,32 @@ fn interruption_separates_a_new_prompt_from_the_same_callback_delta() {
 }
 
 #[test]
+fn only_an_adjacent_completion_can_authorize_a_prompt_edit() {
+    let request = |delta: &[ModelInput]| {
+        let previous = ModelContinuation {
+            token: "agy:checkpoint".into(),
+            provenance: provenance(),
+        };
+        let bytes = crate::request::encode(&context(), "agy:test", true, Some(previous), delta)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let completed = ModelInput::TurnEnd(TurnEnd::Completed);
+    let next = request(&[completed.clone(), user("next")]);
+    let interrupted = request(&[
+        completed,
+        ModelInput::TurnEnd(TurnEnd::Interrupted),
+        user("next"),
+    ]);
+
+    assert_eq!(next["turnEnd"], interrupted["turnEnd"]);
+    assert_eq!(next["directCompletion"], true);
+    assert!(interrupted.get("directCompletion").is_none());
+}
+
+#[test]
 fn only_the_active_turn_needs_its_attachments() {
     let file = ContentBlock::Attachment(Attachment {
         blob_id: BlobId { high: 0, low: 1 },
