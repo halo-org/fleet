@@ -1,8 +1,8 @@
 # OpenAI plugin
 
-Provides Codex models with a ChatGPT subscription and OpenAI models with an API
-key. Install the plugin once and create a separate provider for each service or
-account. They share the Responses implementation in `fleet-models`, not credentials.
+Use your ChatGPT plan, Codex allowance or OpenAI API key. Install the plugin
+once and create a separate provider for each service or account. They share
+the Responses implementation in `fleet-models`, not credentials.
 
 Build from the repository root with the `wasm32-unknown-unknown` target installed:
 
@@ -22,6 +22,58 @@ config directory as `plugins/openai.wasm`, then add it to `config.json`:
   }
 }
 ```
+
+## ChatGPT
+
+For [Sign in with ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source/),
+create a provider with `PUT /providers/chatgpt`. Use a model available to your
+account and set its limits. For example:
+
+```json
+{
+  "plugin": "openai",
+  "config": {
+    "service": "chatgpt",
+    "provider_id": "personal",
+    "models": [
+      {
+        "name": "gpt-6.3-astra",
+        "context_window": 1050000,
+        "compaction_threshold": 400000
+      }
+    ]
+  },
+  "capabilities": {
+    "http": ["https://api.openai.com"],
+    "credentials": true,
+    "blobs": true
+  }
+}
+```
+
+Choose **Continue with ChatGPT** on `chatgpt:chatgpt-plan` in Fleet connections.
+Authorize identity (`openid profile email`), renewal (`offline_access`) and
+plan usage (`resource.invoke chatgpt.tokens.use.direct`). Select
+`chatgpt:gpt-6.3-astra` in a role. Eligible requests use your plan, not API
+billing. Manage access and limits in [ChatGPT settings](https://chatgpt.com/settings/usage).
+This preview is for open-source, locally hosted or self-hosted use.
+
+Fleet handles PKCE, dynamic registration, ID token verification and renewal.
+It sends its stable host ID on each sign-in and the Fleet name hint only at
+registration. The issued client ID stays with that user and workspace, even
+after sign-out. Use separate providers and `provider_id` values for different
+accounts or workspaces. Fleet can listen on an available loopback port, or a
+client can pass `http://127.0.0.1:<port>/auth/callback` with its chosen port
+and submit the full [callback URL](../fleet/README.md#clients). Do not pass port 0.
+
+The plugin only needs the API origin, credentials and blobs. Fleet contacts
+`auth.openai.com` itself. There is no API key, client secret, custom `base_url`
+or billing fallback. Fleet checks `chatgpt.tokens.use.direct` before releasing
+the access token. **Host limitations:** if the exchange omits `scope`, Fleet
+assumes the requested scopes were granted. It does not send a retained
+`id_token_hint` on reauthorization, offer a separate reconsent flow, or recognize
+all provider-specific refresh errors as sign-out. Revocation on sign-out is
+best effort. If needed, disconnect the app in ChatGPT settings.
 
 ## Codex
 
@@ -102,12 +154,15 @@ config and previews the required HTTP origin, credentials and blob access. Set
 the model names and limits for the account. Each model also accepts an
 `extensions` object. Keep `provider_id` stable for compatible saved state and
 change it for endpoints or accounts whose state cannot be shared. Fleet prefixes
-it with `codex:` or `api:` in model provenance so switching services won't replay
-incompatible encrypted reasoning or checkpoints. Fleet can rebuild context from
+it with `chatgpt:`, `codex:` or `api:` in model provenance so switching services
+won't replay incompatible encrypted reasoning or checkpoints. Fleet can rebuild context from
 available history and compact it again if it fits the new model.
 
-**Upgrading from token sharing:** existing configs without `service` must be
-updated. Keep the provider name to preserve role references. For Codex, set
+**Upgrading:** existing `api` and `codex` providers need no config changes.
+For older token-sharing configs without `service`, keep the provider name to
+preserve role references. For ChatGPT, set `service` to `chatgpt`, remove
+`base_url` and grant `https://api.openai.com`. The new `chatgpt-plan` connection
+does not reuse the old `chatgpt` credentials or client registration. For Codex, set
 `service` to `codex`, remove `base_url` and change the HTTP grant to
 `https://chatgpt.com`. For an API key, set `service` to `api`. Include each
 changed config and grant in an [installed plugin upgrade](../fleet/README.md#upgrading-plugins)
@@ -137,6 +192,11 @@ Model config supports `effort`, `speed` and provider `tools`. Missing or null
 values leave the corresponding option unset. Availability depends on the selected
 model and account. Ordinary Fleet tools can be used alongside provider tools.
 
+On `chatgpt`, use a fixed effort or leave it unset. Omit `speed`: the plugin
+rejects service tier overrides locally rather than silently ignoring them.
+`web_search` depends on model and workspace policy. No other hosted tools are
+offered on this service. See [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
+
 Fleet tools are offered as functions. A role's tool is named by its alias, and a
 toolkit's tool by the toolkit's alias, `__` and the tool's alias, such as
 `linear__create_issue`. Function names may contain only ASCII letters, digits, `_`
@@ -163,8 +223,14 @@ then. Otherwise, a request answered with HTTP 429 or 503 and a `Retry-After` hea
 naming a later time stalls it until then. Fleet resumes the agent when the time
 passes, and it can be resumed earlier. Billing errors, spend limits, a ChatGPT
 workspace without credits and a plan that does not include the model stall the agent
-until it is resumed. Fix the account first. Other failures, including limits without
-a time, are retried with backoff.
+until it is resumed. Fix the account first. Unclassified failures, including
+limits without a time, are retried with backoff.
+
+ChatGPT plan admission and stream errors do not switch services. An explicit
+`subscription_sharing_usage_limit_exceeded` stalls the agent until the supplied
+retry time or manual resume. Check the app's limit in ChatGPT settings. A plan
+eligibility, permission, route or capability rejection needs a change before
+resuming. Temporary usage checks follow the usual backoff.
 
 ## Persistent reasoning
 
@@ -192,13 +258,12 @@ omits the timing items and rebuilds incompatible checkpoints from available
 history. Resuming alone does not request an extension. Other rejections, including
 unclassified HTTP 400 errors, follow the usual retry policy.
 
-Fleet rejects `persistent` on the Codex service before sending a request.
-If a Codex role already uses it, remove `effort` or choose a fixed effort,
-then resume any stalled agents.
+Fleet rejects `persistent` on the ChatGPT and Codex services before sending a
+request. Remove `effort` or choose a fixed effort, then resume any stalled agents.
 
 ## History and compaction
 
-Both services stream over HTTP with `store: false`. Fleet sends a nonempty role
+All three services stream over HTTP with `store: false`. Fleet sends a nonempty role
 prompt as a developer message before the conversation.
 
 On the API service, Fleet marks the end of this message as a prompt cache
@@ -211,11 +276,23 @@ If the window still contains an old role prompt, Fleet rebuilds from available
 history instead of sending conflicting instructions. Early context may be lost
 if the full history no longer fits.
 
-Codex uses the agent ID for session affinity and prompt caching. After a
-checkpoint, the developer message goes immediately after it. For remote
-compaction V2, Fleet appends any compaction instructions and a `compaction_trigger`
-to the same input and waits for the completed response, encrypted checkpoint
-and token usage.
+ChatGPT uses `POST https://api.openai.com/v1/responses` for generation and
+explicit compaction. Fleet sets only `Authorization: Bearer <access_token>`,
+`Content-Type: application/json`, `Accept: text/event-stream` and `session-id`.
+The session ID is the Fleet agent ID and stays the same on retries. In tests
+with ChatGPT plan usage on `gpt-6.3-astra`, prompt cache hits required
+`session-id`. Adding `prompt_cache_key` did not improve reuse, so Fleet omits
+it along with cache breakpoints and retention overrides. Fleet sends history
+and requests encrypted reasoning for replay without a stored response ID or
+`max_output_tokens`.
+
+Codex uses the agent ID for both `session-id` and `prompt_cache_key`.
+
+On ChatGPT and Codex, Fleet appends any compaction instructions and a
+`compaction_trigger` to the same input. It requires one encrypted checkpoint
+and a completed stream with token usage. There is no fallback to automatic
+compaction. The developer message goes immediately after the checkpoint on
+replay.
 
 A background call can finish after a checkpoint replaced its call or detach.
 If the request no longer has
@@ -230,7 +307,9 @@ bytes. When resolving media for direct input, a deleted attachment becomes a not
 other blob failures propagate. The plugin uses blob access and the configured HTTP
 origin, not process or filesystem access.
 
-Standalone audio is inline for `gpt-6.3-astra` and its suffixed variants on both services.
+ChatGPT accepts images but receives audio and video by reference only, even
+on Astra. Standalone audio is inline for `gpt-6.3-astra` and its suffixed
+variants on the API and Codex services.
 When a tool returns supported audio or video, the media follows the function output in a
 user message.
 
@@ -241,7 +320,7 @@ inspected. The original MP4 is not uploaded. The host supplies timestamped JPEGs
 clips through the [media capability](../fleet/README.md#plugin-access).
 
 Codex does not accept `video_read`. All Codex models receive video by reference only.
-Non-Astra models on both services receive both audio and video by reference. The text
+Non-Astra models on all services receive both audio and video by reference. The text
 block gives the file name, blob URI, media type and a note about unsupported direct
 input. Fleet does not load or sample these recordings. The original attachment remains
 in history for tools and model switches.

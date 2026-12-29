@@ -334,6 +334,74 @@ fn compaction_reintroduces_the_attached_video_after_a_checkpoint() {
 }
 
 #[test]
+fn chatgpt_sends_images_but_keeps_recordings_by_reference() {
+    let store = Store::memory().unwrap();
+    let image = media(
+        &store,
+        "image/png",
+        include_bytes!("../../../../fleet-store/tests/fixtures/image.png"),
+    );
+    let recording = |media_type: &str| {
+        ContentBlock::Attachment(Attachment {
+            blob_id: 42.into(),
+            media_type: media_type.into(),
+            name: Some("clip".into()),
+        })
+    };
+    let mut tool = result("read", "Recording");
+    tool.output.content.push(recording("audio/wav"));
+    let input = [
+        ModelInput::User(MessageOrigin::Client, vec![image, recording("video/mp4")]),
+        ModelInput::ToolResult(tool),
+    ];
+    let http = TestHttp::new([
+        response(&[message("Hi", None)], false),
+        response(
+            &[json!({"type": "compaction", "encrypted_content": "checkpoint"})],
+            false,
+        ),
+    ]);
+    let models = chatgpt(http.clone()).with_media(Samples).with_blobs(store);
+    let mut context = context();
+    context.model.name = "gpt-6.3-astra".into();
+    futures_executor::block_on(async {
+        models
+            .generate(&context, None, &input)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        models.compact(&context, None, &input, None).await.unwrap();
+    });
+
+    for request in http.requests() {
+        let body: Value = serde_json::from_slice(request.body()).unwrap();
+        assert!(body.get("tools").is_none());
+        let user = body["input"][0]["content"].as_array().unwrap();
+        assert_eq!(user.len(), 3);
+        assert!(
+            user[1]["image_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert_eq!(
+            user[2],
+            json!({
+                "type": "input_text",
+                "text": "Video attachment: clip\nReference: fleet://blob/42\nMedia type: video/mp4\nThis model does not support direct video input.",
+            })
+        );
+        assert_eq!(
+            body["input"][1]["output"][1],
+            json!({
+                "type": "input_text",
+                "text": "Audio attachment: clip\nReference: fleet://blob/42\nMedia type: audio/wav\nThis model does not support direct audio input.",
+            })
+        );
+    }
+}
+
+#[test]
 fn codex_astra_omits_video_read_and_compacts_references_only() {
     let http = TestHttp::new([
         response(&[message("Hi", None)], false),

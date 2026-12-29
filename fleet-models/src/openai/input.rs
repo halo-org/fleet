@@ -112,7 +112,7 @@ pub fn encode(
     if let Some(prompt) = prompt {
         let message = match service {
             Service::Api => api_prompt(prompt, &provenance.model_id),
-            Service::Codex => developer(prompt),
+            Service::ChatGpt | Service::Codex => developer(prompt),
         };
         items.insert(prompt_index, message);
     }

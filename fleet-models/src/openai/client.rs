@@ -1,8 +1,8 @@
-use super::api;
+use super::{Service, api};
 use crate::{Credentials, Http, OpenAiError};
 use bytes::Bytes;
 use core::pin::Pin;
-use fleet_core::{AgentId, ModelsErrorKind, Recovery, Timestamp};
+use fleet_core::{AgentId, Error as _, ModelsErrorKind, Recovery, Timestamp};
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,8 @@ pub enum Operation {
 #[derive(Clone, Copy)]
 pub struct RequestScope {
     pub operation: Operation,
-    pub codex_session: Option<AgentId>,
+    pub service: Service,
+    pub agent_id: AgentId,
     pub continuation: bool,
     pub compaction: bool,
 }
@@ -117,6 +118,15 @@ where
                     api::Event::Failed { response } => {
                         (response.error.unwrap_or_default(), response.usage)
                     }
+                    api::Event::Incomplete { response }
+                        if matches!(scope.service, Service::ChatGpt) =>
+                    {
+                        let detail = response.error.unwrap_or_else(|| api::ApiError {
+                            message: Some("model response stopped before completion".into()),
+                            ..Default::default()
+                        });
+                        (detail, response.usage)
+                    }
                     event => return Ok(event),
                 };
                 let recovery = detail
@@ -160,38 +170,20 @@ where
         let mut refreshed = false;
 
         loop {
-            let credentials = self.credentials.get().await.map_err(|error| {
+            let mut credentials = self.credentials.get().await.map_err(|error| {
                 OpenAiError::source("failed to obtain model credentials", error)
             })?;
+            if matches!(scope.service, Service::ChatGpt) {
+                let authorization = credentials.remove(header::AUTHORIZATION).ok_or_else(|| {
+                    OpenAiError::new(ModelsErrorKind::Other, "missing ChatGPT authorization")
+                })?;
+                credentials.clear();
+                credentials.insert(header::AUTHORIZATION, authorization);
+            }
             let mut request = Request::new(body.clone());
             *request.method_mut() = http::Method::POST;
             *request.uri_mut() = url.clone();
-            *request.headers_mut() = credentials.clone();
-            if let Some(agent) = scope.codex_session {
-                let session = header::HeaderValue::from_str(&agent.to_string())
-                    .map_err(|error| OpenAiError::source("invalid Codex session ID", error))?;
-                let headers = request.headers_mut();
-                headers.insert("session-id", session.clone());
-                headers.insert("thread-id", session.clone());
-                headers.insert("x-client-request-id", session);
-                headers.insert("originator", header::HeaderValue::from_static("fleet"));
-                headers.insert(
-                    "x-codex-beta-features",
-                    header::HeaderValue::from_static("remote_compaction_v2"),
-                );
-            }
-            request.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json"),
-            );
-            request.headers_mut().insert(
-                header::ACCEPT,
-                header::HeaderValue::from_static(if streaming {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                }),
-            );
+            *request.headers_mut() = request_headers(credentials.clone(), scope, streaming)?;
             let response = self
                 .http
                 .send(request)
@@ -236,6 +228,9 @@ where
             if matches!(scope.operation, Operation::Generate) && error.refusal().is_some() {
                 return Err(error);
             }
+            if matches!(scope.service, Service::ChatGpt) && error.recovery() == Recovery::Never {
+                return Err(error);
+            }
             if rejected(status, challenge.as_deref())
                 && !refreshed
                 && self
@@ -269,6 +264,48 @@ where
     }
 }
 
+fn request_headers(
+    mut headers: HeaderMap,
+    scope: RequestScope,
+    streaming: bool,
+) -> Result<HeaderMap, OpenAiError> {
+    match scope.service {
+        Service::Api => {}
+        Service::ChatGpt => {
+            headers.insert("session-id", session_id(scope.agent_id)?);
+        }
+        Service::Codex => {
+            let session = session_id(scope.agent_id)?;
+            headers.insert("session-id", session.clone());
+            headers.insert("thread-id", session.clone());
+            headers.insert("x-client-request-id", session);
+            headers.insert("originator", header::HeaderValue::from_static("fleet"));
+            headers.insert(
+                "x-codex-beta-features",
+                header::HeaderValue::from_static("remote_compaction_v2"),
+            );
+        }
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::ACCEPT,
+        header::HeaderValue::from_static(if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        }),
+    );
+    Ok(headers)
+}
+
+fn session_id(agent: AgentId) -> Result<header::HeaderValue, OpenAiError> {
+    header::HeaderValue::from_str(&agent.to_string())
+        .map_err(|error| OpenAiError::source("invalid session ID", error))
+}
+
 fn api_error(
     detail: api::ApiError,
     status: Option<StatusCode>,
@@ -278,10 +315,19 @@ fn api_error(
     recovery: Recovery,
 ) -> OpenAiError {
     let kind = detail.kind(scope.continuation, scope.compaction);
+    let recovery = match scope.service {
+        Service::ChatGpt => detail.subscription_recovery(recovery),
+        Service::Api | Service::Codex => recovery,
+    };
+    let message = match (scope.service, detail.param, detail.message) {
+        (Service::ChatGpt, Some(param), Some(message)) => Some(format!("{param}: {message}")),
+        (Service::ChatGpt, Some(param), None) => Some(format!("parameter {param}")),
+        (_, _, message) => message,
+    };
     OpenAiError::api(
         status,
         detail.code,
-        detail.message,
+        message,
         request_id,
         usage.map(Into::into),
         kind,
