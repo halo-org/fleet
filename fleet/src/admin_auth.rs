@@ -256,6 +256,15 @@ mod tests {
     }
 
     #[test]
+    fn message_index_requires_authentication_and_does_not_cache_missing_agents() {
+        let path = "/agents/1/message-index?search=private";
+        assert_eq!(call(get(path), "").0, StatusCode::UNAUTHORIZED);
+        let (status, headers, _) = call(get(path).header(header::COOKIE, COOKIE), "");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
     fn blob_access_requires_authentication_and_has_no_listing() {
         for path in ["/blobs/1", "/uploads/1"] {
             assert_eq!(call(get(path), "").0, StatusCode::UNAUTHORIZED);

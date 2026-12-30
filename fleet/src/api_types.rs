@@ -16,6 +16,7 @@ use fleet_kit::{
     UsageDimension, UsageInterval, UsageKind, UsageModel, UsageQuery, UsageTotal,
 };
 use fleet_kit::{Extension as _, StoredRole};
+use fleet_store::{MessageIndex, MessageIndexQuery, MessagePageStart};
 use fleet_wasm::ToolList;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -386,6 +387,110 @@ pub struct EventsQuery {
     /// The exclusive starting revision.
     #[serde(default, deserialize_with = "deserialize_optional_id")]
     pub since: Option<u128>,
+}
+
+// === Message index ===
+
+/// A page or search of settled client inputs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageIndexReadQuery {
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
+    offset: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_id")]
+    around: Option<u128>,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
+    limit: Option<NonZeroUsize>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    highlight: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    search: Option<String>,
+}
+
+/// A page of client inputs or the positions that matched a search.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ApiMessageIndex {
+    Page {
+        total: u64,
+        messages: Vec<ApiIndexedMessage>,
+    },
+    Matches {
+        positions: Vec<u64>,
+    },
+}
+
+#[derive(Serialize)]
+pub struct ApiIndexedMessage {
+    position: u64,
+    #[serde(serialize_with = "serialize_id")]
+    cursor: u128,
+    preview: String,
+}
+
+impl FromStr for MessageIndexReadQuery {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(MapDeserializer::new(form_urlencoded::parse(
+            value.as_bytes(),
+        )))
+    }
+}
+
+impl TryFrom<MessageIndexReadQuery> for MessageIndexQuery {
+    type Error = &'static str;
+
+    fn try_from(query: MessageIndexReadQuery) -> Result<Self, Self::Error> {
+        if query
+            .search
+            .iter()
+            .chain(&query.highlight)
+            .any(|text| text.encode_utf16().count() > 256)
+        {
+            return Err("search and highlight must be at most 256 UTF-16 units");
+        }
+        if let Some(search) = query.search {
+            if query.offset.is_some()
+                || query.around.is_some()
+                || query.limit.is_some()
+                || query.highlight.is_some()
+            {
+                return Err("search cannot be combined with page parameters");
+            }
+            return Ok(Self::Search(search));
+        }
+        let start = match (query.offset, query.around) {
+            (None, None) => MessagePageStart::Latest,
+            (Some(offset), None) => MessagePageStart::Offset(offset),
+            (None, Some(cursor)) => MessagePageStart::Around(cursor.into()),
+            (Some(_), Some(_)) => return Err("offset and around cannot be combined"),
+        };
+        Ok(Self::Page {
+            start,
+            limit: query.limit.unwrap_or_else(default_event_limit),
+            highlight: query.highlight,
+        })
+    }
+}
+
+impl From<MessageIndex> for ApiMessageIndex {
+    fn from(index: MessageIndex) -> Self {
+        match index {
+            MessageIndex::Page { total, messages } => Self::Page {
+                total,
+                messages: messages
+                    .into_iter()
+                    .map(|message| ApiIndexedMessage {
+                        position: message.position,
+                        cursor: message.cursor.into(),
+                        preview: message.preview,
+                    })
+                    .collect(),
+            },
+            MessageIndex::Matches(positions) => Self::Matches { positions },
+        }
+    }
 }
 
 // === Agents ===
@@ -2524,6 +2629,12 @@ fn deserialize_number<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(
     String::deserialize(deserializer)?
         .parse()
         .map_err(serde::de::Error::custom)
+}
+
+fn deserialize_optional_number<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    deserialize_number(deserializer).map(Some)
 }
 
 fn deserialize_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsize, D::Error> {

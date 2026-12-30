@@ -106,6 +106,7 @@ tempfile = { version = "3.27.0", default-features = false }
 tokio = { version = "1.54.0", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-websockets = { version = "0.13.4", default-features = false }
+unicode-case-mapping = { version = "1.0.0", default-features = false }
 url = { version = "2.5.8", default-features = false }
 wasmtime = { version = "50.0.1", default-features = false }
 wasmtime-wasi = { version = "50.0.1", default-features = false }

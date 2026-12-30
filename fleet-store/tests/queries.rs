@@ -11,7 +11,7 @@ use fleet_core::{
 use fleet_kit::{
     AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
 };
-use fleet_store::Store;
+use fleet_store::{IndexedMessage, MessageIndex, MessageIndexQuery, MessagePageStart, Store};
 use futures_util::{TryStreamExt as _, future};
 
 fn agent() -> Agent {
@@ -518,6 +518,114 @@ fn updates_report_pending_interrupts() {
         assert_eq!(updates.events.len(), 3);
         let superseded = store.updates(agent.id, start).await.unwrap();
         assert_eq!(superseded, updates);
+    });
+}
+
+#[test]
+fn message_index_only_includes_client_text_as_consumed() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let page = || MessageIndexQuery::Page {
+        start: MessagePageStart::Latest,
+        limit: 10.try_into().unwrap(),
+        highlight: None,
+    };
+    let tool = Message {
+        origin: MessageOrigin::ToolCall("timer".into()),
+        mode: MessageMode::Steer,
+        ..message(3)
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        store
+            .send_message("send", agent.id, &message(2))
+            .await
+            .unwrap();
+        store.send_message("tool", agent.id, &tool).await.unwrap();
+        store
+            .withdraw_message("withdraw", agent.id, 1.into())
+            .await
+            .unwrap();
+        store
+            .edit_message(
+                "edit",
+                agent.id,
+                2.into(),
+                &[ContentBlock::Text("Edited".into())],
+            )
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        let empty = store.message_index(agent.id, page()).await.unwrap();
+        assert_eq!(
+            empty.value,
+            MessageIndex::Page {
+                total: 0,
+                messages: vec![]
+            }
+        );
+
+        store
+            .consume_messages(agent.id, Some(0.into()), true)
+            .await
+            .unwrap();
+        let result = store.message_index(agent.id, page()).await.unwrap();
+        assert_eq!(
+            result.value,
+            MessageIndex::Page {
+                total: 1,
+                messages: vec![IndexedMessage {
+                    position: 1,
+                    cursor: 1.into(),
+                    preview: "Edited".into()
+                }],
+            }
+        );
+    });
+}
+
+#[test]
+fn message_index_search_keeps_one_revision_across_batches() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let first = Message {
+        content: vec![ContentBlock::Text("Hello".repeat(60_000))],
+        ..message(1)
+    };
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&first))
+            .await
+            .unwrap();
+        store.consume_messages(agent.id, None, true).await.unwrap();
+        store
+            .send_message("second", agent.id, &message(2))
+            .await
+            .unwrap();
+        store
+            .consume_messages(agent.id, Some(0.into()), true)
+            .await
+            .unwrap();
+        store
+            .send_message("third", agent.id, &message(3))
+            .await
+            .unwrap();
+        let revision = store.activity(agent.id, None).await.unwrap().revision;
+
+        let query = MessageIndexQuery::Search("hello".into());
+        let (result, appended) = future::join(
+            store.message_index(agent.id, query),
+            store.consume_messages(agent.id, Some(1.into()), true),
+        )
+        .await;
+        assert!(appended.unwrap());
+        let result = result.unwrap();
+        assert_eq!(result.revision, revision);
+        assert_eq!(result.value, MessageIndex::Matches(vec![1, 2]));
     });
 }
 

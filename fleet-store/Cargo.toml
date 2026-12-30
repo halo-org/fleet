@@ -23,6 +23,7 @@ rusqlite = { workspace = true, optional = true, features = ["bundled", "hooks", 
 saphyr-parser = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+unicode-case-mapping = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -30,7 +31,7 @@ futures-executor = { workspace = true, features = ["std"] }
 
 [features]
 databases = ["subagents", "dep:rusqlite"]
-queries = ["dep:fleet-kit"]
+queries = ["dep:fleet-kit", "dep:unicode-case-mapping"]
 blobs = ["dep:fleet-kit", "dep:image"]
 roles = ["dep:fleet-kit"]
 skills = ["dep:saphyr-parser"]
