@@ -12,6 +12,8 @@ use futures_util::{Stream, stream};
 use redb::{ReadOnlyTable, ReadableDatabase as _};
 use std::collections::BTreeMap;
 
+pub mod message_index;
+
 type ReadRecords = Records<ReadOnlyTable<&'static [u8], &'static [u8]>>;
 
 impl Queries for Store {

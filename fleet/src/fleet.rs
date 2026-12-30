@@ -15,7 +15,8 @@ use fleet_kit::{
     UsageTotal, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::{
-    Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease, WorkspaceReleaseState,
+    MessageIndex, MessageIndexQuery, Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease,
+    WorkspaceReleaseState,
 };
 use fleet_workspaces::AgentWorkspaces;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _, future, stream::FuturesUnordered};
@@ -911,6 +912,23 @@ impl Fleet {
         self.state
             .store
             .previews(agent_id)
+            .map_err(FleetError::Query)
+    }
+
+    /// Pages or searches an agent's settled client inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the agent is missing or the store fails.
+    pub async fn message_index(
+        &self,
+        agent_id: AgentId,
+        query: MessageIndexQuery,
+    ) -> Result<QueryResponse<MessageIndex>, FleetError> {
+        self.state
+            .store
+            .message_index(agent_id, query)
+            .await
             .map_err(FleetError::Query)
     }
 

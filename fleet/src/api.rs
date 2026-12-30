@@ -1,7 +1,8 @@
 use crate::api_types::{
-    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiUsageTotal, EditMessageRequest,
-    MoveMessageRequest, PluginPreviewRequest, PluginRequest, ProviderPreviewRequest,
-    ResumeAgentRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest, UsageReadQuery,
+    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiMessageIndex, ApiUsageTotal,
+    EditMessageRequest, MessageIndexReadQuery, MoveMessageRequest, PluginPreviewRequest,
+    PluginRequest, ProviderPreviewRequest, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest,
+    SetTitleRequest, UsageReadQuery,
 };
 use crate::conventions::Name;
 use crate::roles::RoleRequest;
@@ -201,6 +202,9 @@ where
             }
             subscription(fleet, parse_id(agent_id)?, &parts.headers).await
         }
+        (&Method::GET, ["", "agents", agent_id, "message-index"]) => {
+            message_index(fleet, parse_id(agent_id)?, parse_query(parts.uri.query())?).await
+        }
         (&Method::GET, ["", "agents", agent_id, "events"]) => {
             events(fleet, parse_id(agent_id)?, parse_query(parts.uri.query())?).await
         }
@@ -228,7 +232,7 @@ where
                 "",
                 "agents",
                 _,
-                "events" | "activity" | "tool-calls" | "subscription",
+                "events" | "message-index" | "activity" | "tool-calls" | "subscription",
             ]
             | ["", "agents", _, "preview", "subscription"],
         ) => Err(ApiError::MethodNotAllowed("GET")),
@@ -866,6 +870,24 @@ async fn tool_calls(
     ))
 }
 
+async fn message_index(
+    fleet: &Fleet,
+    agent_id: AgentId,
+    query: MessageIndexReadQuery,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let query = query
+        .try_into()
+        .map_err(|error: &str| ApiError::BadRequest(error.into()))?;
+    let response = fleet
+        .message_index(agent_id, query)
+        .await
+        .map_err(ApiError::Fleet)?;
+    Ok(read_response(
+        response.revision,
+        json_response(StatusCode::OK, &ApiMessageIndex::from(response.value)),
+    ))
+}
+
 async fn events(
     fleet: &Fleet,
     agent_id: AgentId,
@@ -1257,6 +1279,10 @@ impl ApiError {
             },
         );
 
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
         if let Self::MethodNotAllowed(method) = self {
             response
                 .headers_mut()
@@ -1371,6 +1397,163 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn message_index_pages_settled_inputs_by_position_or_event_cursor() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+        runtime().block_on(async {
+            let agent = respond(&store).await;
+            for (id, text, mode) in [
+                (20, "Second", MessageMode::Steer),
+                (8, "Third", MessageMode::Steer),
+                (7, "Fourth", MessageMode::Steer),
+                (9, "Pending", MessageMode::Queue),
+            ] {
+                let message = fleet_core::Message {
+                    id: id.into(),
+                    origin: MessageOrigin::Client,
+                    mode,
+                    content: vec![ContentBlock::Text(text.into())],
+                };
+                store.send_message(text, agent, &message).await.unwrap();
+            }
+            store
+                .consume_messages(agent, Some(2.into()), false)
+                .await
+                .unwrap();
+
+            let (_, page) = get(&fleet, "/agents/1/message-index?around=3&limit=3").await;
+            assert_eq!(
+                page,
+                json!({
+                    "total": 4,
+                    "messages": [
+                        {"position": 1, "cursor": "0", "preview": "Hello"},
+                        {"position": 2, "cursor": "3", "preview": "Second"},
+                        {"position": 3, "cursor": "4", "preview": "Third"}
+                    ]
+                })
+            );
+            let (_, page) = get(&fleet, "/agents/1/message-index?around=2&limit=1").await;
+            assert_eq!(page["messages"][0]["cursor"], "0");
+            let (_, page) = get(&fleet, "/agents/1/message-index?limit=2").await;
+            assert_eq!(
+                page,
+                json!({
+                    "total": 4,
+                    "messages": [
+                        {"position": 3, "cursor": "4", "preview": "Third"},
+                        {"position": 4, "cursor": "5", "preview": "Fourth"}
+                    ]
+                })
+            );
+            let (_, past) = get(&fleet, "/agents/1/message-index?offset=4").await;
+            assert_eq!(past, json!({"total": 4, "messages": []}));
+
+            let (_, events) = get(
+                &fleet,
+                "/agents/1/events?direction=forward&from=2&limit=100",
+            )
+            .await;
+            assert_eq!(events[0]["cursor"], "3");
+            assert_eq!(events[0]["payload"]["message_id"], "20");
+        });
+    }
+
+    #[test]
+    fn message_index_searches_literal_text_and_highlights_without_filtering() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+        runtime().block_on(async {
+            let agent = respond(&store).await;
+            let message = fleet_core::Message {
+                id: 2.into(),
+                origin: MessageOrigin::Client,
+                mode: MessageMode::Queue,
+                content: vec![
+                    ContentBlock::Text("ß🪻".repeat(300)),
+                    ContentBlock::Text("Héllo +.* Maße Héllo +.* Maße".into()),
+                ],
+            };
+            store.send_message("send", agent, &message).await.unwrap();
+            store
+                .consume_messages(agent, Some(2.into()), true)
+                .await
+                .unwrap();
+
+            let (_, page) = get(&fleet, "/agents/1/message-index?offset=1").await;
+            assert_eq!(page["messages"][0]["preview"], "ß🪻".repeat(256));
+            let needle = "H%C3%89LLO+%2B.*+MA%E1%BA%9EE";
+            let (_, page) = get(
+                &fleet,
+                &format!("/agents/1/message-index?highlight={needle}"),
+            )
+            .await;
+            assert_eq!(page["messages"][0]["preview"], "Hello");
+            let preview = page["messages"][1]["preview"].as_str().unwrap();
+            assert!(preview.starts_with("… "));
+            assert!(preview.ends_with("\nHéllo +.* Maße Héllo +.* Maße"));
+
+            let (_, matches) =
+                get(&fleet, &format!("/agents/1/message-index?search={needle}")).await;
+            assert_eq!(matches, json!({"positions": [2]}));
+            let (_, matches) = get(&fleet, "/agents/1/message-index?search=llo").await;
+            assert_eq!(matches, json!({"positions": [1, 2]}));
+            let (_, matches) = get(&fleet, "/agents/1/message-index?search=s").await;
+            assert_eq!(matches, json!({"positions": []}));
+            let (_, matches) = get(&fleet, "/agents/1/message-index?search=Done").await;
+            assert_eq!(matches, json!({"positions": []}));
+        });
+    }
+
+    #[test]
+    fn message_index_reads_use_the_event_revision_and_are_not_cacheable() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+        runtime().block_on(async {
+            let agent = respond(&store).await;
+            let revision = fleet.agent(agent, None).await.unwrap().revision.to_string();
+            for path in [
+                "/agents/1/message-index",
+                "/agents/1/message-index?search=hello",
+            ] {
+                let request = Request::get(path).body(Empty::<Bytes>::new()).unwrap();
+                let response = handle(fleet.clone(), request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["read-revision"], revision);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+            store.delete_agent(agent).await.unwrap();
+            let (status, body) = get(&fleet, "/agents/1/message-index").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["error"]["code"], "agent_not_found");
+        });
+    }
+
+    #[test]
+    fn message_index_rejects_invalid_queries() {
+        let fleet = Fleet::new(Store::memory().unwrap(), None);
+        runtime().block_on(async {
+            let text = "%F0%9F%8C%8D".repeat(128);
+            for query in [
+                "offset=-1",
+                "limit=0",
+                "around=abc",
+                "offset=1&around=0",
+                "search=a&limit=1",
+                "search=a&search=b",
+                "since=3",
+                &format!("search={text}x"),
+                &format!("highlight={text}x"),
+            ] {
+                let (status, _) = get(&fleet, &format!("/agents/1/message-index?{query}")).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            }
+            let (status, _) = get(&fleet, &format!("/agents/1/message-index?search={text}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        });
     }
 
     #[test]

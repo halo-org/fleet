@@ -37,10 +37,10 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Formats 5 through 16 are upgraded transactionally to format 17, which tracks agent
-    /// database ownership and cleanup. Format 16 added typed attachments. Format 15 assigned
-    /// random blob IDs and one owner per blob. Format 14 stored private
-    /// checkpoints separately from tool call records. Earlier upgrades recorded detached
+    /// Formats 5 through 17 are upgraded transactionally to format 18, which indexes client
+    /// inputs. Format 17 tracked agent database ownership and cleanup. Format 16 added typed
+    /// attachments. Format 15 assigned random blob IDs and one owner per blob. Format 14 stored
+    /// private checkpoints separately from tool call records. Earlier upgrades recorded detached
     /// and suspended tool calls, gave child agents a state instead of an inbox section, indexed
     /// and counted them by the call that created them, indexed those that are stalled or have
     /// stalled descendants, recorded where messages came from and kept receipts of changes to
@@ -73,9 +73,9 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(17) => {}
-                None | Some(15 | 16) => records.put(&[], &17_u32)?,
-                Some(format @ 5..=14) => {
+                Some(18) => {}
+                None => records.put(&[], &18_u32)?,
+                Some(format @ 5..=17) => {
                     if format == 5 {
                         records.index_requests()?;
                     }
@@ -91,8 +91,11 @@ impl Store {
                     if format < 14 {
                         crate::tool_access_records::migrate_checkpoints(&mut records)?;
                     }
-                    crate::blob_records::migrate(&transaction, &mut records)?;
-                    records.put(&[], &17_u32)?;
+                    if format < 15 {
+                        crate::blob_records::migrate(&transaction, &mut records)?;
+                    }
+                    crate::message_index::backfill(&database, &mut records)?;
+                    records.put(&[], &18_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }

@@ -1554,6 +1554,43 @@ Rebuild the host and plugins together for the updated `turn-end` variant and `to
 interface. Existing records remain readable. Older readers may not understand new turn
 ends in events or compactions.
 
+## Message index
+
+`GET /agents/1/message-index?offset=1&limit=2` reads settled client inputs in event order.
+Positions start at 1 and are independent of pending queue positions, event cursors and revisions.
+An attachment-only input counts once with an empty preview. Pending messages, messages from
+calls and model output do not count.
+
+```json
+{
+  "total": 3,
+  "messages": [
+    { "position": 2, "cursor": "5", "preview": "Check the invoices" },
+    { "position": 3, "cursor": "8", "preview": "" }
+  ]
+}
+```
+
+`offset` skips that many inputs. Instead, `around=6` centers the page on the last input at
+or before event cursor 6, or the first input if there is no earlier one. Without either,
+read the last page. `limit` defaults to 100. `highlight=invoice` moves matching previews to
+the first occurrence without filtering the page. Previews are plain text of at most 512
+characters. To read events starting at cursor 5 use
+`GET /agents/1/events?direction=forward&from=4&limit=100`. Omit `from` for cursor 0.
+
+`GET /agents/1/message-index?search=invoice` returns all matching positions once each, in
+order, for example `{"positions":[2]}`. Use `search` alone. Both `search` and `highlight`
+are form-encoded case-insensitive literal substrings of at most 256 UTF-16 units. They match
+only input text, with a newline between text blocks. Both reads return `Read-Revision` and
+`Cache-Control: no-store`. Keep query strings out of proxy access logs and shared caches.
+
+### Upgrading to format 18
+
+Stop Fleet and [back up the data directory](#deployment-and-backups-format-17) before upgrading.
+Opening an older store indexes existing client inputs in one transaction. Allow time for a
+history scan and disk space for the indexed text. Older binaries cannot open the upgraded store.
+The index is updated with each input and removed with the agent.
+
 ## Pending messages
 
 `GET /agents/1/messages` lists agent `1`'s pending messages in queue order. Each reports its

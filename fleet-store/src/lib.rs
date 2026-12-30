@@ -24,7 +24,8 @@
 //! `Store::tool_call_wake_changed`. Opening the store wakes calls whose times have already passed.
 //!
 //! The `queries` feature enables the `fleet-kit` query and collection interfaces,
-//! including title/inbox mutations and the store's snooze-management methods.
+//! including title/inbox mutations and the store's snooze-management methods. It also
+//! enables `Store::message_index` to page and search settled client inputs.
 //! Persisted records, idempotency receipts, and index maintenance are shared by
 //! both configurations, so a database can be reopened with or without `queries`.
 //!
@@ -71,6 +72,7 @@ mod database_records;
 mod databases;
 mod deletion;
 mod listeners;
+mod message_index;
 mod messages;
 mod metadata;
 mod notification_records;
@@ -116,6 +118,10 @@ pub use self::blobs::{AgentBlobs, MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, Upload
 pub use self::databases::{DatabaseRequest, DatabaseResult};
 #[cfg(feature = "notifications")]
 pub use self::notifications::NotificationClaim;
+#[cfg(feature = "queries")]
+pub use self::queries::message_index::{
+    IndexedMessage, MessageIndex, MessageIndexQuery, MessagePageStart,
+};
 #[cfg(feature = "queries")]
 pub use self::releases::{WorkspaceRelease, WorkspaceReleaseState};
 #[cfg(feature = "tool-access")]
