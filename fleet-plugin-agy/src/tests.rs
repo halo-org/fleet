@@ -85,6 +85,25 @@ fn native_callbacks_require_provider_opt_in_and_change_the_scope() {
 }
 
 #[test]
+fn only_a_string_role_title_is_cosmetic() {
+    let request = |extensions: Value| {
+        let mut context = context();
+        context.role_extensions = extensions.to_string();
+        encode(&context, &[]).unwrap()
+    };
+    let original = request(json!({"setting": "original"}));
+    let role = json!({"setting": "original", "fleet.title": "new"});
+    let mut titled = request(role.clone());
+    assert_eq!(titled["originalRole"].take(), role.to_string());
+    assert_eq!(titled["context"], original["context"]);
+    assert_ne!(request(json!({"setting": "changed"})), original);
+    assert_ne!(
+        request(json!({"setting": "original", "fleet.title": 42}))["context"],
+        original["context"]
+    );
+}
+
+#[test]
 fn only_web_search_is_opt_in() {
     let request = |config: Value| {
         let mut context = context();

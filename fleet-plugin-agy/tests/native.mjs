@@ -189,7 +189,7 @@ test('a completed fork checks historical MCP without dispatch and accepts only n
   job.fork = { completed: 'proof', model: root.modelName };
   const call = { ...tail, toolCallId: 'done', status: 'completed', rawOutput: 'PRIVATE',
     content: [{ type: 'content', content: { type: 'text', text: 'PRIVATE' } }] };
-  for (const change of [{ status: 'failed' }, { status: 'in_progress' }, { name: 'run_command' },
+  for (const change of [{ status: 'in_progress' }, { name: 'run_command' },
     { rawInput: {} }, { rawOutput: 'different' }]) {
     assert.throws(() => job.replay({ ...call, toolCallId: randomUUID(), ...change }), /unverified agy Fleet/);
   }
@@ -216,6 +216,27 @@ test('a completed fork checks historical MCP without dispatch and accepts only n
   invoke({});
   assert.equal(job.pending.call.index, 1);
   assert.deepEqual(job.pending.call.input, { n: 7 });
+});
+
+test('failed Fleet text is distinct from a success and part of the verified callback prefix', () => {
+  const context = { ...neon, tools: [{ mcp: { name: 'write' } }] };
+  const live = new Job('.', context);
+  const failure = { ...tail, toolCallId: 'error', rawOutput: 'syntax error',
+    content: [{ type: 'content', content: { type: 'text', text: 'syntax error' } }] };
+  live.announced = { id: 'error', name: tail.name, args: writeArgs, expectedStatus: 'failed', empty: false };
+  live.observe({ ...failure, sessionUpdate: 'tool_call_update' });
+  const trace = live.transcript.finish();
+  const replay = update => {
+    const job = new Job('.', context);
+    job.fork = { id: tail.toolCallId, prefix: { trace } };
+    if (update) job.replay(update);
+    job.replay(tail);
+    return job;
+  };
+  assert.equal(replay(failure).replayed.id, tail.toolCallId);
+  assert.throws(() => replay(), /callback prefix/);
+  assert.throws(() => replay({ ...failure, status: 'completed' }), /callback prefix/);
+  assert.throws(() => replay({ ...failure, content: [] }), /unverified agy Fleet/);
 });
 
 test('a native empty MCP result must be empty on both completion and replay', () => {

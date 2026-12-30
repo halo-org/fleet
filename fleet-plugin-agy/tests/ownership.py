@@ -87,6 +87,24 @@ class Ownership(unittest.TestCase):
                 self.assertEqual(worker.wait(5), 0)
                 self.assertFalse(path.exists())
 
+        events = [json.loads(line) for line in (self.root / 'agy.events').read_text().splitlines()]
+        self.assertEqual([entry['event'] for entry in events], ['start', 'shutdown', 'stopped'] * 2)
+        self.assertEqual([entry['reason'] for entry in events if 'reason' in entry], ['SIGTERM', 'stdin-eof'])
+        self.assertNotEqual(events[0]['incarnation'], events[3]['incarnation'])
+        self.assertTrue(all(entry['ageMs'] >= 0 for entry in events))
+        self.assertNotIn(path.stem, str(events))
+
+    def test_relay_distinguishes_missing_and_stale_owner_sockets(self):
+        for code in (10, 11):
+            if code == 11:
+                with socket.socket(socket.AF_UNIX) as owner:
+                    owner.bind(str(self.root / 'stale.sock'))
+            relay = subprocess.run(['node', '--input-type=module', '-e', (RUNTIME / 'relay.mjs').read_text()],
+                                   env={'PATH': os.environ['PATH'], 'FLEET_AGY_OWNER': 'stale'}, cwd=self.root,
+                                   input=b'private input', capture_output=True, timeout=5)
+            self.assertEqual(relay.returncode, code)
+            self.assertEqual(relay.stdout + relay.stderr, b'')
+
     def test_native_child_keeps_the_lock_after_leader_death(self):
         cli = self.root / 'agy'
         cli.write_text(f'''#!{sys.executable} -I

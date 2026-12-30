@@ -13,6 +13,7 @@ case $(sha512sum < "$lab/bin/agy" | cut -d' ' -f1) in
     063c2a2209ea0ed54c117a7747232d36dd9c06753ca859abd42df1793d2ee241ccc98369517fd962ef9aeea7901c6266740726fa6ae64f0a54f6e924e2f3d9d5) echo 'Testing agy 1.6.4'; touch "$lab/neon" "$lab/native" ;;
     *) echo 'Unknown agy test executable' >&2; exit 1 ;;
 esac
+if [[ ${2:-} == --benchmark ]]; then touch "$lab/benchmark"; fi
 if [[ ${2:-} == --long-wait ]]; then touch "$lab/long-wait"; fi
 cargo build --locked --release --target wasm32-unknown-unknown -p fleet-plugin-agy -p fleet-plugin-host
 binary=$(cargo test --locked -p fleet-wasm --no-run --lib --message-format=json | python3 -c '

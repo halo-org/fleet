@@ -72,7 +72,7 @@ if (parseInt(process.versions.node) < 24) process.exit(1);
 process.umask(0o077);
 const bundle = await readBundle();
 const shutdown = Promise.withResolvers();
-for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown.resolve);
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => shutdown.resolve(signal));
 const owner = randomBytes(16).toString('hex');
 let stop;
 try {
@@ -90,7 +90,7 @@ process.stdout.write(owner);
 if (!process.stdin.readableEnded) {
   process.stdin.once('end', shutdown.resolve);
   process.stdin.resume();
-  await shutdown.promise;
-}
+} else shutdown.resolve();
+const reason = await shutdown.promise;
 process.stdin.destroy();
-await stop();
+await stop(reason);

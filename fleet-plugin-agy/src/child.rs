@@ -90,6 +90,11 @@ pub async fn run(
                     return match status {
                         WorkspaceExit::Code(0) if line.is_empty() => response.finish(),
                         WorkspaceExit::Code(0) => Err(crate::error("partial agy adapter frame")),
+                        WorkspaceExit::Code(10) => Err(crate::error("agy worker socket missing")),
+                        WorkspaceExit::Code(11) => {
+                            Err(crate::error("agy worker connection refused"))
+                        }
+                        WorkspaceExit::Code(12) => Err(crate::error("agy worker connection lost")),
                         WorkspaceExit::Code(code) => {
                             Err(crate::error(format!("agy adapter exited with code {code}")))
                         }
