@@ -306,6 +306,35 @@ def check_task_guidance(request, legacy):
     assert "ask instead of relaunching" in system
 
 
+def callbacks(number, request, case):
+    additive = case.endswith('add')
+    body = str(request['contents'])
+    live_wake = int(case.startswith('yield-') and number >= 5)
+    assert body.count('LIVE_NOTICE') == live_wake
+    assert body.count('succeeded and ended the previous Fleet turn') == live_wake + int(number >= 6)
+    assert 'Lossy Fleet' not in body and body.count('ORIGINAL_GOAL') == 1
+    names = [f['name'] for t in request['tools'] for f in t['functionDeclarations']]
+    assert names.count('mcp_fleet_cube') == int(additive and number >= 5)
+    policy = 'OLD_POLICY' if additive or number < 5 else 'NEW_POLICY'
+    if number == 7:
+        policy = 'LAST_POLICY'
+    for marker in ('OLD_POLICY', 'NEW_POLICY', 'LAST_POLICY'):
+        assert str(request).count(marker) == int(marker == policy)
+    for marker, start in [('SCRIPT_ERROR', 2), ('PRIVATE_DATABASE_MARK', 3), ('Mock summary', 4), (CITATION, 4),
+                          ('EDIT_RECEIPT', 5), ('YIELD_RECEIPT', 6), ('WAKE_MARK', 6), ('WAKE_ANSWER', 7), ('LAST_MARK', 7)]:
+        assert body.count(marker) == int(number >= start), marker
+    corrections = min(max(number - 4, 0), 2)
+    assert body.count('Fleet correction:') == body.count('Tool execution was canceled') == corrections
+    if number == 3:
+        return {'functionCall': {'name': 'search_web', 'id': 'query-1', 'args': {'query': 'squares'}}}
+    if number < 6:
+        return {'functionCall': {'name': 'mcp_fleet_square', 'id': f'gem-{number}',
+                                 'args': {'n': number + 3, 'toolSummary': 'Square'}}}
+    assert 'succeeded and ended the previous Fleet turn' in body and 'Do not repeat' in body
+    assert body.index('YIELD_RECEIPT') < body.rindex('New Fleet input:') < body.index('WAKE_MARK')
+    return {'text': 'WAKE_ANSWER' if number == 6 else 'LAST_ANSWER'}
+
+
 def edited(number, request, receipts, additive):
     added = additive and number > 3
     tools = [f for t in request['tools'] for f in t['functionDeclarations']]
@@ -321,9 +350,9 @@ def edited(number, request, receipts, additive):
     system = str(request['systemInstruction'])
     body = str(request['contents'])
     policies = ['OLD_POLICY', 'NEW_POLICY', 'LAST_POLICY']
-    expected = policies[0 if number <= 3 else 1 if number <= 5 else 2]
+    expected = policies[0 if number <= 3 else 1 if number <= 6 else 2]
     if additive:
-        expected = 'OLD_POLICY' if number <= 7 else 'LAST_POLICY'
+        expected = 'OLD_POLICY' if number <= 8 else 'LAST_POLICY'
     assert system.count(expected) == 1 and expected not in body
     assert all(policy not in str(request) for policy in policies if policy != expected)
     assert 'UNSUBMITTED_POLICY' not in str(request)
@@ -354,8 +383,8 @@ def edited(number, request, receipts, additive):
             assert result['id'] == call and result['name'] == tool
             assert marker in result['response']['output'] and body.count(marker) == 1
         number -= 2
-    answers = ['PRIOR_ANSWER', 'NEW_ANSWER', 'MORE_ANSWER', 'LAST_ANSWER']
-    for i, prompt in enumerate(['FOLLOW_UP', 'CONTINUE_MARK', 'LAST_MARK'], 3):
+    answers = ['PRIOR_ANSWER', 'NEW_ANSWER', 'MORE_ANSWER', 'CAUGHT_UP', 'LAST_ANSWER']
+    for i, prompt in enumerate(['FOLLOW_UP', 'CONTINUE_MARK', 'CATCH_UP_MARK', 'LAST_MARK'], 3):
         assert body.count(prompt) == body.count(answers[i - 3]) == int(number > i)
     print('Completed edit inference:', number, expected)
     return {'text': answers[number - 3]}
@@ -403,7 +432,9 @@ def native_tools(number, request, case):
 async def run(case, neon=False, native=False, cancel=False, fork_search=None):
     print('Case:', case, 'native:', native, 'cancel:', cancel, 'fork search:', fork_search)
     fork = native and case == 'cold'
-    edit = case in ('edit', 'add')
+    held = case.startswith(('held-', 'yield-'))
+    benchmark = case.startswith('benchmark-')
+    edit = benchmark or held or case in ('edit', 'add', 'missing-db')
     count = titles = 0
     searches = []
     receipts = set()
@@ -444,8 +475,23 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                     assert "gemini-3.1-pro-preview:" in lines[0]
                 count += 1
                 check_task_guidance(request, legacy=case == "parallel" and count < 4)
-                if edit:
+                if benchmark:
+                    assert str(request['contents']).count('BENCH_') == count
+                    part = {'text': f'ANSWER_{count}'}
+                elif held:
+                    part = callbacks(count, request, case)
+                elif edit:
                     part = edited(count, request, receipts, case == 'add')
+                    forks = len((home / 'fork').read_text().splitlines()) if count > 3 else 0
+                    before_checkpoint = case == 'edit' and count == 5 and forks < 4
+                    after_checkpoint = (case, count, forks) in [('edit', 6, 4), ('add', 8, 2)]
+                    if before_checkpoint or after_checkpoint:
+                        owner = int((home / 'owner').read_text())
+                        assert os.getpgid(int((home / 'child').read_text())) == owner
+                        os.killpg(owner, signal.SIGKILL)
+                        writer.close()
+                        count -= 1
+                        return
                 elif case in NATIVE_TOOLS:
                     part = native_tools(count, request, case)
                 elif case == "denied":
@@ -478,7 +524,9 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                 assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
                 assert 'Mock summary' not in str(request) and CITATION not in str(request)
                 assert "conversation title generator" in str(request["systemInstruction"])
-                if edit:
+                if benchmark:
+                    assert 'BENCH_0:' in str(request)
+                elif edit:
                     assert 'ORIGINAL_GOAL' in str(request) and 'PRIOR_ANSWER' not in str(request)
                 elif 'Fleet session.' in str(request["contents"]):
                     check_media(request, [])
@@ -568,12 +616,34 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
+        if case == 'missing-db':
+            assert count == 3 and searches == ['squares'] and titles == 1 and not (home / 'fork').exists()
+            return await drained()
+        if edit:
+            diagnostics = (root / 'agy.events').read_text()
+            assert all(marker not in diagnostics for marker in ('SYSTEM_MARK', 'PRIVATE_DATABASE_MARK', 'SCRIPT_ERROR',
+                                                               'ORIGINAL_GOAL', 'WAKE_MARK', 'square', 'CONTINUE_MARK'))
+            launches = [json.loads(line) for line in diagnostics.splitlines()]
+            if not benchmark and not held:
+                losses = [entry['attempt'] for entry in launches if entry.get('cause') == 'generation-loss']
+                assert losses == ([1, 2, 1] if case == 'edit' else [1])
+        if benchmark:
+            assert count == len(prompts) == 33 and titles == 1 and not searches
+            return await drained()
+        if held:
+            assert searches == ['squares'] and titles == 1 and count == 7
+            sessions = [session for session, _ in prompts]
+            assert len(set(sessions)) == len(sessions) == 4
+            assert (home / 'fork').read_text().splitlines() == sessions[:-1]
+            return await drained()
         if edit:
             assert searches == ['squares'] and titles == 1 and len(receipts) == 1
-            assert count == (8 if case == 'add' else 6)
-            first, child, resumed, last = [session for session, _ in prompts]
-            assert child == resumed and len({first, child, last}) == 3
-            assert (home / 'fork').read_text().splitlines() == [first, child, child]
+            assert count == (9 if case == 'add' else 7)
+            sessions = [session for session, _ in prompts]
+            first, child, *attempts, resumed, recovered, last = sessions
+            assert resumed == attempts[-1] and len(attempts) == (1 if case == 'add' else 3)
+            assert len(set(sessions)) == len(sessions) - 1
+            assert (home / 'fork').read_text().splitlines() == [first] + [child] * (len(attempts) + 1) + [recovered] * 2
             return await drained()
         sessions = 2 if case in ("held", "missing", "changed", "journal", "denied", "cold") else 1
         assert len({session for session, _ in prompts}) == sessions
@@ -598,7 +668,16 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
         await drained()
 
 
+if (LAB / 'benchmark').exists():
+    assert (LAB / 'native').exists()
+    for mode in ('resume', 'fork', 'checkpoint'):
+        asyncio.run(run('benchmark-' + mode, neon=True, native=True, fork_search='prior'))
+    raise SystemExit
+
 if (LAB / 'native').exists():
+    for case in ('held-edit', 'held-add', 'yield-edit', 'yield-add'):
+        asyncio.run(run(case, neon=True, native=True, fork_search='after'))
+    asyncio.run(run('missing-db', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('edit', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('add', neon=True, native=True, fork_search='prior'))
     asyncio.run(run('cold', neon=True, native=True, fork_search='prior'))

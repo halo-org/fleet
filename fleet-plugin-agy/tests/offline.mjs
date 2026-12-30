@@ -24,7 +24,7 @@ childProcess.spawn = (cli, args, options) => {
     flags.push('--gemini-dir', gemini, '--app-data-dir', args[8]);
     const file = join(gemini, 'config/mcp_config.json');
     const mcp = JSON.parse(readFileSync(file));
-    const names = process.env.CASE === 'add' && existsSync('../prompts') ? ['cube', 'square'] : ['square'];
+    const names = process.env.CASE.endsWith('add') && existsSync('../prompts') ? ['cube', 'square'] : ['square'];
     const { permissions } = JSON.parse(readFileSync(join(config, 'settings.json')));
     assert.deepEqual(permissions.allow, names.map(name => `mcp(fleet/${name})`));
     assert.deepEqual(mcp.mcpServers, { fleet: {

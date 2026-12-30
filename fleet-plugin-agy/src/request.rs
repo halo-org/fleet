@@ -117,14 +117,15 @@ pub async fn encode(
         "recovery": recovery,
         "lineage": lineage,
     });
+    let fields = request.as_object_mut().expect("agy request is an object");
+    if scope.get("role").and_then(Value::as_str) != Some(&context.role_extensions) {
+        fields.insert("originalRole".into(), json!(context.role_extensions));
+    }
     if native_callbacks
         && native
         && matches!(delta, [ModelInput::TurnEnd(TurnEnd::Completed), rest @ ..] if rest.len() == current.len())
     {
-        request
-            .as_object_mut()
-            .expect("agy request is an object")
-            .insert("directCompletion".into(), Value::Bool(true));
+        fields.insert("directCompletion".into(), Value::Bool(true));
     }
     serialize(request)
 }
@@ -132,6 +133,11 @@ pub async fn encode(
 fn serialize(mut request: Value) -> Result<Vec<u8>, ModelsError> {
     let mut bytes = request.to_string().into_bytes();
     // Optional evidence must not crowd out a request for an unchanged session.
+    if bytes.len() > LIMIT {
+        let fields = request.as_object_mut().expect("agy request is an object");
+        fields.remove("originalRole");
+        bytes = request.to_string().into_bytes();
+    }
     if bytes.len() > LIMIT {
         request
             .as_object_mut()
@@ -446,6 +452,13 @@ fn scope(context: &ModelContext, provider: &str) -> Result<fleet_core::JsonObjec
     if !options.tools.is_empty() && options.tools != [json!({"type": "web_search"})] {
         return Err(crate::error("expected only agy web_search in model tools"));
     }
+    let mut role = context.role_extensions.clone();
+    if let Ok(Value::Object(mut extensions)) = serde_json::from_str(&role)
+        && extensions.get("fleet.title").is_some_and(Value::is_string)
+    {
+        extensions.remove("fleet.title");
+        role = Value::Object(extensions).to_string();
+    }
     let id = context.agent_id;
     let mut scope = fleet_core::JsonObject::from_iter([
         (
@@ -456,7 +469,7 @@ fn scope(context: &ModelContext, provider: &str) -> Result<fleet_core::JsonObjec
         ("model".into(), json!(context.model.name)),
         ("thoughtLevel".into(), json!(options.thought_level)),
         ("system".into(), json!(context.system_prompt)),
-        ("role".into(), json!(context.role_extensions)),
+        ("role".into(), Value::String(role)),
         ("tools".into(), Value::Array(catalog(&context.tools)?)),
     ]);
     if !options.tools.is_empty() {

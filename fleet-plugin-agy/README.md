@@ -302,6 +302,9 @@ cancellation or exec parent loss, and leader exit need not stop descendants.
 A replacement may see contention while the old group drains. **Retry after
 it exits. Do not remove the versioned lock.**
 
+See [worker diagnostics](RECOVERY.md#diagnosing-worker-loss) and
+[rollout precautions](RECOVERY.md#rollout) before upgrading.
+
 ### Upgrading from a legacy lock
 
 An empty `agy.lock` directory can mean either a live legacy worker or a crash.
@@ -441,15 +444,16 @@ Unsupported attachments still stall.
   gets the messages in order as `injectSteps` with `userMessage`. No second
   prompt races inference. This checks local handoff, not obedience or
   exactly-once delivery. No steering during an in-flight inference.
-- **Completed:** the previous prompt finished. Resume its session for a new
-  `session/prompt`, including across worker restarts. A verified
+- **Completed:** resume or [checkpoint](RECOVERY.md#completed-follow-ups)
+  before a follow-up, including across worker restarts. A verified
   [prompt edit or tool addition](#editing-the-system-prompt-or-tools-between-turns) can fork
   instead. Queued messages wait for Fleet to consume them.
 - **Tool requested:** Fleet ends the turn without running agy. On the next
   inference, answer the matching held callback with the committed result and
   an explicit turn boundary. New client text uses live steering. Tool notices
-  remain untrusted data. If the callback is lost or new client media cannot
-  use steering, ask for Fleet history and checkpoint a new session with a
+  remain untrusted data. A verified [lost callback](#lost-fleet-callbacks) can
+  fork for a fresh text wakeup. Otherwise on loss or new client media, ask
+  for Fleet history and checkpoint a new session with a
   bounded record of the completed task, not instructions to continue it.
   Historical tool images can be omitted. A subsequent interruption or a
   completed turn at another provider retires the matching callback instead.
@@ -527,10 +531,11 @@ the source first.
   tools are not exposed. Inserting `cube` before `square` can move `square`
   from index 0 to 1. Only new proposals passing the live guards can produce
   Fleet calls, using the **current** catalog and indices. Edits during a callback
-  still take the [verified handoff](#editing-a-role-during-a-fleet-callback).
-- Record a rolling digest of user text, visible answers, successful text MCP
-  calls and native replies, and completed searches (IDs and inputs). Match
-  text across ACP chunk boundaries. agy may truncate a large MCP reply. Bind
+  use the [held-call rules](#editing-a-role-during-a-fleet-callback).
+- Record a rolling digest of user text, visible answers, text MCP calls and
+  native replies (including a distinct failed status), and completed searches
+  (IDs and inputs). Match text across ACP chunk boundaries. agy may
+  truncate a large MCP reply. Bind
   the text agy retained, not the original Fleet output. Require the same
   sequence on load. Replay produces no Fleet outputs, MCP calls or
   searches. Remember replayed IDs. The digest does not cover reasoning,
@@ -549,9 +554,9 @@ the source first.
   with a verified checkpoint can retire an unsubmitted child after a failed
   load. A crash before recording a child can leave an unprompted orphan.
 - With no evidence, use [lossy recovery](#lossy-recovery) on an edit. This
-  includes older sessions, media, tool errors, denied helpers, lost-callback
-  forks and sessions without a visible final answer. Unchanged native resume
-  cannot reconstruct an untracked prefix. Older prompt-only proofs still work
+  includes older untracked sessions, media, denied helpers, unverified
+  callback prefixes and sessions without a visible final answer. Unchanged
+  native resume cannot reconstruct an untracked prefix. Older prompt-only proofs still work
   for prompt edits but cannot prove additions. Other configurations and edits
   retain the existing recovery rules. No migration or history rewrite.
 
@@ -562,7 +567,7 @@ and provider isolation before rollout. No new permissions are needed.
 
 ## Lossy recovery
 
-Prefer native resume. After an interruption, an incompatible change of context between
+Prefer native continuity. After an interruption, an incompatible change of context between
 turns (including enabling or disabling web search), or stock agy's specific
 `session/resume` failure to read the session, open a new session with Fleet
 context. An unsubmitted `ready` already has its pending input in the journal.
@@ -643,7 +648,7 @@ Fleet advances. An interrupt already in the request does not count again.
 | Last durable state | Exact retry | Interrupt at the input checkpoint |
 | --- | --- | --- |
 | `ready`, no submission | Return the same checkpoint. Once committed, submit the saved input, reattaching a stopped job if needed. | Retire the unsubmitted job. |
-| Delivery in flight, worker or transport lost | Regenerate from Fleet on a fresh session. | No retry needed before interrupting. |
+| Delivery in flight, worker or transport lost | Use a verified sibling if protected, otherwise regenerate from Fleet. | No retry needed before interrupting. |
 | Reset after delivery | Report the same failure except for [matching legacy resets](#lost-generations). | Do not resume the uncertain session. |
 | Segment not committed by Fleet | Return the cached answer or identical call, not another inference. | Discard the uncommitted output, even a newly held callback. |
 
@@ -768,8 +773,24 @@ recovery: absent evidence cannot prove non-delivery.
 
 Fleet reloads the role and tools between generations. The agy adapter uses
 that system prompt verbatim. An edit, even to whitespace, changes the session
-context. So can changes to role extensions, the model, thinking level, web
-search or the ordered tool catalog, including descriptions and schemas.
+context. A string `fleet.title` in role extensions is cosmetic and excluded
+from new scope digests. For an upgrade, leave the role (including its title)
+unchanged through the first new segment. Where the request budget permits,
+the worker can verify an older scope and retry against the original role
+serialization. It cannot infer a previous title or reconstruct an untracked
+prefix. Other role extensions, the model, thinking level, web search and the
+ordered tool catalog, including descriptions and schemas, still matter.
+
+For the same pinned profile and single-kind edits as between turns, a new
+callback proof can also bind the **original** catalog and prompt compatibility,
+transcript up to the held call, and native announcement. Verify Fleet history
+as below, retire the old process even if still connected, then require exact
+prefix replay and the failed tail under current permissions. This includes
+an edit with a successful tool-ended result and fresh text input. A successful
+fork uses one correction and can itself support subsequent edits. Do not
+infer a lost prefix from a legacy journal, or fork for mixed edits, tool
+removals or other permission changes. Use the verified fresh handoff where
+possible. Conflicting evidence still stalls.
 
 With a committed call and result or detach, request the missing Fleet history
 and verify the pending receipt, segment token, preceding request and checkpoint,
@@ -807,7 +828,8 @@ retry.
 The held RPC lives in the worker, CLI and MCP connection, not the journal.
 If it disappears before the worker delivers a result, a matching Fleet
 checkpoint, context and committed call result let the task continue. With no
-turn boundary, request Fleet history via `InvalidContinuation` if needed,
+turn boundary or a successful, non-detached text result ending the turn
+with fresh text input, request Fleet history via `InvalidContinuation` if needed,
 then checkpoint a fresh session before prompting it. Keep the cached call
 until the replacement is ready. Never retry the tool. By default do not
 resume a native session that may report it as canceled.
@@ -819,7 +841,8 @@ must pass the workspace lock and process group check. The worker serializes
 generations per agent. Require the same context and session, pending delivery
 receipt, matching native announcement, committed Fleet call, token, tool,
 arguments, prior input and bound result and messages. Never branch across
-an interrupt, role edit or uncertain delivery. Missing optional lineage,
+an interrupt or uncertain delivery. Only the verified edits above can
+change context. Missing optional lineage,
 older checkpoints and unsupported fork capability use the fresh handoff
 below. Conflicting evidence stalls.
 
@@ -846,8 +869,12 @@ Without search the model and thinking level restrictions above do not apply.
    Reject duplicate native IDs in the loaded history or running job, and an
    immediate retry of the lost tool with identical arguments even with a new
    ID. Hooks can fail open; this gates Fleet effects, not native inference.
-   A legitimate identical poll can stall. Different requests, later proposals
-   and model obedience cannot be deduplicated by these checks.
+   A legitimate identical poll or `tools.yield()` script can stall. For a
+   lost tool-ended callback the correction explicitly closes the earlier
+   turn and separates the wakeup. Respond to the new input instead of
+   rerunning that script. Do not disguise a retry by rewriting it. Different
+   requests, later proposals and model obedience cannot be deduplicated by
+   these checks.
 3. A prior native search can remain in the fork. Require each replayed
    `search_web` to be a completed search with matching valid inputs before
    the failed tail. Bind each search from the held segment to its ID, query
@@ -971,9 +998,13 @@ first loopback Neon inference after a cold `ready` reopen for the original
 summary and citation, prior answer and new input. The prompt case checks
 for only the new system marker. The addition case keeps the original marker,
 inserts `cube` before `square` and checks the declarations, permissions,
-new calls at indices 0 and 1 and both replies. Both check ordinary resume,
-another edit superseded before submission, one grounding request, one title
-and no duplicate previews or outputs. The other cases exercise the Wasm path.
+new calls at indices 0 and 1 and both replies. The fixture kills the owner
+group in inference twice on a monitor follow-up and again on a later resume,
+then verifies a subsequent prompt edit. The held-edit cases include a failed
+text tool, private result, search, prompt edit or insertion, lost tool-ended
+callback, cold checkpoints and another edit. They check actual Gemini bodies,
+one grounding request, one title and no duplicate Fleet outputs.
+See also the [offline benchmark](RECOVERY.md#offline-benchmark).
 
 The fixture tests both cold worker loss and MCP timeout with a live owner.
 It checks for inert personal and stale workspace MCP sentinels, native history

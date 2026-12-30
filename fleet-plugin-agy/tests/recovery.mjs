@@ -13,6 +13,9 @@ import { start } from '../runtime/worker.mjs';
 const cwd = process.cwd();
 const root = mkdtempSync(join(tmpdir(), 'agy-'));
 process.chdir(root);
+process.env.HOME = root;
+const conversations = '.gemini/antigravity-cli/conversations';
+mkdirSync(conversations, { recursive: true });
 const stop = await start('test');
 after(async () => {
   await stop();
@@ -195,7 +198,7 @@ test('a failed follow-up needs a new interrupt, not a retry or steering', async 
   assert.ok(prompts[2].endsWith(`Current Fleet input:\n\n${notice.text}\n\nClient message:\nfourth`));
 });
 
-async function callback(t, id = 'held', native, { context, blocks = [] } = {}) {
+async function callback(t, id = 'held', native, { context, blocks = [], prefix } = {}) {
   const fixture = client(t);
   Object.assign(fixture.context, context);
   if (native) fixture.context.nativeCallbacks = true;
@@ -206,6 +209,7 @@ async function callback(t, id = 'held', native, { context, blocks = [] } = {}) {
   const socket = { writable: true };
   Job.prototype.advance.mock.mockImplementationOnce(async function () {
     this.pending = { call, socket };
+    if (prefix) this.transcript.chunk('user', prefix);
     this.announced = native;
     this.level = this.context.thoughtLevel ?? 'low';
     this.hookModel = `${this.context.model}-${this.level}`;
@@ -590,11 +594,11 @@ const tool = (index, name) => ({ index, key: [name], mcp: {
   name, description: `Test ${name}`, inputSchema: { type: 'object', properties: { n: { type: 'integer' } } },
 } });
 
-async function completedEdit(t) {
+async function completedEdit(t, role = '{}') {
   const fixture = client(t);
   const { context, send, key } = fixture;
   Object.assign(context, { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, nativeCallbacks: true,
-    system: 'old', role: '{}', tools: [tool(0, 'read'), tool(2, 'write')] });
+    system: 'old', role, tools: [tool(0, 'read'), tool(2, 'write')] });
   const search = { sessionUpdate: 'tool_call', toolCallId: 'query', name: 'search_web', status: 'completed',
     kind: 'search', args: { query: 'example' }, rawInput: { query: 'example' } };
   Job.prototype.advance.mock.mockImplementationOnce(async function () {
@@ -608,6 +612,7 @@ async function completedEdit(t) {
   const token = await complete(send);
   const path = `${key}.json`;
   const journal = JSON.parse(readFileSync(path));
+  writeFileSync(`${conversations}/${journal.session}.db`, 'fixture');
   const edit = { context: { ...context, system: 'new' }, checkpoint: { native: token }, directCompletion: true,
     turnEnd: completed, messages: [message('next')] };
   const replay = [
@@ -830,6 +835,107 @@ test('a second edit before Fleet commits ready branches from the completed sourc
   assert.deepEqual(prompts, ['next']);
 });
 
+test('an unchanged pre-upgrade title preserves a completed parent and normalizes on commit', async t => {
+  const originalRole = '{"fleet.title":"Reviewer"}';
+  const { send, edit, context, journal } = await completedEdit(t, originalRole);
+  context.role = '{}';
+  const ready = await send({ ...edit, context, originalRole });
+  assert.equal(ready.type, 'ready');
+  assert.equal(Job.prototype.start.mock.calls.at(-1).this.fork.source, journal.session);
+  const submit = { checkpoint: { native: ready.token }, originalRole };
+  const answer = await send(submit);
+  assert.equal(answer.type, 'segment');
+  assert.deepEqual(await send({ ...submit, originalRole: '{"fleet.title":"Renamed"}' }), answer);
+});
+
+test('a pending pre-upgrade request verifies the exact title and original delta', async t => {
+  const { key, context, send } = client(t);
+  const originalRole = '{"fleet.title":"Reviewer"}';
+  context.role = originalRole;
+  const token = await complete(send);
+  const follow = { checkpoint: { native: token }, turnEnd: completed, messages: [notice] };
+  await restoreInFlightJournal(key, send, follow);
+  context.role = '{}';
+  assert.equal((await send({ ...follow, originalRole: '{"fleet.title":"Other"}' })).type, 'stall');
+  assert.equal((await send({ ...follow, originalRole, messages: [late] })).type, 'stall');
+  assert.equal((await send({ ...follow, originalRole })).type, 'invalid_continuation');
+  const ready = await send({ ...follow, originalRole, history: '[]' });
+  assert.equal(ready.type, 'ready');
+  assert.equal((await send({ checkpoint: { native: ready.token }, originalRole })).type, 'segment');
+});
+
+test('a monitor loss only forks the verified parent and keeps subsequent steering once', async t => {
+  const { send, key, path, context, edit, prompts, journal } = await completedEdit(t);
+  const follow = { ...edit, context, messages: [notice] };
+  const child = await send(follow);
+  assert.equal(child.type, 'ready');
+  const submit = { checkpoint: { native: child.token }, messages: [message('steer'), late] };
+  Job.prototype.advance.mock.mockImplementationOnce(async () => { throw new TransportLoss(); });
+  assert.equal((await send(submit)).type, 'retry');
+  const pending = JSON.parse(readFileSync(path));
+  for (const change of [{ messages: [late] }, { context: edit.context }, { checkpoint: follow.checkpoint }]) {
+    assert.equal((await send({ ...submit, ...change })).type, 'stall');
+  }
+  const { attempt } = pending;
+  for (const change of [{ initial: [late] }, { steering: [] }, { fork: { ...attempt.fork, source: child.session } }]) {
+    writeFileSync(path, JSON.stringify({ ...pending, attempt: { ...attempt, ...change } }));
+    assert.equal((await send(submit)).type, 'stall');
+  }
+  writeFileSync(path, JSON.stringify(pending));
+  writeFileSync(`${key}.delivery`, digest(child.token));
+  assert.equal((await send(submit)).type, 'stall');
+  writeFileSync(`${key}.delivery`, 'pending');
+  const sibling = randomUUID();
+  Job.prototype.start.mock.mockImplementationOnce(function () {
+    this.onFork(sibling);
+    throw new TransportLoss();
+  });
+  assert.equal((await send(submit)).type, 'retry');
+  const ready = await send(submit);
+  assert.equal(ready.session, sibling);
+  assert.deepEqual(await send(submit), ready);
+  const job = Job.prototype.start.mock.calls.at(-1).this;
+  assert.equal(job.fork.source, journal.session);
+  const next = { checkpoint: { native: ready.token }, messages: [message('more')] };
+  assert.equal((await send(next)).type, 'segment');
+  assert.deepEqual(prompts, [`${notice.text}\n\n${late.text}`]);
+  assert.deepEqual(job.steering, ['steer', 'more']);
+});
+
+test('checkpoint budget exhaustion resumes normally without additional forks', async t => {
+  const { send, key, context, edit, journal } = await completedEdit(t);
+  writeFileSync(`${key}.checkpoints`, '0');
+  assert.equal((await send({ ...edit, context })).type, 'segment');
+  const resumed = Job.prototype.start.mock.calls.at(-1).this;
+  assert.equal(resumed.session, journal.session);
+  assert.ok(!resumed.fork);
+});
+
+test('repeated loss during a wakeup correction never reuses a damaged child or resets the retry budget', async t => {
+  const { send, old, replay } = await lostNative(t);
+  const request = { ...replay, messages: [notice], result: { ...replay.result, turnEnd: 'tool_requested' } };
+  let ready = await send(request);
+  const sessions = new Set([old.session]);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(ready.type, 'ready');
+    assert.ok(!sessions.has(ready.session));
+    sessions.add(ready.session);
+    const submit = { checkpoint: { native: ready.token } };
+    Job.prototype.advance.mock.mockImplementationOnce(async function (result, input) {
+      assert.equal(this.fork.source, old.session);
+      assert.equal(result, null);
+      assert.match(input[0].text, /^Fleet correction:.*ended the previous Fleet turn.*Do not repeat/);
+      assert.deepEqual(input.slice(1), [notice]);
+      throw new TransportLoss();
+    });
+    assert.equal((await send(submit)).type, 'retry');
+    ready = await send(submit);
+    assert.deepEqual(await send(submit), ready);
+  }
+  assert.equal(ready.type, 'stall');
+  assert.match(ready.message, /repeated agy transport loss/);
+});
+
 async function lostNative(t, options = {}) {
   const announced = { id: 'native-1', name: 'mcp_fleet_write', args: { n: 2, toolSummary: 'Write' } };
   const fixture = await callback(t, 'a'.repeat(32), announced, options);
@@ -1005,7 +1111,7 @@ test('a failed fork cannot authorize a prompt, an unsupported fork uses the fres
   assert.doesNotMatch(prompts[0], /Fleet correction|native-1/);
 });
 
-test('an insertion after a lost native call still requires a verified fresh handoff', async t => {
+test('a lost native call without prefix proof requires a verified fresh handoff on insertion', async t => {
   const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, tools: [tool(1, 'write')] };
   const { send, delta, replay, old, prompts } = await lostNative(t, { context });
   const current = { ...old.context, tools: [tool(1, 'read'), tool(2, 'write')] };
@@ -1016,6 +1122,33 @@ test('an insertion after a lost native call still requires a verified fresh hand
   assert.equal((await send({ context: current, checkpoint: { native: ready.token } })).type, 'segment');
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /"tool":"write".*receipt/);
+});
+
+test('mixed changes cannot carry a lost native prefix into the new scope', async t => {
+  const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, tools: [tool(1, 'write')] };
+  const { send, replay, old } = await lostNative(t, { context, prefix: 'first' });
+  const current = { ...old.context, system: 'new', tools: [tool(1, 'read'), tool(2, 'write')] };
+  const ready = await send({ ...replay, context: current });
+  assert.equal(ready.type, 'ready');
+  assert.ok(!Job.prototype.start.mock.calls.at(-1).this.fork);
+});
+
+test('a pending edited callback child is bound to its target scope', async t => {
+  const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, tools: [tool(1, 'write')] };
+  const { send, replay, old } = await lostNative(t, { context, prefix: 'first' });
+  const current = { ...old.context, system: 'new' };
+  const child = randomUUID();
+  Job.prototype.start.mock.mockImplementationOnce(function () {
+    this.onFork(child);
+    throw new TransportLoss();
+  });
+  assert.equal((await send({ ...replay, context: current })).type, 'retry');
+  for (const change of [{ system: 'other' }, { tools: [] }, { webSearch: false }, { role: 'changed' }]) {
+    assert.equal((await send({ ...replay, context: { ...current, ...change } })).type, 'stall');
+  }
+  assert.equal((await send(replay)).type, 'stall');
+  const ready = await send({ ...replay, context: current });
+  assert.equal(ready.session, child);
 });
 
 async function editedCallback(t) {

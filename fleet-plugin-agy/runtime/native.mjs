@@ -189,16 +189,21 @@ class Transcript {
   }
 }
 
-function completedMcp(update, args) {
-  const { sessionUpdate, toolCallId, name, rawOutput: text } = update;
+function textMcp(update, args) {
+  const { sessionUpdate, toolCallId, name, status, rawOutput: text } = update;
+  if (status !== 'completed' && status !== 'failed') return false;
   const expected = {
-    sessionUpdate, toolCallId, name, args, status: 'completed', kind: 'other', title: `Run ${name}`, rawInput: args,
+    sessionUpdate, toolCallId, name, args, status, kind: 'other', title: `Run ${name}`, rawInput: args,
   };
   if (typeof text === 'string' && text) {
     expected.rawOutput = text;
     expected.content = [{ type: 'content', content: { type: 'text', text } }];
   }
   return typeof args?.toolSummary === 'string' && equal(update, expected);
+}
+
+function outcome({ status, rawOutput = '' }) {
+  return status === 'failed' ? { failed: rawOutput } : rawOutput;
 }
 
 export function searchDigest(id, { query, domain }) {
@@ -354,7 +359,7 @@ export class Job {
       }
       this.fork = fork;
       this.correctionPending = !fork.completed;
-      if (!fork.completed) this.transcript = null;
+      if (!fork.completed && !fork.prefix) this.transcript = null;
       opened = await setup(6, 'session/load', { ...params, sessionId: this.session });
       if (fork.completed) check(this.replayedAnswer, 'missing completed agy fork answer');
       else check(this.replayed && this.replayed.id === fork.id, 'missing or mismatched agy fork tail');
@@ -391,15 +396,20 @@ export class Job {
       if (name === 'search_web' || update.kind === 'search') {
         check(this.context.webSearch === true && name === 'search_web' && update.kind === 'search' &&
           status === 'completed' && validSearch(args) && equal(args, update.args), 'unverified agy search history');
-        if (this.fork?.completed) return this.transcript.tool(id, name, args);
+        if (this.fork?.completed || this.fork?.prefix) this.transcript.tool(id, name, args);
+        if (this.fork?.completed) return;
         this.replayedSearches ??= new Set();
         this.replayedSearches.add(searchDigest(id, args));
         return;
       }
       const text = update.rawOutput;
-      if (this.fork?.completed) {
-        check(this.offered(name) && completedMcp(update, args), 'unverified agy Fleet history');
-        return this.transcript.tool(id, name, args, text ?? '');
+      if (this.fork?.completed || this.fork?.prefix) {
+        check(this.offered(name) && textMcp(update, args), 'unverified agy Fleet history');
+        if (this.fork.prefix && id === this.fork.id) {
+          check(this.transcript.finish() === this.fork.prefix.trace, 'unverified agy callback prefix');
+        }
+        this.transcript.tool(id, name, args, outcome(update));
+        if (this.fork.completed) return;
       }
       const expected = { sessionUpdate, toolCallId: id, name, args, status, kind: 'other', title: `Run ${name}`, rawInput: args };
       if (typeof text === 'string' && /^MCP tool call to server "fleet" timed out after (?:1h0m0s|(?:\d+m)?\d+s): context deadline exceeded$/.test(text)) {
@@ -410,7 +420,7 @@ export class Job {
     } else {
       check(['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk'].includes(sessionUpdate),
         'unexpected agy fork history');
-      if (this.fork?.completed) {
+      if (this.fork?.completed || this.fork?.prefix) {
         const content = update.content;
         check(content?.type === 'text' && typeof content.text === 'string', 'unexpected agy fork content');
         if (sessionUpdate === 'user_message_chunk') this.transcript.chunk('user', content.text);
@@ -742,8 +752,8 @@ export class Job {
             check(status === this.announced.expectedStatus, 'unexpected agy tool outcome');
             if (this.transcript) {
               const { args, empty } = this.announced;
-              if (completedMcp(update, args) && empty === (update.rawOutput === undefined)) {
-                this.transcript.tool(id, name, args, update.rawOutput ?? '');
+              if (textMcp(update, args) && empty === (update.rawOutput === undefined)) {
+                this.transcript.tool(id, name, args, outcome(update));
               } else this.transcript = null;
             }
             this.announced = null;
@@ -779,7 +789,7 @@ export class Job {
     } else {
       const { socket, reply } = this.pending;
       this.pending = null;
-      if (result.error || result.media.length) this.transcript = null;
+      if (result.media.length) this.transcript = null;
       if (this.transcript) this.announced.empty = result.text === '';
       this.announced.expectedStatus = result.error ? 'failed' : 'completed';
       reply.result = { content: [{ type: 'text', text: result.text }, ...result.media], isError: result.error };
