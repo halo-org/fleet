@@ -30,6 +30,26 @@ impl ProviderConfig {
         }
     }
 
+    pub(super) fn changes_only_reattach_piped(&self, new: &Self) -> bool {
+        const OPTION: &str = "reattach_piped";
+        if self.config.get("api_beta").and_then(|v| v.as_str()) != Some("2026-12-01")
+            || self.config.get(OPTION).is_some_and(|v| !v.is_boolean())
+        {
+            return false;
+        }
+        let mut expected = self.clone();
+        match new.config.get(OPTION) {
+            Some(value) if value.is_boolean() => {
+                expected.config.insert(OPTION.into(), value.clone());
+            }
+            Some(_) => return false,
+            None => {
+                expected.config.remove(OPTION);
+            }
+        }
+        expected == *new && self != new && self.same_mount_paths(new)
+    }
+
     pub(super) fn prepare_workspace(
         &mut self,
         current: Option<&Self>,
@@ -239,6 +259,46 @@ async fn lookup(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_boolean_on_the_same_sprites_2_backend_can_change() {
+        let parse = |config| {
+            serde_json::from_value::<ProviderConfig>(json!({
+                "plugin": "sprites", "config": config
+            }))
+            .unwrap()
+        };
+        let old = parse(json!({"api_beta": "2026-12-01"}));
+        let mut enabled = old.clone();
+        enabled.config.insert("reattach_piped".into(), true.into());
+        assert!(old.changes_only_reattach_piped(&enabled));
+        assert!(enabled.changes_only_reattach_piped(&old));
+        for config in [json!({}), json!({"api_beta": "other"})] {
+            let original = parse(config);
+            let mut disabled = original.clone();
+            disabled
+                .config
+                .insert("reattach_piped".into(), false.into());
+            assert!(!original.changes_only_reattach_piped(&disabled));
+        }
+        for value in [json!(null), json!(1), json!("true")] {
+            let mut invalid = old.clone();
+            invalid.config.insert("reattach_piped".into(), value);
+            assert!(!invalid.changes_only_reattach_piped(&enabled));
+            assert!(!enabled.changes_only_reattach_piped(&invalid));
+        }
+        let mount = |path: &str| {
+            serde_json::from_value(json!({
+                "filesystem": [{"host_path": path, "guest_path": "/", "read_only": true}]
+            }))
+            .unwrap()
+        };
+        enabled.capabilities = mount("state");
+        assert!(!old.changes_only_reattach_piped(&enabled));
+        let mut previous = old;
+        previous.capabilities = mount("state/");
+        assert!(!previous.changes_only_reattach_piped(&enabled));
+    }
 
     #[test]
     fn workspace_allocations_are_not_supplied_or_repaired_by_clients() {

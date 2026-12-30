@@ -348,6 +348,7 @@ pub enum PluginSource {
 /// A plugin that is loaded.
 pub struct Plugin {
     component: WasmComponent,
+    sha256: String,
     schema: Option<JsonObject>,
 }
 
@@ -488,11 +489,10 @@ impl Plugins {
             .as_deref()
             .ok_or("remote plugins need a cache directory")?;
         let bytes = download(url).await?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let path = cache.join(format!("{sha256}.wasm"));
         let plugin = self.compile(name, bytes.clone()).await?;
+        let path = cache.join(format!("{}.wasm", plugin.sha256));
         write_file(&path, &bytes)?;
-        Ok((sha256, plugin))
+        Ok((plugin.sha256.clone(), plugin))
     }
 
     /// Configures a provider of a plugin.
@@ -536,9 +536,15 @@ impl Plugins {
         bytes: Vec<u8>,
     ) -> Result<Plugin, Box<dyn Error + Send + Sync>> {
         let wasm = self.wasm.clone();
-        let component = tokio::task::spawn_blocking(move || wasm.compile(&bytes))
-            .await
-            .expect("compilation completes")?;
+        let (component, sha256) = tokio::task::spawn_blocking(move || {
+            (
+                wasm.compile(&bytes),
+                format!("{:x}", Sha256::digest(&bytes)),
+            )
+        })
+        .await
+        .expect("compilation completes");
+        let component = component?;
         let schema = describe(name, "its config", self.wasm.schema(&component))
             .await
             .unwrap_or_else(|error| {
@@ -548,7 +554,11 @@ impl Plugins {
                 );
                 None
             });
-        Ok(Plugin { component, schema })
+        Ok(Plugin {
+            component,
+            sha256,
+            schema,
+        })
     }
 
     fn installed(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PluginEntry>> {
@@ -573,6 +583,15 @@ impl PluginEntry {
 }
 
 impl Plugin {
+    /// Matches the official Sprites components from #165, 93c8f66 and this server build.
+    pub fn is_sprites(&self) -> bool {
+        matches!(
+            self.sha256.as_str(),
+            "b54eddcbd279f8b663fcb3b274ba49a381e35b66714165e8318161ffb77d2df6"
+                | "a5c1aaa2e23df92acdc8e315cc96c82e1d4618e2b3a809f9e62d68c87e3deb3a"
+        ) || option_env!("FLEET_SPRITES_SHA256") == Some(self.sha256.as_str())
+    }
+
     /// Returns the plugin's config schema, if it describes one.
     pub const fn schema(&self) -> Option<&JsonObject> {
         self.schema.as_ref()
@@ -895,6 +914,19 @@ impl ProviderConfig {
             .as_ref()
             .split_once(':')
             .map(|(name, _)| name)
+    }
+
+    /// Compare the stored spelling too. Path equality ignores trailing separators and `.`.
+    pub fn same_mount_paths(&self, other: &Self) -> bool {
+        self.capabilities
+            .filesystem
+            .iter()
+            .map(|mount| mount.host_path.as_os_str())
+            .eq(other
+                .capabilities
+                .filesystem
+                .iter()
+                .map(|mount| mount.host_path.as_os_str()))
     }
 
     pub fn same_backend(&self, other: &Self) -> bool {

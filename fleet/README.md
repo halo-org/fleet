@@ -1212,7 +1212,8 @@ If the workspace is busy or release fails, the provider stays unavailable. Resol
 the error and retry deletion. Recreating the same name gets a new ID. A managed
 Sprite is deleted on release; a named shared Sprite is not. While referenced,
 the backend cannot be removed or change plugin. A working backend's config and
-filesystem mounts are fixed too. If the backend fails to load, repair its config
+filesystem mounts are fixed too, except for [Sprites 2 reattachment](#changing-sprites-2-reattachment).
+If the backend fails to load, repair its config
 or mounts with the same plugin, pointing to the original resources. Save failed
 dependents again to reload them. When upgrading the backend plugin, bind any new
 dependents of that same plugin separately. Review upgrades and credential changes
@@ -1231,6 +1232,30 @@ isolation. Do not share a host, home or named machine with untrusted tools or
 callers. Workspace config is visible, not secret storage. Provision CLI software,
 SDKs, login and process cleanup separately. See [agy](../fleet-plugin-agy) and
 [Claude Code](../fleet-plugin-claude-code) for their requirements.
+
+### Changing Sprites 2 reattachment
+
+With `api_beta` already set to `"2026-12-01"`, change only `config.reattach_piped`
+on the loaded Sprites provider. Use `PUT /providers/{name}` with its current
+`If-Match` or `write_provider` with its version. Copy the complete config and
+capabilities, including connections and mounts. Set the option to `true` to
+enable it or `false` to disable it. Omitting it restores the default (`false`).
+This exception does not apply to edits inside a plugin install or upgrade.
+
+Deploy the updated server first. Fleet checks the component bytes, not the
+plugin name, URL or schema. It recognizes the official `fleet-plugin-sprites`
+artifacts from `afcc9d4` and `93c8f66` and the one built with the Nix server.
+Other builds, including byte-different rebuilds, stay guarded. Check the pin
+before each rollout. A later server may not recognize an earlier component.
+Treat any required plugin upgrade as a separate operation. A successful preview
+alone does not check whether the write is allowed.
+
+Only [new piped commands without a timeout](../fleet-plugin-sprites#commands)
+use the new setting, even on existing workspace bindings. This edit does not
+relaunch workers, change workspace IDs or move history. Active commands retain
+their original behavior in both directions. To roll back, remove the field
+before downgrading the server or plugin. A restart or plugin replacement is not
+a live edit and can interrupt active commands.
 
 ### Workspace commands
 

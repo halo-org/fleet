@@ -6,6 +6,7 @@ use fleet_kit::{
     ProcessEvent, Workspace, WorkspaceCommand, WorkspaceContext, WorkspaceProcess, WorkspaceWrite,
 };
 use futures_util::future::{self, BoxFuture};
+use std::sync::{Arc, RwLock};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
@@ -17,6 +18,7 @@ use wasmtime::{Store, component::InstancePre};
 pub struct WasmWorkspaces {
     instance: WorkspaceProviderPre<WasmState>,
     environment: WasmEnvironment,
+    spawn_config: Arc<RwLock<Arc<str>>>,
     workers: Option<WasmWorkers>,
 }
 
@@ -28,6 +30,7 @@ impl WasmWorkspaces {
     ) -> Result<Self, WasmError> {
         Ok(Self {
             instance: WorkspaceProviderPre::new(instance).map_err(WasmError::runtime)?,
+            spawn_config: Arc::new(RwLock::new(environment.config.clone())),
             environment,
             workers,
         })
@@ -197,6 +200,11 @@ impl WasmWorkspaces {
             .map_err(WasmError::from_workspace)
     }
 
+    pub(crate) fn prepare_spawn_config(&self, config: Arc<str>) -> impl FnOnce() + use<> {
+        let target = self.spawn_config.clone();
+        move || *target.write().expect("spawn config lock is not poisoned") = config
+    }
+
     pub(crate) async fn spawn(
         &self,
         name: &str,
@@ -207,7 +215,14 @@ impl WasmWorkspaces {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             WasmError::provider(format!("process runtime is unavailable: {error}"))
         })?;
-        let mut store = self.store();
+        let mut environment = self.environment.clone();
+        environment.config = self
+            .spawn_config
+            .read()
+            .expect("spawn config lock is not poisoned")
+            .clone();
+        let mut store =
+            WasmState::new(environment, self.workers.clone()).into_store(self.instance.engine());
         let instance = self
             .instance
             .instantiate_async(&mut store)

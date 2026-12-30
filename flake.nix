@@ -158,7 +158,11 @@
         }
       );
 
-      fleet = craneLib.buildPackage server;
+      spritesPin = ''
+        export FLEET_SPRITES_SHA256=$(sha256sum ${pluginComponents.fleet-plugin-sprites} | cut -d' ' -f1)
+      '';
+
+      fleet = craneLib.buildPackage (server // { preConfigure = spritesPin; });
 
       wasmFile = package: "${lib.replaceStrings [ "-" ] [ "_" ] package}.wasm";
 
@@ -254,6 +258,7 @@
             ];
             SSL_CERT_FILE = certificates;
             FLEET_TEST_WASM = testComponents;
+            preConfigure = spritesPin;
           }
         );
 

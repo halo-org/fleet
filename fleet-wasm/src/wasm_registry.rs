@@ -357,6 +357,26 @@ impl WasmProvider {
         })
     }
 
+    /// Prepares a change to the provider config seen by future workspace launches.
+    ///
+    /// Calling the returned function publishes it to all clones. Existing children and
+    /// other operations keep their config. The caller must verify that only launch
+    /// behavior changes and that the existing capabilities and connections still apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the provider has no workspaces or the config cannot be encoded.
+    pub fn prepare_workspace_spawn_config(
+        &self,
+        config: &JsonObject,
+    ) -> Result<impl FnOnce() + use<>, WasmError> {
+        let workspaces = self
+            .workspaces
+            .as_ref()
+            .ok_or_else(|| WasmError::provider("provider does not export workspaces".into()))?;
+        Ok(workspaces.prepare_spawn_config(serde_json::to_string(config)?.into()))
+    }
+
     /// Stops this provider's private workers and rejects new worker connections.
     ///
     /// Clones share the same workers. Ordinary provider calls remain single-use.

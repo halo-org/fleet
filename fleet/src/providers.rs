@@ -398,39 +398,60 @@ impl Providers {
         let _write = state.writes.lock().await;
         let current = self.entries().get(&name).cloned();
         let plugin = state.plugins.get(&provider.plugin);
-        if let Some(stored) = current
+        let stored = current
             .as_ref()
-            .and_then(|current| current.stored.provider.as_ref())
+            .and_then(|entry| entry.stored.provider.as_ref());
+        if let Some(stored) = stored
             && stored.plugin == provider.plugin
             && let Ok(plugin) = &plugin
             && let Some(schema) = plugin.schema()
         {
             crate::plugins::keep_secrets(schema, &stored.config, &mut provider.config);
         }
-        let stored = current
-            .as_ref()
-            .and_then(|entry| entry.stored.provider.as_ref());
         provider.workspace_id = stored.and_then(|provider| provider.workspace_id);
-        let unchanged = current
-            .as_ref()
-            .filter(|current| current.stored.provider.as_ref() == Some(&provider));
-        if unchanged.is_none() && current.as_ref().map(|current| current.stored.version) != expected
-        {
+        let unchanged = stored == Some(&provider);
+        if !unchanged && current.as_ref().map(|current| current.stored.version) != expected {
             return Err(ProvidersError::PreconditionFailed);
         }
         provider.prepare_workspace(stored)?;
         let plugin = plugin.map_err(ProvidersError::Load)?;
+        let transport_only = plugin.is_sprites()
+            && stored.is_some_and(|old| old.changes_only_reattach_piped(&provider));
+        let loaded = current.is_some_and(|entry| matches!(entry.status, ProviderStatus::Loaded));
         state
             .plugins
             .requirements(&provider.plugin, &plugin, &provider.config)
             .await
             .map_err(ProvidersError::Load)?;
-        if unchanged.is_some_and(|current| matches!(current.status, ProviderStatus::Loaded)) {
+        if unchanged && loaded {
             return state
                 .authentication
                 .delete_unregistered(&name)
                 .await
                 .map_err(ProvidersError::Authentication);
+        }
+        if transport_only && loaded {
+            self.prepare(&name, &provider, &plugin)
+                .await?
+                .discard()
+                .await;
+            let publish = state
+                .registry
+                .get(&name)
+                .expect("loaded provider")
+                .prepare_workspace_spawn_config(&provider.config)
+                .map_err(|error| ProvidersError::Load(error.into()))?;
+            let version = state
+                .store
+                .put(name.clone(), provider.clone(), expected)
+                .await?;
+            let mut entries = self.entries();
+            entries.get_mut(&name).expect("loaded provider").stored = StoredProvider {
+                provider: Some(provider),
+                version,
+            };
+            publish();
+            return Ok(());
         }
         let loaded = self.load(&name, &provider, &plugin).await?;
         let version = match state
@@ -837,6 +858,16 @@ impl Providers {
         provider: &ProviderConfig,
         plugin: &Plugin,
     ) -> Result<Loaded, ProvidersError> {
+        self.check_backend(name, Some(provider))?;
+        self.prepare(name, provider, plugin).await
+    }
+
+    async fn prepare(
+        &self,
+        name: &str,
+        provider: &ProviderConfig,
+        plugin: &Plugin,
+    ) -> Result<Loaded, ProvidersError> {
         let state = &*self.0;
         WasmRegistry::check_namespace(name).map_err(|error| ProvidersError::Load(error.into()))?;
         if state.fleet.sandbox().is_some()
@@ -847,7 +878,6 @@ impl Providers {
             ));
         }
         let credentials = state.authentication.scope(name);
-        self.check_backend(name, Some(provider))?;
         let mut capabilities = crate::plugins::capabilities_for(
             &state.plugins,
             &provider.capabilities,

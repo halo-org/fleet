@@ -61,6 +61,7 @@ pub(super) async fn children(wasm: &Wasm, component: &WasmComponent) {
         .err()
         .unwrap();
     assert!(error.to_string().contains("access denied"));
+    change_transport(&provider, &context, &mut rx).await;
     after_drop(&provider, &context, &mut rx).await;
     errors(&provider, &context, &mut rx).await;
 
@@ -136,7 +137,10 @@ fn launch(bootstrap: &str) -> tokio::process::Child {
 }
 
 async fn exec(socket: Socket, bootstrap: &str) {
-    let mut child = launch(bootstrap);
+    run(socket, launch(bootstrap)).await;
+}
+
+async fn run(socket: Socket, mut child: tokio::process::Child) {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let (mut send, mut receive) = socket.split();
@@ -198,6 +202,63 @@ async fn input(socket: &mut Socket) -> Vec<u8> {
     let message = socket.next().await.unwrap().unwrap();
     assert!(message.is_binary());
     message.as_payload().strip_prefix(&[0]).unwrap().to_vec()
+}
+
+async fn change_transport(
+    provider: &WasmWorkspaces,
+    context: &WorkspaceContext,
+    rx: &mut Listener,
+) {
+    let binding = provider.clone();
+    let spawn = async |id: &str| {
+        binding
+            .spawn("default", context, false, &command(id, "cat"))
+            .await
+            .unwrap()
+    };
+    let enable =
+        provider.prepare_spawn_config(r#"{"api_beta":"2026-12-01","reattach_piped":true}"#.into());
+    let disable = provider.prepare_spawn_config(r#"{"api_beta":"2026-12-01"}"#.into());
+    let service = async {
+        let mut tasks = Vec::new();
+        for mode in ["piped", "reattach", "piped"] {
+            let mut socket = accept(rx, START).await;
+            let header = input(&mut socket).await;
+            assert!(header.ends_with(mode.as_bytes()));
+            let mut child = launch(START);
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&header)
+                .await
+                .unwrap();
+            tasks.push(tokio::spawn(run(socket, child)));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    };
+    let client = async {
+        let first = spawn("first").await;
+        enable();
+        let second = spawn("second").await;
+        disable();
+        let third = spawn("third").await;
+        for child in [first, second, third] {
+            child.send(Some(b"hello".to_vec())).await.unwrap();
+            child.send(None).await.unwrap();
+            assert_eq!(
+                child.next().await.unwrap(),
+                ProcessEvent::Stdout(b"hello".to_vec())
+            );
+            assert_eq!(
+                child.next().await.unwrap(),
+                ProcessEvent::Exit(WorkspaceExit::Code(0))
+            );
+        }
+    };
+    future::join(client, service).await;
 }
 
 async fn after_drop(provider: &WasmWorkspaces, context: &WorkspaceContext, rx: &mut Listener) {

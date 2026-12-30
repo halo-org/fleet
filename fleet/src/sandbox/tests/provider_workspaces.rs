@@ -214,8 +214,7 @@ fn only_the_reviewed_concrete_workspace_is_available() {
     });
 }
 
-#[test]
-fn native_models_request_a_workspace_but_do_not_need_one_for_lookup() {
+fn native_config() -> Config {
     let directory = if std::env::var_os("FLEET_TEST_WASM").is_some() {
         plugins().to_owned()
     } else {
@@ -230,7 +229,12 @@ fn native_models_request_a_workspace_but_do_not_need_one_for_lookup() {
             },
         );
     }
-    run_config(config, async |fleet, registry| {
+    config
+}
+
+#[test]
+fn native_models_request_a_workspace_but_do_not_need_one_for_lookup() {
+    run_config(native_config(), async |fleet, registry| {
         for (plugin, threshold) in [("agy", None), ("claude_code", Some(75))] {
             let mut models = vec![json!({
                 "name": "claude-test",
@@ -262,6 +266,169 @@ fn native_models_request_a_workspace_but_do_not_need_one_for_lookup() {
                 assert_eq!(model.compaction_threshold, threshold);
             }
         }
+    });
+}
+
+#[test]
+fn upgrading_sprites_cannot_bypass_the_backend_guard() {
+    let directory = temporary_directory();
+    let sprites = component("fleet_plugin_sprites");
+    let mut lookalike = sprites.clone();
+    lookalike.extend_from_slice(b"\0\x05\x04test");
+    runtime().block_on(run_installed(
+        config(json!({})),
+        &directory,
+        async |fleet, _| {
+            let files = served(&[("/sprites", &sprites), ("/other", &lookalike)]);
+            let origin = serve(&files).await;
+            let pin = json!({"url": format!("{origin}/sprites"), "sha256": sha256(&sprites)});
+            let (status, _) = put_plugin(fleet, "sprites", None, &pin).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let mut backend = json!({
+                "plugin": "sprites",
+                "config": { "api_beta": "2026-12-01" },
+                "capabilities": { "credentials": true }
+            });
+            let (status, _) = put_provider(fleet, "sprites2", None, &backend).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let owner = json!({
+                "plugin": "roles",
+                "capabilities": {"workspace": {"name": "sprites2:default"}}
+            });
+            let (status, _) = put_provider(fleet, "owner", None, &owner).await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let installed = plugin(fleet, "sprites").await.unwrap();
+            let version = installed["version"].as_str();
+            let initial = provider(fleet, "sprites2").await.unwrap();
+            backend["config"]["reattach_piped"] = json!(true);
+            for (field, value) in [
+                ("/config/api_beta", json!("other")),
+                ("/config/reattach_piped", json!("true")),
+                ("/capabilities/credentials", json!(false)),
+                ("/plugin", json!("sandbox")),
+            ] {
+                let mut changed = backend.clone();
+                *changed.pointer_mut(field).unwrap() = value;
+                let (status, _) =
+                    put_provider(fleet, "sprites2", initial["version"].as_str(), &changed).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+            }
+            let other = json!({"url": format!("{origin}/other"), "sha256": sha256(&lookalike)});
+            for mut upgrade in [pin, other.clone()] {
+                upgrade["providers"] = json!({
+                    "sprites2": {"version": initial["version"], "config": backend["config"]}
+                });
+                let (status, _) = put_plugin(fleet, "sprites", version, &upgrade).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+            }
+            assert_eq!(plugin(fleet, "sprites").await.unwrap(), installed);
+            let (status, _) = put_plugin(fleet, "sprites", version, &other).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (status, _) =
+                put_provider(fleet, "sprites2", initial["version"].as_str(), &backend).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(provider(fleet, "sprites2").await.unwrap(), initial);
+        },
+    ));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn sprites_transport_edits_keep_native_workspaces_and_live_credentials() {
+    let mut config = native_config();
+    config.plugins.insert(
+        "sprites".parse().unwrap(),
+        crate::PluginConfig::Local {
+            path: plugins().join("fleet_plugin_sprites.wasm"),
+        },
+    );
+    let backend = json!({
+        "plugin": "sprites",
+        "config": {"api_beta": "2026-12-01", "connections": {"repo": {"title": "Repository"}}},
+        "capabilities": {"credentials": true}
+    });
+    let mut enabled = backend.clone();
+    enabled["config"]["reattach_piped"] = json!(true);
+    run_config(config, async |fleet, registry| {
+        let (status, _) = put_provider(fleet, "sprites2", None, &backend).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let key = json!({"method": "api-key", "key": "offline"});
+        let credential = "/connections/sprites2:sprites/credential";
+        let (status, _) = call(fleet, "PUT", credential, Some(&key)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let old = WasmRegistry::new();
+        old.insert("sprites2", registry.get("sprites2").unwrap())
+            .unwrap();
+        for (name, plugin) in [("agy", "agy"), ("claude-code", "claude_code")] {
+            let model = json!({
+                "plugin": plugin,
+                "config": {"provider_id": name, "models": [
+                    {"name": "claude-test", "context_window": 100, "compaction_threshold": 75}
+                ]},
+                "capabilities": {"workers": true, "blobs": true, "workspace": {"name": "sprites2:default"}}
+            });
+            let (status, _) = put_provider(fleet, name, None, &model).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let providers = fleet.providers().unwrap();
+        let owners = || {
+            let entries = providers.list();
+            ["agy", "claude-code"].map(|name| {
+                let stored = &entries[name].0.stored;
+                (stored.version, stored.provider.clone().unwrap())
+            })
+        };
+        let before = owners();
+        let id = before[0].1.workspace_id.unwrap();
+        assert_ne!(id, before[1].1.workspace_id.unwrap());
+        let initial = provider(fleet, "sprites2").await.unwrap();
+        let version = initial["version"].as_str();
+        let mut changed = enabled.clone();
+        changed["config"]["connections"] = json!({});
+        let (status, _) = put_provider(fleet, "sprites2", version, &changed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(provider(fleet, "sprites2").await.unwrap(), initial);
+        if std::env::var_os("FLEET_TEST_WASM").is_none()
+            && option_env!("FLEET_SPRITES_SHA256").is_none()
+        {
+            let (status, _) = put_provider(fleet, "sprites2", version, &enabled).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "unrecognized local build");
+            return;
+        }
+        let mut write = enabled.clone();
+        write["name"] = json!("sprites2");
+        write["version"] = initial["version"].clone();
+        let result = execute(registry, "registry:write_provider", false, write)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", text(&result));
+        let current = provider(fleet, "sprites2").await.unwrap();
+        assert_eq!(current["config"], enabled["config"]);
+        assert_ne!(current["version"], initial["version"]);
+        assert_eq!(owners(), before);
+        let (status, _) = put_provider(fleet, "sprites2", version, &backend).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        let mut disabled = backend.clone();
+        disabled["config"]["reattach_piped"] = json!(false);
+        replace_provider(fleet, "sprites2", &disabled).await;
+        replace_provider(fleet, "sprites2", &backend).await;
+        assert_eq!(
+            provider(fleet, "sprites2").await.unwrap()["config"],
+            backend["config"]
+        );
+        assert_eq!(owners(), before);
+        assert_eq!(connected(fleet, "sprites2:sprites").await, Some(true));
+        let context = WorkspaceContext {
+            workspace: Configured {
+                name: "sprites2:default".into(),
+                config: JsonObject::new(),
+            },
+            agent_id: u128::from(id).into(),
+            id,
+        };
+        let error = old.cancel(&context, "offline").await.unwrap_err();
+        assert!(error.to_string().contains("access denied"), "{error}");
     });
 }
 
