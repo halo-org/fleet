@@ -1571,25 +1571,53 @@ calls and model output do not count.
 }
 ```
 
-`offset` skips that many inputs. Instead, `around=6` centers the page on the last input at
-or before event cursor 6, or the first input if there is no earlier one. Without either,
-read the last page. `limit` defaults to 100. `highlight=invoice` moves matching previews to
-the first occurrence without filtering the page. Previews are plain text of at most 512
-characters. To read events starting at cursor 5 use
-`GET /agents/1/events?direction=forward&from=4&limit=100`. Omit `from` for cursor 0.
+Pass `author` on either a page or a search to choose which messages count:
 
-`GET /agents/1/message-index?search=invoice` returns all matching positions once each, in
-order, for example `{"positions":[2]}`. Use `search` alone. Both `search` and `highlight`
-are form-encoded case-insensitive literal substrings of at most 256 UTF-16 units. They match
-only input text, with a newline between text blocks. Both reads return `Read-Revision` and
-`Cache-Control: no-store`. Keep query strings out of proxy access logs and shared caches.
+- `user` counts the same client inputs as omitting `author`. Text blocks are joined with a newline.
+- `agent` counts runs of adjacent text blocks in settled model responses as returned by
+  `/events`, including commentary. Blocks in a run are joined with two newlines. Any non-text
+  block ends a run. Opaque provider data omitted from events does not separate blocks. Runs
+  are numbered from zero in each event before skipping empty runs. Reasoning, tools, summaries,
+  attachments and streaming previews are not indexed.
+- `all` combines both authors in event cursor and run order.
 
-### Upgrading to format 18
+With `author`, each preview includes the actual author and run (zero for user messages).
+For example, if a tool call separates two text blocks at cursor 9,
+`GET /agents/1/message-index?author=all&around=9&limit=3` might return:
+
+```json
+{
+  "total": 3,
+  "messages": [
+    { "position": 1, "cursor": "7", "author": "user", "run": 0, "preview": "Invoice?" },
+    { "position": 2, "cursor": "9", "author": "agent", "run": 0, "preview": "Checking" },
+    { "position": 3, "cursor": "9", "author": "agent", "run": 1, "preview": "Invoice found" }
+  ]
+}
+```
+
+`offset` skips that many messages in scope. Instead, `around=9` centers the page on the last
+message at or before event cursor 9, or the first message if there is no earlier one. With
+`limit=1` this selects position 3 above. Without either `offset` or `around`, read the last
+page. `limit` defaults to 100. `highlight=invoice` moves matching previews to the first
+occurrence without filtering the page. Previews are plain text of at most 512 characters.
+To read the last message above, use `GET /agents/1/events?direction=forward&from=8&limit=100`
+and select run 1 of the first event. Omit `from` for cursor 0.
+
+`GET /agents/1/message-index?search=invoice&author=all` returns all matching positions once
+each, in order: `{"positions":[1,3]}` in this example. For `author=agent` the positions are
+`[2]`, and without `author` they are `[1]`. Do not combine `search` with page parameters.
+Both `search` and `highlight` are form-encoded case-insensitive literal substrings of at most
+256 UTF-16 units. Both reads return `Read-Revision` and `Cache-Control: no-store`. Keep query
+strings out of proxy access logs and shared caches.
+
+### Upgrading to format 19
 
 Stop Fleet and [back up the data directory](#deployment-and-backups-format-17) before upgrading.
-Opening an older store indexes existing client inputs in one transaction. Allow time for a
+Format 18 introduced the client-only index and rejects `author`. Format 19 indexes both authors.
+Opening an older store builds the index from history in one transaction. Allow time for a
 history scan and disk space for the indexed text. Older binaries cannot open the upgraded store.
-The index is updated with each input and removed with the agent.
+The index is updated with each event and removed with the agent.
 
 ## Pending messages
 

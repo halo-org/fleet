@@ -25,7 +25,7 @@
 //!
 //! The `queries` feature enables the `fleet-kit` query and collection interfaces,
 //! including title/inbox mutations and the store's snooze-management methods. It also
-//! enables `Store::message_index` to page and search settled client inputs.
+//! enables `Store::message_index` to page and search settled chat messages.
 //! Persisted records, idempotency receipts, and index maintenance are shared by
 //! both configurations, so a database can be reopened with or without `queries`.
 //!
@@ -116,11 +116,13 @@ pub use self::agent_access::{AgentAccess, AgentDelivery, AgentTaskAccess};
 pub use self::blobs::{AgentBlobs, MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, Upload};
 #[cfg(feature = "databases")]
 pub use self::databases::{DatabaseRequest, DatabaseResult};
+#[cfg(feature = "queries")]
+pub use self::message_index::MessageAuthor;
 #[cfg(feature = "notifications")]
 pub use self::notifications::NotificationClaim;
 #[cfg(feature = "queries")]
 pub use self::queries::message_index::{
-    IndexedMessage, MessageIndex, MessageIndexQuery, MessagePageStart,
+    IndexedMessage, MessageIndex, MessageIndexQuery, MessagePageStart, MessageScope,
 };
 #[cfg(feature = "queries")]
 pub use self::releases::{WorkspaceRelease, WorkspaceReleaseState};

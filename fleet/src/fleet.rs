@@ -15,8 +15,8 @@ use fleet_kit::{
     UsageTotal, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::{
-    MessageIndex, MessageIndexQuery, Skill, SkillPrecondition, Store, StoreError, WorkspaceRelease,
-    WorkspaceReleaseState,
+    MessageIndex, MessageIndexQuery, MessageScope, Skill, SkillPrecondition, Store, StoreError,
+    WorkspaceRelease, WorkspaceReleaseState,
 };
 use fleet_workspaces::AgentWorkspaces;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _, future, stream::FuturesUnordered};
@@ -915,7 +915,7 @@ impl Fleet {
             .map_err(FleetError::Query)
     }
 
-    /// Pages or searches an agent's settled client inputs.
+    /// Pages or searches an agent's settled chat messages.
     ///
     /// # Errors
     ///
@@ -923,11 +923,12 @@ impl Fleet {
     pub async fn message_index(
         &self,
         agent_id: AgentId,
+        scope: MessageScope,
         query: MessageIndexQuery,
     ) -> Result<QueryResponse<MessageIndex>, FleetError> {
         self.state
             .store
-            .message_index(agent_id, query)
+            .message_index(agent_id, scope, query)
             .await
             .map_err(FleetError::Query)
     }

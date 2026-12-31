@@ -16,6 +16,7 @@ use core::{convert::Infallible, error::Error, fmt, str::FromStr};
 use fleet_core::{AgentId, ClientStoreErrorKind, Error as _, MessageId};
 use fleet_kit::RoleVersion;
 use fleet_kit::{QueriesErrorKind, QueryUpdate};
+use fleet_store::MessageScope;
 use futures_util::Stream;
 use http_body_util::{
     BodyExt as _, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
@@ -875,16 +876,16 @@ async fn message_index(
     agent_id: AgentId,
     query: MessageIndexReadQuery,
 ) -> Result<Response<ResponseBody>, ApiError> {
-    let query = query
-        .try_into()
-        .map_err(|error: &str| ApiError::BadRequest(error.into()))?;
+    let (scope, query) = query
+        .into_parts()
+        .map_err(|error| ApiError::BadRequest(error.into()))?;
     let response = fleet
-        .message_index(agent_id, query)
+        .message_index(agent_id, scope.unwrap_or(MessageScope::User), query)
         .await
         .map_err(ApiError::Fleet)?;
     Ok(read_response(
         response.revision,
-        json_response(StatusCode::OK, &ApiMessageIndex::from(response.value)),
+        json_response(StatusCode::OK, &ApiMessageIndex::new(response.value, scope)),
     ))
 }
 
@@ -1336,7 +1337,7 @@ mod tests {
     use fleet_core::{
         Agent, AgentId, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject,
         MessageMode, MessageOrigin, ModelInput, ModelOutput, ModelProvenance, ModelResponse,
-        ModelUsage, RuntimeStore as _,
+        ModelUsage, RuntimeStore as _, ToolCall, ToolKey,
     };
     use fleet_store::Store;
     use http_body_util::Empty;
@@ -1351,6 +1352,10 @@ mod tests {
     }
 
     async fn respond(store: &Store) -> AgentId {
+        respond_with(store, "Hello", vec![ModelOutput::Text("Done".into())]).await
+    }
+
+    async fn respond_with(store: &Store, input: &str, output: Vec<ModelOutput>) -> AgentId {
         let agent = Agent {
             id: 1.into(),
             role: Configured {
@@ -1363,10 +1368,10 @@ mod tests {
             id: 1.into(),
             origin: MessageOrigin::Client,
             mode: MessageMode::Queue,
-            content: vec![ContentBlock::Text("Hello".into())],
+            content: vec![ContentBlock::Text(input.into())],
         };
         let response = ModelResponse {
-            output: vec![ModelOutput::Text("Done".into())],
+            output,
             usage: ModelUsage {
                 input: 10,
                 output: 2,
@@ -1463,6 +1468,100 @@ mod tests {
     }
 
     #[test]
+    fn message_index_counts_response_runs_in_the_requested_scope() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+        let output = vec![
+            ModelOutput::Text("Checking".into()),
+            ModelOutput::ToolCall(ToolCall {
+                id: "lookup".into(),
+                tool: ToolKey::Tool("invoice".into()),
+                is_async: true,
+                input: JsonObject::new(),
+            }),
+            ModelOutput::Text("Invoice found".into()),
+        ];
+        runtime().block_on(async {
+            respond_with(&store, "Invoice?", output).await;
+            let read = async |query: &str| {
+                let (status, body) = get(&fleet, &format!("/agents/1/message-index?{query}")).await;
+                assert_eq!(status, StatusCode::OK);
+                body
+            };
+
+            let page = read("author=all&around=1&limit=3").await;
+            assert_eq!(page, json!({
+                "total": 3,
+                "messages": [
+                    {"position": 1, "cursor": "0", "author": "user", "run": 0, "preview": "Invoice?"},
+                    {"position": 2, "cursor": "1", "author": "agent", "run": 0, "preview": "Checking"},
+                    {"position": 3, "cursor": "1", "author": "agent", "run": 1, "preview": "Invoice found"}
+                ]
+            }));
+            let last = read("author=all&around=1&limit=1").await;
+            assert_eq!(last["messages"][0], page["messages"][2]);
+            let user = read("author=user").await;
+            assert_eq!(user["messages"], json!([page["messages"][0]]));
+            let agent = read("author=agent&offset=1").await;
+            assert_eq!(agent, json!({
+                "total": 2,
+                "messages": [
+                    {"position": 2, "cursor": "1", "author": "agent", "run": 1, "preview": "Invoice found"}
+                ]
+            }));
+
+            let all = read("search=invoice&author=all").await;
+            let agent = read("search=invoice&author=agent").await;
+            let user = read("search=invoice").await;
+            assert_eq!(all, json!({"positions": [1, 3]}));
+            assert_eq!(agent, json!({"positions": [2]}));
+            assert_eq!(user, json!({"positions": [1]}));
+        });
+    }
+
+    #[test]
+    fn message_index_groups_the_text_blocks_visible_in_events() {
+        let store = Store::memory().unwrap();
+        let fleet = Fleet::new(store.clone(), None);
+        let output = vec![
+            ModelOutput::Text("First".into()),
+            ModelOutput::Opaque("private".into()),
+            ModelOutput::Text("Second".into()),
+        ];
+        runtime().block_on(async {
+            respond_with(&store, "Hello", output).await;
+            let (_, page) = get(
+                &fleet,
+                "/agents/1/message-index?author=agent&around=1&limit=1",
+            )
+            .await;
+            let (_, events) =
+                get(&fleet, "/agents/1/events?direction=forward&from=0&limit=1").await;
+
+            assert_eq!(
+                events[0]["payload"]["output"],
+                json!([
+                    {"type": "text", "text": "First"},
+                    {"type": "text", "text": "Second"}
+                ])
+            );
+            assert_eq!(
+                page,
+                json!({
+                    "total": 1,
+                    "messages": [{
+                        "position": 1,
+                        "cursor": events[0]["cursor"],
+                        "author": "agent",
+                        "run": 0,
+                        "preview": "First\n\nSecond"
+                    }]
+                })
+            );
+        });
+    }
+
+    #[test]
     fn message_index_searches_literal_text_and_highlights_without_filtering() {
         let store = Store::memory().unwrap();
         let fleet = Fleet::new(store.clone(), None);
@@ -1518,6 +1617,8 @@ mod tests {
             for path in [
                 "/agents/1/message-index",
                 "/agents/1/message-index?search=hello",
+                "/agents/1/message-index?author=all",
+                "/agents/1/message-index?author=agent&search=done",
             ] {
                 let request = Request::get(path).body(Empty::<Bytes>::new()).unwrap();
                 let response = handle(fleet.clone(), request).await.unwrap();
@@ -1538,6 +1639,9 @@ mod tests {
         runtime().block_on(async {
             let text = "%F0%9F%8C%8D".repeat(128);
             for query in [
+                "author=",
+                "author=other&search=a",
+                "author=user&author=all",
                 "offset=-1",
                 "limit=0",
                 "around=abc",

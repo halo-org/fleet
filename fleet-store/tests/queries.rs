@@ -11,7 +11,10 @@ use fleet_core::{
 use fleet_kit::{
     AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
 };
-use fleet_store::{IndexedMessage, MessageIndex, MessageIndexQuery, MessagePageStart, Store};
+use fleet_store::{
+    IndexedMessage, MessageAuthor, MessageIndex, MessageIndexQuery, MessagePageStart, MessageScope,
+    Store,
+};
 use futures_util::{TryStreamExt as _, future};
 
 fn agent() -> Agent {
@@ -560,7 +563,10 @@ fn message_index_only_includes_client_text_as_consumed() {
             .await
             .unwrap();
         store.consume_messages(agent.id, None, true).await.unwrap();
-        let empty = store.message_index(agent.id, page()).await.unwrap();
+        let empty = store
+            .message_index(agent.id, MessageScope::All, page())
+            .await
+            .unwrap();
         assert_eq!(
             empty.value,
             MessageIndex::Page {
@@ -573,7 +579,10 @@ fn message_index_only_includes_client_text_as_consumed() {
             .consume_messages(agent.id, Some(0.into()), true)
             .await
             .unwrap();
-        let result = store.message_index(agent.id, page()).await.unwrap();
+        let result = store
+            .message_index(agent.id, MessageScope::All, page())
+            .await
+            .unwrap();
         assert_eq!(
             result.value,
             MessageIndex::Page {
@@ -581,6 +590,8 @@ fn message_index_only_includes_client_text_as_consumed() {
                 messages: vec![IndexedMessage {
                     position: 1,
                     cursor: 1.into(),
+                    author: MessageAuthor::User,
+                    run: 0,
                     preview: "Edited".into()
                 }],
             }
@@ -618,7 +629,7 @@ fn message_index_search_keeps_one_revision_across_batches() {
 
         let query = MessageIndexQuery::Search("hello".into());
         let (result, appended) = future::join(
-            store.message_index(agent.id, query),
+            store.message_index(agent.id, MessageScope::User, query),
             store.consume_messages(agent.id, Some(1.into()), true),
         )
         .await;
