@@ -536,11 +536,22 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         });
         match &payload {
             data::EventPayload::Input(_, blocks, data::MessageOrigin::Client) => {
-                crate::message_index::append(self, agent.agent.id, cursor, blocks)?;
+                crate::message_index::append_input(self, agent.agent.id, cursor, blocks)?;
+                agent.turn_active = true;
+            }
+            data::EventPayload::ModelResponse(response) => {
+                let output = response
+                    .output
+                    .iter()
+                    .filter(|block| !matches!(block, data::ModelOutput::Opaque(_)))
+                    .map(|block| match block {
+                        data::ModelOutput::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    });
+                crate::message_index::append_response(self, agent.agent.id, cursor, output)?;
                 agent.turn_active = true;
             }
             data::EventPayload::Input(..)
-            | data::EventPayload::ModelResponse(_)
             | data::EventPayload::ToolCallDetached(..)
             | data::EventPayload::ToolResult(_) => agent.turn_active = true,
             data::EventPayload::TurnEnd(turn_end) => {
@@ -696,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_18() {
+    fn opening_marks_format_6_databases_as_format_19() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -719,7 +730,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(18)));
+        assert_eq!(formats, (Some(6), Some(19)));
     }
 
     #[test]

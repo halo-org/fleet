@@ -1,62 +1,78 @@
 use super::ReadRecords;
-use crate::{Store, StoreError, message_index, records};
+use crate::{MessageAuthor, Store, StoreError, message_index, records};
 use core::{num::NonZeroUsize, ops::ControlFlow};
 use fleet_core::{AgentId, EventCursor};
 use fleet_kit::QueryResponse;
 
-/// A read of settled client inputs in event order.
+/// Which messages to count, page and search.
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageScope {
+    /// Client inputs.
+    User,
+    /// Runs of model response text.
+    Agent,
+    /// Both authors in event order.
+    All,
+}
+
+/// A read of settled chat messages in event order.
 pub enum MessageIndexQuery {
-    /// Read consecutive inputs.
+    /// Read consecutive messages.
     Page {
         /// Where to place the page.
         start: MessagePageStart,
-        /// The maximum number of inputs.
+        /// The maximum number of messages.
         limit: NonZeroUsize,
         /// A literal to show in previews when present.
         highlight: Option<String>,
     },
-    /// Find all inputs containing this literal, ignoring case.
+    /// Find all messages containing this literal, ignoring case.
     Search(String),
 }
 
-/// Where to place a page of client inputs.
+/// Where to place a page of messages.
 #[derive(Clone, Copy)]
 pub enum MessagePageStart {
-    /// End at the last input.
+    /// End at the last message.
     Latest,
-    /// Skip this many inputs.
+    /// Skip this many messages.
     Offset(u64),
-    /// Center on the last input at or before this cursor, or the first input.
+    /// Center on the last message at or before this cursor, or the first message.
     Around(EventCursor),
 }
 
 /// The result of a message index read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MessageIndex {
-    /// A page of inputs, oldest first.
+    /// A page of messages, oldest first.
     Page {
-        /// The number of client inputs in the history.
+        /// The number of messages in scope.
         total: u64,
-        /// The requested inputs.
+        /// The requested messages.
         messages: Vec<IndexedMessage>,
     },
-    /// The one-based positions of matching inputs in ascending order.
+    /// The one-based positions of matching messages in ascending order.
     Matches(Vec<u64>),
 }
 
-/// A client input in the event log.
+/// A settled message in the event log.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IndexedMessage {
-    /// The one-based position among client inputs.
+    /// The one-based position in scope.
     pub position: u64,
-    /// The cursor of the input event.
+    /// The cursor of the containing event.
     pub cursor: EventCursor,
-    /// At most 512 characters of the input's text.
+    /// Who wrote the message.
+    pub author: MessageAuthor,
+    /// The zero-based text run in the response, or zero for inputs.
+    pub run: usize,
+    /// At most 512 characters of the message's text.
     pub preview: String,
 }
 
 impl Store {
-    /// Pages or searches an agent's settled client inputs.
+    /// Pages or searches an agent's settled chat messages.
     ///
     /// # Errors
     ///
@@ -64,17 +80,25 @@ impl Store {
     pub async fn message_index(
         &self,
         agent: AgentId,
+        scope: MessageScope,
         query: MessageIndexQuery,
     ) -> Result<QueryResponse<MessageIndex>, StoreError> {
         match query {
-            MessageIndexQuery::Search(text) => self.search_inputs(agent, &text).await,
+            MessageIndexQuery::Search(text) => self.search_messages(agent, scope, &text).await,
             MessageIndexQuery::Page {
                 start,
                 limit,
                 highlight,
             } => {
                 self.query(agent, None, move |records, agent| {
-                    page(records, agent.agent.id, start, limit, highlight.as_deref())
+                    page(
+                        records,
+                        agent.agent.id,
+                        scope,
+                        start,
+                        limit,
+                        highlight.as_deref(),
+                    )
                 })
                 .await
             }
@@ -82,14 +106,15 @@ impl Store {
     }
 
     /// The range holds one snapshot across batches. Other jobs can run between batches.
-    async fn search_inputs(
+    async fn search_messages(
         &self,
         agent: AgentId,
+        scope: MessageScope,
         text: &str,
     ) -> Result<QueryResponse<MessageIndex>, StoreError> {
         let snapshot = self
-            .query(agent, None, |records, agent| {
-                inputs(records, agent.agent.id, 1)
+            .query(agent, None, move |records, agent| {
+                rows(records, agent.agent.id, scope, 1)
             })
             .await?;
         let mut rows = (1..).zip(snapshot.value);
@@ -104,7 +129,7 @@ impl Store {
                         let Some((position, row)) = rows.next() else {
                             return Ok(ControlFlow::Break(positions));
                         };
-                        let (_, text) = row?;
+                        let text = row?.text;
                         if fold(&text).contains(&needle) {
                             positions.push(position);
                         }
@@ -130,20 +155,29 @@ impl Store {
 }
 
 fn page(
-    records: &ReadRecords,
+    records: ReadRecords,
     agent: u128,
+    scope: MessageScope,
     start: MessagePageStart,
     limit: NonZeroUsize,
     highlight: Option<&str>,
 ) -> Result<MessageIndex, StoreError> {
-    let total = message_index::position_at(records, agent, u128::MAX)?;
+    let position_at = |cursor| {
+        let counts = message_index::counts_at(&records, agent, cursor)?;
+        Ok::<_, StoreError>(match scope {
+            MessageScope::User => counts.user,
+            MessageScope::Agent => counts.agent,
+            MessageScope::All => counts.total(),
+        })
+    };
+    let total = position_at(u128::MAX)?;
     let size = u64::try_from(limit.get()).expect("page size fits u64");
     let last = total.saturating_sub(size);
     let offset = match start {
         MessagePageStart::Latest => last,
         MessagePageStart::Offset(offset) => offset,
         MessagePageStart::Around(cursor) => {
-            let position = message_index::position_at(records, agent, cursor.into())?;
+            let position = position_at(cursor.into())?;
             position
                 .saturating_sub(1)
                 .saturating_sub(size.div_euclid(2))
@@ -154,32 +188,47 @@ fn page(
     let mut messages = Vec::new();
     let first = offset.saturating_add(1);
     for (position, row) in (first..=total)
-        .zip(inputs(records, agent, first)?)
+        .zip(rows(records, agent, scope, first)?)
         .take(limit.get())
     {
-        let (cursor, text) = row?;
+        let row = row?;
         messages.push(IndexedMessage {
             position,
-            cursor: cursor.into(),
-            preview: preview(&text, needle.as_deref()),
+            cursor: row.cursor.into(),
+            author: row.author,
+            run: row.run,
+            preview: preview(&row.text, needle.as_deref()),
         });
     }
     Ok(MessageIndex::Page { total, messages })
 }
 
-fn inputs(
-    records: &ReadRecords,
+fn rows(
+    records: ReadRecords,
     agent: u128,
+    scope: MessageScope,
     first: u64,
-) -> Result<impl Iterator<Item = Result<(u128, String), StoreError>> + use<>, StoreError> {
-    let start = records::key(message_index::BY_POSITION, agent, &first.to_be_bytes());
-    let end = records::prefix_end(&records::key(message_index::BY_POSITION, agent, &[]));
+) -> Result<impl Iterator<Item = Result<message_index::Message, StoreError>>, StoreError> {
+    let kind = match scope {
+        MessageScope::User => message_index::BY_USER,
+        MessageScope::Agent => message_index::BY_AGENT,
+        MessageScope::All => message_index::BY_POSITION,
+    };
+    let start = records::key(kind, agent, &first.to_be_bytes());
+    let end = records::prefix_end(&records::key(kind, agent, &[]));
     Ok(records
         .0
         .range(start.as_slice()..end.as_slice())?
-        .map(|entry| {
+        .map(move |entry| {
             let (_, value) = entry?;
-            Ok(serde_json::from_slice(value.value())?)
+            if matches!(scope, MessageScope::All) {
+                return Ok(serde_json::from_slice(value.value())?);
+            }
+            let position: u64 = serde_json::from_slice(value.value())?;
+            let key = records::key(message_index::BY_POSITION, agent, &position.to_be_bytes());
+            records
+                .get(&key)?
+                .ok_or(StoreError::Conflict("message index is invalid"))
         }))
 }
 

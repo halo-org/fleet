@@ -46,7 +46,7 @@ impl Queries for Store {
     ) -> Result<QueryResponse<Vec<MessageRecord>>, StoreError> {
         self.query(agent_id, since, move |records, agent| {
             let mut messages = if let Some(since) = since {
-                changes_since(records, agent.agent.id, records::MESSAGE, since.into())?
+                changes_since(&records, agent.agent.id, records::MESSAGE, since.into())?
                     .into_iter()
                     .map(|change| {
                         records
@@ -102,7 +102,7 @@ impl Queries for Store {
     ) -> Result<QueryResponse<Vec<ToolCallRecord>>, StoreError> {
         self.query(agent_id, since, move |records, agent| {
             let mut calls = if let Some(since) = since {
-                changes_since(records, agent.agent.id, records::TOOL_CALL, since.into())?
+                changes_since(&records, agent.agent.id, records::TOOL_CALL, since.into())?
                     .into_iter()
                     .map(|change| {
                         records
@@ -131,7 +131,7 @@ impl Queries for Store {
             calls.sort_by(|a, b| a.call.id.cmp(&b.call.id));
             calls
                 .into_iter()
-                .map(|record| tool_call(records, &agent, record))
+                .map(|record| tool_call(&records, &agent, record))
                 .collect()
         })
         .await
@@ -229,7 +229,7 @@ impl Queries for Store {
                 EventDirection::Backward => events.rev().take(query.limit.get()).collect(),
             }?;
             Ok(EventsPage {
-                subagents: subagents(records, agent.agent.id, &events)?,
+                subagents: subagents(&records, agent.agent.id, &events)?,
                 events: events
                     .into_iter()
                     .map(|event| EventRecord::Settled(event.into()))
@@ -286,7 +286,7 @@ impl Queries for Store {
                                     .expect("indexed message exists"),
                             ),
                             records::TOOL_CALL => updates.tool_calls.push(tool_call(
-                                records,
+                                &records,
                                 &agent,
                                 records
                                     .get::<records::ToolCallRecord>(&key)?
@@ -363,7 +363,7 @@ impl Store {
         &self,
         agent_id: AgentId,
         since: Option<Revision>,
-        read: impl FnOnce(&ReadRecords, AgentRecord) -> Result<T, StoreError> + Send + 'static,
+        read: impl FnOnce(ReadRecords, AgentRecord) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<QueryResponse<T>, StoreError> {
         self.worker()
             .call(move |worker| {
@@ -376,7 +376,7 @@ impl Store {
                 let revision = agent.revision.into();
                 Ok(QueryResponse {
                     revision,
-                    value: read(&records, agent)?,
+                    value: read(records, agent)?,
                 })
             })
             .await

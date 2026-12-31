@@ -10,13 +10,15 @@ use fleet_core::AgentId;
 use redb::{ReadableTable, Table, WriteTransaction};
 use std::collections::BTreeSet;
 
-const AGENT_RECORDS: [u8; 18] = [
+const AGENT_RECORDS: [u8; 20] = [
     records::AGENT,
     crate::database_records::CREATED,
     crate::blob_records::DEDUP,
     records::EVENT,
     crate::message_index::BY_POSITION,
     crate::message_index::BY_CURSOR,
+    crate::message_index::BY_USER,
+    crate::message_index::BY_AGENT,
     records::MESSAGE,
     records::QUEUE,
     records::TOOL_CALL,
@@ -227,7 +229,7 @@ mod tests {
             input: JsonObject::new(),
         });
         let response = ModelResponse {
-            output: vec![call],
+            output: vec![ModelOutput::Text("Working".into()), call],
             usage: ModelUsage {
                 input: 1,
                 output: 1,

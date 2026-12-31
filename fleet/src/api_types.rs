@@ -16,7 +16,7 @@ use fleet_kit::{
     UsageDimension, UsageInterval, UsageKind, UsageModel, UsageQuery, UsageTotal,
 };
 use fleet_kit::{Extension as _, StoredRole};
-use fleet_store::{MessageIndex, MessageIndexQuery, MessagePageStart};
+use fleet_store::{MessageAuthor, MessageIndex, MessageIndexQuery, MessagePageStart, MessageScope};
 use fleet_wasm::ToolList;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -391,10 +391,13 @@ pub struct EventsQuery {
 
 // === Message index ===
 
-/// A page or search of settled client inputs.
+/// A page or search of settled chat messages.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageIndexReadQuery {
+    /// Omission requests the original client-only response.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    author: Option<MessageScope>,
     #[serde(default, deserialize_with = "deserialize_optional_number")]
     offset: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_optional_id")]
@@ -407,7 +410,7 @@ pub struct MessageIndexReadQuery {
     search: Option<String>,
 }
 
-/// A page of client inputs or the positions that matched a search.
+/// A page of messages or the positions that matched a search.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ApiMessageIndex {
@@ -425,6 +428,10 @@ pub struct ApiIndexedMessage {
     position: u64,
     #[serde(serialize_with = "serialize_id")]
     cursor: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<MessageAuthor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<usize>,
     preview: String,
 }
 
@@ -438,44 +445,45 @@ impl FromStr for MessageIndexReadQuery {
     }
 }
 
-impl TryFrom<MessageIndexReadQuery> for MessageIndexQuery {
-    type Error = &'static str;
-
-    fn try_from(query: MessageIndexReadQuery) -> Result<Self, Self::Error> {
-        if query
+impl MessageIndexReadQuery {
+    pub fn into_parts(self) -> Result<(Option<MessageScope>, MessageIndexQuery), &'static str> {
+        if self
             .search
             .iter()
-            .chain(&query.highlight)
+            .chain(&self.highlight)
             .any(|text| text.encode_utf16().count() > 256)
         {
             return Err("search and highlight must be at most 256 UTF-16 units");
         }
-        if let Some(search) = query.search {
-            if query.offset.is_some()
-                || query.around.is_some()
-                || query.limit.is_some()
-                || query.highlight.is_some()
+        if let Some(search) = self.search {
+            if self.offset.is_some()
+                || self.around.is_some()
+                || self.limit.is_some()
+                || self.highlight.is_some()
             {
                 return Err("search cannot be combined with page parameters");
             }
-            return Ok(Self::Search(search));
+            return Ok((self.author, MessageIndexQuery::Search(search)));
         }
-        let start = match (query.offset, query.around) {
+        let start = match (self.offset, self.around) {
             (None, None) => MessagePageStart::Latest,
             (Some(offset), None) => MessagePageStart::Offset(offset),
             (None, Some(cursor)) => MessagePageStart::Around(cursor.into()),
             (Some(_), Some(_)) => return Err("offset and around cannot be combined"),
         };
-        Ok(Self::Page {
-            start,
-            limit: query.limit.unwrap_or_else(default_event_limit),
-            highlight: query.highlight,
-        })
+        Ok((
+            self.author,
+            MessageIndexQuery::Page {
+                start,
+                limit: self.limit.unwrap_or_else(default_event_limit),
+                highlight: self.highlight,
+            },
+        ))
     }
 }
 
-impl From<MessageIndex> for ApiMessageIndex {
-    fn from(index: MessageIndex) -> Self {
+impl ApiMessageIndex {
+    pub fn new(index: MessageIndex, scope: Option<MessageScope>) -> Self {
         match index {
             MessageIndex::Page { total, messages } => Self::Page {
                 total,
@@ -484,6 +492,8 @@ impl From<MessageIndex> for ApiMessageIndex {
                     .map(|message| ApiIndexedMessage {
                         position: message.position,
                         cursor: message.cursor.into(),
+                        author: scope.map(|_| message.author),
+                        run: scope.map(|_| message.run),
                         preview: message.preview,
                     })
                     .collect(),
