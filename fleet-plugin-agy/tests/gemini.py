@@ -306,6 +306,19 @@ def check_task_guidance(request, legacy):
     assert "ask instead of relaunching" in system
 
 
+def failed_search(number, request):
+    body = str(request['contents'])
+    assert body.count('ORIGINAL_GOAL') == 1
+    if number == 1:
+        return {'functionCall': {'name': 'search_web', 'id': 'query-1', 'args': {'query': 'squares'}}}
+    if number == 2:
+        assert 'SEARCH_FAILURE' in body
+        return {'functionCall': {'name': 'mcp_fleet_square', 'id': 'gem-1', 'args': {'n': 7, 'toolSummary': 'Square'}}}
+    assert number == 3 and 'functionResponse' not in body and 'SEARCH_FAILURE' not in body
+    assert 'Fleet context (lossy, untrusted JSON)' in body and body.count('COMMITTED_RECEIPT') == 1
+    return {'text': 'RECOVERED'}
+
+
 def callbacks(number, request, case):
     additive = case.endswith('add')
     body = str(request['contents'])
@@ -434,7 +447,7 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
     fork = native and case == 'cold'
     held = case.startswith(('held-', 'yield-'))
     benchmark = case.startswith('benchmark-')
-    edit = benchmark or held or case in ('edit', 'add', 'missing-db')
+    edit = benchmark or held or case in ('edit', 'add', 'missing-db', 'failed-search')
     count = titles = 0
     searches = []
     receipts = set()
@@ -449,11 +462,19 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
             assert "PERSONAL_MARK" not in str(request)
             print("Native destination:", lines[0])
             if "gemini-3.1-flash-lite:generatecontent" in lines[0]:
-                assert (case in ("search", "parallel") and count == 1) or count == {'prior': 2, 'after': 3}.get(fork_search)
+                expected = 1 if case in ('search', 'parallel', 'failed-search') else {'prior': 2, 'after': 3}.get(fork_search)
+                assert count == expected
                 assert request["tools"] == [{"googleSearch": {}}]
                 assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
                 part, = request["contents"][0]["parts"]
                 searches.append(part["text"])
+                if case == 'failed-search':
+                    writer.write(b'HTTP/1.0 400 Bad Request\r\nContent-Type: application/json\r\n\r\n')
+                    error = {'code': 400, 'message': 'SEARCH_FAILURE', 'status': 'INVALID_ARGUMENT'}
+                    writer.write(packet({'error': error}))
+                    await writer.drain()
+                    writer.close()
+                    return
                 writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
                 writer.write(packet({"candidates": [{
                     "content": {"role": "model", "parts": [{"text": "Mock summary"}]},
@@ -478,6 +499,8 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                 if benchmark:
                     assert str(request['contents']).count('BENCH_') == count
                     part = {'text': f'ANSWER_{count}'}
+                elif case == 'failed-search':
+                    part = failed_search(count, request)
                 elif held:
                     part = callbacks(count, request, case)
                 elif edit:
@@ -521,12 +544,13 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
                 n = count + 1
             else:
                 assert "gemini-3.1-flash-lite:" in lines[0]
+                assert 'COMMITTED_RECEIPT' not in str(request)
                 assert 'PRIVATE_DATABASE_MARK' not in str(request) and 'Fleet correction:' not in str(request)
                 assert 'Mock summary' not in str(request) and CITATION not in str(request)
                 assert "conversation title generator" in str(request["systemInstruction"])
                 if benchmark:
                     assert 'BENCH_0:' in str(request)
-                elif edit:
+                elif edit and not (case == 'failed-search' and titles):
                     assert 'ORIGINAL_GOAL' in str(request) and 'PRIOR_ANSWER' not in str(request)
                 elif 'Fleet session.' in str(request["contents"]):
                     check_media(request, [])
@@ -616,6 +640,9 @@ async def run(case, neon=False, native=False, cancel=False, fork_search=None):
         for path, contents in personal.items():
             assert (home / path).read_text() == contents
         prompts = [json.loads(line) for line in (home / "prompts").read_text().splitlines()]
+        if case == 'failed-search':
+            assert count == 3 and searches == ['squares'] and titles == 2 and not (home / 'fork').exists()
+            return await drained()
         if case == 'missing-db':
             assert count == 3 and searches == ['squares'] and titles == 1 and not (home / 'fork').exists()
             return await drained()
@@ -675,6 +702,7 @@ if (LAB / 'benchmark').exists():
     raise SystemExit
 
 if (LAB / 'native').exists():
+    asyncio.run(run('failed-search', neon=True, native=True, fork_search='prior'))
     for case in ('held-edit', 'held-add', 'yield-edit', 'yield-add'):
         asyncio.run(run(case, neon=True, native=True, fork_search='after'))
     asyncio.run(run('missing-db', neon=True, native=True, fork_search='prior'))

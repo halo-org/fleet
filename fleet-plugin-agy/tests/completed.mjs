@@ -81,6 +81,26 @@ async function restart() {
   worker = await launch();
 }
 
+async function failedSearch() {
+  const first = await worker.send('ready', null, 'ORIGINAL_GOAL');
+  const held = await worker.send('segment', first.token);
+  assert.deepEqual(held.blocks, [{ type: 'search', id: 'query-1', input: { query: 'squares' } }]);
+  assert.deepEqual(held.call.input, { n: 7 });
+  await restart();
+  const result = { id: held.call.id, text: 'COMMITTED_RECEIPT', error: false, detached: false, media: [] };
+  await worker.send('invalid_continuation', held.token, null, result);
+  const evidence = {
+    history: '[{"user":"ORIGINAL_GOAL"}]',
+    lineage: { model: context.model, checkpoint: { ready: first.session }, interrupts: 0,
+      messages: [], turnEnd: null, result: null },
+    recovery: { call: { id: held.call.id, key: ['square'], arguments: '{"n":7}', client: true } },
+  };
+  const ready = await worker.send('ready', held.token, null, result, evidence);
+  assert.notEqual(ready.session, first.session);
+  const answer = await worker.send('segment', ready.token);
+  assert.deepEqual(answer.blocks, [{ type: 'text', text: 'RECOVERED' }]);
+}
+
 async function callbacks() {
   const result = (held, text, error = false) => ({ id: held.call.id, text, error, detached: false, media: [] });
   const first = await worker.send('ready', null, 'ORIGINAL_GOAL');
@@ -212,6 +232,7 @@ async function completedEdit() {
 
 try {
   if (scenario.startsWith('benchmark-')) await benchmark();
+  else if (scenario === 'failed-search') await failedSearch();
   else if (scenario.startsWith('held-') || scenario.startsWith('yield-')) await callbacks();
   else await completedEdit();
 } finally {

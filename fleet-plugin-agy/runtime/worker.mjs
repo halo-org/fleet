@@ -465,6 +465,7 @@ async function step(key, request, preview, unavailable = false) {
   let initial;
   let steering = [];
   let callbackKey;
+  let verifiedCallback = false;
   let fork;
   let branch;
   let backup;
@@ -674,6 +675,7 @@ async function step(key, request, preview, unavailable = false) {
         return { type: 'invalid_continuation', message: 'agy needs Fleet history to verify the held callback' };
       }
       state.callbackProof = verifyCallback(root, state, context, lineage, recovery?.call);
+      verifiedCallback = true;
       if (!turnEnd) {
         const prefix = state.nativeCall?.prefix;
         if (currentCatalog && prefix && !unavailable && (!ended || wake) &&
@@ -726,10 +728,11 @@ async function step(key, request, preview, unavailable = false) {
           if (recovery?.compacted) return { type: 'invalid_compaction' };
           if (candidate) {
             check(recovery?.call?.id === call.id && equal(tool.key, recovery.call.key), 'wrong agy fork tool');
-            check(!state.branch || lineage, 'missing agy branch lineage');
+            check(!state.branch || (lineage && !candidate.failedSearch), 'divergent pending agy callback fork');
             if (lineage) {
               verifyCallback(root, state, context, lineage, recovery.call);
-              fork = state.nativeCall;
+              verifiedCallback = true;
+              if (!candidate.failedSearch) fork = candidate;
               branch = state.branch;
             }
           }
@@ -806,7 +809,7 @@ async function step(key, request, preview, unavailable = false) {
   const readyToken = supersede ? state.readyToken : undefined;
   const original = state?.request;
   const source = !session && fork ? state : null;
-  const resumed = previous?.type === 'segment' && state.completed;
+  const resumed = session && !fork && previous?.type === 'segment' ? state : null;
   const regenerations = regenerate ? (state.regenerations ?? 0) + 1 :
     previous?.type === 'ready' && !supersede ? state.regenerations : undefined;
   state = { scope, session, request: id, interrupts, readyToken, regenerations };
@@ -823,8 +826,9 @@ async function step(key, request, preview, unavailable = false) {
       record('launch', { mode: fork ? (branch || session ? 'load' : 'fork') : session ? 'resume' : 'new',
         cause: regenerate ? 'generation-loss' : edited ? 'callback-edit' : lost ? 'callback-loss' :
           fork?.completed ? 'completion' : 'generation', attempt: regenerations ?? 0 });
-      if (session && !fork && previous.type === 'segment' && job.transcript) {
-        if (resumed) job.transcript.hash = resumed.trace;
+      if (resumed && job.transcript) {
+        job.failedSearch = resumed.failedSearch;
+        if (resumed.completed) job.transcript.hash = resumed.completed.trace;
         else job.transcript = null;
       }
       if (source?.attempt) {
@@ -911,7 +915,7 @@ async function step(key, request, preview, unavailable = false) {
         state.resultRequest = original;
       } else if (result) {
         state.resultRequest = digest({ ...delta, token });
-        if (edited || fork) {
+        if (verifiedCallback) {
           state.recovered = digest(recovery);
           state.lineage = digest(lineage);
         }
@@ -1012,13 +1016,14 @@ async function step(key, request, preview, unavailable = false) {
           state.nativeCall.prefix = { trace, ...evidence() };
         }
         if (context.webSearch) {
+          if (job.failedSearch) state.nativeCall.failedSearch = true;
           state.nativeCall.searches = response.blocks.filter(block => block.type === 'search')
             .map(block => searchDigest(block.id, block.input));
         }
       }
       const tool = context.tools.find(tool => tool.index === response.call.index);
       state.callbackProof = callbackProof(state, context.model, tool.key, { ...delta, token });
-    }
+    } else if (response.type === 'segment' && currentCatalog && job.failedSearch) state.failedSearch = true;
     save(key, state);
     return response;
   } catch (error) {

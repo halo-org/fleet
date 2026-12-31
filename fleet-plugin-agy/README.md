@@ -853,6 +853,16 @@ provider registered as `agy`, use `agy:gemini-4-neon` and
 is not a grant. Other search-enabled configurations use the fresh handoff.
 Without search the model and thinking level restrictions above do not apply.
 
+A search that **failed during live execution** can remain in the native
+session across ordinary resumes. Remember that outcome and bind it to
+subsequent callback proofs. On callback loss use the fresh Fleet handoff
+instead of forking a session known to contain a failed search. This loses
+native context and the fork's identical-call guard. It does not resend the
+call. Never infer a live failure from a replay error. Older journals do not
+distinguish failed searches. If `unverified agy search history` has already
+stalled a fork, [check effects and interrupt the turn](#when-recovery-stalls)
+before sending a new request. Preserve the journal and delivery receipt.
+
 1. `session/fork` must return a different session ID. Save that ID against
    the held call before `session/load` so a failed load can retry on the same
    child. A crash before saving the ID can leave an unprompted orphan. Check
@@ -1014,7 +1024,9 @@ On Neon `xhigh` with search enabled, both losses follow a completed native
 search in the held segment. The fixture checks for one grounding request,
 one Fleet provider tool call and the original mock summary and citation in
 the child request. A separate owner loss with no prior search exercises a
-new search after the correction. These checks cover dummy-key Gemini, not
+new search after the correction. A synthetic grounding failure followed by
+worker loss at a held call checks for a fresh session, one committed receipt,
+no fork and no repeated search. These checks cover dummy-key Gemini, not
 OAuth or a live role's prompt, tool catalog or network policy.
 The launcher checks the executable digest, clears the environment,
 uses loopback only and disposable homes and work directories. The native login
