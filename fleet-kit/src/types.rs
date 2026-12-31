@@ -1,8 +1,8 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{fmt, num::NonZeroUsize};
 use fleet_core::{
-    Agent, Event, EventCursor, Message, MessageId, ModelProviderToolName, StallReason, Timestamp,
-    ToolCallId, ToolKey, TurnEnd,
+    Agent, ContentBlock, Event, EventCursor, Message, MessageId, ModelProviderToolName,
+    StallReason, Timestamp, ToolCallId, ToolKey, TurnEnd,
 };
 
 // === Queries ===
@@ -39,6 +39,8 @@ pub struct AgentUpdates {
     pub agent: QueryUpdate<AgentMetadata>,
     /// The changed messages.
     pub messages: Vec<MessageRecord>,
+    /// The changed stashed messages.
+    pub stash: Vec<StashRecord>,
     /// The agent's activity.
     pub activity: QueryUpdate<AgentActivity>,
     /// The changed tool calls.
@@ -105,6 +107,22 @@ pub enum MessageRecord {
     /// A message that was consumed.
     Consumed(MessageId),
     /// A message that was deleted.
+    Deleted(MessageId),
+}
+
+/// A client message saved outside the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StashRecord {
+    /// A message available to send.
+    Stashed {
+        /// The message ID.
+        id: MessageId,
+        /// The original position. Larger positions are newer.
+        position: u128,
+        /// The saved content.
+        content: Vec<ContentBlock>,
+    },
+    /// A message removed from the stash.
     Deleted(MessageId),
 }
 

@@ -1,8 +1,9 @@
 use crate::api_types::{
-    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiMessageIndex, ApiUsageTotal,
-    EditMessageRequest, MessageIndexReadQuery, MoveMessageRequest, PluginPreviewRequest,
-    PluginRequest, ProviderPreviewRequest, ResumeAgentRequest, SetInboxRequest, SetPinnedRequest,
-    SetTitleRequest, UsageReadQuery,
+    AgentsReadQuery, AgentsSubscriptionQuery, ApiAgentsPage, ApiMessageIndex, ApiStashRecord,
+    ApiUsageTotal, EditMessageRequest, MessageIndexReadQuery, MoveMessageRequest,
+    PluginPreviewRequest, PluginRequest, ProviderPreviewRequest, ResumeAgentRequest,
+    SaveStashRequest, SendStashedRequest, SetInboxRequest, SetPinnedRequest, SetTitleRequest,
+    StashPendingRequest, UsageReadQuery,
 };
 use crate::conventions::Name;
 use crate::roles::RoleRequest;
@@ -16,7 +17,7 @@ use core::{convert::Infallible, error::Error, fmt, str::FromStr};
 use fleet_core::{AgentId, ClientStoreErrorKind, Error as _, MessageId};
 use fleet_kit::RoleVersion;
 use fleet_kit::{QueriesErrorKind, QueryUpdate};
-use fleet_store::MessageScope;
+use fleet_store::{MessageScope, StashChange};
 use futures_util::Stream;
 use http_body_util::{
     BodyExt as _, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
@@ -141,9 +142,6 @@ where
         (&Method::PUT, ["", "agents", agent_id, "inbox"]) => {
             set_inbox(fleet, parse_id(agent_id)?, &parts.headers, body).await
         }
-        (_, ["", "agents", _, "title" | "pinned" | "inbox"]) => {
-            Err(ApiError::MethodNotAllowed("PUT"))
-        }
         (&Method::POST, ["", "agents", agent_id, "messages"]) => {
             send_message(fleet, parse_id(agent_id)?, &parts.headers, body).await
         }
@@ -158,6 +156,53 @@ where
         (&Method::POST, ["", "agents", agent_id, "messages", message_id, "moves"]) => {
             let message_id = parse_id(message_id)?;
             move_message(fleet, parse_id(agent_id)?, message_id, &parts.headers, body).await
+        }
+        (&Method::POST, ["", "agents", agent, "stash"]) => {
+            let key = idempotency_key(&parts.headers)?;
+            let request: SaveStashRequest = read_json(&parts.headers, body).await?;
+            let change = StashChange::Save(
+                request.id.into(),
+                request.content.into_iter().map(Into::into).collect(),
+            );
+            change_stash(fleet, parse_id(agent)?, key, change).await
+        }
+        (&Method::PUT, ["", "agents", agent, "stash", id, "content"]) => {
+            let key = idempotency_key(&parts.headers)?;
+            let request: EditMessageRequest = read_json(&parts.headers, body).await?;
+            let change = StashChange::Edit(
+                parse_id(id)?,
+                request.content.into_iter().map(Into::into).collect(),
+            );
+            change_stash(fleet, parse_id(agent)?, key, change).await
+        }
+        (&Method::DELETE, ["", "agents", agent, "stash", id]) => {
+            let key = idempotency_key(&parts.headers)?;
+            change_stash(
+                fleet,
+                parse_id(agent)?,
+                key,
+                StashChange::Delete(parse_id(id)?),
+            )
+            .await
+        }
+        (&Method::POST, ["", "agents", agent, "stash", id, "send"]) => {
+            let key = idempotency_key(&parts.headers)?;
+            let request: SendStashedRequest = read_json(&parts.headers, body).await?;
+            let change = StashChange::Send {
+                source: parse_id(id)?,
+                destination: request.id.into(),
+                mode: request.mode.into(),
+            };
+            change_stash(fleet, parse_id(agent)?, key, change).await
+        }
+        (&Method::POST, ["", "agents", agent, "messages", id, "stash"]) => {
+            let key = idempotency_key(&parts.headers)?;
+            let request: StashPendingRequest = read_json(&parts.headers, body).await?;
+            let change = StashChange::FromQueue {
+                source: parse_id(id)?,
+                destination: request.id.into(),
+            };
+            change_stash(fleet, parse_id(agent)?, key, change).await
         }
         (&Method::POST, ["", "agents", agent_id, "interrupts"]) => {
             interrupt_agent(fleet, parse_id(agent_id)?, &parts.headers, body).await
@@ -180,6 +225,9 @@ where
         }
         (&Method::GET, ["", "agents", agent_id, "messages"]) => {
             messages(fleet, parse_id(agent_id)?, parse_query(parts.uri.query())?).await
+        }
+        (&Method::GET, ["", "agents", agent_id, "stash"]) => {
+            stash(fleet, parse_id(agent_id)?, parse_query(parts.uri.query())?).await
         }
         (&Method::GET, ["", "agents", agent_id, "activity"]) => {
             activity(fleet, parse_id(agent_id)?, parse_query(parts.uri.query())?).await
@@ -209,7 +257,7 @@ where
         (&Method::GET, ["", "agents", agent_id, "events"]) => {
             events(fleet, parse_id(agent_id)?, parse_query(parts.uri.query())?).await
         }
-        (_, ["", "agents"] | ["", "agents", _, "messages"]) => {
+        (_, ["", "agents"] | ["", "agents", _, "messages" | "stash"]) => {
             Err(ApiError::MethodNotAllowed("GET, POST"))
         }
         (
@@ -217,10 +265,17 @@ where
             ["", "plugin-previews" | "provider-previews"]
             | ["", "agents", _, "interrupts" | "resumes"]
             | ["", "agents", _, "tool-calls", "interrupts"]
-            | ["", "agents", _, "messages", _, "moves"],
+            | ["", "agents", _, "messages", _, "moves" | "stash"]
+            | ["", "agents", _, "stash", _, "send"],
         ) => Err(ApiError::MethodNotAllowed("POST")),
-        (_, ["", "agents", _, "messages", _]) => Err(ApiError::MethodNotAllowed("DELETE")),
-        (_, ["", "agents", _, "messages", _, "content"]) => Err(ApiError::MethodNotAllowed("PUT")),
+        (_, ["", "agents", _, "messages" | "stash", _]) => {
+            Err(ApiError::MethodNotAllowed("DELETE"))
+        }
+        (
+            _,
+            ["", "agents", _, "title" | "pinned" | "inbox"]
+            | ["", "agents", _, "messages" | "stash", _, "content"],
+        ) => Err(ApiError::MethodNotAllowed("PUT")),
         (_, ["", "agents", _]) => Err(ApiError::MethodNotAllowed("GET, DELETE")),
         (
             _,
@@ -650,6 +705,19 @@ where
     )))
 }
 
+async fn change_stash(
+    fleet: &Fleet,
+    agent_id: AgentId,
+    key: String,
+    change: StashChange,
+) -> Result<Response<ResponseBody>, ApiError> {
+    fleet
+        .change_stash(key, agent_id, change)
+        .await
+        .map_err(ApiError::Fleet)?;
+    Ok(empty_response(StatusCode::NO_CONTENT))
+}
+
 async fn edit_message<B>(
     fleet: &Fleet,
     agent_id: AgentId,
@@ -830,6 +898,26 @@ async fn messages(
     Ok(read_response(
         response.revision,
         json_response(StatusCode::OK, &messages),
+    ))
+}
+
+async fn stash(
+    fleet: &Fleet,
+    agent_id: AgentId,
+    query: SinceQuery,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let response = fleet
+        .stash(agent_id, query.since.map(Into::into))
+        .await
+        .map_err(ApiError::Fleet)?;
+    let stash = response
+        .value
+        .into_iter()
+        .map(ApiStashRecord::from)
+        .collect::<Vec<_>>();
+    Ok(read_response(
+        response.revision,
+        json_response(StatusCode::OK, &stash),
     ))
 }
 
@@ -1180,7 +1268,15 @@ impl ApiError {
                 "shutting_down",
                 "Server is shutting down",
             ),
-            Self::Fleet(FleetError::Store(fleet_store::StoreError::AgentDenied)) => (
+            Self::Fleet(FleetError::Store(fleet_store::StoreError::MessageNotStashed)) => (
+                StatusCode::CONFLICT,
+                "message_not_stashed",
+                "Message is not stashed",
+            ),
+            Self::Fleet(
+                FleetError::Store(fleet_store::StoreError::AgentDenied)
+                | FleetError::Query(fleet_store::StoreError::AgentDenied),
+            ) => (
                 StatusCode::FORBIDDEN,
                 "agent_denied",
                 "Managed agents require a driving tool call",

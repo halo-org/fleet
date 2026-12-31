@@ -47,6 +47,8 @@ pub fn apply(
         Request::CreateAgent(..)
         | Request::SendMessage(..)
         | Request::ChangeMessage { .. }
+        | Request::ChangeStash { .. }
+        | Request::SendStashed { .. }
         | Request::InterruptAgent(..)
         | Request::InterruptToolCalls(..)
         | Request::ResumeAgent(..)

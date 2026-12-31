@@ -6,14 +6,15 @@ use core::{assert_matches, pin::pin};
 use fleet_core::{
     Agent, ClientStore as _, Compaction, Configured, ContentBlock, JsonObject, Message,
     MessageMode, MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk,
-    ModelUsage, RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd,
+    ModelUsage, RuntimeStore as _, ToolCall, ToolKey, ToolOutput, ToolResult, TurnEnd, Wake,
 };
 use fleet_kit::{
-    AgentActivity, MessageRecord, Preview, Queries as _, QueryUpdate, ToolCallRecord, TurnStatus,
+    AgentActivity, AgentCollection as _, AgentUpdates, AgentsQuery, MessageRecord, Preview,
+    Queries as _, QueryUpdate, StashRecord, ToolCallRecord, TurnStatus,
 };
 use fleet_store::{
     IndexedMessage, MessageAuthor, MessageIndex, MessageIndexQuery, MessagePageStart, MessageScope,
-    Store,
+    StashChange, Store, StoreError,
 };
 use futures_util::{TryStreamExt as _, future};
 
@@ -521,6 +522,157 @@ fn updates_report_pending_interrupts() {
         assert_eq!(updates.events.len(), 3);
         let superseded = store.updates(agent.id, start).await.unwrap();
         assert_eq!(superseded, updates);
+    });
+}
+
+#[test]
+fn stash_survives_restart_without_creating_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.db");
+    let agent = agent();
+    let id = agent.id;
+    let save = || StashChange::Save(9.into(), message(9).content);
+    let edited = vec![ContentBlock::Text("Later".into())];
+
+    futures_executor::block_on(async {
+        let store = Store::open(&path).unwrap();
+        store.create_agent("create", &agent, None).await.unwrap();
+        let state = store.agent_state(id).await.unwrap();
+        let agents = store.agents(AgentsQuery::default()).await.unwrap();
+        let start = store.stash(id, None).await.unwrap().revision;
+        let (update, saved) = future::join(
+            store.updates(id, start),
+            store.change_stash("save", id, save()),
+        )
+        .await;
+        saved.unwrap();
+        let update = update.unwrap();
+        let first = store.stash(id, None).await.unwrap();
+        assert_eq!(
+            update,
+            AgentUpdates {
+                revision: first.revision,
+                stash: first.value,
+                ..AgentUpdates::default()
+            }
+        );
+        store
+            .change_stash("second", id, StashChange::Save(2.into(), vec![]))
+            .await
+            .unwrap();
+        store
+            .change_stash("edit", id, StashChange::Edit(9.into(), edited.clone()))
+            .await
+            .unwrap();
+        let snapshot = store.stash(id, None).await.unwrap();
+        assert_matches!(snapshot.value.as_slice(), [
+            StashRecord::Stashed { position: newer, .. },
+            StashRecord::Stashed { position, content, .. },
+        ] if newer > position && content == &edited);
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        store.change_stash("save", id, save()).await.unwrap();
+        assert_eq!(store.stash(id, Some(start)).await.unwrap(), snapshot);
+        assert_eq!(store.stash(id, None).await.unwrap(), snapshot);
+        assert_eq!(store.agents(AgentsQuery::default()).await.unwrap(), agents);
+        assert_eq!(store.agent_state(id).await.unwrap(), state);
+        let messages = store.messages(id, Some(start)).await.unwrap();
+        assert_eq!(messages.value, []);
+        assert_eq!(
+            pin!(store.wakes()).try_next().await.unwrap(),
+            Some(Wake::Idle)
+        );
+        assert!(!store.consume_messages(id, None, true).await.unwrap());
+        let search = MessageIndexQuery::Search("Later".into());
+        let result = store
+            .message_index(id, MessageScope::All, search)
+            .await
+            .unwrap();
+        assert_eq!(result.value, MessageIndex::Matches(vec![]));
+        let error = store.wait_for_turn_end(id, 9.into()).await.unwrap_err();
+        assert_matches!(error, StoreError::MessageNotFound);
+        store.delete_agent(id).await.unwrap();
+        store.change_stash("save", id, save()).await.unwrap();
+        let error = store.stash(id, None).await.unwrap_err();
+        assert_matches!(error, StoreError::AgentNotFound);
+    });
+}
+
+#[test]
+fn stash_transfers_require_fresh_ids_and_queued_client_messages() {
+    let store = Store::memory().unwrap();
+    let agent = agent();
+    let id = agent.id;
+    let stash = |source: u128, destination: u128| StashChange::FromQueue {
+        source: source.into(),
+        destination: destination.into(),
+    };
+    let send = |destination: u128| StashChange::Send {
+        source: 4.into(),
+        destination: destination.into(),
+        mode: MessageMode::Queue,
+    };
+    let steer = Message {
+        mode: MessageMode::Steer,
+        ..message(2)
+    };
+    let tool = Message {
+        origin: MessageOrigin::ToolCall("timer".into()),
+        ..message(3)
+    };
+
+    futures_executor::block_on(async {
+        store
+            .create_agent("create", &agent, Some(&message(1)))
+            .await
+            .unwrap();
+        store.send_message("steer", id, &steer).await.unwrap();
+        store.send_message("tool", id, &tool).await.unwrap();
+        let pending = store.messages(id, None).await.unwrap();
+        for change in [stash(1, 1), stash(1, 3), stash(2, 4), stash(3, 4)] {
+            let error = store.change_stash("stash", id, change).await.unwrap_err();
+            assert_matches!(error, StoreError::Conflict(_));
+        }
+        assert_eq!(store.messages(id, None).await.unwrap(), pending);
+        let snapshot = store.stash(id, None).await.unwrap();
+        assert_eq!(snapshot.value, []);
+
+        store.change_stash("stash", id, stash(1, 4)).await.unwrap();
+        let saved = store.stash(id, None).await.unwrap();
+        for destination in [1, 3, 4] {
+            let error = store
+                .change_stash("send", id, send(destination))
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::Conflict(_));
+        }
+        assert_eq!(store.stash(id, None).await.unwrap(), saved);
+        store.change_stash("send", id, send(5)).await.unwrap();
+        store.change_stash("stash", id, stash(1, 4)).await.unwrap();
+        store.change_stash("send", id, send(5)).await.unwrap();
+        let error = store
+            .send_message("reuse", id, &message(4))
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        let error = store
+            .change_stash("reuse", id, stash(5, 4))
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        let pending = store.messages(id, None).await.unwrap();
+        let messages = pending
+            .value
+            .into_iter()
+            .map(|record| {
+                let MessageRecord::Pending { message, .. } = record else {
+                    panic!()
+                };
+                message
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, [steer, message(5), tool]);
     });
 }
 

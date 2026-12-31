@@ -11,12 +11,12 @@ use fleet_kit::{
     AgentActivity, AgentCollection as _, AgentMetadata, AgentUpdates, AgentsPage, AgentsQuery,
     AgentsScope, AgentsUpdates, CollectionRevision, EventQuery, EventsPage, InboxAction,
     MessageRecord, Preview, Queries as _, QueryResponse, QueryUpdate, Revision, RoleStore as _,
-    RoleVersion, StoredRole, ToolCallRecord, TurnEndEvent, UsageLedger as _, UsageQuery,
-    UsageTotal, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
+    RoleVersion, StashRecord, StoredRole, ToolCallRecord, TurnEndEvent, UsageLedger as _,
+    UsageQuery, UsageTotal, WorkspaceResolvers, Workspaces, WorkspacesErrorKind,
 };
 use fleet_store::{
-    MessageIndex, MessageIndexQuery, MessageScope, Skill, SkillPrecondition, Store, StoreError,
-    WorkspaceRelease, WorkspaceReleaseState,
+    MessageIndex, MessageIndexQuery, MessageScope, Skill, SkillPrecondition, StashChange, Store,
+    StoreError, WorkspaceRelease, WorkspaceReleaseState,
 };
 use fleet_workspaces::AgentWorkspaces;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _, future, stream::FuturesUnordered};
@@ -866,6 +866,23 @@ impl Fleet {
             .map_err(FleetError::Query)
     }
 
+    /// Reads stashed messages or changes to them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the agent or revision is invalid, access is denied or the store fails.
+    pub async fn stash(
+        &self,
+        agent_id: AgentId,
+        since: Option<Revision>,
+    ) -> Result<QueryResponse<Vec<StashRecord>>, FleetError> {
+        self.state
+            .store
+            .stash(agent_id, since)
+            .await
+            .map_err(FleetError::Query)
+    }
+
     /// Reads the agent's activity.
     ///
     /// # Errors
@@ -1052,6 +1069,27 @@ impl Fleet {
                 .state
                 .store
                 .send_message(&idempotency_key, agent_id, &message)
+                .await
+        })
+        .await
+    }
+
+    /// Changes an agent's stash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shutdown has begun or the mutation fails.
+    pub async fn change_stash(
+        &self,
+        idempotency_key: String,
+        agent_id: AgentId,
+        change: StashChange,
+    ) -> Result<(), FleetError> {
+        self.mutate(async move |fleet| {
+            fleet
+                .state
+                .store
+                .change_stash(&idempotency_key, agent_id, change)
                 .await
         })
         .await
@@ -3734,6 +3772,106 @@ mod tests {
     }
 
     #[test]
+    fn stash_subscriptions_report_both_sides_of_each_transfer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let save = json!({
+            "id": "12",
+            "content": [{"type": "text", "text": "Draft"}],
+        });
+        let edit = json!({
+            "content": [{"type": "text", "text": "Ready"}],
+        });
+        let send = json!({"id": "13", "mode": "queue"});
+        let stash = json!({"id": "14"});
+
+        runtime.block_on(async {
+            let fleet = idle_fleet().await;
+            let response = crate::api::handle(fleet.clone(), request("/agents/1/stash"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let revision = &response.headers()["read-revision"];
+            let mut subscription = request("/agents/1/subscription");
+            subscription
+                .headers_mut()
+                .insert("last-event-id", revision.clone());
+            let mut updates = crate::api::handle(fleet.clone(), subscription)
+                .await
+                .unwrap()
+                .into_body();
+            let write = async |method: &str, path: &str, key: &str, body: Option<&Value>| {
+                let change = message_request(method, path, key, body);
+                assert_eq!(respond(&fleet, change).await.0, StatusCode::NO_CONTENT);
+            };
+
+            write("POST", "/agents/1/stash", "save", Some(&save)).await;
+            let (_, saved) = respond(&fleet, request("/agents/1/stash")).await;
+            let position = saved[0]["position"].as_str().unwrap();
+            assert_eq!(
+                saved,
+                json!([{
+                    "status": "stashed",
+                    "id": "12",
+                    "position": position,
+                    "content": save["content"],
+                }])
+            );
+            assert_eq!(next_update(&mut updates).await, json!({"stash": saved}));
+
+            write("PUT", "/agents/1/stash/12/content", "edit", Some(&edit)).await;
+            let update = next_update(&mut updates).await;
+            assert_eq!(positions(&update["stash"]), [("12", position)]);
+            assert_eq!(update["stash"][0]["content"], edit["content"]);
+            write("POST", "/agents/1/stash/12/send", "send", Some(&send)).await;
+            let update = next_update(&mut updates).await;
+            assert_eq!(update["stash"], json!([{"status": "deleted", "id": "12"}]));
+            let (_, pending) = respond(&fleet, request("/agents/1/messages")).await;
+            assert_eq!(update["messages"], pending);
+            assert_eq!(pending[0]["id"], "13");
+            assert_eq!(pending[0]["content"], edit["content"]);
+
+            write("POST", "/agents/1/messages/13/stash", "stash", Some(&stash)).await;
+            let update = next_update(&mut updates).await;
+            assert_eq!(
+                update["messages"],
+                json!([{"status": "deleted", "id": "13"}])
+            );
+            assert_eq!(update["stash"][0]["id"], "14");
+            assert_eq!(update["stash"][0]["content"], edit["content"]);
+            for _ in 0..2 {
+                write("DELETE", "/agents/1/stash/14", "delete", None).await;
+            }
+            assert_eq!(
+                next_update(&mut updates).await,
+                json!({
+                    "stash": [{"status": "deleted", "id": "14"}],
+                })
+            );
+            let path = format!("/agents/1/stash?since={}", revision.to_str().unwrap());
+            let (_, changes) = respond(&fleet, request(&path)).await;
+            assert_eq!(
+                changes,
+                json!([
+                    {"status": "deleted", "id": "14"},
+                    {"status": "deleted", "id": "12"},
+                ])
+            );
+            assert_eq!(
+                respond(&fleet, request("/agents/1/stash")).await.1,
+                json!([])
+            );
+            let retry = message_request("POST", "/agents/1/stash", "send", Some(&save));
+            let (status, error) = respond(&fleet, retry).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(error["error"]["code"], "idempotency_conflict");
+        });
+    }
+
+    #[test]
     fn message_changes_report_messages_that_are_not_pending() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -3748,7 +3886,28 @@ mod tests {
         let consumed = json!({
             "before": "2",
         });
+        let stash = json!({"id": "9"});
+        let send = json!({"id": "10", "mode": "steer"});
         let cases = [
+            (
+                "POST",
+                "/agents/1/messages/2/stash",
+                Some(&stash),
+                "message_not_pending",
+            ),
+            (
+                "POST",
+                "/agents/1/stash/9/send",
+                Some(&send),
+                "message_not_stashed",
+            ),
+            (
+                "PUT",
+                "/agents/1/stash/9/content",
+                Some(&empty),
+                "message_not_stashed",
+            ),
+            ("DELETE", "/agents/1/stash/9", None, "message_not_stashed"),
             (
                 "PUT",
                 "/agents/1/messages/2/content",
@@ -3832,6 +3991,10 @@ mod tests {
             ("PUT", "/agents/1/messages/2/content", Some(&image), 404),
             ("DELETE", "/agents/9/messages/2", None, 404),
             ("DELETE", "/agents/7/messages/1", None, 403),
+            ("GET", "/agents/7/stash", None, 403),
+            ("DELETE", "/agents/7/stash/1", None, 403),
+            ("PUT", "/agents/1/stash", None, 405),
+            ("POST", "/agents/1/stash", Some(&missing), 400),
             ("GET", "/agents/1/messages/2", None, 405),
             ("GET", "/agents/1/messages/2/moves", None, 405),
         ];

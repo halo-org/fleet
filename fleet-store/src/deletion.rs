@@ -10,7 +10,7 @@ use fleet_core::AgentId;
 use redb::{ReadableTable, Table, WriteTransaction};
 use std::collections::BTreeSet;
 
-const AGENT_RECORDS: [u8; 20] = [
+const AGENT_RECORDS: [u8; 22] = [
     records::AGENT,
     crate::database_records::CREATED,
     crate::blob_records::DEDUP,
@@ -21,6 +21,8 @@ const AGENT_RECORDS: [u8; 20] = [
     crate::message_index::BY_AGENT,
     records::MESSAGE,
     records::QUEUE,
+    records::STASH,
+    records::STASH_POSITION,
     records::TOOL_CALL,
     records::PENDING_TOOL,
     records::TURN_END,
@@ -309,6 +311,8 @@ mod tests {
                 .create_agent("root", &agent(1), Some(&message(&[shared, owned])))
                 .await
                 .unwrap();
+            let stash = crate::StashChange::Save(2.into(), message(&[owned]).content);
+            store.change_stash("stash", 1.into(), stash).await.unwrap();
             drive(&store, 1.into()).await;
             let access = store.agent_access(1.into()).for_call("drive".into());
             let child = access

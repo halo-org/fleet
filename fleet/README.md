@@ -1682,6 +1682,69 @@ Withdrawing the only pending message leaves nothing to consume. A turn that ends
 message is pending sends no [notification](#notifications), even if the message is withdrawn
 afterwards.
 
+## Stashed messages
+
+Clients can save messages for later on agents they can send to. The stash is separate from
+`/messages`. A stashed message is never pending or consumed. Saving, editing or deleting one
+changes only the stash, not the agent list, inbox, notifications, stall or work to do. It does
+not appear in history, the message index or model input. Deleting the agent deletes its stash.
+A new agent starts with an empty stash, even when copying a conversation.
+
+`GET /agents/1/stash` returns the current stash, newest first, with `Read-Revision` and
+`Cache-Control: no-store` as for pending messages. IDs and positions are decimal strings.
+Sort by numeric position descending, not by ID. Edits keep the original position.
+
+```json
+[
+  {
+    "status": "stashed",
+    "id": "12",
+    "position": "48",
+    "content": [{ "type": "text", "text": "Check the invoice" }]
+  }
+]
+```
+
+`GET /agents/1/stash?since=47` returns just the changed records, including
+`{"status":"deleted","id":"12"}` for a message deleted or sent. The same records appear
+in the optional `stash` array of `update` events on `GET /agents/1/subscription`. Resume with
+`Last-Event-ID` as usual. When bootstrapping from several reads, start from the earliest
+`Read-Revision` and apply changes newer than each read. A transfer changes both `messages` and
+`stash` at one revision. As with other resources, newer changes can supersede earlier versions.
+A stash edit does not wake the agent. A tool waiting for a newer agent revision can still
+resume to recheck its condition, without seeing the stash or any new pending input.
+
+All writes require `Idempotency-Key` and return 204. Retry the same request with the same key,
+even if the message has since moved or been deleted. A different request with that key returns
+409 `idempotency_conflict`.
+
+- `POST /agents/1/stash` with `{"id":"12","content":[{"type":"text","text":"Later"}]}` saves
+  a new message. It has no delivery mode yet.
+- `PUT /agents/1/stash/12/content` with `{"content":[{"type":"text","text":"Ready"}]}` replaces
+  the content. Both writes check content and claim uploaded attachments in the transaction,
+  exactly as when sending.
+- `DELETE /agents/1/stash/12` removes a stashed message.
+- `POST /agents/1/stash/12/send` with `{"id":"13","mode":"queue"}` or `{"id":"13","mode":"steer"}`
+  removes the stash entry and sends a normal client message, including queue placement,
+  clearing a stall and waking the agent.
+- `POST /agents/1/messages/13/stash` with `{"id":"14"}` withdraws a pending queued client message
+  and saves it at the top of the stash. As with withdrawal, this can change the agent's busy
+  state. A steering message or a message from a tool call returns 409 `conflict`.
+
+Both transfers are atomic and reuse the stored content and attachment IDs. Supply a fresh ID
+for each new entry or transfer destination. IDs are reserved across both collections for the
+agent, even after consumption, withdrawal or deletion. Reuse returns 409 `conflict`. If the
+source is no longer pending, including when consumption wins the race, the response is 409
+`message_not_pending`. Editing, deleting or sending a missing stash entry returns 409
+`message_not_stashed`. Managed children return 403.
+
+### Upgrading to format 20
+
+Stop Fleet and [back up the data directory](#deployment-and-backups-format-17) before upgrading.
+Opening a format 19 database enables stash records and receipts without rewriting history.
+Older binaries cannot open the upgraded database. HTTP clients that do not use the stash can
+ignore the new update field and still advance their subscription revision.
+
 ## Messages from tool calls
 
 A tool call can tell its agent that something happened, such as a timer firing or a change it
@@ -2217,7 +2280,7 @@ not signed public URLs. The web proxy also rejects cross-origin requests.
    1 MiB chunks they touch.
 
 A completed upload is staged until the first attachment claims it in the same transaction
-as the message or tool output. Further attachments do not transfer or share ownership.
+as the message, stash entry or tool output. Further attachments do not transfer or share ownership.
 `DELETE /uploads/123` discards the session and **any unclaimed blob**. It cannot delete a
 claimed blob. Do not cancel uploads needed for retries. Sessions and unclaimed blobs expire
 24 hours after session creation. Expired staged bytes become unreadable

@@ -6,7 +6,7 @@ use fleet_core::{AgentId, MessageId, ToolCallId};
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
     EventsPage, MessageRecord, Preview, PreviewContent, Queries, QueriesErrorKind, QueryResponse,
-    QueryUpdate, Revision, ToolCallRecord, TurnEndEvent, TurnStatus,
+    QueryUpdate, Revision, StashRecord, ToolCallRecord, TurnEndEvent, TurnStatus,
 };
 use futures_util::{Stream, stream};
 use redb::{ReadOnlyTable, ReadableDatabase as _};
@@ -74,6 +74,39 @@ impl Queries for Store {
             };
             messages.sort_by_key(|record| record.position);
             Ok(messages.into_iter().map(Into::into).collect())
+        })
+        .await
+    }
+
+    async fn stash(
+        &self,
+        agent_id: AgentId,
+        since: Option<Revision>,
+    ) -> Result<QueryResponse<Vec<StashRecord>>, StoreError> {
+        self.query(agent_id, since, move |records, agent| {
+            let id = agent.agent.id;
+            if crate::metadata::agent_parent(&agent.agent.extensions).is_some() {
+                return Err(StoreError::AgentDenied);
+            }
+            let read = |suffix: &[u8]| {
+                records
+                    .get::<records::StashRecord>(&records::key(records::STASH, id, suffix))?
+                    .ok_or(StoreError::UnsupportedFormat)
+            };
+            if let Some(since) = since {
+                let mut changed = changes_since(&records, id, records::STASH, since.into())?
+                    .into_iter()
+                    .map(|change| read(&change.suffix))
+                    .collect::<Result<Vec<_>, _>>()?;
+                changed.sort_by_key(|record| core::cmp::Reverse(record.position));
+                Ok(changed.into_iter().map(Into::into).collect())
+            } else {
+                records
+                    .prefix::<u128>(&records::key(records::STASH_POSITION, id, &[]))?
+                    .rev()
+                    .map(|id| read(&id?.to_be_bytes()).map(Into::into))
+                    .collect()
+            }
         })
         .await
     }
@@ -285,6 +318,12 @@ impl Queries for Store {
                                     .get::<records::MessageRecord>(&key)?
                                     .expect("indexed message exists"),
                             ),
+                            records::STASH => updates.stash.push(
+                                records
+                                    .get::<records::StashRecord>(&key)?
+                                    .expect("indexed stash entry exists")
+                                    .into(),
+                            ),
                             records::TOOL_CALL => updates.tool_calls.push(tool_call(
                                 &records,
                                 &agent,
@@ -472,6 +511,19 @@ impl From<records::MessageRecord> for MessageRecord {
                 message: message.into(),
             },
             None => Self::Consumed(record.id.into()),
+        }
+    }
+}
+
+impl From<records::StashRecord> for StashRecord {
+    fn from(record: records::StashRecord) -> Self {
+        match record.content {
+            Some(content) => Self::Stashed {
+                id: record.id.into(),
+                position: record.position,
+                content: content.into_iter().map(Into::into).collect(),
+            },
+            None => Self::Deleted(record.id.into()),
         }
     }
 }

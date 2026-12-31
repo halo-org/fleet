@@ -40,6 +40,8 @@ pub enum StoreError {
     MessageNotFound,
     /// The message was consumed or withdrawn or does not exist.
     MessageNotPending,
+    /// The message is no longer stashed or does not exist.
+    MessageNotStashed,
     /// The caller cannot access the message.
     MessageDenied,
     /// The requested revision is ahead of the agent.
@@ -80,6 +82,7 @@ impl fmt::Display for StoreError {
             Self::TaskHandleInUse => f.write_str("task handle in use by another tool call"),
             Self::MessageNotFound => f.write_str("message not found"),
             Self::MessageNotPending => f.write_str("message not pending"),
+            Self::MessageNotStashed => f.write_str("message not stashed"),
             Self::MessageDenied => f.write_str("message access denied"),
             Self::InvalidRevision => f.write_str("invalid revision"),
             Self::UnsupportedFormat => f.write_str("unsupported database format"),
@@ -134,6 +137,7 @@ impl fleet_core::Error<ClientStoreErrorKind> for StoreError {
             Self::Conflict(_)
             | Self::PreconditionFailed
             | Self::MessageNotPending
+            | Self::MessageNotStashed
             | Self::BlobNotFound
             | Self::InvalidBlob
             | Self::BlobTooLarge

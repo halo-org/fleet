@@ -12,7 +12,7 @@ use fleet_core::{
 };
 use fleet_kit::{
     AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
-    MessageRecord, Preview, PreviewContent, QueryUpdate, ToolCallRecord, TurnStatus,
+    MessageRecord, Preview, PreviewContent, QueryUpdate, StashRecord, ToolCallRecord, TurnStatus,
     UsageDimension, UsageInterval, UsageKind, UsageModel, UsageQuery, UsageTotal,
 };
 use fleet_kit::{Extension as _, StoredRole};
@@ -311,7 +311,38 @@ pub struct SetPinnedRequest {
     pub pinned: bool,
 }
 
-/// A request to replace the content of a pending message.
+/// A new stashed message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveStashRequest {
+    /// The new message ID.
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: u128,
+    /// The content blocks.
+    pub content: Vec<ApiContentBlock>,
+}
+
+/// A request to stash a pending message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StashPendingRequest {
+    /// The new stash ID.
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: u128,
+}
+
+/// A request to send a stashed message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendStashedRequest {
+    /// The new message ID.
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: u128,
+    /// How the message should be delivered.
+    pub mode: ApiMessageMode,
+}
+
+/// A request to replace the content of a pending or stashed message.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditMessageRequest {
@@ -902,6 +933,9 @@ pub struct ApiAgentUpdates {
     /// The changed messages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<ApiMessageRecord>,
+    /// The changed stashed messages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stash: Vec<ApiStashRecord>,
     /// The agent's activity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<ApiAgentActivity>,
@@ -1405,6 +1439,25 @@ pub enum ApiMessageRecord {
     /// A message that was deleted.
     Deleted {
         /// The message ID.
+        #[serde(serialize_with = "serialize_id")]
+        id: u128,
+    },
+}
+
+/// A stashed message's current state.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApiStashRecord {
+    /// A message saved for later.
+    Stashed {
+        #[serde(serialize_with = "serialize_id")]
+        id: u128,
+        #[serde(serialize_with = "serialize_id")]
+        position: u128,
+        content: Vec<ApiContentBlock>,
+    },
+    /// A message removed from the stash.
+    Deleted {
         #[serde(serialize_with = "serialize_id")]
         id: u128,
     },
@@ -2388,6 +2441,7 @@ impl From<AgentUpdates> for ApiAgentUpdates {
                 QueryUpdate::Changed(agent) => Some(agent.into()),
             },
             messages: updates.messages.into_iter().map(Into::into).collect(),
+            stash: updates.stash.into_iter().map(Into::into).collect(),
             activity: match updates.activity {
                 QueryUpdate::Unchanged => None,
                 QueryUpdate::Changed(activity) => Some(activity.into()),
@@ -2554,6 +2608,23 @@ impl From<MessageRecord> for ApiMessageRecord {
             },
             MessageRecord::Consumed(id) => Self::Consumed { id: id.into() },
             MessageRecord::Deleted(id) => Self::Deleted { id: id.into() },
+        }
+    }
+}
+
+impl From<StashRecord> for ApiStashRecord {
+    fn from(record: StashRecord) -> Self {
+        match record {
+            StashRecord::Stashed {
+                id,
+                position,
+                content,
+            } => Self::Stashed {
+                id: id.into(),
+                position,
+                content: content.into_iter().map(Into::into).collect(),
+            },
+            StashRecord::Deleted(id) => Self::Deleted { id: id.into() },
         }
     }
 }

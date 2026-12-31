@@ -1,6 +1,6 @@
 use crate::{
     AgentActivity, AgentMetadata, AgentUpdates, EventQuery, EventsPage, MessageRecord, Preview,
-    QueryResponse, QueryUpdate, Revision, ToolCallRecord, TurnEndEvent,
+    QueryResponse, QueryUpdate, Revision, StashRecord, ToolCallRecord, TurnEndEvent,
 };
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::fmt;
@@ -65,6 +65,19 @@ pub trait Queries {
         agent_id: AgentId,
         since: Option<Revision>,
     ) -> impl Future<Output = Result<QueryResponse<Vec<MessageRecord>>, Self::Error>> + Send;
+
+    /// Returns stashed messages, newest first.
+    ///
+    /// With `since`, returns only changed records, including deletions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`messages`](Self::messages).
+    fn stash(
+        &self,
+        agent_id: AgentId,
+        since: Option<Revision>,
+    ) -> impl Future<Output = Result<QueryResponse<Vec<StashRecord>>, Self::Error>> + Send;
 
     /// Returns the agent's activity.
     ///
@@ -234,6 +247,14 @@ macro_rules! impl_queries_for_pointer {
                 since: Option<Revision>,
             ) -> impl Future<Output = Result<QueryResponse<Vec<MessageRecord>>, Self::Error>> + Send {
                 (**self).messages(agent_id, since)
+            }
+
+            fn stash(
+                &self,
+                agent_id: AgentId,
+                since: Option<Revision>,
+            ) -> impl Future<Output = Result<QueryResponse<Vec<StashRecord>>, Self::Error>> + Send {
+                (**self).stash(agent_id, since)
             }
 
             fn activity(

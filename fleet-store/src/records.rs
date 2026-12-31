@@ -21,6 +21,8 @@ pub const RESOURCE_CHANGE: u8 = 12;
 pub const FINGERPRINT: u8 = 22;
 /// A request receipt, keyed by the agent it applies to.
 pub const AGENT_REQUEST: u8 = 24;
+pub const STASH: u8 = 44;
+pub const STASH_POSITION: u8 = 45;
 
 pub struct Records<T>(pub T);
 
@@ -120,6 +122,15 @@ impl MessageRecord {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct StashRecord {
+    pub id: u128,
+    pub position: u128,
+    /// Absent once deleted or sent.
+    pub content: Option<Vec<data::ContentBlock>>,
+    pub revision: u128,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct ToolCallRecord {
     pub call: data::ToolCall,
     pub created_at: u128,
@@ -167,6 +178,17 @@ pub enum Request {
         id: u128,
         message: u128,
         change: MessageChange,
+    },
+    ChangeStash {
+        id: u128,
+        message: u128,
+        change: StashEdit,
+    },
+    SendStashed {
+        id: u128,
+        source: u128,
+        destination: u128,
+        mode: data::MessageMode,
     },
     InterruptAgent(
         u128,
@@ -226,6 +248,15 @@ pub enum MessageChange {
     Withdraw,
     /// Moves it before another pending message, or to the end of the queue.
     Move(Option<u128>),
+    /// Withdraws it into the stash with a new ID.
+    Stash(u128),
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub enum StashEdit {
+    Save(Vec<data::ContentBlock>),
+    Edit(Vec<data::ContentBlock>),
+    Delete,
 }
 
 impl Request {
@@ -240,6 +271,8 @@ impl Request {
             Self::CreateAgent(agent, _) => Some(agent.id),
             Self::SendMessage(id, _)
             | Self::ChangeMessage { id, .. }
+            | Self::ChangeStash { id, .. }
+            | Self::SendStashed { id, .. }
             | Self::InterruptAgent(id, ..)
             | Self::InterruptToolCalls(id, _)
             | Self::ResumeAgent(id)
@@ -291,6 +324,16 @@ impl<T: ReadableTable<&'static [u8], &'static [u8]>> Records<T> {
     pub fn agent(&self, id: u128) -> Result<AgentRecord, StoreError> {
         self.get(&key(AGENT, id, &[]))?
             .ok_or(StoreError::AgentNotFound)
+    }
+
+    /// Loads an agent at its next revision for a write.
+    pub fn agent_for_update(&self, id: u128) -> Result<AgentRecord, StoreError> {
+        let mut agent = self.agent(id)?;
+        agent.revision = agent
+            .revision
+            .checked_add(1)
+            .expect("revisions do not overflow");
+        Ok(agent)
     }
 
     /// Returns whether a client request was applied with the idempotency key.
@@ -371,16 +414,28 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
         Ok(())
     }
 
+    /// Message IDs stay reserved after consumption, withdrawal or deletion from the stash.
+    pub fn check_message_id(&self, agent: u128, id: u128) -> Result<(), StoreError> {
+        for kind in [MESSAGE, STASH] {
+            if self
+                .0
+                .get(key(kind, agent, &id.to_be_bytes()).as_slice())?
+                .is_some()
+            {
+                return Err(StoreError::Conflict("message ID already exists"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn push_message(
         &mut self,
         agent: &mut AgentRecord,
         message: &data::Message,
     ) -> Result<(), StoreError> {
         let id = agent.agent.id;
+        self.check_message_id(id, message.id)?;
         let message_key = key(MESSAGE, id, &message.id.to_be_bytes());
-        if self.get::<MessageRecord>(&message_key)?.is_some() {
-            return Err(StoreError::Conflict("message ID already exists"));
-        }
         if let data::MessageOrigin::ToolCall(call) = &message.origin
             && self
                 .get::<ToolCallRecord>(&key(TOOL_CALL, id, call.as_bytes()))?
@@ -584,6 +639,31 @@ impl Records<Table<'_, &'static [u8], &'static [u8]>> {
 }
 
 impl AgentRecord {
+    pub fn new(agent: data::Agent) -> Self {
+        Self {
+            agent,
+            latest_event: None,
+            parked_at: None,
+            interrupt_intent: false,
+            interrupt_includes_async_tool_calls: false,
+            tool_call_interrupt_intents: BTreeSet::new(),
+            suspended_tool_calls: BTreeSet::new(),
+            revision: 1,
+            metadata_revision: initial_metadata_revision(),
+            activity_revision: 1,
+            turn_active: false,
+            next_position: 0,
+            pending_messages: 0,
+            consumed_messages: MessageCounts::default(),
+            pending_tool_calls: 0,
+            synchronous_tool_calls: 0,
+            stalled: None,
+            stalled_until: None,
+            stall_token: 0,
+            stalled_descendants: 0,
+        }
+    }
+
     /// Returns whether a pending interrupt covers the tool call.
     pub fn interrupts_tool_call(&self, call: &ToolCallRecord) -> bool {
         self.tool_call_interrupt_intents.contains(&call.call.id)
@@ -707,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_marks_format_6_databases_as_format_19() {
+    fn opening_marks_format_6_databases_as_format_20() {
         let path =
             std::env::temp_dir().join(format!("fleet-records-format-{}.redb", std::process::id()));
         let formats = futures_executor::block_on(async {
@@ -730,7 +810,7 @@ mod tests {
         });
 
         std::fs::remove_file(path).unwrap();
-        assert_eq!(formats, (Some(6), Some(19)));
+        assert_eq!(formats, (Some(6), Some(20)));
     }
 
     #[test]
