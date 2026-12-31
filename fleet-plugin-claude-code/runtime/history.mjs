@@ -96,7 +96,11 @@ export function prompt(input, previous, compact) {
         messages.push(...describe(item));
       }
     } else {
-      messages.push(...describe(item));
+      const [entry, ...images] = describe(item);
+      const last = messages.at(-1);
+      if (compact && last?.type === 'text') last.text += '\n' + entry.text;
+      else messages.push(entry);
+      messages.push(...images);
     }
   }
   for (const call of open.values()) {

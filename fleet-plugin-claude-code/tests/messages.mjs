@@ -28,6 +28,7 @@ const square = { name: 'mcp__fleet__square', id: 'toolu_square', input: { n: 17 
 const two = { ...square, id: 'toolu_two', input: { n: 2 } };
 const three = { ...square, id: 'toolu_three', input: { n: 3 } };
 const replies = [[square], [two, three], ['DONE'], ['SUMMARY'], [{ thinking: 'test' }, 'FIRST']];
+let rejection;
 const server = createServer(async (req, res) => {
   assert.equal(req.method, 'POST');
   assert.equal(req.url.split('?')[0], '/v1/messages');
@@ -35,13 +36,13 @@ const server = createServer(async (req, res) => {
   const body = await json(req);
   assert(body.stream);
   requests.push(body);
-  const blocks = replies.shift();
-  assert(blocks, 'unexpected inference');
-  if (blocks[0] === 'overflow') {
+  if (rejection) {
     res.writeHead(400, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: 210000 tokens > 200000 maximum' } }));
+    res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: rejection } }));
     return;
   }
+  const blocks = replies.shift();
+  assert(blocks, 'unexpected inference');
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (type, fields = {}) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
   send('message_start', { message: {
@@ -190,6 +191,15 @@ async function step(request, ...blocks) {
   assert.fail('Unexpected adapter exit');
 }
 
+async function rejected(request, message) {
+  rejection = message;
+  try {
+    return await step(request);
+  } finally {
+    rejection = null;
+  }
+}
+
 const say = text => ({ kind: 'user', content: [{ type: 'text', text }] });
 const request = {
   version: 2, agent: '1'.repeat(32), provider: 'fixture', model: first.model, system: 'test',
@@ -224,6 +234,17 @@ const found = blocks(answer).find(b => b.type === 'tool_result');
 assert.equal(found.tool_use_id, search.id);
 assert(found.content.includes(url));
 assert.deepEqual(compact.tools, []);
+
+replies.push(['reduced summary'], ['continued']);
+await run('oversized_foreign_history');
+const [reduced, continued] = requests.slice(-2);
+assert.deepEqual(reduced.tools, []);
+const entries = blocks(reduced).at(-1).text.split('\n');
+assert.equal(entries.length, 3);
+assert.match(entries[0], /Fleet history.*Square/);
+assert.match(entries[1], /"call":"old"/);
+assert.match(entries[2], /Earlier tool output omitted.*answer: 289/);
+assert.match(blocks(continued).at(-1).text, /reduced summary/);
 
 const checkpoint = frame => JSON.parse(frame.token).checkpoint;
 const resultOf = (call, output) => ({ kind: 'result', id: call.id, is_error: false, content: say(output).content });
@@ -289,7 +310,28 @@ assert.equal(files.length, 1);
 rmSync(files[0]);
 assert.equal((await step(next)).kind, 'invalid_continuation');
 assert.equal(requests.length, count);
-assert.equal((await step(request, 'overflow')).kind, 'context_too_long');
+const overflow = await rejected(request, 'prompt is too long: 210000 tokens > 200000 maximum');
+assert.equal(overflow.kind, 'context_too_long');
+const history = {
+  ...request, tools: [], instructions: 'Summarize',
+  input: [say('private prompt'), { kind: 'user', content: [
+    { type: 'text', text: 'attachment' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image.toString('base64') } },
+  ] }, say('last')],
+};
+const firstAttempt = requests.length;
+const invalid = await rejected(history, 'messages.0.content.1.image.source.base64: invalid base64 data: SECRET');
+assert.equal(invalid.kind, 'other');
+assert.match(invalid.message, /invalid_request .*HTTP 400.*image_error.*prompt blocks=3, images=1, text bytes=\d+/);
+assert.doesNotMatch(invalid.message, /private prompt|SECRET/);
+const [before, picture, tail] = blocks(requests[firstAttempt]).slice(-3);
+assert.match(before.text, /private prompt.*\n.*attachment/);
+assert.equal(picture.type, 'image');
+assert.match(tail.text, /last/);
+const unknown = await rejected(request, 'messages.0.content: invalid value SECRET');
+assert.equal(unknown.kind, 'other');
+assert.match(unknown.message, /HTTP 400.*api_error/);
+assert.doesNotMatch(unknown.message, /SECRET/);
 assert.equal((await step(request, square, { ...two, name: 'Bash' })).kind, 'other');
 assert.equal((await step(request, { ...two, name: 'Bash' })).kind, 'other');
 assert.equal((await step(request, search)).kind, 'other');

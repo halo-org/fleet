@@ -105,7 +105,7 @@ export class Session {
         message: { role: 'user', content },
       });
     }
-    const { calls, blocks, model, usage } = await consume(this, previous, emit);
+    const { calls, blocks, model, usage } = await consume(this, previous, content, emit);
     const token = request.instructions !== null || model !== request.model ? null :
       await save(this.cwd, request, previous, blocks, {
         session: this.id, cursor: blocks.at(-1).uuid,

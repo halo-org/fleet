@@ -11,9 +11,10 @@ use core::error::Error;
 use fleet_core::{
     Agent, AgentId, Attachment, ClientStore as _, Configured, ContentBlock, ErrorHandler,
     EventPayload, IdleHandler, JsonObject, Message, MessageMode, MessageOrigin, ModelContext,
-    ModelContinuation, ModelInput, ModelOutput, ModelResponseChunk, Models as _, ModelsErrorKind,
-    Role, RoleTool, RuntimeStore as _, Tool, ToolCall, ToolContext, ToolEvent, ToolName,
-    ToolOutput, ToolResult, Toolkit, ToolkitName, Tools, TurnEnd,
+    ModelContinuation, ModelInput, ModelOutput, ModelProvenance, ModelResponse, ModelResponseChunk,
+    ModelUsage, Models as _, ModelsErrorKind, Role, RoleTool, RuntimeStore as _, Tool, ToolCall,
+    ToolContext, ToolEvent, ToolKey, ToolName, ToolOutput, ToolResult, Toolkit, ToolkitName, Tools,
+    TurnEnd,
 };
 use fleet_kit::{
     Blobs as _, ProcessEvent, RoleStore as _, WorkspaceAccess, WorkspaceBinding, WorkspaceCommand,
@@ -565,6 +566,67 @@ async fn web_search() {
         .await
         .unwrap();
     models.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "run fleet-plugin-claude-code/tests/isolated.sh with loopback only"]
+async fn oversized_foreign_history() {
+    let store = Store::memory().unwrap();
+    let (_, models, _) = providers(&store);
+    let (context, _) = setup(&store).await;
+    let agent = context.agent_id;
+    store.consume_messages(agent, None, true).await.unwrap();
+    let response = ModelResponse {
+        output: vec![ModelOutput::ToolCall(ToolCall {
+            id: "old".into(),
+            tool: ToolKey::Tool("square".into()),
+            is_async: false,
+            input: JsonObject::new(),
+        })],
+        usage: ModelUsage {
+            input: 150_000,
+            output: 10,
+            cache_read: 0,
+            cache_write: 0,
+            context: 150_010,
+        },
+        provenance: ModelProvenance {
+            provider_id: "openai".into(),
+            model_id: "other".into(),
+        },
+        continuation_token: Some("foreign".into()),
+    };
+    store
+        .append_model_response(agent, 0.into(), false, &response)
+        .await
+        .unwrap();
+    let result = ToolResult {
+        call_id: "old".into(),
+        output: ToolOutput {
+            content: vec![ContentBlock::Text("tok ".repeat(1_500_000) + "answer: 289")],
+            structured_content: None,
+            is_error: false,
+        },
+    };
+    store.append_tool_result(agent, &result).await.unwrap();
+
+    let square = Square { background: None };
+    fleet_core::run(Check, Check, &store, &store, &models, square).await;
+    models.shutdown().await;
+    let history = store
+        .events(agent, u128::MAX.into(), None)
+        .map_ok(|e| e.payload)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    core::assert_matches!(history.as_slice(), [
+        EventPayload::TurnEnd(TurnEnd::Completed),
+        EventPayload::ModelResponse(_),
+        EventPayload::Compaction(_),
+        EventPayload::ToolResult(original),
+        EventPayload::ModelResponse(_),
+        EventPayload::Input(..),
+    ] if *original == result);
 }
 
 #[tokio::test]
