@@ -6,7 +6,7 @@ use fleet_core::{
     Agent, AgentId, ClientStore as _, Configured, ContentBlock, JsonObject, Message, MessageMode,
     MessageOrigin, ModelOutput, ModelProvenance, ModelResponse, ModelUsage, RuntimeStore as _,
 };
-use fleet_store::Store;
+use fleet_store::{StashChange, Store};
 
 fn agent() -> Agent {
     Agent {
@@ -82,6 +82,26 @@ fn completed_turns_are_claimed_until_completed() {
         assert_eq!(store.next_notification().await.unwrap(), Some(120));
         store.complete_notification(second).await.unwrap();
         assert_eq!(store.next_notification().await.unwrap(), None);
+    });
+}
+
+#[test]
+fn stash_neither_suppresses_nor_invalidates_notifications() {
+    let store = Store::memory().unwrap();
+    futures_executor::block_on(async {
+        let agent = start_turn(&store).await;
+        let save = StashChange::Save(2.into(), message(2).content);
+        store.change_stash("save", agent, save).await.unwrap();
+        store
+            .append_model_response(agent, 0.into(), true, &response())
+            .await
+            .unwrap();
+        store
+            .change_stash("delete", agent, StashChange::Delete(2.into()))
+            .await
+            .unwrap();
+        let claim = store.claim_notification(0, 10).await.unwrap().unwrap();
+        assert_eq!(claim.agent(), agent);
     });
 }
 

@@ -113,17 +113,24 @@ pub fn change(
     message: u128,
     change: &MessageChange,
 ) -> Result<bool, StoreError> {
-    let mut agent = records.agent(id)?;
+    let mut agent = records.agent_for_update(id)?;
     if crate::metadata::agent_parent(&agent.agent.extensions).is_some() {
         return Err(StoreError::AgentDenied);
     }
-    agent.revision = agent
-        .revision
-        .checked_add(1)
-        .expect("revisions do not overflow");
     match change {
         MessageChange::Edit(content) => edit(records, &agent, message, content.clone()),
-        MessageChange::Withdraw => withdraw(records, &mut agent, message),
+        MessageChange::Withdraw => withdraw(records, &mut agent, message).map(drop),
+        MessageChange::Stash(destination) => {
+            let queued = withdraw(records, &mut agent, message)?;
+            if queued.mode != data::MessageMode::Queue
+                || queued.origin != data::MessageOrigin::Client
+            {
+                return Err(StoreError::Conflict(
+                    "only queued client messages can be stashed",
+                ));
+            }
+            crate::stash::insert(records, &agent, *destination, queued.content)
+        }
         MessageChange::Move(before) => move_before(records, &mut agent, message, *before),
     }?;
     records.save_agent(&agent)?;
@@ -148,11 +155,12 @@ pub fn withdraw(
     records: &mut Records<Table<'_, &'static [u8], &'static [u8]>>,
     agent: &mut AgentRecord,
     id: u128,
-) -> Result<(), StoreError> {
+) -> Result<data::Message, StoreError> {
     let mut record = pending(records, agent.agent.id, id)?;
-    record.take_message();
+    let message = record.take_message();
     record.deleted = true;
-    remove_pending(records, agent, record)
+    remove_pending(records, agent, record)?;
+    Ok(message)
 }
 
 /// Appends a pending message to the event log at the agent's revision.

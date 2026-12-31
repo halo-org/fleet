@@ -19,6 +19,9 @@
 //! from a client is placed after the last pending queued message from a client and before the
 //! queued messages from tool calls that follow it. Other messages are placed at the end.
 //!
+//! Clients can stash messages outside the queue with [`Store::change_stash`]. Stashed messages
+//! are not work. Sending one gives it a new ID and delivers it as a normal client message.
+//!
 //! Suspended tool calls are maintained with all feature sets. Hosts must run
 //! `Store::wake_tool_calls` once `Store::next_tool_call_wake` passes, rereading it after
 //! `Store::tool_call_wake_changed`. Opening the store wakes calls whose times have already passed.
@@ -91,6 +94,7 @@ mod skill_records;
 #[cfg(feature = "skills")]
 mod skills;
 mod stalls;
+mod stash;
 mod store;
 mod store_error;
 mod suspensions;
@@ -139,4 +143,4 @@ pub use self::{
     skill_records::SkillPrecondition,
     skills::{MAX_SKILL_FILE_BYTES, Skill},
 };
-pub use self::{store::Store, store_error::StoreError};
+pub use self::{stash::StashChange, store::Store, store_error::StoreError};

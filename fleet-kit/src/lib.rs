@@ -52,7 +52,7 @@ pub use self::{
     types::{
         AgentActivity, AgentMetadata, AgentUpdates, EventDirection, EventQuery, EventRecord,
         EventsPage, MessageRecord, Preview, PreviewContent, QueryResponse, QueryUpdate, Revision,
-        ToolCallRecord, TurnEndEvent, TurnStatus,
+        StashRecord, ToolCallRecord, TurnEndEvent, TurnStatus,
     },
     usage::{
         UsageDimension, UsageInterval, UsageKind, UsageLedger, UsageModel, UsageQuery, UsageTotal,

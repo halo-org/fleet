@@ -8,7 +8,7 @@ use fleet_core::{
     Message, MessageMode, MessageOrigin, ModelInput, ModelUsage, RuntimeStore as _,
 };
 use fleet_kit::{Blobs as _, ImageDimensions};
-use fleet_store::{Store, StoreError};
+use fleet_store::{StashChange, Store, StoreError};
 use futures_util::TryStreamExt as _;
 
 const IMAGE: &[u8] = include_bytes!("fixtures/image.png");
@@ -144,6 +144,70 @@ fn upload_offsets_and_publication_are_atomic() {
             StoreError::UploadNotFound
         );
         assert_eq!(store.read(id, u64::MAX).await.unwrap(), IMAGE);
+    });
+}
+
+#[test]
+fn stash_claims_uploads_on_save_and_edit_and_reuses_them_on_transfer() {
+    let store = Store::memory().unwrap();
+    let agent = agent(1);
+    let id = agent.id;
+    let upload = async |number| {
+        store
+            .create_upload(number, "image/png", IMAGE.len() as u64)
+            .await
+            .unwrap();
+        store.append_upload(number, 0, IMAGE).await.unwrap();
+        store.complete_upload(number).await.unwrap()
+    };
+    let send = |source: u128, destination: u128| StashChange::Send {
+        source: source.into(),
+        destination: destination.into(),
+        mode: MessageMode::Queue,
+    };
+
+    futures_executor::block_on(async {
+        store.create_agent("create", &agent, None).await.unwrap();
+        let first = upload(1).await;
+        let save = StashChange::Save(1.into(), message(first.into()).content);
+        store.change_stash("save", id, save).await.unwrap();
+        store.delete_upload(1).await.unwrap();
+        assert_eq!(store.read(first, u64::MAX).await.unwrap(), IMAGE);
+
+        let invalid = upload(2).await;
+        let mut content = message(invalid.into()).content;
+        content.extend(message(0).content);
+        let edit = StashChange::Edit(1.into(), content);
+        let error = store.change_stash("edit", id, edit).await.unwrap_err();
+        assert_matches!(error, StoreError::BlobNotFound);
+        store.delete_upload(2).await.unwrap();
+        assert_eq!(store.get(invalid).await.unwrap(), None);
+
+        let second = upload(3).await;
+        let content = message(second.into()).content;
+        let edit = StashChange::Edit(1.into(), content.clone());
+        store.change_stash("edit", id, edit).await.unwrap();
+        store.delete_upload(3).await.unwrap();
+        store.change_stash("send", id, send(1, 2)).await.unwrap();
+        let stash = StashChange::FromQueue {
+            source: 2.into(),
+            destination: 3.into(),
+        };
+        store.change_stash("stash", id, stash).await.unwrap();
+        store.change_stash("again", id, send(3, 4)).await.unwrap();
+        store.consume_messages(id, None, true).await.unwrap();
+        let event = core::pin::pin!(store.events(id, 0.into(), None))
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event.payload,
+            EventPayload::Input(4.into(), MessageOrigin::Client, content)
+        );
+        store.delete_agent(id).await.unwrap();
+        assert_eq!(store.get(first).await.unwrap(), None);
+        assert_eq!(store.get(second).await.unwrap(), None);
     });
 }
 

@@ -37,16 +37,16 @@ struct WakeStream {
 impl Store {
     /// Opens a store, creating it if needed.
     ///
-    /// Formats 5 through 18 are upgraded transactionally to format 19, which indexes chat
-    /// messages by author. Format 18 indexed client inputs. Format 17 tracked agent database
-    /// ownership and cleanup. Format 16 added typed attachments. Format 15 assigned random blob
-    /// IDs and one owner per blob. Format 14 stored private checkpoints separately from tool
-    /// call records. Earlier upgrades recorded detached and suspended tool calls, gave child
-    /// agents a state instead of an inbox section, indexed and counted them by the call that
-    /// created them, indexed those that are stalled or have stalled descendants, recorded where
-    /// messages came from and kept receipts of changes to pending messages. Earlier messages
-    /// came from clients. Format 5 databases also gain indexes
-    /// of each agent's request receipts. Older binaries cannot reopen an upgraded database.
+    /// Formats 5 through 19 are upgraded transactionally to format 20, which stores stashed
+    /// messages. Format 19 indexed chat messages by author. Format 18 indexed client inputs.
+    /// Format 17 tracked agent database ownership and cleanup. Format 16 added typed attachments.
+    /// Format 15 assigned random blob IDs and one owner per blob. Format 14 stored private
+    /// checkpoints separately from tool call records. Earlier upgrades recorded detached and
+    /// suspended tool calls, gave child agents a state instead of an inbox section, indexed and
+    /// counted them by the call that created them, indexed those that are stalled or have stalled
+    /// descendants, recorded where messages came from and kept receipts of changes to pending
+    /// messages. Earlier messages came from clients. Format 5 databases also gain indexes of
+    /// each agent's request receipts. Older binaries cannot reopen an upgraded database.
     ///
     /// # Errors
     ///
@@ -74,8 +74,8 @@ impl Store {
         {
             let mut records = Records(transaction.open_table(records::RECORDS)?);
             match records.get::<u32>(&[])? {
-                Some(19) => {}
-                None => records.put(&[], &19_u32)?,
+                Some(20) => {}
+                None | Some(19) => records.put(&[], &20_u32)?,
                 Some(format @ 5..=18) => {
                     if format == 5 {
                         records.index_requests()?;
@@ -96,7 +96,7 @@ impl Store {
                         crate::blob_records::migrate(&transaction, &mut records)?;
                     }
                     crate::message_index::backfill(&database, &mut records)?;
-                    records.put(&[], &19_u32)?;
+                    records.put(&[], &20_u32)?;
                 }
                 Some(_) => return Err(StoreError::UnsupportedFormat),
             }
@@ -183,8 +183,9 @@ impl Store {
                         }
                         return Ok(());
                     }
-                    if let Request::SendMessage(id, _) | Request::InterruptAgent(id, Some(_), _) =
-                        &request
+                    if let Request::SendMessage(id, _)
+                    | Request::SendStashed { id, .. }
+                    | Request::InterruptAgent(id, Some(_), _) = &request
                         && crate::metadata::agent_parent(&records.agent(*id)?.agent.extensions)
                             .is_some()
                     {
@@ -287,8 +288,17 @@ fn apply_collection_request(
                 crate::messages::change(records, *id, *message, change)?,
             ),
         ),
+        Request::ChangeStash {
+            id,
+            message,
+            change,
+        } => {
+            crate::stash::change(records, *id, *message, change)?;
+            (*id, (true, false))
+        }
         Request::CreateAgent(..)
         | Request::SendMessage(..)
+        | Request::SendStashed { .. }
         | Request::InterruptAgent(..)
         | Request::InterruptToolCalls(..)
         | Request::ResumeAgent(..)
@@ -313,6 +323,8 @@ fn apply_resume_request(
         Request::ResumeSubtree(id) => (*id, true),
         Request::CreateAgent(..)
         | Request::SendMessage(..)
+        | Request::SendStashed { .. }
+        | Request::ChangeStash { .. }
         | Request::ChangeMessage { .. }
         | Request::InterruptAgent(..)
         | Request::InterruptToolCalls(..)
@@ -334,6 +346,7 @@ pub fn apply_agent_request(
     records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
     request: &Request,
 ) -> Result<(AgentRecord, bool, Vec<u128>, Option<u128>), StoreError> {
+    let released;
     let (mut agent, message, interrupt, include_async_tool_calls, create) = match request {
         Request::CreateAgent(agent, message) => {
             if records
@@ -345,35 +358,33 @@ pub fn apply_agent_request(
             if crate::agents::deleted(records, agent.id)? {
                 return Err(StoreError::Conflict("agent was deleted"));
             }
-            let agent = AgentRecord {
-                agent: agent.clone(),
-                latest_event: None,
-                parked_at: None,
-                interrupt_intent: false,
-                interrupt_includes_async_tool_calls: false,
-                tool_call_interrupt_intents: BTreeSet::new(),
-                suspended_tool_calls: BTreeSet::new(),
-                revision: 1,
-                metadata_revision: records::initial_metadata_revision(),
-                activity_revision: 1,
-                turn_active: false,
-                next_position: 0,
-                pending_messages: 0,
-                consumed_messages: records::MessageCounts::default(),
-                pending_tool_calls: 0,
-                synchronous_tool_calls: 0,
-                stalled: None,
-                stalled_until: None,
-                stall_token: 0,
-                stalled_descendants: 0,
-            };
+            let agent = AgentRecord::new(agent.clone());
             (agent, message.as_ref(), false, false, true)
         }
-        Request::SendMessage(id, message) => {
-            (records.agent(*id)?, Some(message), false, false, false)
+        Request::SendMessage(id, message) => (
+            records.agent_for_update(*id)?,
+            Some(message),
+            false,
+            false,
+            false,
+        ),
+        Request::SendStashed {
+            id,
+            source,
+            destination,
+            mode,
+        } => {
+            let agent = records.agent_for_update(*id)?;
+            released = data::Message {
+                id: *destination,
+                origin: data::MessageOrigin::Client,
+                mode: mode.clone(),
+                content: crate::stash::take(records, &agent, *source)?,
+            };
+            (agent, Some(&released), false, false, false)
         }
         Request::InterruptAgent(id, message, include_async_tool_calls) => (
-            records.agent(*id)?,
+            records.agent_for_update(*id)?,
             message.as_ref(),
             true,
             *include_async_tool_calls,
@@ -384,6 +395,7 @@ pub fn apply_agent_request(
             return Ok((agent, wake, ancestors, None));
         }
         Request::ChangeMessage { .. }
+        | Request::ChangeStash { .. }
         | Request::ResumeAgent(..)
         | Request::ResumeSubtree(..)
         | Request::SetTitle { .. }
@@ -399,12 +411,6 @@ pub fn apply_agent_request(
     };
     let id = agent.agent.id;
     let activity = agent.activity();
-    if !create {
-        agent.revision = agent
-            .revision
-            .checked_add(1)
-            .expect("revisions do not overflow");
-    }
     if create {
         records.change(id, records::AGENT, &[], None, agent.revision)?;
         records.change(id, records::ACTIVITY, &[], None, agent.revision)?;
