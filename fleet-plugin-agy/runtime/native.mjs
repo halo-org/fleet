@@ -740,7 +740,10 @@ export class Job {
           check(update.rawInput === undefined || equal(update.rawInput, search.args), 'mismatched agy search update');
           if (terminal) {
             check(search.PreToolUse, 'missing agy search PreToolUse');
-            if (status !== 'completed') this.transcript = null;
+            if (status === 'failed') {
+              this.failedSearch = true;
+              this.transcript = null;
+            }
             this.searches.delete(id);
             this.searchBytes -= search.bytes;
             return { type: 'search', id, input: search.args };

@@ -957,6 +957,73 @@ async function lostNative(t, options = {}) {
   return { ...fixture, old, replay };
 }
 
+test('a failed search survives native resume and disqualifies a later callback fork', async t => {
+  const { context, send, prompts, key } = client(t);
+  Object.assign(context, { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true, nativeCallbacks: true });
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    const search = { name: 'search_web', toolCallId: 'query', rawInput: { query: 'example' } };
+    this.search('query', search.rawInput, 'PreToolUse');
+    this.observe({ ...search, sessionUpdate: 'tool_call' });
+    const block = this.observe({ ...search, sessionUpdate: 'tool_call_update', status: 'failed' });
+    return { blocks: [block] };
+  });
+  const token = await complete(send);
+  const call = { id: 'a'.repeat(32), index: 1, input: { n: 2 } };
+  Job.prototype.advance.mock.mockImplementationOnce(async function () {
+    this.pending = { call, socket: { writable: false } };
+    this.level = 'xhigh';
+    this.hookModel = 'gemini-4-neon-xhigh';
+    this.announced = { name: 'mcp_fleet_write', id: 'native-1', args: { ...call.input, toolSummary: 'Write' } };
+    return { blocks: [], call };
+  });
+  const next = { checkpoint: { native: token }, turnEnd: completed, messages: [message('next')], result: null };
+  const held = await send(next);
+  assert.deepEqual(held.call, call);
+  const replay = { checkpoint: { native: held.token }, history: '[{"user":"next"}]',
+    result: { id: call.id, text: 'receipt', media: [], error: false, detached: false },
+    recovery: { call: { id: call.id, key: ['write'], arguments: '{"n":2}', client: true } },
+    lineage: { ...next, model: context.model, interrupts: 0 } };
+  const path = `${key}.json`;
+  const saved = readFileSync(path);
+  const changed = JSON.parse(saved);
+  delete changed.nativeCall.failedSearch;
+  writeFileSync(path, JSON.stringify(changed));
+  assert.match((await send(replay)).message, /divergent agy callback history/);
+  writeFileSync(path, saved);
+  const ready = await send(replay);
+  assert.equal(ready.type, 'ready');
+  assert.equal(Job.prototype.start.mock.calls.at(-1).arguments[2], undefined);
+  assert.deepEqual(await send(replay), ready);
+  assert.equal((await send({ ...replay, lineage: null })).type, 'stall');
+  assert.equal((await send({ checkpoint: { native: ready.token } })).type, 'segment');
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Fleet context .*next.*\n.*receipt/);
+});
+
+test('a failed search on load still stalls until an interrupt retires the child', async t => {
+  const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true };
+  const input = { query: 'example' };
+  const { send, replay, prompts } = await lostNative(t, { context, blocks: [{ type: 'search', id: 'prior', input }] });
+  const child = randomUUID();
+  Job.prototype.start.mock.mockImplementationOnce(function () {
+    this.onFork(child);
+    this.replay({ sessionUpdate: 'tool_call', toolCallId: 'prior', name: 'search_web', kind: 'search',
+      status: 'failed', rawInput: input, args: input });
+  });
+  assert.match((await send(replay)).message, /unverified agy search history/);
+  assert.equal((await send({ ...replay, lineage: null })).type, 'stall');
+  assert.deepEqual(prompts, []);
+  const ready = await send({ checkpoint: replay.checkpoint, interrupts: 1,
+    turnEnd: { ...interrupted, call: replay.result.id }, history: '["tool_activity","interrupted"]',
+    messages: [message('fresh')] });
+  assert.equal(ready.type, 'ready');
+  assert.notEqual(ready.session, child);
+  assert.equal((await send({ checkpoint: { native: ready.token } })).type, 'segment');
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('fresh'));
+  assert.doesNotMatch(prompts[0], /receipt/);
+});
+
 test('a fork must retain held segment searches on load and cold submission', async t => {
   const context = { model: 'gemini-4-neon', thoughtLevel: 'xhigh', webSearch: true };
   const input = { query: 'squares', domain: 'example.org' };
