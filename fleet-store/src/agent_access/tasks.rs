@@ -1,4 +1,4 @@
-use super::{Scope, identity, open_scope};
+use super::{Scope, ScopeChanges, identity, open_scope};
 use crate::{
     Store, StoreError, Topic, data,
     records::{self, Records, Request, ToolCallRecord},
@@ -9,7 +9,7 @@ use fleet_core::{
     RoleName, ToolCall, ToolCallId,
 };
 use fleet_kit::{AgentParent, AgentScope, Revision};
-use redb::{ReadableTable as _, Table};
+use redb::{ReadableDatabase as _, ReadableTable, Table};
 
 /// The outcome of looking up and messaging a named child.
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl AgentTaskAccess {
         role: &Configured<RoleName>,
         extensions: &JsonObject,
         prompt: Option<&str>,
-    ) -> Result<AgentScope, StoreError> {
+    ) -> Result<(AgentScope, AgentId), StoreError> {
         let key = self.task_key(key)?;
         let id = identity(&key, b'a');
         let agent = super::child(self.parent.clone(), id, role, extensions)?;
@@ -111,7 +111,7 @@ impl AgentTaskAccess {
                         let (name, previous): (String, Request) =
                             serde_json::from_slice(previous.value())?;
                         return if name == task && previous == request {
-                            Ok(scope)
+                            Ok((scope, id.into()))
                         } else {
                             Err(StoreError::IdempotencyConflict)
                         };
@@ -120,8 +120,14 @@ impl AgentTaskAccess {
                     let mut scopes = transaction.open_table(SCOPES)?;
                     open_scope(&records, &scopes, parent, &call)?.ok_or(StoreError::ScopeClosed)?;
                     let publication = publication(parent, &call, scope, &task)?;
-                    if receipts.get(publication.as_str())?.is_some() {
-                        return Err(StoreError::TaskHandleInUse);
+                    if let Some(previous) = published(&receipts, parent, &call, scope, &task)? {
+                        let stop = stop_key(parent, &call, previous)?;
+                        let Some(receipt) = receipts.get(stop.as_str())? else {
+                            return Err(StoreError::TaskHandleInUse);
+                        };
+                        if scope == AgentScope::Task || live(&scopes, receipt.value())?.is_some() {
+                            return Err(StoreError::TaskHandleInUse);
+                        }
                     }
                     if scope == AgentScope::Task {
                         let driver = record(&records, parent, &call)?;
@@ -156,9 +162,88 @@ impl AgentTaskAccess {
                 if wake {
                     worker.notify_wake(id, false);
                 }
-                Ok(scope)
+                Ok((scope, id.into()))
             })
             .await
+    }
+
+    /// Closes a local child of this driving call and waits for its whole subtree to end.
+    /// The child ID identifies the operation even after the local name is reused.
+    ///
+    /// # Errors
+    /// Returns an error for a closed caller or a child not published locally by this call.
+    pub async fn stop_task(&self, agent: AgentId) -> Result<(), StoreError> {
+        let parent = u128::from(self.parent.agent);
+        let call = self.parent.call.to_string();
+        let id = u128::from(agent);
+        let key = stop_key(parent, &call, id)?;
+        let stop = key.clone();
+        self.store
+            .worker()
+            .call(move |worker| {
+                let transaction = worker.database.begin_write()?;
+                let mut changes = ScopeChanges::default();
+                {
+                    let mut receipts = transaction.open_table(REQUESTS)?;
+                    if receipts.get(key.as_str())?.is_some() {
+                        return Ok(());
+                    }
+                    let mut records = Records(transaction.open_table(records::RECORDS)?);
+                    let mut scopes = transaction.open_table(SCOPES)?;
+                    open_scope(&records, &scopes, parent, &call)?.ok_or(StoreError::ScopeClosed)?;
+                    let scope: Scope = serde_json::from_slice(
+                        scopes.get(id)?.ok_or(StoreError::AgentDenied)?.value(),
+                    )?;
+                    if scope.agent != parent
+                        || scope.call != call
+                        || !local_child(&receipts, parent, &call, id)?
+                    {
+                        return Err(StoreError::AgentDenied);
+                    }
+                    let mut subtree = vec![(id, scope)];
+                    for row in scopes.iter()? {
+                        let (child, value) = row?;
+                        let scope: Scope = serde_json::from_slice(value.value())?;
+                        if super::ancestor(&records, id, scope.agent)? {
+                            subtree.push((child.value(), scope));
+                        }
+                    }
+                    let mut pending = Vec::new();
+                    for (child, scope) in subtree {
+                        changes.close(&mut records, &mut scopes, child, scope)?;
+                        if scopes.get(child)?.is_some() {
+                            pending.push(child);
+                        }
+                    }
+                    receipts.insert(key.as_str(), serde_json::to_vec(&pending)?.as_slice())?;
+                }
+                transaction.commit()?;
+                changes.notify(worker);
+                worker.listeners.notify(Topic::AgentScopes);
+                Ok(())
+            })
+            .await?;
+        loop {
+            let key = stop.clone();
+            let pending = self
+                .store
+                .worker()
+                .call(move |worker| {
+                    let transaction = worker.database.begin_read()?;
+                    let receipts = transaction.open_table(REQUESTS)?;
+                    let scopes = transaction.open_table(SCOPES)?;
+                    let receipt = receipts
+                        .get(key.as_str())?
+                        .ok_or(StoreError::AgentNotFound)?;
+                    Ok(live(&scopes, receipt.value())?
+                        .map(|agent| worker.listeners.listen(Topic::Agent(agent))))
+                })
+                .await?;
+            let Some(changed) = pending else {
+                return Ok(());
+            };
+            changed.await;
+        }
     }
 
     /// Queues a message to a published child visible to the driving call.
@@ -189,6 +274,11 @@ impl AgentTaskAccess {
         self.store
             .worker()
             .call(move |worker| {
+                let local = if nested {
+                    local_target(&worker.database, parent, &call, &task, &key)?
+                } else {
+                    None
+                };
                 let transaction = worker.database.begin_write()?;
                 let (id, ancestors) = {
                     let mut receipts = transaction.open_table(REQUESTS)?;
@@ -209,7 +299,7 @@ impl AgentTaskAccess {
                     let sender = open_scope(&records, &scopes, parent, &call)?
                         .ok_or(StoreError::ScopeClosed)?;
                     let (owner, id) =
-                        match destination(&records, &receipts, parent, &call, nested, &task)? {
+                        match destination(&records, &receipts, parent, &call, local, &task)? {
                             Destination::Published(owner, id) => (owner, id),
                             Destination::Unbound(calls) => {
                                 return Ok(AgentDelivery::Unbound {
@@ -251,6 +341,78 @@ impl AgentTaskAccess {
             })
             .await
     }
+}
+
+fn stop_key(parent: u128, call: &str, id: u128) -> Result<String, StoreError> {
+    Ok(serde_json::to_string(&(parent, call, "stop_local", id))?)
+}
+
+/// Check only the local publications of this driver, including pre-upgrade spawns.
+fn local_child(
+    receipts: &Receipts<'_>,
+    parent: u128,
+    call: &str,
+    id: u128,
+) -> Result<bool, StoreError> {
+    let mut prefix = serde_json::to_string(&(parent, call, "local"))?;
+    prefix.pop();
+    let start = format!("{prefix},");
+    let end = format!("{prefix}-");
+    for row in receipts.range(start.as_str()..end.as_str())? {
+        if serde_json::from_slice::<u128>(row?.1.value())? == id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Scope removal can precede the removal of a descendant's scope.
+fn live(
+    scopes: &impl ReadableTable<u128, &'static [u8]>,
+    receipt: &[u8],
+) -> Result<Option<u128>, StoreError> {
+    for id in serde_json::from_slice::<Vec<u128>>(receipt)? {
+        if scopes.get(id)?.is_some() {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Pin local lookup before delivery, including misses that may wait for a direct task.
+fn local_target(
+    database: &redb::Database,
+    parent: u128,
+    call: &str,
+    task: &str,
+    key: &str,
+) -> Result<Option<u128>, StoreError> {
+    let target = serde_json::to_string(&(parent, call, "local_target", key))?;
+    let transaction = database.begin_write()?;
+    let local = {
+        let mut receipts = transaction.open_table(REQUESTS)?;
+        if receipts.get(key)?.is_some() {
+            return Ok(None);
+        }
+        if let Some(receipt) = receipts.get(target.as_str())? {
+            let (name, id): (String, Option<u128>) = serde_json::from_slice(receipt.value())?;
+            if name != task {
+                return Err(StoreError::IdempotencyConflict);
+            }
+            return Ok(id);
+        }
+        let records = Records(transaction.open_table(records::RECORDS)?);
+        let scopes = transaction.open_table(SCOPES)?;
+        open_scope(&records, &scopes, parent, call)?.ok_or(StoreError::ScopeClosed)?;
+        let local = published(&receipts, parent, call, AgentScope::Local, task)?;
+        receipts.insert(
+            target.as_str(),
+            serde_json::to_vec(&(task, local))?.as_slice(),
+        )?;
+        local
+    };
+    transaction.commit()?;
+    Ok(local)
 }
 
 fn publication(
@@ -297,10 +459,10 @@ fn destination(
     receipts: &Receipts<'_>,
     parent: u128,
     call: &str,
-    nested: bool,
+    local: Option<u128>,
     task: &str,
 ) -> Result<Destination, StoreError> {
-    if nested && let Some(id) = published(receipts, parent, call, AgentScope::Local, task)? {
+    if let Some(id) = local {
         return Ok(Destination::Published(call.to_owned(), id));
     }
     let sender = record(records, parent, call)?;

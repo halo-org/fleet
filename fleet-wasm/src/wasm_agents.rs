@@ -33,7 +33,8 @@ trait TasksObject: Send + Sync {
         role: Configured<RoleName>,
         extensions: JsonObject,
         prompt: Option<String>,
-    ) -> BoxFuture<'_, Result<agents::AgentScope, agents::AgentsError>>;
+    ) -> BoxFuture<'_, Result<(agents::AgentScope, types::AgentId), agents::AgentsError>>;
+    fn stop(&self, agent: AgentId) -> BoxFuture<'_, Result<(), agents::AgentsError>>;
     fn message(
         &self,
         key: String,
@@ -51,14 +52,25 @@ impl<T: AgentTasks + Send + Sync> TasksObject for T {
         role: Configured<RoleName>,
         extensions: JsonObject,
         prompt: Option<String>,
-    ) -> BoxFuture<'_, Result<agents::AgentScope, agents::AgentsError>> {
+    ) -> BoxFuture<'_, Result<(agents::AgentScope, types::AgentId), agents::AgentsError>> {
         Box::pin(async move {
             AgentTasks::spawn(self, &key, &task, &role, &extensions, prompt.as_deref())
                 .await
-                .map(|scope| match scope {
-                    AgentScope::Task => agents::AgentScope::Task,
-                    AgentScope::Local => agents::AgentScope::Local,
+                .map(|(scope, id)| {
+                    let scope = match scope {
+                        AgentScope::Task => agents::AgentScope::Task,
+                        AgentScope::Local => agents::AgentScope::Local,
+                    };
+                    (scope, id.into())
                 })
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn stop(&self, agent: AgentId) -> BoxFuture<'_, Result<(), agents::AgentsError>> {
+        Box::pin(async move {
+            AgentTasks::stop(self, agent)
+                .await
                 .map_err(|source| error(&source))
         })
     }
@@ -132,7 +144,7 @@ impl WasmAgents {
         }
     }
 
-    /// Also grants publication and messaging of named children during tool execution.
+    /// Also grants management of named children during tool execution.
     #[must_use]
     pub fn with_tasks<T: AgentTasks + Send + Sync + 'static>(
         mut self,
@@ -326,7 +338,7 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         role: types::Configured,
         extensions: String,
         prompt: Option<String>,
-    ) -> Result<agents::AgentScope, agents::AgentsError> {
+    ) -> Result<(agents::AgentScope, types::AgentId), agents::AgentsError> {
         let tasks = task_host(store)?;
         let role = Configured {
             name: role.name.into(),
@@ -335,6 +347,13 @@ impl agents::HostWithStore<WasmState> for HasSelf<WasmState> {
         tasks
             .spawn(key, task, role, object(&extensions)?, prompt)
             .await
+    }
+
+    async fn stop(
+        store: &Accessor<WasmState, Self>,
+        id: types::AgentId,
+    ) -> Result<(), agents::AgentsError> {
+        task_host(store)?.stop(id.into()).await
     }
 
     async fn message(
@@ -408,9 +427,7 @@ fn task_host(
         .with(|mut access| access.get().agents().and_then(|host| host.tasks))
         .ok_or_else(|| agents::AgentsError {
             kind: agents::AgentsErrorKind::AccessDenied,
-            message:
-                "publishing and messaging named children requires agents and agent_tasks access"
-                    .into(),
+            message: "managing named children requires agents and agent_tasks access".into(),
         })
 }
 

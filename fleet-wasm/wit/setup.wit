@@ -94,7 +94,7 @@ interface setup {
         skills: skill-access,
         /// Whether the provider needs agent access.
         agents: bool,
-        /// Whether tools need to publish and message named children. Requires agents.
+        /// Whether tools need to manage named children. Requires agents.
         agent-tasks: bool,
         /// Whether tools need read-only agent inspection.
         inspection: bool,

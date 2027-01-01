@@ -17,6 +17,7 @@ async fn setup(fleet: &Fleet) {
         "tools": {
             "execute": { "name": "codemode:execute" },
             "spawn_agent": { "name": "agents:spawn_agent" },
+            "stop_agent": { "name": "agents:stop_agent" },
             "message_agent": { "name": "agents:message_agent" },
             "restricted": { "name": "agents:message_agent", "config": { "roles": ["other"] } },
             "cancel": { "name": "tasks:cancel" },
@@ -134,12 +135,16 @@ fn scripts_message_a_detached_child_until_cancellation() {
         start(fleet, "coder", &json!({ "tool_calls": [spawn()] })).await;
         let history = events(fleet, "1").await;
         assert_eq!(history[2]["type"], "tool_call_detached");
-        assert_eq!(
-            history[2]["output"]["content"][0]["text"],
-            "Agent editor is ready."
-        );
         let child = &children(fleet, "idle", 1).await[0];
         let id = child["id"].as_str().unwrap();
+        assert_eq!(
+            history[2]["output"]["content"][0]["text"],
+            format!("Agent editor is ready. ID: {id}")
+        );
+        assert_eq!(
+            history[2]["output"]["structured_content"],
+            json!({"id":id,"task":"editor"})
+        );
         assert_eq!(events(fleet, id).await, [] as [Value; 0]);
         let store = fleet.blob_store();
         let state = store.agent_state(1.into()).await.unwrap().unwrap();
@@ -187,6 +192,29 @@ fn scripts_message_a_detached_child_until_cancellation() {
         assert_eq!(outputs[2]["content"], json!([]));
         assert_eq!(outputs[3]["content"][0]["text"], "Stopped: editor.");
         assert_eq!(outputs[4]["is_error"], true);
+    });
+}
+
+#[test]
+fn a_spawn_that_cannot_return_its_id_does_not_create_a_child() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        let code = r#"
+            for (const task of ['t'.repeat(131072), '"'.repeat(66000)]) {
+                try {
+                    await tools.spawn_agent({task, role:'helper'});
+                    return 'unexpected success';
+                } catch (error) {
+                    if (!String(error).includes('shorter task name')) throw error;
+                }
+            }
+            return 'rejected';
+        "#;
+        let outputs = run_code(fleet, &[code]).await;
+        assert_eq!(outputs[0]["content"][0]["text"], "rejected");
+        let (status, page) = call(fleet, "GET", "/agents?parent=1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["agents"], json!([]));
     });
 }
 
@@ -418,5 +446,83 @@ fn messages_in_the_spawning_response_wait_for_publication() {
                 .len(),
             6
         );
+    });
+}
+
+#[test]
+fn a_nested_script_stops_only_its_own_child_and_reuses_the_name() {
+    run_config(inspection::inspection_config(), async |fleet, _| {
+        inspection::grant(fleet, "inspect", json!({ "inspection": "subtree" })).await;
+        put_coder(
+            fleet,
+            &[
+                ("spawn_agent", "agents:spawn_agent"),
+                ("message_agent", "agents:message_agent"),
+                ("stop_agent", "agents:stop_agent"),
+                ("read_agent", "inspect:read_agent"),
+                ("inspect_agent", "inspect:inspect_agent"),
+            ],
+        )
+        .await;
+        let role = json!({
+            "model": { "name": "sandbox:scripted" },
+            "tools": { "read_agent": {"name": "inspect:read_agent"} }
+        });
+        let (status, _) = put(fleet, "/roles/watcher", None, &role).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let code = r"
+            const prompt = JSON.stringify({tool_calls:[{
+                tool:'read_agent', input:{wait:true, reasons:['refused']}
+            }]});
+            const {id,task} = await tools.spawn_agent({task:'a',role:'watcher',prompt});
+            const b = await tools.spawn_agent({task:'b',role:'helper'});
+            await tools.read_agent({agent:id,types:['model_response'],wait:true});
+            await tools.execute({code:`return await tools.stop_agent({agent:'${id}'})`});
+            const old = await tools.inspect_agent({agent:id});
+            const fresh = await tools.spawn_agent({task,role:'helper'});
+            await tools.stop_agent({agent:id});
+            const ask = agent => tools.message_agent({agent,prompt:'here'});
+            return [typeof id,task,old.state,old.last_turn.reason,id!==fresh.id,
+                    await ask(task), await ask(b.task)];
+        ";
+        let outputs = run_code(fleet, &[code]).await;
+        assert_eq!(outputs[0]["is_error"], false, "{outputs:?}");
+        let observed: Value =
+            serde_json::from_str(outputs[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            observed,
+            json!([
+                "string",
+                "a",
+                "ended",
+                "interrupted",
+                true,
+                "You said: here",
+                "You said: here"
+            ])
+        );
+        children(fleet, "ended", 3).await;
+    });
+}
+
+#[test]
+fn scripts_cannot_stop_task_owned_children_by_id() {
+    run_config(codemode_config(), async |fleet, _| {
+        setup(fleet).await;
+        start(fleet, "coder", &json!({"tool_calls":[spawn()]})).await;
+        let child = &children(fleet, "idle", 1).await[0];
+        let code = format!("return await tools.stop_agent({{agent:{}}})", child["id"]);
+        let script = json!({"tool_calls":[{"tool":"execute","input":{"code":code}}]});
+        send(fleet, 2, &script).await;
+        let history = events(fleet, "1").await;
+        let result = history
+            .iter()
+            .rfind(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(result["output"]["is_error"], true);
+        assert_eq!(children(fleet, "idle", 1).await[0]["id"], child["id"]);
+        let cancel = json!({"tool_calls":[{"tool":"cancel","input":{"tasks":["editor"]}}]});
+        send(fleet, 3, &cancel).await;
+        assert_eq!(children(fleet, "ended", 1).await[0]["id"], child["id"]);
     });
 }

@@ -36,7 +36,7 @@ pub struct WasmRequirements {
     pub skills: WasmSkillAccess,
     /// Whether the provider needs agent access.
     pub agents: bool,
-    /// Whether tools need to publish and message named children.
+    /// Whether tools need to manage named children.
     pub agent_tasks: bool,
     /// Whether tools need read-only inspection.
     pub inspection: bool,

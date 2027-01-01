@@ -8,7 +8,7 @@ fn access(store: &Store, call: &str) -> AgentTaskAccess {
 }
 
 async fn spawn(owner: &AgentTaskAccess) {
-    let scope = owner
+    let (scope, _) = owner
         .spawn_task("spawn", "editor", &role(), &JsonObject::new(), None)
         .await
         .unwrap();
@@ -276,7 +276,7 @@ fn a_handle_does_not_publish_a_private_child_even_when_it_matches_a_local_name()
             .unwrap_err();
         assert_matches!(error, StoreError::AgentDenied);
         let nested = owner.nested(vec![(0, "js".into())]);
-        let scope = nested
+        let (scope, _) = nested
             .spawn_task("local", "editor", &role(), &JsonObject::new(), None)
             .await
             .unwrap();
@@ -286,5 +286,186 @@ fn a_handle_does_not_publish_a_private_child_even_when_it_matches_a_local_name()
             .await
             .unwrap_err();
         assert_matches!(error, StoreError::AgentDenied);
+    });
+}
+
+fn local(store: &Store, key: &str) -> AgentTaskAccess {
+    access(store, "drive").nested(vec![(0, key.into())])
+}
+
+async fn editor(owner: &AgentTaskAccess, key: &str) -> AgentId {
+    let (scope, id) = owner
+        .spawn_task(key, "editor", &role(), &JsonObject::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(scope, AgentScope::Local);
+    id
+}
+
+#[test]
+fn only_the_driving_call_can_stop_its_local_publications() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let nested = local(&store, "first");
+        let child = editor(&nested, "start").await;
+        let private = store
+            .agent_access(1.into())
+            .for_call("drive".into())
+            .create("private", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let (scope, task) = access(&store, "drive")
+            .spawn_task("task", "editor", &role(), &JsonObject::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(scope, AgentScope::Task);
+        for target in [1.into(), private, task] {
+            let denied = nested.stop_task(target).await.unwrap_err();
+            assert_matches!(denied, StoreError::AgentDenied);
+        }
+        let other = access(&store, "other").nested(vec![(0, "different".into())]);
+        let denied = other.stop_task(child).await.unwrap_err();
+        assert_matches!(denied, StoreError::AgentDenied);
+        let stop = local(&store, "second");
+        stop.stop_task(child).await.unwrap();
+        assert_eq!(
+            state(&summary(&store, 1.into(), child).await),
+            ChildState::Ended
+        );
+        assert_eq!(
+            state(&summary(&store, 1.into(), private).await),
+            ChildState::Idle
+        );
+        assert_eq!(send(&other, "still open").await.0, task);
+    });
+}
+
+#[test]
+fn closing_survives_a_dropped_wait_and_restart_without_retargeting_sends() {
+    futures_executor::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store");
+        let (child, first, queued) = {
+            let store = Store::open(&path).unwrap();
+            root(&store).await;
+            let owner = local(&store, "js");
+            let child = editor(&owner, "spawn").await;
+            let (_, first) = send(&owner, "first").await;
+            consume(&store, child).await;
+            let mut queued = pin!(send(&owner, "queued"));
+            assert!(queued.as_mut().now_or_never().is_none());
+            let mut stop = pin!(owner.stop_task(child));
+            assert!(stop.as_mut().now_or_never().is_none());
+            let (_, queued) = queued.await;
+            let error = owner
+                .send_task("late", "editor", None, &[])
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::ScopeClosed);
+            let by_id = store.agent_access(1.into()).for_call("drive".into());
+            let error = by_id.send("new", child, &[]).await.unwrap_err();
+            assert_matches!(error, StoreError::ScopeClosed);
+            let error = owner
+                .spawn_task("next", "editor", &role(), &JsonObject::new(), None)
+                .await
+                .unwrap_err();
+            assert_matches!(error, StoreError::TaskHandleInUse);
+            let error = store.wait_for_turn_end(child, queued).await.unwrap_err();
+            assert_matches!(error, StoreError::MessageNotFound);
+            assert!(stop.as_mut().now_or_never().is_none());
+            (child, first, queued)
+        };
+        let store = Store::open(&path).unwrap();
+        let owner = local(&store, "js");
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+        store
+            .settle_interrupt(child, Some(0.into()), &[])
+            .await
+            .unwrap();
+        store.reconcile_agent_scopes().await.unwrap();
+        owner.stop_task(child).await.unwrap();
+        let end = store.wait_for_turn_end(child, first).await.unwrap();
+        assert_eq!(end.payload, TurnEnd::Interrupted);
+        let new = editor(&owner, "next").await;
+        assert_ne!(new, child);
+        owner.stop_task(child).await.unwrap();
+        assert_eq!(editor(&owner, "spawn").await, child);
+        assert_eq!(send(&owner, "queued").await, (child, queued));
+        let error = owner
+            .send_task("late", "editor", None, &[])
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
+        assert_eq!(pending(&store, new).await, []);
+        assert_eq!(send(&owner, "fresh").await.0, new);
+    });
+}
+
+#[test]
+fn stop_waits_even_when_the_child_settles_before_its_descendant() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        root(&store).await;
+        let owner = local(&store, "js");
+        let child = editor(&owner, "spawn").await;
+        send(&owner, "first").await;
+        answer(&store, child, vec![call("nested")]).await;
+        let nested = store.agent_access(child).for_call("nested".into());
+        let grandchild = nested
+            .create("grandchild", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        nested.send("work", grandchild, &[]).await.unwrap();
+        consume(&store, grandchild).await;
+        let queued = nested
+            .create("queued", &role(), &JsonObject::new())
+            .await
+            .unwrap();
+        let message = nested.send("waiting", queued, &[]).await.unwrap();
+        let denied = owner.stop_task(grandchild).await.unwrap_err();
+        assert_matches!(denied, StoreError::AgentDenied);
+        let mut stop = pin!(owner.stop_task(child));
+        assert!(stop.as_mut().now_or_never().is_none());
+        let consumed = store.consume_messages(queued, None, true).await.unwrap();
+        assert!(!consumed);
+        let withdrawn = store.wait_for_turn_end(queued, message).await.unwrap_err();
+        assert_matches!(withdrawn, StoreError::MessageNotFound);
+        let active = store.agent_state(grandchild).await.unwrap().unwrap();
+        assert!(active.interrupt_intent);
+        let late = nested.send("late", grandchild, &[]).await.unwrap_err();
+        assert_matches!(late, StoreError::ScopeClosed);
+        let latest = store
+            .agent_state(child)
+            .await
+            .unwrap()
+            .unwrap()
+            .latest_event;
+        store
+            .settle_interrupt(child, latest, &[result("nested")])
+            .await
+            .unwrap();
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 1);
+        assert_eq!(
+            state(&summary(&store, 1.into(), child).await),
+            ChildState::Ended
+        );
+        assert!(stop.as_mut().now_or_never().is_none());
+        let error = owner
+            .spawn_task("next", "editor", &role(), &JsonObject::new(), None)
+            .await
+            .unwrap_err();
+        assert_matches!(error, StoreError::TaskHandleInUse);
+        store
+            .settle_interrupt(grandchild, Some(0.into()), &[])
+            .await
+            .unwrap();
+        assert_eq!(store.reconcile_agent_scopes().await.unwrap(), 0);
+        ready(stop);
+        assert_eq!(
+            state(&summary(&store, child, grandchild).await),
+            ChildState::Ended
+        );
+        assert_ne!(editor(&owner, "next").await, child);
     });
 }

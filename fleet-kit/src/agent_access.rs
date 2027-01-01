@@ -110,7 +110,8 @@ pub trait AgentTasks {
     /// Publishes a new child and queues its optional initial prompt in one operation.
     ///
     /// A direct call binds the task handle. A nested call publishes only within the outermost
-    /// driving call and binds no handle. Both children live until the driving call ends.
+    /// driving call and binds no handle. Both end with the driving call. Local children
+    /// may be stopped earlier.
     fn spawn(
         &self,
         key: &str,
@@ -118,11 +119,16 @@ pub trait AgentTasks {
         role: &Configured<RoleName>,
         extensions: &JsonObject,
         prompt: Option<&str>,
-    ) -> impl Future<Output = Result<AgentScope, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(AgentScope, AgentId), Self::Error>> + Send;
+
+    /// Stops a child published locally by this driving call and waits for its subtree to end.
+    /// Repeating a stop by ID never affects later children sharing the name.
+    fn stop(&self, agent: AgentId) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Queues a message to a published child in the driving call's context.
     ///
-    /// Nested calls look up local names first. Waits for declared names to bind or resolve.
+    /// Nested calls pin their local lookup before enqueue, even if they have to wait for
+    /// a direct task declaration. Waits for declared names to bind or resolve.
     /// `roles` restricts delivery to matching child roles. Returns the child and message to
     /// use with [`Agents::wait_for_turn_end`]. Does not change ownership.
     fn message(
