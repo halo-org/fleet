@@ -618,6 +618,7 @@ mod component {
                 skills: SkillAccess::None,
                 agents: false,
                 agent_tasks: false,
+                inspection: false,
                 tool_calls: false,
                 tool_access: false,
                 registry: if requirements == Some("registry") {

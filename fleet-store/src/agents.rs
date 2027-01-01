@@ -322,7 +322,7 @@ fn revision<T: ReadableTable<&'static [u8], &'static [u8]>>(
 }
 
 #[cfg(feature = "queries")]
-fn validate_revision<T: ReadableTable<&'static [u8], &'static [u8]>>(
+pub fn validate_revision<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     since: Option<CollectionRevision>,
 ) -> Result<u128, StoreError> {
@@ -873,6 +873,95 @@ pub fn expire(
     Ok(changed)
 }
 
+#[cfg(feature = "subagents")]
+pub fn summary<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    id: u128,
+) -> Result<AgentSummary, StoreError> {
+    records
+        .get::<SummaryRecord>(&records::key(SUMMARY, id, &[]))?
+        .ok_or(StoreError::AgentNotFound)?
+        .summary()?
+        .ok_or(StoreError::AgentNotFound)
+}
+
+#[cfg(feature = "queries")]
+pub fn scan<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    records: &Records<T>,
+    query: AgentsQuery,
+) -> Result<AgentsPage, StoreError> {
+    let revision = CollectionRevision(validate_revision(records, query.since)?);
+    let (index, low, high) = match query.filter {
+        AgentsFilter::Roots(InboxFilter::All) => (index_key(None), PENDING, SETTLED + 1),
+        AgentsFilter::Roots(InboxFilter::Unsettled) => (index_key(None), PENDING, SETTLED),
+        AgentsFilter::Roots(InboxFilter::State(state)) => {
+            let key = section_key(AgentSection::Inbox(state));
+            (index_key(None), key, key.saturating_add(1))
+        }
+        AgentsFilter::Children(parent, call, filter) => {
+            let (low, high) = child_sections(filter);
+            (children_index_key(parent, call.as_ref()), low, high)
+        }
+        AgentsFilter::StalledChildren(parent, filter) => {
+            let (low, high) = child_sections(filter);
+            (stalled_index_key(parent.into()), low, high)
+        }
+    };
+    let (lower, upper) = match query.direction {
+        EventDirection::Forward => (query.from, query.until),
+        EventDirection::Backward => (query.until, query.from),
+    };
+    let mut start = [index.as_slice(), &[low]].concat();
+    let mut end = [index.as_slice(), &[high]].concat();
+    if let Some(lower) = lower {
+        let mut key = position_key(
+            &index,
+            section_key(lower.section),
+            lower.order,
+            lower.id.into(),
+        );
+        key.push(0);
+        start = start.max(key);
+    }
+    if let Some(upper) = upper {
+        end = end.min(position_key(
+            &index,
+            section_key(upper.section),
+            upper.order,
+            upper.id.into(),
+        ));
+    }
+    let mut agents = Vec::new();
+    let mut next = None;
+    if start < end {
+        let rows = records.range::<u128>(&start, &end)?;
+        let rows: Box<dyn Iterator<Item = Result<u128, StoreError>> + '_> = match query.direction {
+            EventDirection::Forward => Box::new(rows),
+            EventDirection::Backward => Box::new(rows.rev()),
+        };
+        for id in rows {
+            let row = records
+                .get::<SummaryRecord>(&records::key(SUMMARY, id?, &[]))?
+                .ok_or(StoreError::UnsupportedFormat)?;
+            if query.since.is_some_and(|since| row.version <= since.0) {
+                continue;
+            }
+            if let Some(summary) = row.summary()? {
+                if agents.len() == query.limit.get() {
+                    next = agents.last().map(|row: &AgentSummary| row.position);
+                    break;
+                }
+                agents.push(summary);
+            }
+        }
+    }
+    Ok(AgentsPage {
+        revision,
+        agents,
+        next,
+    })
+}
+
 #[cfg(feature = "queries")]
 impl AgentCollection for Store {
     type Error = StoreError;
@@ -882,81 +971,7 @@ impl AgentCollection for Store {
             .call(move |worker| {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
-                let revision = CollectionRevision(validate_revision(&records, query.since)?);
-                let (index, low, high) = match query.filter {
-                    AgentsFilter::Roots(InboxFilter::All) => {
-                        (index_key(None), PENDING, SETTLED + 1)
-                    }
-                    AgentsFilter::Roots(InboxFilter::Unsettled) => {
-                        (index_key(None), PENDING, SETTLED)
-                    }
-                    AgentsFilter::Roots(InboxFilter::State(state)) => {
-                        let key = section_key(AgentSection::Inbox(state));
-                        (index_key(None), key, key.saturating_add(1))
-                    }
-                    AgentsFilter::Children(parent, call, filter) => {
-                        let (low, high) = child_sections(filter);
-                        (children_index_key(parent, call.as_ref()), low, high)
-                    }
-                    AgentsFilter::StalledChildren(parent, filter) => {
-                        let (low, high) = child_sections(filter);
-                        (stalled_index_key(parent.into()), low, high)
-                    }
-                };
-                let (lower, upper) = match query.direction {
-                    EventDirection::Forward => (query.from, query.until),
-                    EventDirection::Backward => (query.until, query.from),
-                };
-                let mut start = [index.as_slice(), &[low]].concat();
-                let mut end = [index.as_slice(), &[high]].concat();
-                if let Some(lower) = lower {
-                    let mut key = position_key(
-                        &index,
-                        section_key(lower.section),
-                        lower.order,
-                        lower.id.into(),
-                    );
-                    key.push(0);
-                    start = start.max(key);
-                }
-                if let Some(upper) = upper {
-                    end = end.min(position_key(
-                        &index,
-                        section_key(upper.section),
-                        upper.order,
-                        upper.id.into(),
-                    ));
-                }
-                let mut agents = Vec::new();
-                let mut next = None;
-                if start < end {
-                    let rows = records.range::<u128>(&start, &end)?;
-                    let rows: Box<dyn Iterator<Item = Result<u128, StoreError>> + '_> =
-                        match query.direction {
-                            EventDirection::Forward => Box::new(rows),
-                            EventDirection::Backward => Box::new(rows.rev()),
-                        };
-                    for id in rows {
-                        let row = records
-                            .get::<SummaryRecord>(&records::key(SUMMARY, id?, &[]))?
-                            .ok_or(StoreError::UnsupportedFormat)?;
-                        if query.since.is_some_and(|since| row.version <= since.0) {
-                            continue;
-                        }
-                        if let Some(summary) = row.summary()? {
-                            if agents.len() == query.limit.get() {
-                                next = agents.last().map(|row: &AgentSummary| row.position);
-                                break;
-                            }
-                            agents.push(summary);
-                        }
-                    }
-                }
-                Ok(AgentsPage {
-                    revision,
-                    agents,
-                    next,
-                })
+                scan(&records, query)
             })
             .await
     }

@@ -32,6 +32,7 @@
         "claude-code"
         "codemode"
         "host"
+        "inspect"
         "mcp"
         "openai"
         "registry"

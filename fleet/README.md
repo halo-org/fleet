@@ -1297,6 +1297,17 @@ work. Check plugin and provider status. No database migration or additional gran
 are needed. Check the [Sprites runtime requirements](../fleet-plugin-sprites#commands)
 before switching.
 
+## Inspection
+
+Approve `"inspection": "self"`, `"subtree"` or `"all"` for the read-only
+`fleet:providers/inspection@0.0.0` tool host. Omission denies access. Use `self`
+for the caller alone, `subtree` to include its descendants, and `all` only for
+trusted readers of **every** conversation. This grant is independent of `agents`
+and `agent_tasks`. The [Inspect plugin](../fleet-plugin-inspect) provides
+`list_agents`, `inspect_agent` and `read_agent` individually and in its `default`
+toolkit. Rebuild Fleet and all components exporting `setup` together for the
+new `inspection` field in `required-access`, including installed components.
+
 ## Subagents
 
 Approve `"agents": true` in a provider's capabilities and import

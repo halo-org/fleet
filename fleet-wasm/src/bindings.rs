@@ -66,6 +66,16 @@ pub mod agent_host {
 
 pub use agent_host::fleet::providers::agents;
 
+pub mod inspection_host {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "inspection-host",
+        with: { "fleet:providers/types": super::types },
+    });
+}
+
+pub use inspection_host::fleet::providers::inspection;
+
 pub mod tool_call_host {
     wasmtime::component::bindgen!({
         path: "wit",

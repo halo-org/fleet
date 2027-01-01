@@ -1,8 +1,8 @@
 use crate::{
     WasmCapabilities, WasmEnvironment, WasmError, WasmProvider, WasmRequirements, WasmState,
     bindings::{
-        agents, blobs, call_state, children, configuration, credentials, databases, media, process,
-        registry, roles,
+        agents, blobs, call_state, children, configuration, credentials, databases, inspection,
+        media, process, registry, roles,
         setup::{SetupProvider, SetupProviderPre},
         skills, tool_access, tool_calls, websockets, workers, workspace_access,
     },
@@ -275,6 +275,8 @@ impl Wasm {
         roles::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;
         skills::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(WasmError::runtime)?;
+        inspection::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;
         agents::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(WasmError::runtime)?;

@@ -97,6 +97,7 @@ pub fn capabilities(description: &str) -> Value {
                 "true lets tool calls read, write and delete skills, and \"read\" only read them.",
             ),
             "agents": boolean("Whether tool calls can create and message agents."),
+            "inspection": {"enum": ["self", "subtree", "all"], "description":"Read-only inspection scope. Omit for no access."},
             "agent_tasks": boolean("Whether tools can publish and message named children. Requires agents."),
             "tool_calls": boolean("Whether tool calls can see and interrupt their agent's other tool calls."),
             "tool_access": boolean("Whether tool calls can list and call the tools of their agent's role."),

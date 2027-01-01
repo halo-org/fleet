@@ -10,6 +10,7 @@ mod authentication;
 mod blobs;
 mod extensions;
 mod extraction;
+mod inspection;
 mod media;
 mod ports;
 mod registry;
@@ -40,6 +41,7 @@ pub use self::{
         AudioClip, AudioInfo, Crop, ExtractedMedia, Extraction, ImageSampling, Media,
         MediaErrorKind, MediaInfo, MediaOutput, TimedImage, VideoInfo,
     },
+    inspection::{AgentInspection, AgentSnapshot, InspectionScope},
     media::{audio_video_type, is_audio_video},
     ports::{Queries, QueriesErrorKind},
     registry::{Registry, RegistryErrorKind},

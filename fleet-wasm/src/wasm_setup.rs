@@ -38,6 +38,8 @@ pub struct WasmRequirements {
     pub agents: bool,
     /// Whether tools need to publish and message named children.
     pub agent_tasks: bool,
+    /// Whether tools need read-only inspection.
+    pub inspection: bool,
     /// Whether tool calls need to read or interrupt their agent's tool calls.
     pub tool_calls: bool,
     /// Whether tool calls need access to the tools of their agent's role.
@@ -138,6 +140,7 @@ impl From<setup::RequiredAccess> for WasmRequirements {
             },
             agents: requirements.agents,
             agent_tasks: requirements.agent_tasks,
+            inspection: requirements.inspection,
             tool_calls: requirements.tool_calls,
             tool_access: requirements.tool_access,
             registry: match requirements.registry {

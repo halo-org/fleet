@@ -582,7 +582,7 @@ fn identity(key: &str, kind: u8) -> u128 {
     u128::from_be_bytes(*digest.first_chunk().expect("digest contains 16 bytes"))
 }
 
-fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
+pub fn ancestor<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     ancestor: u128,
     mut agent: u128,

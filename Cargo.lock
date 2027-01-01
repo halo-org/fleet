@@ -712,6 +712,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-plugin-inspect"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "fleet-plugin-mcp"
 version = "0.0.0"
 dependencies = [

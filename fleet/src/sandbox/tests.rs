@@ -35,6 +35,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
 mod agent_tasks;
 mod databases;
+mod inspection;
 mod provider_workspaces;
 mod turn_end;
 
@@ -57,6 +58,7 @@ fn build() -> PathBuf {
     build_packages(&[
         "fleet-plugin-agents",
         "fleet-plugin-host",
+        "fleet-plugin-inspect",
         "fleet-plugin-registry",
         "fleet-plugin-roles",
         "fleet-plugin-sandbox",
@@ -5657,11 +5659,15 @@ fn registry_tools_have_precise_input_schemas() {
             capabilities["properties"]["workspace"]["required"],
             json!(["name"])
         );
+        assert_eq!(
+            capabilities["properties"]["inspection"]["enum"],
+            json!(["self", "subtree", "all"])
+        );
         let properties: Vec<_> = capabilities["properties"]
             .as_object()
             .unwrap()
             .keys()
-            .filter(|key| *key != "workspace")
+            .filter(|key| *key != "workspace" && *key != "inspection")
             .collect();
         let granted: Vec<_> = sandbox["capabilities"]
             .as_object()

@@ -283,6 +283,7 @@ impl WasmProvider {
             process: capabilities.process.into(),
             credentials: capabilities.credentials,
             agents: capabilities.agents,
+            inspection: capabilities.inspection,
             workspace_access: capabilities.workspace_access,
             tool_calls: capabilities.tool_calls,
             tool_access: capabilities.tool_access,

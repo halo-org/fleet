@@ -1,0 +1,42 @@
+/// Read-only inspection, independently authorized for the tool's calling agent.
+interface inspection {
+    use types.{agent-id, json-object};
+
+    variant failure {
+        invalid(string),
+        unavailable,
+        other(string),
+    }
+
+    /// Scan one section or all sections. Positions are exclusive, not revisions.
+    record scan {
+        parent: option<agent-id>,
+        state: option<string>,
+        role: option<string>,
+        position: option<string>,
+        limit: u32,
+    }
+
+    /// Returns agents, next scan position and collection revision.
+    agents: async func(query: scan) -> result<json-object, failure>;
+    /// Returns state without configuration, credentials or conversation content.
+    inspect: async func(agent: agent-id) -> result<json-object, failure>;
+
+    enum detail { summary, conversation, full }
+
+    /// One sanitized event as JSON, or a UTF-8 slice of it starting at offset.
+    record entry {
+        cursor: string,
+        kind: string,
+        reason: option<string>,
+        data: string,
+        bytes: u64,
+    }
+
+    /// Reads one event, excluding the given cursor. Opaque model data is never returned.
+    event: async func(agent: agent-id, %from: option<string>, backward: bool, level: detail, offset: u64) -> result<option<entry>, failure>;
+}
+
+world inspection-host {
+    import inspection;
+}

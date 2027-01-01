@@ -300,6 +300,12 @@ impl WasmTools {
                 .map(|skills| skills.for_agent(context.agent_id)),
         );
         store.data_mut().set_registry(self.registry.clone());
+        store.data_mut().set_inspection(
+            self.environment
+                .inspection
+                .as_ref()
+                .map(|access| access.reader(context.agent_id)),
+        );
         store.data_mut().set_agents(
             self.environment
                 .agents
