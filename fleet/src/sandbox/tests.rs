@@ -95,7 +95,7 @@ fn build_packages(packages: &[&str]) -> PathBuf {
     target.join("wasm32-unknown-unknown/debug")
 }
 
-/// Returns the code mode plugin, built on its own so that other tests do not build `QuickJS`.
+/// Builds Code Mode separately so unrelated tests need not build the interpreter.
 fn codemode_plugin() -> &'static Path {
     static PLUGIN: OnceLock<PathBuf> = OnceLock::new();
     PLUGIN.get_or_init(|| {
@@ -1793,7 +1793,8 @@ fn code_calls_hidden_tools_and_toolkits() {
             const [found] = search("kit echo", 1);
             console.log(found.path, found.input_schema);
             const echo = JSON.parse(await tools.echo({ text: "hi" }));
-            const kit = JSON.parse(await eval(found.path)({}));
+            const call = found.path.split('.').slice(1).reduce((obj, key) => obj[key], tools);
+            const kit = JSON.parse(await call({}));
             await tools.image({});
             return [echo.executed, kit.executed];
         "#;
@@ -1813,7 +1814,7 @@ fn code_calls_hidden_tools_and_toolkits() {
 }
 
 #[test]
-fn code_receives_results_in_the_order_of_its_calls() {
+fn code_receives_results_in_completion_order() {
     run_config(codemode_config(), async |fleet, _| {
         put_coder(
             fleet,
@@ -1853,8 +1854,8 @@ fn code_receives_results_in_the_order_of_its_calls() {
             serde_json::from_str::<Value>(outputs[0]["content"][0]["text"].as_str().unwrap())
                 .unwrap(),
             json!({
-                "first": "slow",
-                "made": ["a1", "b1", "a2", "b2", "c1", "d1", "c2", "d2"],
+                "first": "fast",
+                "made": ["a1", "b1", "b2", "a2", "c1", "d1", "c2", "d2"],
             })
         );
     });
@@ -1975,7 +1976,7 @@ fn code_waits_in_place_and_detaches_only_if_still_running() {
         );
         assert_eq!(
             history[5]["output"]["content"][0]["text"],
-            r#"["first","tool","last"]"#
+            r#"["last","tool","first"]"#
         );
         assert_eq!(
             history[6]["output"]["content"][0]["text"],
@@ -2128,6 +2129,26 @@ fn code_gets_a_fresh_compute_budget_after_a_long_sleep() {
             outputs[1]["content"][0]["text"],
             "The script computed for too long."
         );
+    });
+}
+
+#[test]
+fn code_gets_a_fresh_compute_budget_after_waiting_for_a_tool() {
+    run_config(codemode_config(), async |fleet, _| {
+        put_coder(fleet, &[]).await;
+        let code = r"
+            function compute() {
+                for (let i = 0; i < 256; i++) search('echo', 0);
+                return 'x'.repeat(1200000).length + 'y'.repeat(1200000).length;
+            }
+            const first = compute();
+            await tools.execute({code: 'await sleep(1100)'});
+            return first + compute();
+        ";
+
+        let outputs = run_code(fleet, &[code]).await;
+
+        assert_eq!(outputs[0]["content"][0]["text"], "4800000");
     });
 }
 
@@ -2607,11 +2628,17 @@ fn code_that_exceeds_a_limit_fails_without_trapping() {
             r#"for (;;) console.log("x".repeat(1 << 10))"#.into(),
             "while (true) {}".into(),
             "return { toJSON() { for (;;) {} } }".into(),
+            "return eval('1')".into(),
+            "let v = []; for (let i=0;i<500;i++) v = [v]; return JSON.stringify(v)".into(),
+            "let v = []; for (let i=0;i<500;i++) v = [v]; return v.flat(Infinity)".into(),
         ];
 
         let outputs = run_code(fleet, &codes.iter().map(String::as_str).collect::<Vec<_>>()).await;
 
         let overflow = "Uncaught RangeError: Maximum call stack size exceeded";
+        let memory = "Uncaught InternalError: out of memory";
+        let syntax = "Uncaught SyntaxError: nesting limit exceeded";
+        let regex = "Uncaught SyntaxError: unsupported regular expression";
         let too_long = "The script computed for too long.";
         let errors = outputs
             .iter()
@@ -2629,20 +2656,23 @@ fn code_that_exceeds_a_limit_fails_without_trapping() {
             [
                 overflow,
                 overflow,
-                overflow,
-                overflow,
-                overflow,
-                overflow,
-                "Uncaught SyntaxError: variable name expected",
-                "Uncaught SyntaxError: stack overflow",
-                too_long,
-                overflow,
-                overflow,
-                overflow,
-                "Uncaught InternalError: out of memory",
+                memory,
+                "Uncaught SyntaxError: recursion limit exceeded at line 1 column 128",
+                syntax,
+                syntax,
+                syntax,
+                regex,
+                regex,
+                memory,
+                memory,
+                "Uncaught ReferenceError: Proxy is not defined",
+                memory,
                 "Uncaught RangeError: The log is too long.",
                 too_long,
-                too_long,
+                "The returned value cannot be converted to JSON: Uncaught TypeError: custom toJSON is not supported",
+                "Uncaught SyntaxError: unexpected or unsupported token eval (line 1)",
+                overflow,
+                overflow,
             ]
         );
     });
@@ -2662,13 +2692,27 @@ fn code_that_exceeds_the_tool_access_budget_fails() {
         .await;
 
         assert!(outputs.iter().all(|output| output["is_error"] == true));
+        for output in outputs {
+            assert_eq!(
+                output["content"][0]["text"],
+                "The script needs more checkpoint space than a single run may keep. Split the work into smaller runs."
+            );
+        }
+    });
+}
+
+#[test]
+fn code_keeps_historical_receipts_in_the_budget() {
+    let mut config = codemode_config();
+    config.tool_access_budget_bytes = 16 * 1024;
+    run_config(config, async |fleet, _| {
+        put_coder(fleet, &[("echo", "fixture:echo")]).await;
+        let code = "for (;;) await tools.echo({})";
+        let outputs = run_code(fleet, &[code]).await;
+        assert_eq!(outputs[0]["is_error"], true);
         assert_eq!(
             outputs[0]["content"][0]["text"],
             "The script's tool calls returned more data than a single run may keep. Split the work into smaller runs."
-        );
-        assert_eq!(
-            outputs[1]["content"][0]["text"],
-            "The script needs more checkpoint space than a single run may keep. Split the work into smaller runs."
         );
     });
 }

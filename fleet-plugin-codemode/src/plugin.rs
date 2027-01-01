@@ -20,8 +20,8 @@ use wit_bindgen::StreamReader;
 
 const DESCRIPTION: &str = "\
 Runs JavaScript that calls tools and processes their results. The code is the body of an async \
-function, so it can use `await` and `return`. It is plain JavaScript, not TypeScript, with no \
-imports, network or filesystem.
+function, so it can use `await` and `return`. Use the JavaScript subset (no eval, classes, \
+prototypes or TypeScript), with no imports, network or filesystem.
 
 `search(query, limit)` finds tools by keywords and returns up to `limit` (default 10) matches as \
 `{ path, description, input_schema, output_schema }`. An empty query matches every tool. Call a \
@@ -38,8 +38,8 @@ your message to enter the conversation as input (true) or be withdrawn (false), 
 response or turn end. Use IDs from this call's own sends. Invalid or unauthorized IDs reject. \
 Only wait in a background task that leaves the agent free to take queued input. In the \
 foreground, `consumed` rejects if the message is still pending when the wait starts. Task \
-waits that would block consumption also reject. Concurrent results are delivered in call \
-order, so racing a wait against `sleep` is not a timeout.
+waits that would block consumption also reject. Concurrent calls can settle independently. \
+`Promise.race` observes the first delivery and does not cancel other calls.
 
 The value the code returns comes back after the lines logged with `console.log`, as JSON \
 unless it is a string. Return only the data the answer needs. The current time and random \
@@ -126,7 +126,7 @@ impl tools::Guest for CodeMode {
 
 #[expect(
     clippy::future_not_send,
-    reason = "QuickJS values are not Send and the export does not need it"
+    reason = "the script runs on the component thread"
 )]
 async fn execute(
     agent: AgentId,
@@ -230,13 +230,5 @@ impl setup::Guest for CodeMode {
     }
 }
 
-/// The clock `QuickJS` reads, which is fixed so that runs are reproducible.
-///
-/// Scripts cannot read it. `QuickJS` also seeds its hashing from it. Defining it here keeps the
-/// engine's clock independent of the host clocks used for timers.
-#[unsafe(no_mangle)]
-pub const extern "C" fn __rquickjs_host_now_us() -> f64 {
-    0.0
-}
-
+#[cfg(target_arch = "wasm32")]
 bindings::export!(CodeMode with_types_in bindings);

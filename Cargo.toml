@@ -66,6 +66,7 @@ use_debug = "warn"
 
 [workspace.dependencies]
 fleet-core.path = "fleet-core"
+fleet-js.path = "fleet-js"
 fleet-kit.path = "fleet-kit"
 fleet-media.path = "fleet-media"
 fleet-models.path = "fleet-models"
@@ -124,8 +125,4 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.wasmtime-internal-cranelift]
-opt-level = 3
-
-# The stack limit of the code mode plugin holds for QuickJS as it compiles when optimized.
-[profile.dev.package.rquickjs-sys]
 opt-level = 3

@@ -3,580 +3,549 @@ use crate::{
         exports::fleet::providers::tools::ToolsError,
         fleet::providers::{
             tool_access,
-            types::{AgentId, Attachment, ContentBlock, Recovery, ToolKey, ToolOutput},
+            types::{AgentId, ContentBlock, ToolKey, ToolOutput},
         },
+        wasi::clocks::monotonic_clock,
     },
     catalog::{self, Entry},
-    replay::{self, Replay, Reply, Request, Response},
+    replay::{self, Error, Message, Replay, Reply, Request, Response, Ticket},
 };
-use core::{
-    cell::{Cell, RefCell},
-    iter,
-};
-use futures_util::{StreamExt as _, stream::FuturesOrdered};
-use rquickjs::{
-    Array, Coerced, Context, Ctx, Error, Exception, FromJs as _, Function, IntoJs as _, Object,
-    Persistent, Promise, Runtime, Value,
-    context::{
-        EvalOptions,
-        intrinsic::{Date, Eval, Json, MapSet, Proxy, RegExp, RegExpCompiler, TypedArrays},
-    },
-    function::Opt,
-    object::Property,
-    qjs,
-};
-use std::{
-    collections::{BTreeMap, VecDeque, btree_map},
-    rc::{Rc, Weak},
-};
+use core::iter;
+use fleet_js::{Call, Host, Machine, Operation, Program, Status};
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
 
-/// The most memory the engine may allocate for a run, and again for describing how it ended.
-const MEMORY_LIMIT: usize = 64 << 20;
-
-/// The most UTF-16 code units the log may hold.
-const LOG_LIMIT: u32 = 1 << 20;
-
-/// The most operations in flight, which bounds the results held until delivery.
 const CALL_LIMIT: usize = 64;
-
-/// The most stack the engine may use, which ends deep recursion before the host's stack runs out.
-const STACK_LIMIT: usize = 16 << 10;
-
-/// The computation budget in interrupt checks, replenished after a long sleep.
-const INTERRUPT_LIMIT: u32 = 5_000;
-
-const PRELUDE: &str = include_str!("prelude.js");
-
 const TOO_LONG: &str = "The script computed for too long.";
 
-/// A JSON object, as tool access takes a tool's input.
-type JsonObject = serde_json::Map<String, serde_json::Value>;
-
-/// The built-in objects available to scripts besides the base objects.
-type Intrinsics = (
-    Date,
-    Eval,
-    RegExpCompiler,
-    RegExp,
-    Json,
-    Proxy,
-    MapSet,
-    TypedArrays,
-    rquickjs::context::intrinsic::Promise,
-);
-
-/// An operation the script requested that has not started.
-struct Call {
-    request: Request,
-    pending: Pending,
+struct Bindings<'a> {
+    entries: &'a [Entry],
+    replay: &'a mut Replay,
 }
 
-/// The promise of an operation whose result has not been delivered.
-///
-/// Holds the input in the engine so its memory limit counts the inputs of calls in flight.
-struct Pending {
-    #[expect(dead_code, reason = "held for the engine's memory limit")]
-    input: Persistent<Value<'static>>,
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
+impl Host for Bindings<'_> {
+    fn call(&mut self, name: &str, arguments: Vec<Option<String>>) -> Call {
+        let mut args = arguments.into_iter();
+        let input = args.next().flatten().unwrap_or_else(|| "{}".into());
+        match name {
+            "__write" => {
+                let Ok(line) = serde_json::from_str::<String>(&input) else {
+                    return Call::Throw("invalid log entry".into());
+                };
+                self.replay.log.push(line);
+                Call::Return(None)
+            }
+            "__find" => {
+                let Ok(query) = serde_json::from_str::<String>(&input) else {
+                    return Call::Throw("invalid search".into());
+                };
+                self.replay.searches = self.replay.searches.saturating_add(1);
+                if query.len() > 1024 || self.replay.searches > 256 {
+                    return Call::Throw("Search limit exceeded.".into());
+                }
+                let limit = args
+                    .next()
+                    .flatten()
+                    .and_then(|t| serde_json::from_str::<f64>(&t).ok())
+                    .unwrap_or_default();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "saturating conversion of the requested count"
+                )]
+                let limit = limit as usize;
+                let found = catalog::search(self.entries, &query, limit)
+                    .into_iter()
+                    .map(Entry::describe)
+                    .collect::<Vec<_>>();
+                Call::Return(Some(Value::from(found).to_string()))
+            }
+            "__message" | "__pause" => Call::Pending(input),
+            _ if input.starts_with('{') => Call::Pending(input),
+            _ => Call::Throw("A tool takes one object as its input.".into()),
+        }
+    }
 }
 
-/// The log and the function that formats values as text, which the prelude defines.
-struct Console {
-    lines: Persistent<Array<'static>>,
-    format: Persistent<Function<'static>>,
+fn install(vm: &mut Machine<'_>, entries: &[Entry]) -> Result<(), String> {
+    for name in ["__write", "__find", "__message", "__pause"] {
+        vm.bind(&[name], name)?;
+    }
+    for entry in entries {
+        match &entry.tool.key {
+            ToolKey::Tool(alias) => vm.bind(&["tools", alias], &entry.path)?,
+            ToolKey::Toolkit((kit, alias)) => vm.bind(&["tools", kit, alias], &entry.path)?,
+        }
+    }
+    Ok(())
 }
 
-/// How a run ended.
-enum End {
-    /// The script's function returned a value.
-    Returned(Persistent<Value<'static>>),
-    /// The script's function threw a value.
-    Threw(Persistent<Value<'static>>),
-    /// The run was stopped with a message for the model.
-    Stopped(String),
+fn compile(code: &str) -> Result<Program, String> {
+    let prelude = include_str!("prelude.js").replace('\n', " ");
+    Program::compile(&format!("{prelude}return (async()=>{{{code}\n}})();"))
 }
 
-/// Runs code as the body of an async function and returns its log, result and attachments.
-///
-/// Tool calls, sleeps and messages share a delivery queue. After each result, the script runs
-/// until it waits again. Delivering in call order lets a retry reproduce the same operations
-/// with the same keys, even when replay is faster than the first run.
+/// Restores the exact machine or starts the compiled body with a fresh set of bindings.
+#[expect(clippy::future_not_send, reason = "local to one component instance")]
+pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolOutput, ToolsError> {
+    let mut entries = match tool_access::list().await {
+        Ok(tools) => tools.into_iter().map(Entry::new).collect::<Vec<_>>(),
+        Err(error) => return Ok(output(replay, Err(Error::from(error).stopped()?.into()))),
+    };
+    entries.sort_by_key(|e| matches!(e.tool.key, ToolKey::Toolkit(_)));
+    let mut paths = entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    let catalog = format!("{:x}", Sha256::digest(Value::from(paths).to_string()));
+    if !replay.catalog.is_empty() && catalog != replay.catalog {
+        return Ok(output(replay, Err(replay::CONFLICT.stopped()?.into())));
+    }
+    replay.catalog = catalog;
+    let program = match compile(code) {
+        Ok(program) => program,
+        Err(error) if replay.snapshot.is_empty() => {
+            return Ok(output(replay, Err(format!("Uncaught {error}"))));
+        }
+        Err(error) => return Err(replay::invalid(error)),
+    };
+    let mut vm = if replay.snapshot.is_empty() {
+        let mut vm = Machine::new(&program);
+        if let Err(message) = install(&mut vm, &entries) {
+            return Ok(output(replay, Err(message)));
+        }
+        vm
+    } else {
+        let vm = Machine::restore(&program, &replay.snapshot).map_err(replay::invalid)?;
+        replay.snapshot = Vec::new();
+        vm
+    };
+    let mut host = Bindings {
+        entries: &entries,
+        replay: &mut replay,
+    };
+    let result = match drive(&mut vm, &mut host, agent).await {
+        Ok(result) => result,
+        Err(error) => Err(error.stopped()?.into()),
+    };
+    Ok(output(replay, result))
+}
+
+/// Admits requests in script order. Only one queue mutation can be live at a time.
+fn admit(op: &Operation, host: &mut Bindings<'_>) -> Result<Request, Error> {
+    let state = &mut *host.replay;
+    let ticket = state.active.get(&op.id).copied();
+    let (request, ticket) = match (op.name.as_str(), ticket) {
+        ("__pause", None | Some(Ticket::Sleep(_))) => {
+            let ms = serde_json::from_str(&op.input).map_err(|_| replay::CONFLICT)?;
+            let until = match ticket {
+                Some(Ticket::Sleep(until)) => until,
+                _ if ms == 0 => 0,
+                _ => replay::deadline(ms),
+            };
+            (Request::Sleep { ms, until }, Ticket::Sleep(until))
+        }
+        ("__message", None | Some(Ticket::Message)) => {
+            let action =
+                serde_json::from_str::<Message>(&op.input).map_err(|_| replay::CONFLICT)?;
+            (Request::Message(action), Ticket::Message)
+        }
+        (path, None | Some(Ticket::Tool(_))) => {
+            let entry = host
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .ok_or(replay::CONFLICT)?;
+            let key = if let Some(Ticket::Tool(key)) = ticket {
+                key
+            } else {
+                let key = state.tools;
+                state.tools = key.checked_add(1).ok_or(replay::CONFLICT)?;
+                key
+            };
+            (
+                Request::Tool(key, entry.tool.key.clone(), op.input.clone()),
+                Ticket::Tool(key),
+            )
+        }
+        _ => return Err(replay::CONFLICT),
+    };
+    state.active.insert(op.id, ticket);
+    Ok(request)
+}
+
 #[expect(
     clippy::future_not_send,
-    reason = "QuickJS values are not Send and the export does not need it"
+    reason = "the VM and imports live on the component thread"
 )]
-pub async fn run(code: &str, agent: AgentId, mut replay: Replay) -> Result<ToolOutput, ToolsError> {
-    let tools = match tool_access::list().await {
-        Ok(tools) => tools,
-        Err(error) => {
-            let text = replay::Error::from(error).stopped()?;
-            return Ok(output(Vec::new(), Some(text.into()), Vec::new(), true));
+async fn checkpoint(vm: &mut Machine<'_>, replay: &mut Replay) -> Result<(), Error> {
+    replay.snapshot = vm
+        .snapshot()
+        .map_err(|_| Error::Stopped("The script exceeded its snapshot limit."))?;
+    replay.save().await?;
+    replay.snapshot = Vec::new();
+    Ok(())
+}
+
+/// No newly admitted future is polled before its request is durable. Commit each
+/// delivery, including the runnable jobs, before resuming the interpreter.
+#[expect(
+    clippy::future_not_send,
+    reason = "the VM and imports live on the component thread"
+)]
+async fn drive(
+    vm: &mut Machine<'_>,
+    host: &mut Bindings<'_>,
+    agent: AgentId,
+) -> Result<Result<Option<String>, String>, Error> {
+    let mut running = FuturesUnordered::new();
+    let mut started = BTreeSet::new();
+    let mut changing = false;
+    loop {
+        match vm.run(4096, host) {
+            Status::Yielded => continue,
+            Status::Complete(text) => return Ok(Ok(text)),
+            Status::Failed(message) => return Ok(Err(message)),
+            Status::Waiting => (),
         }
-    };
-    let entries = tools.into_iter().map(Entry::new).collect();
-    let interrupts = Rc::new(Cell::new(0_u32));
-    let runtime = engine(Rc::clone(&interrupts))?;
-    let context = Context::custom::<Intrinsics>(&runtime).map_err(|error| engine_error(&error))?;
-    let calls = Rc::new(RefCell::new(VecDeque::new()));
-    let console = with(&context, |ctx| {
-        install(&ctx, &calls, entries).map_err(|error| match error {
-            Error::Exception => ctx
-                .catch()
-                .as_exception()
-                .and_then(Exception::message)
-                .unwrap_or_else(|| "a value was thrown".into()),
-            error => error.to_string(),
-        })
-    })
-    .map_err(|message| ToolsError {
-        recovery: Recovery::Never,
-        message: format!("could not define the tools of the role in the script: {message}"),
-    })?;
-    let mut running = FuturesOrdered::new();
-    let mut attachments = Vec::new();
-    let mut refreshed = 0_u64;
-    let end = match with(&context, |ctx| evaluate(&ctx, code)) {
-        Err(end) => end,
-        Ok(promise) => 'run: loop {
-            if let Some(end) = with(&context, |ctx| settled(&ctx, &promise)) {
-                break end;
+        let mut admitted = false;
+        for op in vm.pending().take(CALL_LIMIT) {
+            let id = op.id;
+            if started.contains(&id) {
+                continue;
             }
-            if interrupts.get() > INTERRUPT_LIMIT {
-                break End::Stopped(TOO_LONG.into());
+            let request = admit(op, host)?;
+            let change = request.changes_message();
+            if change && changing {
+                continue;
             }
-            while running.len() < CALL_LIMIT {
-                let Some(call) = calls.borrow_mut().pop_front() else {
-                    break;
-                };
-                let started = match replay.start(agent, call.request).await {
-                    Ok(started) => started,
-                    Err(error) => break 'run End::Stopped(error.stopped()?.into()),
-                };
-                running.push_back(async move { (call.pending, started.finish().await) });
-            }
-            let Some((pending, result)) = running.next().await else {
-                break End::Stopped("The script waited for a promise that never settles.".into());
-            };
-            let result = match replay.complete(result).await {
-                Ok(result) => result,
-                Err(error) => break End::Stopped(error.stopped()?.into()),
-            };
-            match &result {
-                Response::Tool(output) => {
-                    attachments.extend(output.content.iter().filter_map(|block| match block {
-                        ContentBlock::Attachment(a) => Some(a.clone()),
-                        ContentBlock::Text(_) => None,
-                    }));
-                }
-                Response::Slept { ms, until }
-                    if *ms >= 1_000 && until.saturating_sub(refreshed) >= 1_000_000_000 =>
-                {
-                    refreshed = *until;
-                    interrupts.set(0);
-                }
-                Response::Slept { .. } | Response::Reply(_) | Response::Wait { .. } => {
-                    interrupts.set(interrupts.get().saturating_add(1));
-                }
-            }
-            let delivered = with(&context, |ctx| {
-                deliver(&ctx, pending, result).map_err(|error| failure(&ctx, error))
-            });
-            if let Err(end) = delivered {
-                break end;
-            }
-        },
-    };
-    drop(running);
-    runtime.set_memory_limit(MEMORY_LIMIT.saturating_mul(2));
-    let (text, is_error) = with(&context, |ctx| match end {
-        End::Returned(value) => returned(&ctx, value),
-        End::Threw(value) => (
-            Some(format!("Uncaught {}", thrown(&ctx, &console, value))),
-            true,
-        ),
-        End::Stopped(text) => (Some(text), true),
-    });
-    let (text, is_error) = if interrupts.get() > INTERRUPT_LIMIT {
-        (Some(TOO_LONG.into()), true)
-    } else {
-        (text, is_error)
-    };
-    runtime.set_memory_limit(0);
-    let log = with(&context, |ctx| lines(&ctx, &console));
-    Ok(output(log, text, attachments, is_error))
-}
-
-/// Creates the engine with the run's memory, stack and computation limits.
-fn engine(interrupts: Rc<Cell<u32>>) -> Result<Runtime, ToolsError> {
-    let runtime = Runtime::new().map_err(|error| engine_error(&error))?;
-    runtime.set_memory_limit(MEMORY_LIMIT);
-    runtime.set_max_stack_size(STACK_LIMIT);
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupts.set(interrupts.get().saturating_add(1));
-        interrupts.get() > INTERRUPT_LIMIT
-    })));
-    Ok(runtime)
-}
-
-/// Defines the script's globals and returns its console.
-///
-/// A toolkit whose alias is also the alias of a tool puts its tools on that tool's function.
-fn install(
-    ctx: &Ctx<'_>,
-    calls: &Rc<RefCell<VecDeque<Call>>>,
-    mut entries: Vec<Entry>,
-) -> rquickjs::Result<Console> {
-    let enqueue = action(ctx, Rc::downgrade(calls))?;
-    let prelude: Object = eval::<Function>(ctx, "prelude", PRELUDE)?.call((LOG_LIMIT, enqueue))?;
-    entries.sort_by_key(|entry| matches!(entry.tool.key, ToolKey::Toolkit(_)));
-    let tools = Object::new(ctx.clone())?;
-    tools.set_prototype(None)?;
-    let mut namespaces = BTreeMap::new();
-    for entry in &entries {
-        let function = tool(ctx, Rc::downgrade(calls), entry.tool.key.clone())?;
-        match &entry.tool.key {
-            ToolKey::Tool(alias) => {
-                namespaces.insert(alias.as_str(), function.as_inner().clone());
-                tools.prop(alias.as_str(), Property::from(function).enumerable())?;
-            }
-            ToolKey::Toolkit((toolkit, alias)) => {
-                let namespace = match namespaces.entry(toolkit.as_str()) {
-                    btree_map::Entry::Occupied(namespace) => namespace.into_mut(),
-                    btree_map::Entry::Vacant(namespace) => {
-                        let object = Object::new(ctx.clone())?;
-                        object.set_prototype(None)?;
-                        tools.prop(
-                            toolkit.as_str(),
-                            Property::from(object.clone()).enumerable(),
-                        )?;
-                        namespace.insert(object)
-                    }
-                };
-                namespace.prop(alias.as_str(), Property::from(function).enumerable())?;
-            }
+            changing |= change;
+            started.insert(id);
+            admitted = true;
+            running.push(async move { (id, change, request.finish(agent, id).await) });
+        }
+        let local = host.replay.active.len() == 1
+            && matches!(host.replay.active.values().next(), Some(Ticket::Sleep(0)));
+        if admitted && !local {
+            checkpoint(vm, host.replay).await?;
+        }
+        let before = monotonic_clock::now();
+        let (id, change, result) = running.next().await.ok_or(replay::CONFLICT)?;
+        let elapsed = monotonic_clock::now().saturating_sub(before);
+        let response = result?;
+        started.remove(&id);
+        if change {
+            changing = false;
+        }
+        if let Err(message) = deliver(vm, host.replay, &started, elapsed, id, response) {
+            return Ok(Err(message));
+        }
+        if !local {
+            checkpoint(vm, host.replay).await?;
         }
     }
-    ctx.globals().set("tools", tools)?;
-    ctx.globals().set("search", search(ctx, entries)?)?;
-    Ok(Console {
-        lines: Persistent::save(ctx, prelude.get::<_, Array>("lines")?),
-        format: Persistent::save(ctx, prelude.get::<_, Function>("format")?),
-    })
 }
 
-/// Starts the script's function and returns its promise, or how the run ended if it cannot.
-fn evaluate(ctx: &Ctx<'_>, code: &str) -> Result<Persistent<Promise<'static>>, End> {
-    let code = format!("(async () => {{{code}\n}})()");
-    eval::<Promise>(ctx, "code", code)
-        .map(|promise| Persistent::save(ctx, promise))
-        .map_err(|error| failure(ctx, error))
-}
-
-/// Runs a function in the context, measuring the engine's stack from the current frame.
-///
-/// The engine's stack limit is relative to the frame it was last entered from, which differs
-/// between polls.
-fn with<R>(context: &Context, f: impl FnOnce(Ctx<'_>) -> R) -> R {
-    context.with(|ctx| {
-        // SAFETY: The context belongs to a live runtime.
-        let runtime = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-        // SAFETY: The runtime is live and only used on this thread.
-        unsafe {
-            qjs::JS_UpdateStackTop(runtime);
-        }
-        f(ctx)
-    })
-}
-
-fn eval<'js, T: rquickjs::FromJs<'js>>(
-    ctx: &Ctx<'js>,
-    filename: &str,
-    source: impl Into<Vec<u8>>,
-) -> rquickjs::Result<T> {
-    let mut options = EvalOptions::default();
-    options.filename = Some(filename.into());
-    ctx.eval_with_options(source, options)
-}
-
-/// Returns a function that calls a tool with one JSON object and returns a promise of its result.
-fn tool<'js>(
-    ctx: &Ctx<'js>,
-    calls: Weak<RefCell<VecDeque<Call>>>,
-    tool: ToolKey,
-) -> rquickjs::Result<Function<'js>> {
-    Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, input: Opt<Value<'js>>| -> rquickjs::Result<Promise<'js>> {
-            let json = match input.0.filter(|input| !input.is_undefined()) {
-                Some(input) => ctx.json_stringify(input)?,
-                None => Some(rquickjs::String::from_str(ctx.clone(), "{}")?),
-            };
-            let Some(json) = json else {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "A tool takes one object as its input.",
-                ));
-            };
-            let input = json.to_string()?;
-            if let Err(error) = serde_json::from_str::<JsonObject>(&input) {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    &format!("A tool takes one object as its input: {error}"),
-                ));
-            }
-            enqueue(
-                &ctx,
-                &calls,
-                json.into_value(),
-                Request::Tool(tool.clone(), input),
-            )
-        },
-    )
-}
-
-/// Returns the prelude's callback for a sleep duration or a message request encoded as JSON.
-fn action<'js>(
-    ctx: &Ctx<'js>,
-    calls: Weak<RefCell<VecDeque<Call>>>,
-) -> rquickjs::Result<Function<'js>> {
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, input: Value<'js>| {
-        let request = if let Some(json) = input.as_string() {
-            Request::message(&json.to_string()?).map_err(|_| {
-                Exception::throw_type(&ctx, "Invalid Unicode in message text or ID.")
-            })?
-        } else {
-            Request::Sleep(u32::from_js(&ctx, input.clone())?)
-        };
-        enqueue(&ctx, &calls, input, request)
-    })
-}
-
-/// Queues a request and returns the promise that receives its result.
-fn enqueue<'js>(
-    ctx: &Ctx<'js>,
-    calls: &Weak<RefCell<VecDeque<Call>>>,
-    input: Value<'js>,
-    request: Request,
-) -> rquickjs::Result<Promise<'js>> {
-    let Some(calls) = calls.upgrade() else {
-        return Err(Exception::throw_internal(ctx, "The run has ended."));
+/// Credit each interval to the operations that shared it. A refresh spends it for all of them.
+fn deliver(
+    vm: &mut Machine<'_>,
+    replay: &mut Replay,
+    running: &BTreeSet<u64>,
+    elapsed: u64,
+    id: u64,
+    response: Response,
+) -> Result<(), String> {
+    replay.active.remove(&id);
+    let prior = replay.waited_ns.remove(&id);
+    let refresh = match response {
+        Response::Slept { ms: 0 } => false,
+        Response::Slept { ms } if ms >= 1000 && prior.is_none() => true,
+        _ => prior.unwrap_or_default().saturating_add(elapsed) >= 1_000_000_000,
     };
-    let (promise, resolve, reject) = ctx.promise()?;
-    calls.borrow_mut().push_back(Call {
-        request,
-        pending: Pending {
-            input: Persistent::save(ctx, input),
-            resolve: Persistent::save(ctx, resolve),
-            reject: Persistent::save(ctx, reject),
-        },
-    });
-    Ok(promise)
-}
-
-/// Returns `search(query, limit)`, which describes the tools matching a query.
-fn search<'js>(ctx: &Ctx<'js>, entries: Vec<Entry>) -> rquickjs::Result<Function<'js>> {
-    Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, query: Opt<Value<'js>>, limit: Opt<Value<'js>>| {
-            let given = |value: Opt<Value<'js>>| {
-                value
-                    .0
-                    .filter(|value| !value.is_undefined() && !value.is_null())
-            };
-            let query = given(query)
-                .map(|query| Coerced::<String>::from_js(&ctx, query))
-                .transpose()?
-                .map_or_else(String::new, |query| query.0);
-            let limit = given(limit)
-                .map(|limit| Coerced::<f64>::from_js(&ctx, limit))
-                .transpose()?
-                .map_or(10.0, |limit| limit.0);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_precision_loss,
-                clippy::cast_sign_loss,
-                reason = "the limit is clamped to the number of tools"
-            )]
-            let limit = limit.clamp(0.0, entries.len() as f64) as usize;
-            let found = catalog::search(&entries, &query, limit)
-                .into_iter()
-                .map(Entry::describe)
-                .collect::<Vec<_>>();
-            ctx.json_parse(serde_json::Value::from(found).to_string())
-        },
-    )
-}
-
-/// Runs the script's pending jobs and returns how it ended, if it has.
-fn settled(ctx: &Ctx<'_>, promise: &Persistent<Promise<'static>>) -> Option<End> {
-    let result = promise
-        .clone()
-        .restore(ctx)
-        .and_then(|promise| promise.finish::<Value>());
-    match result {
-        Ok(value) => Some(End::Returned(Persistent::save(ctx, value))),
-        Err(Error::WouldBlock) => None,
-        Err(error) => Some(failure(ctx, error)),
+    for &other in running {
+        let waited = replay.waited_ns.entry(other).or_default();
+        if refresh {
+            *waited = 0;
+        } else if !matches!(response, Response::Slept { ms: 0 }) {
+            *waited = waited.saturating_add(elapsed);
+        }
     }
-}
-
-/// Ends a run with the value the script threw, or with an error of the engine.
-fn failure(ctx: &Ctx<'_>, error: Error) -> End {
-    match error {
-        Error::Exception => End::Threw(Persistent::save(ctx, ctx.catch())),
-        error => End::Stopped(error.to_string()),
+    if refresh {
+        replay.checks = 0;
+        replay.searches = 0;
+        vm.replenish();
+    } else if !matches!(response, Response::Tool(_)) {
+        replay.checks = replay.checks.saturating_add(1);
+        if replay.checks > 5000 {
+            return Err(TOO_LONG.into());
+        }
     }
-}
 
-/// Resolves an operation's promise with its result or rejects it with an `Error`.
-fn deliver(ctx: &Ctx<'_>, pending: Pending, result: Response) -> rquickjs::Result<()> {
-    let value = match result {
-        Response::Slept { .. } => Ok(Ok(Value::new_undefined(ctx.clone()))),
-        Response::Reply(reply) | Response::Wait { reply, .. } => match reply {
-            Reply::Sent(id) => Ok(id.into_js(ctx)),
-            Reply::Changed(value) | Reply::Consumed(value) => Ok(value.into_js(ctx)),
-            Reply::Rejected(message) => Err(message),
-        },
+    let result = match response {
         Response::Tool(output) => {
-            let text = output
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text(text) => Some(text.as_str()),
-                    ContentBlock::Attachment(_) => None,
-                })
-                .collect::<Vec<_>>();
-            match (output.is_error, output.structured_content) {
-                (true, _) => Err(text.join("\n")),
-                (false, Some(json)) => Ok(ctx.json_parse(json)),
-                (false, None) if text.is_empty() => Ok(Ok(Value::new_null(ctx.clone()))),
-                (false, None) => Ok(text.join("\n").into_js(ctx)),
+            let mut text = Vec::new();
+            let mut images = Vec::new();
+            for block in output.content {
+                match block {
+                    ContentBlock::Attachment(a) => images.push(a.into()),
+                    ContentBlock::Text(t) => text.push(t),
+                }
+            }
+            if !images.is_empty() {
+                replay.attachments.insert(id, images);
+            }
+            if output.is_error {
+                Err(text.join("\n"))
+            } else if let Some(json) = output.structured_content {
+                Ok(Some(json))
+            } else if text.is_empty() {
+                Ok(Some("null".into()))
+            } else {
+                Ok(Some(Value::from(text.join("\n")).to_string()))
             }
         }
+        Response::Slept { .. } => Ok(None),
+        Response::Reply(Reply::Sent(value)) => Ok(Some(Value::from(value).to_string())),
+        Response::Reply(Reply::Changed(value)) => Ok(Some(value.to_string())),
+        Response::Reply(Reply::Rejected(error)) => Err(error),
     };
-    match value {
-        Ok(Ok(value)) => pending.resolve.restore(ctx)?.call((value,)),
-        Ok(Err(Error::Exception)) => pending.reject.restore(ctx)?.call((ctx.catch(),)),
-        Ok(Err(error)) => Err(error),
-        Err(message) => {
-            let error = Exception::from_message(ctx.clone(), &message)?;
-            pending.reject.restore(ctx)?.call((error,))
-        }
+    vm.resolve(
+        id,
+        result
+            .as_ref()
+            .map(Option::as_deref)
+            .map_err(String::as_str),
+    )
+}
+
+fn output(mut replay: Replay, result: Result<Option<String>, String>) -> ToolOutput {
+    let is_error = result.is_err();
+    match result {
+        Ok(Some(text)) => replay
+            .log
+            .push(serde_json::from_str::<String>(&text).unwrap_or(text)),
+        Err(message) => replay.log.push(message),
+        Ok(None) => (),
     }
-}
-
-/// Returns the text of a returned value, and whether it is an error.
-fn returned(ctx: &Ctx<'_>, value: Persistent<Value<'static>>) -> (Option<String>, bool) {
-    let value = match value.restore(ctx) {
-        Ok(value) => value,
-        Err(error) => return (Some(error.to_string()), true),
-    };
-    if let Some(text) = value.as_string() {
-        return match text.to_string_lossy() {
-            Ok(text) => (Some(text), false),
-            Err(error) => (Some(error.to_string()), true),
-        };
-    }
-    match ctx
-        .json_stringify(value)
-        .and_then(|json| json.map(|json| json.to_string()).transpose())
-    {
-        Ok(json) => (json, false),
-        Err(Error::Exception) => {
-            let error = ctx.catch();
-            let message = error
-                .as_exception()
-                .and_then(Exception::message)
-                .unwrap_or_default();
-            (
-                Some(format!(
-                    "The returned value cannot be converted to JSON: {message}"
-                )),
-                true,
-            )
-        }
-        Err(error) => (Some(error.to_string()), true),
-    }
-}
-
-/// Describes a value the script threw, with the name, message and stack of an `Error`.
-///
-/// The engine throws `null` when it cannot allocate an error.
-fn thrown<'js>(ctx: &Ctx<'js>, console: &Console, value: Persistent<Value<'static>>) -> String {
-    let format = |value: Value<'js>| -> rquickjs::Result<String> {
-        console
-            .format
-            .clone()
-            .restore(ctx)?
-            .call::<_, rquickjs::String>((value,))?
-            .to_string_lossy()
-    };
-    let described = value.restore(ctx).and_then(|value| {
-        if value.is_null() {
-            return Ok("null. The script may have run out of memory.".into());
-        }
-        let Some(exception) = value.as_exception() else {
-            return format(value);
-        };
-        let mut text = format(exception.as_object().get("name")?)?;
-        if let Some(message) = exception.message().filter(|message| !message.is_empty()) {
-            text.push_str(": ");
-            text.push_str(&message);
-        }
-        if let Some(stack) = exception
-            .stack()
-            .filter(|stack| !stack.trim_end().is_empty())
-        {
-            text.push('\n');
-            text.push_str(stack.trim_end());
-        }
-        Ok(text)
-    });
-    described.unwrap_or_else(|error| match error {
-        Error::Exception => {
-            drop(ctx.catch());
-            "a value that cannot be shown as text".into()
-        }
-        error => error.to_string(),
-    })
-}
-
-/// Returns the lines the script logged.
-fn lines(ctx: &Ctx<'_>, console: &Console) -> Vec<String> {
-    console
-        .lines
-        .clone()
-        .restore(ctx)
-        .and_then(|lines| {
-            lines
-                .iter::<rquickjs::String>()
-                .map(|line| line?.to_string_lossy())
-                .collect()
-        })
-        .unwrap_or_else(|error| vec![error.to_string()])
-}
-
-/// Returns an output with the log and text as one text block, followed by the attachments.
-fn output(
-    log: Vec<String>,
-    text: Option<String>,
-    attachments: Vec<Attachment>,
-    is_error: bool,
-) -> ToolOutput {
-    let text = log.into_iter().chain(text).collect::<Vec<_>>().join("\n");
+    let images = replay
+        .attachments
+        .into_values()
+        .flatten()
+        .map(|a| ContentBlock::Attachment(a.into()));
     ToolOutput {
-        content: iter::once(ContentBlock::Text(text))
-            .chain(attachments.into_iter().map(ContentBlock::Attachment))
+        content: iter::once(ContentBlock::Text(replay.log.join("\n")))
+            .chain(images)
             .collect(),
         structured_content: None,
         is_error,
     }
 }
 
-fn engine_error(error: &Error) -> ToolsError {
-    ToolsError {
-        recovery: Recovery::Unknown,
-        message: format!("the JavaScript engine failed: {error}"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bindings::fleet::providers::{tool_access::AgentTool, types::Tool};
+
+    fn watch() -> Entry {
+        Entry::new(AgentTool {
+            key: ToolKey::Tool("watch".into()),
+            definition: Tool {
+                name: "watch".into(),
+                description: None,
+                is_async: false,
+                input_schema: "{}".into(),
+                output_schema: None,
+                extensions: "{}".into(),
+            },
+            is_hidden: true,
+        })
+    }
+
+    #[test]
+    fn only_omitted_or_undefined_tool_inputs_default_to_an_empty_object() {
+        let program = compile(
+            r"
+            try { tools.watch(() => ({path: 'notes'})); }
+            catch (e) {
+                await Promise.all([tools.watch(), tools.watch(undefined)]);
+                return e.name;
+            }
+        ",
+        )
+        .unwrap();
+        let entries = [watch()];
+        let mut vm = Machine::new(&program);
+        install(&mut vm, &entries).unwrap();
+        let mut host = Bindings {
+            entries: &entries,
+            replay: &mut Replay::default(),
+        };
+        assert_eq!(vm.run(4096, &mut host), Status::Waiting);
+        let inputs = vm
+            .pending()
+            .map(|op| (op.id, op.input.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(inputs, [(0, "{}"), (1, "{}")]);
+        let mut vm = Machine::restore(&program, &vm.snapshot().unwrap()).unwrap();
+        vm.resolve(0, Ok(None)).unwrap();
+        vm.resolve(1, Ok(None)).unwrap();
+        assert_eq!(
+            vm.run(4096, &mut host),
+            Status::Complete(Some(r#""TypeError""#.into()))
+        );
+    }
+
+    #[test]
+    fn resumes_a_monitor_without_reissuing_the_delivered_wait() {
+        let program = compile(
+            r"
+            const monitor = async slot => {
+                const {reason} = await tools.watch({slot});
+                return agent.send(`${slot}: ${reason}`);
+            };
+            return Promise.all([monitor(1),monitor(7)]);
+        ",
+        )
+        .unwrap();
+        let mut vm = Machine::new(&program);
+        let entries = [watch()];
+        install(&mut vm, &entries).unwrap();
+        let mut replay = Replay {
+            catalog: "a".repeat(64),
+            ..Replay::default()
+        };
+        let mut host = Bindings {
+            entries: &entries,
+            replay: &mut replay,
+        };
+        assert_eq!(vm.run(4096, &mut host), Status::Waiting);
+        for op in vm.pending() {
+            assert!(matches!(admit(op, &mut host), Ok(Request::Tool(..))));
+        }
+        replay.snapshot = vm.snapshot().unwrap();
+        let bytes = replay.encode();
+        println!("two waiting supervisors: {} checkpoint bytes", bytes.len());
+        let mut replay = Replay::decode(&bytes).unwrap();
+        let mut vm = Machine::restore(&program, &replay.snapshot).unwrap();
+        replay.searches = 256;
+        replay.checks = 5000;
+        let result = Response::Tool(ToolOutput {
+            content: vec![],
+            structured_content: Some(r#"{"reason":"refused"}"#.into()),
+            is_error: false,
+        });
+        deliver(
+            &mut vm,
+            &mut replay,
+            &BTreeSet::from([0]),
+            3_600_000_000_000,
+            1,
+            result,
+        )
+        .unwrap();
+        replay.snapshot = vm.snapshot().unwrap();
+        let mut replay = Replay::decode(&replay.encode()).unwrap();
+        assert_eq!((replay.searches, replay.checks), (0, 0));
+        let mut vm = Machine::restore(&program, &replay.snapshot).unwrap();
+        let mut host = Bindings {
+            entries: &entries,
+            replay: &mut replay,
+        };
+        assert_eq!(vm.run(4096, &mut host), Status::Waiting);
+        let mut pending = vm.pending();
+        assert!(matches!(
+            admit(pending.next().unwrap(), &mut host),
+            Ok(Request::Tool(0, ..))
+        ));
+        let message = pending.next().unwrap();
+        assert_eq!(message.id, 2);
+        assert_eq!(message.input, r#"{"send":"7: refused"}"#);
+        assert!(pending.next().is_none());
+    }
+
+    #[test]
+    fn concurrent_consumption_waits_spend_shared_time_once_across_restarts() {
+        let program =
+            compile("return Promise.all(['1', '2', '3'].map(id => agent.consumed(id)))").unwrap();
+        let mut vm = Machine::new(&program);
+        install(&mut vm, &[]).unwrap();
+        let mut replay = Replay::default();
+        let mut running = BTreeSet::from([0, 1, 2]);
+        for (id, elapsed, checks) in [
+            (0, 600_000_000, 1),
+            (1, 400_000_000, 0),
+            (2, 600_000_000, 1),
+        ] {
+            let mut host = Bindings {
+                entries: &[],
+                replay: &mut replay,
+            };
+            assert_eq!(vm.run(4096, &mut host), Status::Waiting);
+            for op in vm.pending() {
+                assert!(matches!(
+                    admit(op, &mut host),
+                    Ok(Request::Message(Message::Consumed(_)))
+                ));
+            }
+            running.remove(&id);
+            let response = Response::Reply(Reply::Changed(true));
+            deliver(&mut vm, &mut replay, &running, elapsed, id, response).unwrap();
+            replay.snapshot = vm.snapshot().unwrap();
+            replay = Replay::decode(&replay.encode()).unwrap();
+            vm = Machine::restore(&program, &replay.snapshot).unwrap();
+            assert_eq!(replay.checks, checks);
+        }
+        assert_eq!(
+            vm.run(4096, &mut ()),
+            Status::Complete(Some("[true,true,true]".into()))
+        );
+    }
+
+    #[test]
+    fn short_waits_do_not_earn_a_refresh() {
+        let program =
+            compile("await sleep(0); await agent.consumed('1'); await agent.consumed('2')")
+                .unwrap();
+        let mut vm = Machine::new(&program);
+        install(&mut vm, &[]).unwrap();
+        let mut replay = Replay {
+            checks: 4998,
+            ..Replay::default()
+        };
+        for (id, elapsed, response) in [
+            (0, 2_000_000_000, Response::Slept { ms: 0 }),
+            (1, 700_000_000, Response::Reply(Reply::Changed(true))),
+            (2, 700_000_000, Response::Reply(Reply::Changed(true))),
+        ] {
+            let mut host = Bindings {
+                entries: &[],
+                replay: &mut replay,
+            };
+            assert_eq!(vm.run(4096, &mut host), Status::Waiting);
+            let result = deliver(
+                &mut vm,
+                &mut replay,
+                &BTreeSet::new(),
+                elapsed,
+                id,
+                response,
+            );
+            if id == 2 {
+                assert_eq!(result.unwrap_err(), TOO_LONG);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_and_corrupt_checkpoints() {
+        assert!(Replay::decode(br#"{"detach_at":null,"steps":["Tool"]}"#).is_err());
+        let mut bytes = Replay::default().encode();
+        bytes.pop();
+        assert!(Replay::decode(&bytes).is_err());
     }
 }

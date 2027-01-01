@@ -1,72 +1,44 @@
-// Defines the script globals and returns the log and the function that formats values as text.
-((limit, enqueue) => {
-  const { construct } = Reflect;
-  const unavailable = (what) => () => {
-    throw new Error(`${what} not available because a run must be reproducible.`);
-  };
-  const now = unavailable("The current time is");
-  const date = new Proxy(Date, {
-    apply: now,
-    construct: (target, values, newTarget) =>
-      values.length === 0 ? now() : construct(target, values, newTarget),
-  });
-  Date.now = now;
-  Date.prototype.constructor = date;
-  globalThis.Date = date;
-  Math.random = unavailable("Random numbers are");
-
-  const lines = [];
-  let length = 0;
-  const { stringify } = JSON;
-  const { isInteger } = Number;
-  globalThis.sleep = async (ms) => {
-    if (!isInteger(ms) || ms < 0 || ms > 4294967295) {
-      throw new RangeError("sleep takes an integer from 0 to 4294967295 milliseconds.");
+((pause, message, write, find) => {
+  delete globalThis.__pause;
+  delete globalThis.__message;
+  delete globalThis.__write;
+  delete globalThis.__find;
+  globalThis.tools ??= {};
+  globalThis.search = (query, limit) => find(String(query ?? ''), Number(limit ?? 10));
+  globalThis.sleep = async ms => {
+    if (!Number.isInteger(ms) || ms < 0 || ms > 4294967295) {
+      throw new RangeError('sleep takes an integer from 0 to 4294967295 milliseconds.');
     }
-    return enqueue(ms);
+    return pause(ms);
   };
-  const message = (text) => {
-    if (typeof text !== "string") throw new TypeError("Message text must be a string.");
-    return text;
+  const text = value => {
+    if (typeof value !== 'string') throw new TypeError('Message text must be a string.');
+    return value;
   };
-  const id = (value) => {
-    if (typeof value !== "string") throw new TypeError("A message ID must be a string.");
+  const id = value => {
+    if (typeof value !== 'string') throw new TypeError('A message ID must be a string.');
     return value;
   };
   globalThis.agent = {
-    send: async (text) => enqueue(stringify({ __proto__: null, send: message(text) })),
-    edit: async (value, text) => enqueue(stringify({
-      __proto__: null, edit: { __proto__: null, id: id(value), text: message(text) },
-    })),
-    withdraw: async (value) => enqueue(stringify({ __proto__: null, withdraw: id(value) })),
-    consumed: async (value) => enqueue(stringify({ __proto__: null, consumed: id(value) })),
+    send: async value => message({send: text(value)}),
+    edit: async (key, value) => message({edit: {id: id(key), text: text(value)}}),
+    withdraw: async key => message({withdraw: id(key)}),
+    consumed: async key => message({consumed: id(key)}),
   };
-
-  const { toString } = Object.prototype;
-  const format = (value) => {
-    if (typeof value === "string") {
-      return value;
-    }
+  let length = 0;
+  const format = value => {
+    if (typeof value === 'string') return value;
     try {
-      const json = stringify(value);
-      if (json !== undefined) {
-        return json;
-      }
+      const json = JSON.stringify(value);
+      if (json !== undefined) return json;
     } catch {}
-    try {
-      return String(value);
-    } catch {
-      return toString.call(value);
-    }
+    return String(value);
   };
   const log = (...values) => {
-    const line = values.map(format).join(" ");
+    const line = values.map(format).join(' ');
     length += line.length + 1;
-    if (length > limit) {
-      throw new RangeError("The log is too long.");
-    }
-    lines.push(line);
+    if (length > 1048576) throw new RangeError('The log is too long.');
+    write(line);
   };
   globalThis.console = { log, info: log, warn: log, error: log };
-  return { lines, format };
-});
+})(__pause, __message, __write, __find);

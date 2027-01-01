@@ -3,8 +3,8 @@
 Provides `execute`, which runs JavaScript written by a model. The script calls the other
 tools of the agent's role as async functions through [tool access](../fleet/README.md#tool-access),
 so a model can chain calls and process their results without returning each result to its
-context. The plugin embeds [QuickJS](https://github.com/quickjs-ng/quickjs) through
-[rquickjs](https://github.com/DelSkayn/rquickjs). It needs tool access, and blob access to return
+context. The plugin embeds the [fleet-js interpreter](../fleet-js). It needs tool access,
+and blob access to return
 the attachments of the tools it calls. Messaging also needs agents access. It does not need process,
 filesystem or HTTP access.
 
@@ -75,22 +75,36 @@ even if it detaches. No JavaScript context survives between executions. The usua
 nested-call ordering and replay rules below apply.
 
 For [inspection waits](../fleet-plugin-inspect#waiting), grant `inspection` on
-a separate provider and expose its tools to the role. Run each independent
-monitor in its own detached `execute`. Results still arrive in call order;
-`Promise.race` is not a way to multiplex waits. `agent.send` queues to the
-caller and requires the usual `agents` grant on Code Mode.
+a separate provider and expose its tools to the role. Supervisors can progress
+independently inside one `execute`. For example, given two local children:
+
+```js
+const watch = async ({id, task}) => {
+  const page = await tools.read_agent({
+    agent: id, types: ['turn_end'], reasons: ['refused'], wait: true
+  });
+  if (!page.ended) await agent.send(`${task} refused at ${page.next}`);
+};
+await Promise.all([watch(a), watch(b)]);
+```
+
+Even if `a` never refuses, `b` can send an update. Run this in a background
+task if the caller must make progress. `agent.send` queues to the caller and
+requires the usual `agents` grant on Code Mode.
 
 ## Scripts
 
 The input's `code` is the body of an async function, so it can use `await` and `return`. It is
-plain JavaScript in strict mode, not TypeScript. Scripts have no modules, `setTimeout`, network or
-filesystem. Besides the standard built-in objects, they can use:
+a [strict JavaScript subset](../fleet-js#language), not TypeScript. Use ordinary functions,
+closures, async control flow, arrays, objects, Map, Set, JSON and promises. There are no modules,
+`eval`, `Function`, classes, proxies, `setTimeout`, network or filesystem. Scripts can use:
 
 - `tools`, with a function for each tool of the role, hidden or not, listed when the run starts. A
   tool with alias `read` is `tools.read`, a tool `create` of toolkit `linear` is
   `tools.linear.create`, and an alias that is not an identifier is reached with brackets, as in
   `tools["my-tool"]`. Each function takes one object and returns a promise of the tool's result.
-  `Object.keys(tools)` lists the tools and toolkits. The running `execute` tool is listed too.
+  Omitting the input or passing `undefined` supplies `{}`. Passing a function throws a `TypeError`
+  before the tool is called. `Object.keys(tools)` lists the tools and toolkits, including `execute`.
 - `search(query, limit)`, which returns up to `limit` tools, 10 by default, as
   `{ path, description, input_schema, output_schema }`. `path` is the expression that calls the
   tool. Tools are ranked by how many words of the query their path or name contains, then by how
@@ -130,7 +144,7 @@ pending indefinitely. Cancelling a task stops its wait without withdrawing the m
 pending, the message is consumed immediately before the task's result.
 
 `Date.now()`, `new Date()` without arguments, `Date()` and `Math.random()` throw, since a run must
-be reproducible. Other uses of `Date` work.
+be reproducible between deliveries. Use `new Date(milliseconds).toISOString()` for UTC output.
 
 ## Results and errors
 
@@ -151,70 +165,86 @@ messaging service also fail the call rather than returning a script result.
 
 ## Replay and ordering
 
-Tools, sleeps and consumption waits can run concurrently. Message changes run in call order.
-A background wait does not prevent a concurrent withdrawal within the 64-call limit. All results
-reach the script one at a time in call order. A later result cannot reach JavaScript until the
-wait settles, so do not rely on that result to decide whether to withdraw.
-After each result, the script runs until it waits again. A run therefore makes the same calls
-in the same order when the role lists the same tools and the calls return the same results.
-Tool keys still count only tool calls, not sleeps or messages. When Fleet retries `execute`, the
-script runs again from the start, tool access returns the stored outputs of the calls that
-completed, and the script continues past the call that failed. A call that was still running
-when an attempt failed runs again as a retry, so a tool that is unsafe to retry returns an
-error output to the script. `Promise.race` settles with the call made first, not the one
-that finishes first. In particular, racing a tool against `sleep` is not a timeout.
+Tools, sleeps and consumption waits progress independently. Message changes are serialized
+in call order. A background consumption wait does not block a concurrent withdrawal. Host
+results reach JavaScript one at a time in observed completion order. Ties can go either way.
+The script runs until it settles or waits again after each delivery. Use `Promise.all` for
+results in input order, `Promise.race` for the first settlement (including rejection), or
+`Promise.any` for the first fulfillment.
 
-The plugin records absolute deadlines for positive detach delays and sleeps in private
-[call state](../fleet/README.md#call-state). A retry waits only the remaining time, including
-after a restart. It repeats a due detach before replaying the script. Fleet counts only the
-first detach. Clock changes can affect the remaining time. Message changes use stable operation
-keys based on the operation's position so a retry between the effect and the checkpoint does not
-repeat the effect. The checkpoint keeps a digest of each message request and the result,
-including `false` and rejections, for replay. A retry repeats a consumption wait if its result
-was not yet checkpointed, checking the durable message state again.
+**Racing does not cancel the losers.** Racing a tool against sleep can bound how long the
+script waits for the result, not how long the tool runs or whether it has effects. Outstanding
+requests count even if not awaited. The script stops when its root promise settles. Pending
+calls are dropped then, but may already have had effects. Calls may never start if the script
+returns without waiting. Await every effect you need. Repeatedly racing against one pending
+promise can retain callbacks until it settles.
 
-If a retried run makes a different call under the key of a call an earlier attempt made, as can
-happen after a change to the role, the run stops with an error saying that some calls may already
-have taken effect. A retried run that diverges only after the calls of earlier attempts makes new
-calls instead. Calls whose results have not reached the script when its function settles are
-cancelled, though they may already have taken effect.
+The plugin saves a VM snapshot and host metadata in private [call state](../fleet/README.md#call-state)
+before polling new effects. It also checkpoints each nondeterministic delivery **before**
+running its callbacks. The snapshot includes runnable jobs, captured objects, pending inputs,
+logs, attachments and remaining budgets. An isolated `sleep(0)` has no external effect or
+ordering choice and needs no write. A retry recompiles the same code, restores the last
+checkpoint and reissues outstanding operations, not the whole script. An uncommitted completion
+can race again. A committed result cannot switch winners on retry.
 
-Keep runs bounded. Replay starts at the beginning, not at the last sleep. The checkpoint grows
-with the operations and is rewritten in full. It shares `tool_access_budget_bytes` (64 MiB by
-default) with all nested tool receipts. An oversized checkpoint or a new tool call over budget
-ends the run with an error. No receipts are forgotten to make room. Fleet removes call state and
-tool access receipts when the driving call resolves. Messaging receipts are separate, retain
-request content and outlive the call. A long-running script can therefore cost increasing time
-and storage even with a small JavaScript heap.
+Tool keys count tool calls only. Fleet returns completed receipts and retries unfinished calls
+under the same key. A tool unsafe to repeat can return an error on retry. Message changes use
+stable operation IDs so retrying across the gap between a mutation and checkpoint doesn't
+repeat it. An outstanding consumption wait rechecks durable state. Positive sleeps and detach
+delays use absolute deadlines. A retry waits only the remaining time and repeats a due detach
+before running the VM. Fleet counts only the first detach. Clock changes can affect remaining
+time. A change in the set of tool paths since the checkpoint stops the script rather than
+silently rebinding its functions. Already issued calls may have taken effect.
 
 ## Limits
 
-- Memory: 64 MiB, and as much again to describe the result.
-- Calls: 64 run at once. Later calls start as earlier results reach the script.
-- Log: 1 Mi UTF-16 code units, after which `console` methods throw.
-- Stack: 16 KiB, about 50 nested JavaScript calls, or about 15 levels through callbacks such as
-  `Array.prototype.map`. The host's WebAssembly stack runs out at about twice this.
-- Computation: QuickJS checks for interruption every 10,000 function calls, loop iterations or
-  regular expression steps, and a run may be checked 5,000 times. That allows about ten seconds
-  of typical array and string processing, and less for tight loops. Time spent waiting for tools
-  does not count. A message result or short sleep costs one check. A sleep of at least one
-  second refreshes the budget when delivered, at most once per second of recorded deadlines,
-  including on replay. `sleep(0)` never refreshes it. Built-in functions that do much work in
-  one call, such as sorting a large array, are counted as one step.
+- First 64 outstanding requests admitted, including unobserved promises. The next request
+  needs an open slot. Don't fill all slots with waits for work not yet started.
+- 1 Mi UTF-16 log units. Up to 256 searches per computation budget, 1,024 bytes per query.
+- [VM limits](../fleet-js#bounds-and-checks) include 8 million work units, 128 frames,
+  16 MiB estimated machine allocation budget, 2 MiB strings and JSON, and 65,536 array
+  elements. The prelude and callbacks use part of these limits. Up to 5,000 short sleeps and
+  message results per computation budget.
+- Delivering a request that spent at least one second waiting refreshes computation,
+  short-operation and search budgets. This includes tools and `agent.consumed`. Count only
+  monotonic time waiting for the next completion, not JavaScript or checkpoint writes.
+  A pending request accumulates time across other deliveries. A refresh clears that time
+  for **all** requests. Separate short waits don't add up. `sleep(0)` earns no time.
+- An uninterrupted `sleep(1000)` or longer always qualifies on delivery, even if its saved
+  deadline is already due on retry. If other callbacks ran meanwhile, only measured wait
+  time counts. Checkpoints save shared wait time and the refresh decision before callbacks.
+  Uncommitted intervals and downtime don't earn measured time on retry.
+- Waiting still holds live plugin instances and nested host calls. There is **no** Fleet
+  suspension here. Every checkpoint rewrites live state. The two-supervisor test with a
+  one-tool catalog measured 5,774 checkpoint bytes before the first delivery. Real catalogs,
+  logs, inputs, results and attachments add space. This isn't a measure of process memory.
+- Checkpoints share `tool_access_budget_bytes` (64 MiB by default) with nested receipts.
+  A checkpoint or new tool call over budget ends the script with an error. No receipts are
+  forgotten. Even with a small heap, historical receipts can exhaust the budget. Fleet removes
+  call state and tool access receipts when the driving call resolves. Messaging receipts are
+  separate, retain request content and outlive the call.
 
-Exceeding a limit ends the script with an error, as an uncaught exception or `The script
-computed for too long.`
+## Upgrade from QuickJS
+
+**Drain or cancel all existing `execute` calls before switching binaries**, including detached,
+nested, interrupted and stalled calls. Stop new submissions while draining. Don't mix versions
+on the same in-flight work or downgrade mid-run. Legacy checkpoints are rejected, not replayed.
+Older tool-only executions could have no checkpoint at all and cannot be distinguished from a
+fresh attempt. If a version error stalls an agent, restore the original plugin and drain before
+retrying the upgrade. No store or WIT migration is needed.
+
+Check scripts against the [language subset](../fleet-js#language) and new limits. Replace
+`eval(found.path)` with direct property access such as `tools.kit.echo` or bracket lookup
+by known aliases. A tool path is a display expression, not a general path encoding. Don't rely
+on call order to sequence effects. Await each dependency explicitly.
 
 ## Build
 
-From the repository root, with `wasm32-unknown-unknown` installed and a clang that targets it:
+From the repository root with `wasm32-unknown-unknown` installed:
 
 ```sh
-CC_wasm32_unknown_unknown=clang AR_wasm32_unknown_unknown=llvm-ar \
-  cargo build -p fleet-plugin-codemode --release --target wasm32-unknown-unknown
+cargo build -p fleet-plugin-codemode --release --target wasm32-unknown-unknown
 ```
-
-The Nix development shell sets both variables.
 
 ## Configure
 
