@@ -1,0 +1,18 @@
+[package]
+name = "fleet-js"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+regex-lite = "0.1"
+serde = { workspace = true, features = ["derive", "std", "rc"] }
+serde_json = { workspace = true, features = ["std", "float_roundtrip"] }
+sha2.workspace = true
+time = { version = "0.3", default-features = false }
