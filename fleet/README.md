@@ -1319,10 +1319,11 @@ Workspace resolvers receive metadata access only. See [the agents plugin](../fle
 for the delegation tools and parent workspace configuration.
 
 Optionally approve `"agent_tasks": true` in addition to `"agents": true` to let
-tools publish and message named children. Without this grant, `spawn` and `message`
+tools manage named children. Without this grant, `spawn`, `stop` and `message`
 are denied. `spawn` creates the child and publishes it atomically with its
 [task handle](#tool-calls) and optional initial text prompt. Without a prompt
-the child starts idle. Rebuild components importing `agents` for the new signature.
+the child starts idle. The result includes both the publication scope and child ID.
+Rebuild components importing `agents` for this new signature.
 `message` queues input to a published child of the
 direct parent in the sender's task context and returns the child and message IDs
 for `wait-for-turn-end`. It does not grant `tool_calls` or change `send` by ID.
@@ -1341,8 +1342,25 @@ An agent runs only within the call that created it, including queued input and
 background work. Durable resolution or interruption closes that scope recursively;
 a response or parent turn end does not. Closing the scope releases the agent's
 own workspace. Cleanup survives restarts. Conversations
-remain readable afterwards. There is no explicit close operation. Managed children cannot receive unscoped
-HTTP messages, including messages attached to interrupts.
+remain readable afterwards. Managed children cannot receive unscoped HTTP
+messages, including messages attached to interrupts.
+
+`stop` closes one **local** publication by child ID, not a task name. Only its
+driving call can do this. It fences new sends by name and ID and waits for
+termination including descendants, not for external workspace release. Use
+`tasks:cancel` for task-owned children. See [stopping and reusing local
+names](../fleet-plugin-agents#stopping-local-children).
+
+Upgrade the server and components together. `setup.required-access` gains
+`inspection`, `inspection` gains waits and `agents.spawn` now returns a pair.
+Rebuild **all** setup exporters and importers of these interfaces, including
+installed plugins, the test worker and Code Mode. Run `cargo plugins` in the
+[plugin build environment](../fleet-plugin-codemode#build), update remote pins,
+run `fleet lock` and [update installed plugins](#upgrading-plugins). Review roles
+using `agents:default` (now includes `stop_agent`) and scripts that treated
+`spawn_agent` as a string. No format migration. Do not roll back with in-flight
+calls: older components don't understand the new receipts and results. No new
+grant is needed to use `stop` with `agent_tasks`; inspection is opt-in.
 
 Creation records `fleet.parent`, exposed as `parent` by the API. Clients cannot
 set or change it.

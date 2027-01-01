@@ -4,8 +4,8 @@
 return its response. `parent` resolves a workspace from the parent
 agent's current role. The plugin needs agent, blob and read-only role access; it
 does not need tool call, workspace I/O, process, filesystem or HTTP access. Its
-[toolkit](../fleet/README.md#toolkits) `default` also includes `spawn_agent` and
-`message_agent`. These need the additional `agent_tasks` approval on this provider.
+[toolkit](../fleet/README.md#toolkits) `default` also includes `spawn_agent`,
+`message_agent` and `stop_agent`. These need the additional `agent_tasks` approval on this provider.
 
 ## Long-lived children
 
@@ -19,9 +19,14 @@ Call the tools directly, for example:
 oneshot. It creates an idle child unless you supply a text `prompt`, which it
 queues once as the child's first input. Creation, binding and publication of the
 nonblank task name and any initial input are atomic, including inside Code Mode
-(where the name is local). Readiness does not wait for a reply. A name in use fails without creating a child.
-The call starts in the foreground, detaches with `Agent editor is ready.` and
-suspends without a timer. No plugin stays running. A normal turn interrupt after
+(where the name is local). Readiness does not wait for a reply. A name in use or
+one whose JSON encoding exceeds 128 KiB minus 128 bytes for readiness and the ID
+fails without creating a child.
+The direct call starts in the foreground, detaches with readiness text including
+the ID, and suspends without a timer. Both this detach and the local spawn result
+have structured content like `{ "id": "123", "task": "editor" }`. In Code Mode,
+use `result.task` for messaging and `result.id` for inspection or stopping, not
+the old string result. No plugin stays running. A normal turn interrupt after
 detach, turn end, retry or restart does not stop the child.
 
 Use `message_agent` for each exchange:
@@ -37,8 +42,10 @@ declared name to bind or the declaring calls to finish. A failed spawn, private
 task or closed destination is not a reason to wait forever. Only calls visible
 in the sender's [task context](../fleet/README.md#tool-calls) count. A later
 response reusing the name cannot redirect an older sender. A successful enqueue
-pins the child and message on retry, even after the task ends. An attempt that
-never enqueued reserves nothing.
+pins the child and message on retry, even after the task ends. For nested sends,
+the first store lookup also pins which local child (if any) was selected, even
+if enqueue fails or a direct task declaration is pending.
+This does not reserve a name or promise delivery.
 
 Concurrent prompts queue in enqueue order, not necessarily call order. Each
 sender waits for its own message's turn, not the next or latest response.
@@ -59,6 +66,35 @@ without binding a task, detaching or suspending. Await local creation before
 messaging. No other call can use that name to reach the child. Multiple local
 children share the outer call's lifetime and cancellation. Nested messages try
 local names first, then direct tasks. Use distinct names to avoid shadowing.
+
+## Stopping local children
+
+`stop_agent({agent: id})` acts on **one child ID** published locally by the
+same driving call, including across nested invocations. Not the caller, another
+script's child, a grandchild, a oneshot or a direct task. A stop by ID is safe
+to repeat even after replacing the child. Acceptance closes the child and all
+its descendants to new sends, withdraws queued input and requests interruption
+of remaining work in a single transaction.
+Work that finished first stays finished. History and old message receipts stay
+readable. Siblings continue running. An accepted stop survives interruption
+of the wait, retries and restarts. It waits for the subtree to end before
+returning; it does not wait for external workspace cleanup.
+
+```js
+const worker = await tools.spawn_agent({task: 'draft', role: 'writer'});
+const reply = await tools.message_agent({agent: worker.task, prompt: 'Suggest a title.'});
+await tools.stop_agent({agent: worker.id});
+const reviewer = await tools.spawn_agent({task: worker.task, role: 'reviewer'});
+return await tools.message_agent({agent: reviewer.task, prompt: `Review: ${reply}`});
+```
+
+Await the stop before reusing a name. Until the next spawn, a stopped local
+name stays closed rather than falling through to a direct task. Send, stop and
+spawn order is determined at the store, not by JavaScript promise creation.
+A send that hasn't reached lookup yet has no pinned destination. Don't race it
+against name reuse. Replaying a successful old spawn returns its original ID,
+not a new publication. [Inspection](../fleet-plugin-inspect) is independent:
+`subtree` suffices to read a child's history even after a stop.
 
 ## Oneshot calls and responses
 
@@ -108,7 +144,9 @@ contract: it is not a guarantee that an external process has stopped.
 
 ## Build
 
-From the repository root, with `wasm32-unknown-unknown` installed:
+Rebuild Fleet and all `agents` importers together for the changed `spawn`
+result and `stop`. See [deployment](../fleet/README.md#subagents). From the
+repository root, with `wasm32-unknown-unknown` installed:
 
 ```sh
 cargo build -p fleet-plugin-agents --release --target wasm32-unknown-unknown
@@ -175,6 +213,8 @@ tools:
     name: helpers:spawn_agent
   message_agent:
     name: helpers:message_agent
+  stop_agent:
+    name: helpers:stop_agent
   cancel:
     name: tasks:cancel
 ```

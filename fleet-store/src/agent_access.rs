@@ -89,83 +89,107 @@ impl Store {
         self.worker()
             .call(|worker| {
                 let transaction = worker.database.begin_write()?;
-                let mut changed = Vec::new();
-                let mut ancestors = Vec::new();
-                let mut summaries = false;
-                let mut released = Vec::new();
-                let remaining = {
+                let mut changes = ScopeChanges::default();
+                {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     let mut scopes = transaction.open_table(SCOPES)?;
-                    let closing = closing_scopes(&records, &scopes)?;
-                    let mut remaining = 0_u64;
-                    for (id, mut scope) in closing {
-                        let closed = !core::mem::replace(&mut scope.closing, true);
-                        let mut agent = records.agent(id)?;
-                        let interrupt = !(agent.interrupt_intent
-                            && agent.interrupt_includes_async_tool_calls)
-                            && (agent.turn_active || agent.pending_tool_calls != 0);
-                        if interrupt || closed || agent.pending_messages != 0 {
-                            let activity = agent.activity();
-                            agent.revision = agent
-                                .revision
-                                .checked_add(1)
-                                .expect("revisions do not overflow");
-                            withdraw_messages(&mut records, &mut agent)?;
-                            if interrupt {
-                                agent.interrupt_intent = true;
-                                agent.interrupt_includes_async_tool_calls = true;
-                            }
-                            if interrupt || closed {
-                                ancestors.extend(crate::stalls::clear(&mut records, &mut agent)?);
-                            }
-                            records.update_activity(&mut agent, &activity)?;
-                            records.save_agent(&agent)?;
-                            changed.push((id, agent.interrupt_intent));
-                        }
-                        let now = crate::agents::now_millis();
-                        if agent.idle() {
-                            scopes.remove(id)?;
-                            crate::release_records::schedule(
-                                &mut records,
-                                crate::release_records::ENDED,
-                                now,
-                                id,
-                                agent.revision,
-                            )?;
-                            summaries |= crate::agents::end(&mut records, &agent, now)?;
-                            released.push(id);
-                        } else {
-                            summaries |= crate::agents::sync_agent(&mut records, &agent, now)?;
-                            scopes.insert(id, serde_json::to_vec(&scope)?.as_slice())?;
-                            remaining = remaining.checked_add(1).expect("scope count fits in u64");
-                        }
+                    for (id, scope) in closing_scopes(&records, &scopes)? {
+                        changes.close(&mut records, &mut scopes, id, scope)?;
                     }
-                    remaining
-                };
+                }
                 transaction.commit()?;
-                if summaries {
-                    worker.listeners.notify(Topic::Agents);
-                }
-                worker.notify_changed(&ancestors);
-                if !released.is_empty() {
-                    for id in released {
-                        worker.listeners.notify(Topic::Agent(id));
-                    }
-                    worker.listeners.notify(Topic::WorkspaceReleases);
-                }
-                for (id, interrupt) in changed {
-                    worker.listeners.notify(Topic::Agent(id));
-                    if interrupt {
-                        if let Some(preview) = worker.previews.get_mut(&id) {
-                            preview.invalidate();
-                        }
-                        worker.listeners.notify(Topic::Preview(id));
-                    }
-                    worker.notify_wake(id, interrupt);
-                }
+                let remaining = changes.remaining;
+                changes.notify(worker);
                 Ok(remaining)
             })
             .await
+    }
+}
+
+#[derive(Default)]
+struct ScopeChanges {
+    changed: Vec<(u128, bool)>,
+    ancestors: Vec<u128>,
+    summaries: bool,
+    released: Vec<u128>,
+    remaining: u64,
+}
+
+impl ScopeChanges {
+    fn close(
+        &mut self,
+        records: &mut Records<redb::Table<'_, &'static [u8], &'static [u8]>>,
+        scopes: &mut redb::Table<'_, u128, &'static [u8]>,
+        id: u128,
+        mut scope: Scope,
+    ) -> Result<(), StoreError> {
+        let closed = !core::mem::replace(&mut scope.closing, true);
+        let mut agent = records.agent(id)?;
+        let interrupt = !(agent.interrupt_intent && agent.interrupt_includes_async_tool_calls)
+            && (agent.turn_active || agent.pending_tool_calls != 0);
+        if interrupt || closed || agent.pending_messages != 0 {
+            let activity = agent.activity();
+            agent.revision = agent
+                .revision
+                .checked_add(1)
+                .expect("revisions do not overflow");
+            withdraw_messages(records, &mut agent)?;
+            if interrupt {
+                agent.interrupt_intent = true;
+                agent.interrupt_includes_async_tool_calls = true;
+            }
+            if interrupt || closed {
+                self.ancestors
+                    .extend(crate::stalls::clear(records, &mut agent)?);
+            }
+            records.update_activity(&mut agent, &activity)?;
+            records.save_agent(&agent)?;
+            self.changed.push((id, agent.interrupt_intent));
+        }
+        let now = crate::agents::now_millis();
+        if agent.idle() {
+            scopes.remove(id)?;
+            crate::release_records::schedule(
+                records,
+                crate::release_records::ENDED,
+                now,
+                id,
+                agent.revision,
+            )?;
+            self.summaries |= crate::agents::end(records, &agent, now)?;
+            self.released.push(id);
+        } else {
+            self.summaries |= crate::agents::sync_agent(records, &agent, now)?;
+            scopes.insert(id, serde_json::to_vec(&scope)?.as_slice())?;
+            self.remaining = self
+                .remaining
+                .checked_add(1)
+                .expect("scope count fits in u64");
+        }
+        Ok(())
+    }
+
+    fn notify(self, worker: &mut crate::worker::Worker) {
+        if self.summaries {
+            worker.listeners.notify(Topic::Agents);
+        }
+        worker.notify_changed(&self.ancestors);
+        if !self.released.is_empty() {
+            for id in self.released {
+                worker.listeners.notify(Topic::Agent(id));
+            }
+            worker.listeners.notify(Topic::WorkspaceReleases);
+        }
+        for (id, interrupt) in self.changed {
+            worker.listeners.notify(Topic::Agent(id));
+            if interrupt {
+                if let Some(preview) = worker.previews.get_mut(&id) {
+                    preview.invalidate();
+                }
+                worker.listeners.notify(Topic::Preview(id));
+            }
+            worker.notify_wake(id, interrupt);
+        }
     }
 }
 
@@ -248,6 +272,11 @@ impl AgentAccess {
                             != Some((owner, call.as_str()))
                         {
                             return Err(StoreError::AgentDenied);
+                        }
+                        let scope = scopes.get(id)?.ok_or(StoreError::ScopeClosed)?;
+                        let scope: Scope = serde_json::from_slice(scope.value())?;
+                        if scope.closing || scope.agent != owner || scope.call != call {
+                            return Err(StoreError::ScopeClosed);
                         }
                     }
                     let (agent, wake, ancestors, caller) =

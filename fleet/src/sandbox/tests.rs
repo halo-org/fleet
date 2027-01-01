@@ -501,6 +501,7 @@ fn plugins_declare_toolkits() {
                     ["oneshot_agent", "agents:oneshot_agent"],
                     ["oneshot_agent_async", "agents:oneshot_agent_async"],
                     ["spawn_agent", "agents:spawn_agent"],
+                    ["stop_agent", "agents:stop_agent"],
                 ],
                 "registry:default": [
                     ["install_plugin", "registry:install_plugin"],

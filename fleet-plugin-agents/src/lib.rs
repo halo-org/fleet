@@ -66,6 +66,12 @@ struct Spawn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Stop {
+    agent: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Message {
     agent: String,
     prompt: String,
@@ -95,8 +101,15 @@ impl Guest for Agents {
             metadata(
                 "spawn_agent",
                 "Start an agent",
-                "Queues an optional prompt and returns readiness, not a response. Cancel \
-                 the task to stop it. Inside a script the name and agent last only for that call.",
+                "Queues an optional prompt and returns readiness with id and task, not a response. \
+                 Cancel a direct task to stop it. A script can stop its own local child by ID.",
+                false,
+            ),
+            metadata(
+                "stop_agent",
+                "Stop a local agent",
+                "Stops a child created locally by this driving call. Use the ID from \
+                 spawn_agent, not the task name. For direct spawns cancel the task instead.",
                 false,
             ),
             metadata(
@@ -124,6 +137,7 @@ impl Guest for Agents {
         drop(wit_bindgen::spawn_local(async move {
             let result = match context.tool.name.as_str() {
                 "spawn_agent" => spawn(&context, &input).await,
+                "stop_agent" => stop(&input).await.map(ToolEvent::Output),
                 "message_agent" => message(&context, &input).await.map(ToolEvent::Output),
                 "oneshot_agent" | "oneshot_agent_async" => {
                     oneshot(&context, &input).await.map(ToolEvent::Output)
@@ -153,6 +167,7 @@ impl Guest for Agents {
                 structured_content: None,
                 is_error: false,
             }),
+            "stop_agent" => Ok(error_output("Stopped waiting. An accepted stop continues.")),
             "message_agent" => Ok(error_output(
                 "Stopped waiting. Queued messages are not withdrawn.",
             )),
@@ -167,8 +182,14 @@ async fn spawn(context: &ToolContext, input: &str) -> Result<ToolEvent, Error> {
     if input.task.trim().is_empty() {
         return Err(Error::Input("Choose a nonblank task name.".into()));
     }
+    // Leave room for the ID and readiness text in both 128 KiB output limits.
+    if serde_json::to_string(&input.task)?.len() > 128 * 1024 - 128 {
+        return Err(Error::Input(
+            "Choose a shorter task name so the agent ID fits in the result.".into(),
+        ));
+    }
     let (role, extensions) = child(&config, input.role, input.parameters, input.title).await?;
-    let scope = agents::spawn(
+    let (scope, agent) = agents::spawn(
         "agent".into(),
         input.task.clone(),
         role,
@@ -185,9 +206,10 @@ async fn spawn(context: &ToolContext, input: &str) -> Result<ToolEvent, Error> {
         AgentsErrorKind::ScopeClosed => Error::Interrupted,
         _ => agents_error("failed to spawn agent", &error),
     })?;
+    let id = (u128::from(agent.high) << 64) | u128::from(agent.low);
     let ready = |text: String| ToolOutput {
-        content: vec![ContentBlock::Text(text)],
-        structured_content: None,
+        content: vec![ContentBlock::Text(format!("{text} ID: {id}"))],
+        structured_content: Some(json!({"id": id.to_string(), "task": input.task}).to_string()),
         is_error: false,
     };
     Ok(match scope {
@@ -196,6 +218,36 @@ async fn spawn(context: &ToolContext, input: &str) -> Result<ToolEvent, Error> {
             "Agent {} is ready for this call.",
             input.task
         ))),
+    })
+}
+
+async fn stop(input: &str) -> Result<ToolOutput, Error> {
+    let Stop { agent } = serde_json::from_str(input)?;
+    let id = agent
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| agent.parse::<u128>().ok())
+        .flatten()
+        .ok_or_else(|| {
+            Error::Input("Expected the decimal child ID returned by spawn_agent.".into())
+        })?;
+    agents::stop(AgentId {
+        high: u64::try_from(id >> 64).expect("high bits fit in u64"),
+        low: u64::try_from(id & u128::from(u64::MAX)).expect("low bits fit in u64"),
+    })
+    .await
+    .map_err(|error| match error.kind {
+        AgentsErrorKind::AgentNotFound | AgentsErrorKind::AccessDenied => Error::Input(
+            "Only a local child of this call can be stopped. Cancel direct spawns by task name."
+                .into(),
+        ),
+        AgentsErrorKind::ScopeClosed => Error::Interrupted,
+        _ => agents_error("failed to stop local agent", &error),
+    })?;
+    Ok(ToolOutput {
+        content: vec![ContentBlock::Text(format!("Stopped agent {id}."))],
+        structured_content: None,
+        is_error: false,
     })
 }
 
@@ -502,6 +554,16 @@ fn metadata(name: &str, title: &str, description: &str, is_async: bool) -> Tool 
     if name == "spawn_agent" {
         properties.remove("attachments");
         required = vec!["role"];
+    } else if name == "stop_agent" {
+        properties.clear();
+        properties.insert(
+            "agent".into(),
+            json!({
+                "type": "string",
+                "description": "The local child ID returned by spawn_agent.",
+            }),
+        );
+        required = vec!["agent"];
     } else if name == "message_agent" {
         properties.remove("role");
         properties.remove("parameters");

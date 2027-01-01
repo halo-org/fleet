@@ -68,10 +68,17 @@ return await ask('b', `Revise the draft using this review: ${review}`);
 ```
 
 Await each creation before using its name. Local names take precedence over
-parent tasks and do not bind task handles. They cannot be cancelled separately.
-The outermost call owns all of these children until it resolves or is interrupted,
+parent tasks and do not bind task handles. `spawn_agent` now returns `{id, task}`.
+Expose `stop_agent` from the same provider to [stop one local child by ID](../fleet-plugin-agents#stopping-local-children).
+The outermost call owns remaining children until it resolves or is interrupted,
 even if it detaches. No JavaScript context survives between executions. The usual
 nested-call ordering and replay rules below apply.
+
+For [inspection waits](../fleet-plugin-inspect#waiting), grant `inspection` on
+a separate provider and expose its tools to the role. Run each independent
+monitor in its own detached `execute`. Results still arrive in call order;
+`Promise.race` is not a way to multiplex waits. `agent.send` queues to the
+caller and requires the usual `agents` grant on Code Mode.
 
 ## Scripts
 

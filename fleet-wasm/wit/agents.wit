@@ -152,9 +152,13 @@ interface agents {
 
     /// Publishes a new child and queues its optional prompt atomically. Requires agent tasks access.
     /// Direct calls bind a task and nested calls publish a local name instead.
-    /// Either way, the child lives only until the driving call ends.
+    /// Returns the scope and child ID. The child lives at most until the driving call ends.
     spawn: async func(key: string, task: string, role: configured, extensions: json-object, prompt: option<string>)
-        -> result<agent-scope, agents-error>;
+        -> result<tuple<agent-scope, agent-id>, agents-error>;
+
+    /// Stops a local child owned by this driving call. Requires agent tasks access.
+    /// Waits for the subtree to end. Repeating by child ID is safe after name reuse.
+    stop: async func(id: agent-id) -> result<_, agents-error>;
 
     /// Queues input to a published child in the driving call's context. Requires agent tasks
     /// access. Nested calls look up local names first. Roles are exact names or prefixes with
