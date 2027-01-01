@@ -126,3 +126,64 @@ return JSON.parse(json).type;
 
 Offsets are UTF-8 bytes, not JavaScript character counts. Prefer processing
 chunks incrementally for very large events. Each call costs replay budget.
+
+## Waiting
+
+`read_agent` with `wait: true` returns the first matching event, not a scan page
+of nonmatches. Waits are forward only. Omit `after` to include all existing
+events, use an exclusive saved cursor, or use `after: "now"` for events after a
+snapshot taken by the tool. `now` starts when the tool establishes its private
+checkpoint, **not** at script submission. The checkpoint records the target and
+starting cursor, even for an empty log. A retry (including restart) reuses it.
+If no checkpoint committed the wait hasn't started yet. To cover work you are
+about to launch, save `latest` from `inspect_agent` **before** launching it or
+read from the beginning instead. No clock or polling interval is involved.
+
+```js
+const page = await tools.history.read_agent({
+  agent: id, after: cursor, types: ['turn_end'], reasons: ['refused'], wait: true
+});
+if (page.ended) return 'Child ended without another refusal.';
+await agent.send(`Review refusal in ${id} at ${page.next}.`);
+```
+
+On a match use `next` to resume. Oversized matches use `chunk` as above. If a
+child has ended and its remaining history contains no match, the result has
+`ended: true`, empty `events` and the last cursor examined. Deletion is an
+error. Idle, stalled and settled do **not** mean ended. A pending interrupt
+must settle first. A later explicit interrupt may still append a `turn_end`.
+Cancelling the reader consumes nothing. Nonmatches are
+skipped internally and can be scanned again on a retry. Rebuild Fleet and the
+Inspect component together for the waiting imports. No extra grant is needed.
+
+`list_agents` has a distinct change mode. Use `wait: true`, `revision` and the
+same optional `parent`, **without** role, state, limit or position. It returns
+the next nonempty current-version group of `agents` and `removed` IDs, not a
+filtered scan. Apply the whole group before saving its `revision`. Changes may
+coalesce. For a live view bootstrap with complete scans, resume from their
+minimum revision, merge by ID and summary version and keep deletion versions.
+Filter after merging so transitions out of a state are visible. Restricted root
+waits require a root caller; a missing parent errors. Revisions aren't event
+cursors and a summary needn't change on each event.
+
+```js
+const {list_agents} = tools.history;
+let {revision} = await list_agents({parent: id});
+for (let i = 0; i < 10; i++) {
+  const group = await list_agents({parent: id, revision, wait: true});
+  for (const child of group.agents) {
+    if (child.stalled) await agent.send(`Stalled: ${child.id}`);
+  }
+  revision = group.revision;
+}
+```
+
+These are ordinary pending tool calls, including inside Code Mode. Use one
+independent supervisor loop per detached `execute` (`task` and
+`background_after_ms: 0`). Code Mode delivers results in call order: racing a
+second wait or a timer cannot unblock the first. Don't wait in the foreground
+for the caller's own turn end. Use the tasks plugin to cancel a detached wait.
+`agent.send` requires the separate `agents` approval on Code Mode and queues a
+message to the orchestrator, not to the inspected agent. Bound loops and keep
+[replay costs](../fleet-plugin-codemode#replay-and-ordering) in mind. A wait
+keeps its plugin instance live; it does not suspend or implement a recovery policy.

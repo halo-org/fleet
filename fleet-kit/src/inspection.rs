@@ -1,6 +1,6 @@
 use crate::{
-    AgentSummary, AgentsErrorKind, AgentsPage, AgentsQuery, EventDirection, PendingToolCall,
-    TurnEndEvent,
+    AgentSummary, AgentsErrorKind, AgentsPage, AgentsQuery, AgentsScope, AgentsUpdates,
+    CollectionRevision, EventDirection, PendingToolCall, TurnEndEvent,
 };
 use alloc::{string::String, vec::Vec};
 use fleet_core::{AgentId, Event, EventCursor, ModelName};
@@ -51,11 +51,29 @@ pub trait AgentInspection {
         query: AgentsQuery,
     ) -> impl Future<Output = Result<AgentsPage, Self::Error>> + Send;
 
+    /// Waits for a nonempty group of visible collection changes after a revision.
+    /// Superseded versions may be omitted, as in [`crate::AgentCollection::agents_updates`].
+    fn changes(
+        &self,
+        scope: AgentsScope,
+        after: CollectionRevision,
+    ) -> impl Future<Output = Result<AgentsUpdates, Self::Error>> + Send;
+
     /// Reads the current state of one agent.
     fn inspect(
         &self,
         agent: AgentId,
     ) -> impl Future<Output = Result<AgentSnapshot, Self::Error>> + Send;
+
+    /// Waits for the next event after `after`, starting at the beginning if omitted.
+    /// Returns `None` for an ended child with no remaining event or pending interrupt.
+    /// A later explicit interrupt can still append an event.
+    /// Deletion is an error. Cancelling a wait consumes nothing.
+    fn wait_event(
+        &self,
+        agent: AgentId,
+        after: Option<EventCursor>,
+    ) -> impl Future<Output = Result<Option<Event>, Self::Error>> + Send;
 
     /// Reads one committed event in the given direction, excluding `from`.
     fn event(

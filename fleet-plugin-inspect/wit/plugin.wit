@@ -1,6 +1,7 @@
 package fleet:plugin-inspect@0.0.0;
 
 world plugin {
+    import fleet:providers/call-state@0.0.0;
     import fleet:providers/configuration@0.0.0;
     import fleet:providers/inspection@0.0.0;
     export fleet:providers/setup@0.0.0;

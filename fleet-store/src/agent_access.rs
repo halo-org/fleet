@@ -92,7 +92,7 @@ impl Store {
                 let mut changed = Vec::new();
                 let mut ancestors = Vec::new();
                 let mut summaries = false;
-                let mut released = false;
+                let mut released = Vec::new();
                 let remaining = {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     let mut scopes = transaction.open_table(SCOPES)?;
@@ -133,7 +133,7 @@ impl Store {
                                 agent.revision,
                             )?;
                             summaries |= crate::agents::end(&mut records, &agent, now)?;
-                            released = true;
+                            released.push(id);
                         } else {
                             summaries |= crate::agents::sync_agent(&mut records, &agent, now)?;
                             scopes.insert(id, serde_json::to_vec(&scope)?.as_slice())?;
@@ -147,7 +147,10 @@ impl Store {
                     worker.listeners.notify(Topic::Agents);
                 }
                 worker.notify_changed(&ancestors);
-                if released {
+                if !released.is_empty() {
+                    for id in released {
+                        worker.listeners.notify(Topic::Agent(id));
+                    }
                     worker.listeners.notify(Topic::WorkspaceReleases);
                 }
                 for (id, interrupt) in changed {

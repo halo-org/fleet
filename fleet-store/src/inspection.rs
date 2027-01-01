@@ -1,14 +1,14 @@
 use crate::{
-    Store, StoreError, agents, data,
+    Store, StoreError, Topic, agents, data,
     records::{self, Records},
     role_records,
 };
-use core::num::NonZeroUsize;
+use core::{num::NonZeroUsize, ops::ControlFlow};
 use fleet_core::{AgentId, Event, EventCursor};
 use fleet_kit::{
-    AgentInspection, AgentKind, AgentSnapshot, AgentsFilter, AgentsPage, AgentsQuery,
-    CollectionRevision, EventDirection, EventQuery, InboxFilter, InboxState, InspectionScope,
-    PendingToolCall, TurnEndEvent,
+    AgentInspection, AgentKind, AgentSnapshot, AgentsFilter, AgentsPage, AgentsQuery, AgentsScope,
+    AgentsUpdates, ChildState, CollectionRevision, EventDirection, EventQuery, InboxFilter,
+    InboxState, InspectionScope, PendingToolCall, TurnEndEvent,
 };
 use redb::{ReadOnlyTable, ReadableDatabase as _};
 
@@ -49,6 +49,15 @@ impl Access {
         } else {
             Err(StoreError::AgentDenied)
         }
+    }
+
+    fn children(&self, records: &Index, parent: AgentId) -> Result<(), StoreError> {
+        if self.scope == InspectionScope::Caller {
+            return Err(StoreError::AgentDenied);
+        }
+        self.authorize(records, parent)?;
+        records.agent(parent.into())?;
+        Ok(())
     }
 
     fn roots(
@@ -98,16 +107,79 @@ impl AgentInspection for Inspection {
                     AgentsFilter::Roots(_) => {}
                     AgentsFilter::Children(parent, ..)
                     | AgentsFilter::StalledChildren(parent, _) => {
-                        if access.scope == InspectionScope::Caller {
-                            return Err(StoreError::AgentDenied);
-                        }
-                        access.authorize(&records, parent)?;
-                        records.agent(parent.into())?;
+                        access.children(&records, parent)?;
                     }
                 }
                 agents::scan(&records, query)
             })
             .await
+    }
+
+    async fn changes(
+        &self,
+        scope: AgentsScope,
+        after: CollectionRevision,
+    ) -> Result<AgentsUpdates, StoreError> {
+        let mut skipped = agents::Skipped {
+            through: after.0,
+            changes: 0,
+        };
+        let access = self.access;
+        loop {
+            let notified = self.store.listeners().listen(Topic::Agents);
+            let scope = scope.clone();
+            let flow = self
+                .store
+                .worker()
+                .call(move |worker| {
+                    let transaction = worker.database.begin_read()?;
+                    let records = Records(transaction.open_table(records::RECORDS)?);
+                    let current =
+                        agents::validate_revision(&records, Some(after)).map_err(|error| {
+                            match error {
+                                StoreError::InvalidRevision => {
+                                    StoreError::Conflict("invalid collection revision")
+                                }
+                                other => other,
+                            }
+                        })?;
+                    match scope {
+                        AgentsScope::Roots if access.scope != InspectionScope::All => {
+                            let summary = agents::summary(&records, access.caller.into())?;
+                            if !matches!(summary.kind, AgentKind::Root { .. }) {
+                                return Err(StoreError::AgentDenied);
+                            }
+                            if summary.version <= after {
+                                return Ok(ControlFlow::Continue(skipped));
+                            }
+                            return Ok(ControlFlow::Break(AgentsUpdates {
+                                revision: summary.version,
+                                agents: vec![summary],
+                                removed: Vec::new(),
+                            }));
+                        }
+                        AgentsScope::Roots => {}
+                        AgentsScope::Children(parent, _) => access.children(&records, parent)?,
+                    }
+                    agents::updates(&records, &scope, skipped, current)
+                })
+                .await?;
+            match flow {
+                ControlFlow::Break(update)
+                    if update.agents.is_empty() && update.removed.is_empty() =>
+                {
+                    skipped = agents::Skipped {
+                        through: update.revision.0,
+                        changes: 0,
+                    };
+                }
+                ControlFlow::Break(update) => return Ok(update),
+                ControlFlow::Continue(next) => {
+                    skipped = next;
+                    notified.await;
+                }
+            }
+        }
     }
 
     async fn inspect(&self, agent: AgentId) -> Result<AgentSnapshot, StoreError> {
@@ -174,6 +246,36 @@ impl AgentInspection for Inspection {
         from: Option<EventCursor>,
         direction: EventDirection,
     ) -> Result<Option<Event>, StoreError> {
+        self.read_event(agent, from, direction)
+            .await
+            .map(|(event, _)| event)
+    }
+
+    async fn wait_event(
+        &self,
+        agent: AgentId,
+        after: Option<EventCursor>,
+    ) -> Result<Option<Event>, StoreError> {
+        loop {
+            let notified = self.store.listeners().listen(Topic::Agent(agent.into()));
+            let (event, ended) = self
+                .read_event(agent, after, EventDirection::Forward)
+                .await?;
+            if event.is_some() || ended {
+                return Ok(event);
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Inspection {
+    async fn read_event(
+        &self,
+        agent: AgentId,
+        from: Option<EventCursor>,
+        direction: EventDirection,
+    ) -> Result<(Option<Event>, bool), StoreError> {
         let access = self.access;
         self.store
             .worker()
@@ -181,7 +283,15 @@ impl AgentInspection for Inspection {
                 let transaction = worker.database.begin_read()?;
                 let records = Records(transaction.open_table(records::RECORDS)?);
                 access.authorize(&records, agent)?;
-                records.agent(agent.into())?;
+                let summary = agents::summary(&records, agent.into())?;
+                let ended = !summary.interrupt_pending
+                    && matches!(
+                        summary.kind,
+                        AgentKind::Child {
+                            state: ChildState::Ended,
+                            ..
+                        }
+                    );
                 let query = EventQuery {
                     from,
                     direction,
@@ -189,9 +299,10 @@ impl AgentInspection for Inspection {
                     until: None,
                     since: None,
                 };
-                Ok(crate::queries::read_events(&records, agent.into(), &query)?
+                let event = crate::queries::read_events(&records, agent.into(), &query)?
                     .pop()
-                    .map(Into::into))
+                    .map(Into::into);
+                Ok((event, ended))
             })
             .await
     }

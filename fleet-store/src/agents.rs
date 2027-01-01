@@ -159,11 +159,11 @@ impl SummaryRecord {
 /// The progress of an update stream through changes outside its scope.
 #[cfg(feature = "queries")]
 #[derive(Debug, Clone, Copy)]
-struct Skipped {
+pub struct Skipped {
     /// Every change through this revision is outside the scope.
-    through: u128,
+    pub through: u128,
     /// How many changes were skipped since the stream's revision.
-    changes: usize,
+    pub changes: usize,
 }
 
 #[cfg(feature = "queries")]
@@ -342,7 +342,7 @@ const SKIPPED_CHANGES: usize = 256;
 /// Reads the first group in scope after the skipped changes. Returns an empty group at a
 /// revision boundary once enough changes were skipped, and the progress at the last change.
 #[cfg(feature = "queries")]
-fn updates<T: ReadableTable<&'static [u8], &'static [u8]>>(
+pub fn updates<T: ReadableTable<&'static [u8], &'static [u8]>>(
     records: &Records<T>,
     scope: &AgentsScope,
     mut skipped: Skipped,

@@ -19,6 +19,8 @@ interface inspection {
 
     /// Returns agents, next scan position and collection revision.
     agents: async func(query: scan) -> result<json-object, failure>;
+    /// Wait for a complete collection change group after a scan or change revision.
+    changes: async func(parent: option<agent-id>, revision: string) -> result<json-object, failure>;
     /// Returns state without configuration, credentials or conversation content.
     inspect: async func(agent: agent-id) -> result<json-object, failure>;
 
@@ -32,6 +34,12 @@ interface inspection {
         data: string,
         bytes: u64,
     }
+
+    /// Newest committed cursor, or none for an empty log.
+    latest: async func(agent: agent-id) -> result<option<string>, failure>;
+
+    /// Next committed event, waiting if needed. None means the child has ended.
+    wait-event: async func(agent: agent-id, after: option<string>, level: detail) -> result<option<entry>, failure>;
 
     /// Reads one event, excluding the given cursor. Opaque model data is never returned.
     event: async func(agent: agent-id, %from: option<string>, backward: bool, level: detail, offset: u64) -> result<option<entry>, failure>;

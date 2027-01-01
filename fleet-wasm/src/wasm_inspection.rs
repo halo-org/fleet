@@ -11,8 +11,8 @@ use core::{fmt, num::NonZeroUsize};
 use fleet_core::{AgentId, EventCursor, StallReason};
 use fleet_kit::{
     AgentInspection, AgentKind, AgentPosition, AgentSection, AgentSnapshot, AgentSummary,
-    AgentsErrorKind, AgentsFilter, AgentsPage, AgentsQuery, ChildFilter, ChildState,
-    EventDirection, InboxFilter, InboxState,
+    AgentsErrorKind, AgentsFilter, AgentsPage, AgentsQuery, AgentsScope, AgentsUpdates,
+    ChildFilter, ChildState, CollectionRevision, EventDirection, InboxFilter, InboxState,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -48,6 +48,16 @@ pub type Reader = Arc<dyn Read>;
 
 pub trait Read: Send + Sync {
     fn scan(&self, query: AgentsQuery) -> BoxFuture<'_, Result<AgentsPage, Failure>>;
+    fn updates(
+        &self,
+        scope: AgentsScope,
+        after: CollectionRevision,
+    ) -> BoxFuture<'_, Result<AgentsUpdates, Failure>>;
+    fn wait(
+        &self,
+        id: AgentId,
+        after: Option<EventCursor>,
+    ) -> BoxFuture<'_, Result<Option<fleet_core::Event>, Failure>>;
     fn snapshot(&self, id: AgentId) -> BoxFuture<'_, Result<AgentSnapshot, Failure>>;
     fn read(
         &self,
@@ -60,6 +70,28 @@ pub trait Read: Send + Sync {
 impl<I: AgentInspection + Send + Sync> Read for I {
     fn scan(&self, query: AgentsQuery) -> BoxFuture<'_, Result<AgentsPage, Failure>> {
         Box::pin(async move { self.agents(query).await.map_err(|source| error(&source)) })
+    }
+    fn updates(
+        &self,
+        scope: AgentsScope,
+        after: CollectionRevision,
+    ) -> BoxFuture<'_, Result<AgentsUpdates, Failure>> {
+        Box::pin(async move {
+            self.changes(scope, after)
+                .await
+                .map_err(|source| error(&source))
+        })
+    }
+    fn wait(
+        &self,
+        id: AgentId,
+        after: Option<EventCursor>,
+    ) -> BoxFuture<'_, Result<Option<fleet_core::Event>, Failure>> {
+        Box::pin(async move {
+            self.wait_event(id, after)
+                .await
+                .map_err(|source| error(&source))
+        })
     }
     fn snapshot(&self, id: AgentId) -> BoxFuture<'_, Result<AgentSnapshot, Failure>> {
         Box::pin(async move { self.inspect(id).await.map_err(|source| error(&source)) })
@@ -170,6 +202,26 @@ impl inspection::HostWithStore<WasmState> for HasSelf<WasmState> {
         )
     }
 
+    async fn changes(
+        store: &Accessor<WasmState, Self>,
+        parent: Option<types::AgentId>,
+        revision: String,
+    ) -> Result<String, Failure> {
+        let scope = parent.map_or(AgentsScope::Roots, |id| {
+            AgentsScope::Children(id.into(), None)
+        });
+        let after = revision
+            .parse()
+            .map(CollectionRevision)
+            .map_err(|_| Failure::Invalid("Invalid collection revision.".into()))?;
+        let changes = reader(store)?.updates(scope, after).await?;
+        bounded(&json!({
+            "revision": changes.revision.to_string(),
+            "agents": changes.agents.iter().map(summary).collect::<Vec<_>>(),
+            "removed": changes.removed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        }))
+    }
+
     async fn inspect(
         store: &Accessor<WasmState, Self>,
         agent: types::AgentId,
@@ -211,6 +263,30 @@ impl inspection::HostWithStore<WasmState> for HasSelf<WasmState> {
         bounded(&value)
     }
 
+    async fn latest(
+        store: &Accessor<WasmState, Self>,
+        agent: types::AgentId,
+    ) -> Result<Option<String>, Failure> {
+        Ok(reader(store)?
+            .snapshot(agent.into())
+            .await?
+            .latest
+            .map(|cursor| cursor.to_string()))
+    }
+
+    async fn wait_event(
+        store: &Accessor<WasmState, Self>,
+        agent: types::AgentId,
+        after: Option<String>,
+        level: Detail,
+    ) -> Result<Option<Entry>, Failure> {
+        let event = reader(store)?.wait(agent.into(), cursor(after)?).await?;
+        event
+            .as_ref()
+            .map(|item| event::entry(item, level, 0))
+            .transpose()
+    }
+
     async fn event(
         store: &Accessor<WasmState, Self>,
         agent: types::AgentId,
@@ -224,19 +300,22 @@ impl inspection::HostWithStore<WasmState> for HasSelf<WasmState> {
         } else {
             EventDirection::Forward
         };
-        let from = from
-            .map(|s| {
-                s.parse::<u128>()
-                    .map(Into::into)
-                    .map_err(|_| Failure::Invalid("Invalid event cursor.".into()))
-            })
-            .transpose()?;
+        let from = cursor(from)?;
         let event = reader(store)?.read(agent.into(), from, direction).await?;
         event
             .as_ref()
             .map(|item| event::entry(item, level, offset))
             .transpose()
     }
+}
+
+fn cursor(from: Option<String>) -> Result<Option<EventCursor>, Failure> {
+    from.map(|s| {
+        s.parse::<u128>()
+            .map(Into::into)
+            .map_err(|_| Failure::Invalid("Invalid event cursor.".into()))
+    })
+    .transpose()
 }
 
 fn too_large() -> Failure {

@@ -174,3 +174,153 @@ fn scripts_read_calls_and_outcomes_without_arguments_until_full_detail() {
         assert_eq!(full["events"][1]["content"][0]["text"], "execute");
     });
 }
+
+#[test]
+fn scripts_wait_for_scoped_changes_and_matching_history() {
+    run_config(inspection_config(), async |fleet, registry| {
+        grant(fleet, "inspect", json!({"inspection":"subtree"})).await;
+        put_coder(
+            fleet,
+            &[
+                ("spawn_agent", "agents:spawn_agent"),
+                ("list_agents", "inspect:list_agents"),
+                ("read_agent", "inspect:read_agent"),
+            ],
+        )
+        .await;
+        let code = r"
+            const {revision}=await tools.list_agents({parent:'1'});
+            const changes=tools.list_agents({parent:'1',revision,wait:true});
+            const spawn=tools.spawn_agent({task:'a',role:'helper',prompt:JSON.stringify({refusal:'No.'})});
+            const {agents:[{id}]}=await changes;
+            await spawn;
+            const page=await tools.read_agent({agent:id,types:['turn_end'],reasons:['refused'],wait:true});
+            return [id,page.events[0].reason,page.next];
+        ";
+        let outputs = run_code(fleet, &[code]).await;
+        let result: Value =
+            serde_json::from_str(outputs[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result[1], "refused");
+        assert_eq!(result[2], "1");
+        let end = inspect(
+            registry,
+            "read_agent",
+            json!({"agent":result[0],"after":result[2],"wait":true}),
+        )
+        .await;
+        assert_eq!(end["ended"], true);
+        assert_eq!(end["events"], json!([]));
+        for (tool, input) in [
+            ("inspect:read_agent", json!({"wait":true,"before":"1"})),
+            (
+                "inspect:list_agents",
+                json!({"wait":true,"state":"pending","revision":"0"}),
+            ),
+            (
+                "inspect:list_agents",
+                json!({"wait":true,"revision":"99999"}),
+            ),
+        ] {
+            assert!(
+                execute(registry, tool, false, input)
+                    .await
+                    .unwrap()
+                    .is_error
+            );
+        }
+    });
+}
+
+#[test]
+fn now_uses_the_saved_boundary_after_restart() {
+    use fleet_core::{ModelProvenance, ModelRefusal, RuntimeStore as _};
+    runtime().block_on(async {
+        let dir = temporary_directory();
+        for restarted in [false, true] {
+            let _permit = fleet_permit().await;
+            let store = Store::open(dir.join("fleet.db")).unwrap();
+            let (fleet, providers) = open_store(inspection_config(), &directory(), store.clone())
+                .await
+                .unwrap();
+            grant(&fleet, "inspect", json!({"inspection": "all"})).await;
+            if restarted {
+                let msg = message(2, &json!({"refusal": "Later"}));
+                let (status, _) = call(&fleet, "POST", "/agents/2/messages", Some(&msg)).await;
+                assert_eq!(status, StatusCode::CREATED);
+                store
+                    .consume_messages(2.into(), Some(1.into()), true)
+                    .await
+                    .unwrap();
+                let refusal = ModelRefusal {
+                    message: "Later".into(),
+                    provenance: ModelProvenance {
+                        provider_id: "test".into(),
+                        model_id: "test".into(),
+                    },
+                    usage: None,
+                };
+                store
+                    .append_model_refusal(2.into(), 2.into(), &refusal)
+                    .await
+                    .unwrap();
+            }
+            let registry = providers.registry();
+            let test = async {
+                if restarted {
+                    fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+                    let history = events(&fleet, "1").await;
+                    let output = &history[2]["output"]["content"][0]["text"];
+                    let page: Value = serde_json::from_str(output.as_str().unwrap()).unwrap();
+                    assert_eq!(page["events"][0]["refusal"]["text"], "Later");
+                    assert_eq!(page["next"], "3");
+                } else {
+                    start_future_wait(&fleet, &store).await;
+                }
+                fleet.shutdown();
+            };
+            let run = fleet.run(registry, registry, registry);
+            tokio::time::timeout(Duration::from_secs(60), future::join(run, test))
+                .await
+                .unwrap();
+            providers.shutdown().await;
+        }
+        fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+async fn start_future_wait(fleet: &Fleet, store: &Store) {
+    let role = json!({
+        "model": {"name": "sandbox:scripted"},
+        "tools": {"read_agent": {"name": "inspect:read_agent"}}
+    });
+    let (status, _) = put(fleet, "/roles/reader", None, &role).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let worker = json!({
+        "id": "2", "role": "assistant", "message": message(1,&json!({"refusal":"Earlier"}))
+    });
+    let (status, _) = call(fleet, "POST", "/agents", Some(&worker)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    fleet.wait_for_turn_end(2.into(), 1.into()).await.unwrap();
+    let script = json!({"tool_calls":[{
+        "tool": "read_agent",
+        "input": {"agent": "2", "wait": true, "after": "now", "reasons": ["refused"]}
+    }]});
+    let reader = json!({"id": "1", "role": "reader", "message": message(1,&script)});
+    let (status, _) = call(fleet, "POST", "/agents", Some(&reader)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    loop {
+        let history = events(fleet, "1").await;
+        if let Some(id) = history
+            .get(1)
+            .and_then(|event| event["output"][0]["id"].as_str())
+            && store
+                .tool_checkpoint(1.into(), &id.into())
+                .await
+                .unwrap()
+                .is_some()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+}
