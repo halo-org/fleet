@@ -30,6 +30,9 @@ struct List {
     role: Option<String>,
     position: Option<String>,
     limit: Option<u32>,
+    #[serde(default)]
+    wait: bool,
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,14 +66,35 @@ async fn run(context: ToolContext, input: &str) -> Result<ToolOutput, Failure> {
     let (structured, limit) = match context.tool.name.as_str() {
         "list_agents" => {
             let query: List = parse(input)?;
-            let page = inspection::agents(Scan {
-                parent: query.parent.as_deref().map(id).transpose()?,
-                role: query.role,
-                state: query.state,
-                position: query.position,
-                limit: query.limit.unwrap_or(20),
-            })
-            .await?;
+            let parent = query.parent.as_deref().map(id).transpose()?;
+            let page = if query.wait {
+                if query.role.is_some()
+                    || query.state.is_some()
+                    || query.position.is_some()
+                    || query.limit.is_some()
+                {
+                    return Err(Failure::Invalid(
+                        "Use filters, position and limit only for scans.".into(),
+                    ));
+                }
+                let revision = query.revision.ok_or_else(|| {
+                    Failure::Invalid("Pass a collection revision to wait for changes.".into())
+                })?;
+                crate::decimal(&revision)?;
+                inspection::changes(parent, revision).await?
+            } else {
+                if query.revision.is_some() {
+                    return Err(Failure::Invalid("Use revision only with wait.".into()));
+                }
+                inspection::agents(Scan {
+                    parent,
+                    role: query.role,
+                    state: query.state,
+                    position: query.position,
+                    limit: query.limit.unwrap_or(20),
+                })
+                .await?
+            };
             (page, MAX_BYTES)
         }
         "inspect_agent" => {
@@ -118,12 +142,14 @@ impl Guest for Inspect {
             tool(
                 "list_agents",
                 "List agents",
-                "Scan roots or the children of parent. Pass next as position until null, even on empty pages.",
+                "Scan roots or the children of parent. Pass next as position until null, even on empty pages. With wait and revision instead, return the next unfiltered change group for the same parent.",
                 &json!({
                     "parent": {"type": "string"},
                     "state": {"enum": ["pending", "busy", "snoozed", "settled", "idle", "working", "ended"]},
                     "role": {"type": "string"},
                     "position": {"type": "string"},
+                    "wait": {"type": "boolean"},
+                    "revision": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100}
                 }),
             ),
@@ -136,7 +162,7 @@ impl Guest for Inspect {
             tool(
                 "read_agent",
                 "Read agent history",
-                "Read committed events forward after or backward before an exclusive cursor. Continue with next while more. For oversized events pass chunk.cursor as event and chunk.next_offset as offset with the same detail.",
+                "Read committed events forward after or backward before an exclusive cursor. With wait, wait forward for a match or ended. Use after: now for future only. Continue with next while more. For oversized events pass chunk.cursor as event and chunk.next_offset as offset with the same detail.",
                 &history::schema(&agent),
             ),
         ];
