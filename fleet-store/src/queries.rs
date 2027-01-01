@@ -218,49 +218,7 @@ impl Queries for Store {
         query: EventQuery,
     ) -> Result<QueryResponse<EventsPage>, StoreError> {
         self.query(agent_id, query.since, move |records, agent| {
-            let (lower, upper) = match query.direction {
-                EventDirection::Forward => (query.from, query.until),
-                EventDirection::Backward => (query.until, query.from),
-            };
-            let prefix = records::key(records::EVENT, agent.agent.id, &[]);
-            let start = if let Some(lower) = lower {
-                let Some(next) = u128::from(lower).checked_add(1) else {
-                    return Ok(EventsPage::default());
-                };
-                records::key(records::EVENT, agent.agent.id, &next.to_be_bytes())
-            } else {
-                prefix.clone()
-            };
-            let end = upper.map_or_else(
-                || records::prefix_end(&prefix),
-                |upper| {
-                    records::key(
-                        records::EVENT,
-                        agent.agent.id,
-                        &u128::from(upper).to_be_bytes(),
-                    )
-                },
-            );
-            if start >= end {
-                return Ok(EventsPage::default());
-            }
-            let events = records
-                .range::<records::EventRecord>(&start, &end)?
-                .filter_map(|record| match record {
-                    Ok(record)
-                        if query
-                            .since
-                            .is_none_or(|since| record.revision > since.into()) =>
-                    {
-                        Some(Ok(record.event))
-                    }
-                    Ok(_) => None,
-                    Err(error) => Some(Err(error)),
-                });
-            let events: Vec<_> = match query.direction {
-                EventDirection::Forward => events.take(query.limit.get()).collect::<Result<_, _>>(),
-                EventDirection::Backward => events.rev().take(query.limit.get()).collect(),
-            }?;
+            let events = read_events(&records, agent.agent.id, &query)?;
             Ok(EventsPage {
                 subagents: subagents(&records, agent.agent.id, &events)?,
                 events: events
@@ -420,6 +378,51 @@ impl Store {
             })
             .await
     }
+}
+
+pub fn read_events(
+    records: &ReadRecords,
+    id: u128,
+    query: &EventQuery,
+) -> Result<Vec<data::Event>, StoreError> {
+    let (lower, upper) = match query.direction {
+        EventDirection::Forward => (query.from, query.until),
+        EventDirection::Backward => (query.until, query.from),
+    };
+    let prefix = records::key(records::EVENT, id, &[]);
+    let start = if let Some(lower) = lower {
+        let Some(next) = u128::from(lower).checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        records::key(records::EVENT, id, &next.to_be_bytes())
+    } else {
+        prefix.clone()
+    };
+    let end = upper.map_or_else(
+        || records::prefix_end(&prefix),
+        |upper| records::key(records::EVENT, id, &u128::from(upper).to_be_bytes()),
+    );
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let events = records
+        .range::<records::EventRecord>(&start, &end)?
+        .filter_map(|record| match record {
+            Ok(record)
+                if query
+                    .since
+                    .is_none_or(|since| record.revision > since.into()) =>
+            {
+                Some(Ok(record.event))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        });
+    let events: Vec<_> = match query.direction {
+        EventDirection::Forward => events.take(query.limit.get()).collect::<Result<_, _>>(),
+        EventDirection::Backward => events.rev().take(query.limit.get()).collect(),
+    }?;
+    Ok(events)
 }
 
 fn changes_since(

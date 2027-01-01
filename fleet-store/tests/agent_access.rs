@@ -10,6 +10,9 @@ mod databases;
 #[path = "agent_access/tasks.rs"]
 mod tasks;
 
+#[path = "agent_access/inspection.rs"]
+mod inspection;
+
 use core::{
     assert_matches,
     num::NonZeroUsize,

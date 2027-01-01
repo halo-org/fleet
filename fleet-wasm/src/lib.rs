@@ -117,6 +117,7 @@ mod wasm_credentials;
 mod wasm_databases;
 mod wasm_error;
 mod wasm_http;
+mod wasm_inspection;
 mod wasm_models;
 mod wasm_plugin_registry;
 mod wasm_process;
@@ -149,6 +150,7 @@ pub use self::{
     wasm_databases::{DatabaseOperation, WasmDatabases},
     wasm_error::WasmError,
     wasm_http::WasmOrigin,
+    wasm_inspection::WasmInspection,
     wasm_plugin_registry::WasmPluginRegistry,
     wasm_process::{WasmCommand, WasmProcessAccess},
     wasm_registry::{WasmProvider, WasmRegistry},

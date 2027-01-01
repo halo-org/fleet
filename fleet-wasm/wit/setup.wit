@@ -96,6 +96,8 @@ interface setup {
         agents: bool,
         /// Whether tools need to publish and message named children. Requires agents.
         agent-tasks: bool,
+        /// Whether tools need read-only agent inspection.
+        inspection: bool,
         /// Whether tool calls need to read or interrupt their agent's tool calls.
         tool-calls: bool,
         /// Whether tool calls need access to the tools of their agent's role.

@@ -18,5 +18,5 @@ fleet-core.workspace = true
 fleet-models.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "std"] }
 wit-bindgen = { workspace = true, features = ["async", "async-spawn", "macros", "realloc", "std"] }

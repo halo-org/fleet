@@ -118,6 +118,8 @@ pub struct ProviderCapabilities {
     agents: bool,
     #[serde(default)]
     agent_tasks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspection: Option<fleet_kit::InspectionScope>,
     #[serde(default)]
     tool_calls: bool,
     #[serde(default)]
@@ -208,6 +210,8 @@ pub struct ProviderRequirements {
     skills: SkillCapability,
     agents: bool,
     agent_tasks: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection: Option<fleet_kit::InspectionScope>,
     tool_calls: bool,
     tool_access: bool,
     registry: RegistryCapability,
@@ -705,6 +709,10 @@ pub fn capabilities_for(
         agents: capabilities
             .agents
             .then(|| agents(fleet, registry, nested_calls, capabilities.agent_tasks)),
+        inspection: capabilities.inspection.map(|scope| {
+            let store = fleet.blob_store().clone();
+            fleet_wasm::WasmInspection::new(move |agent| store.inspection(agent, scope))
+        }),
         tool_calls: Some(if capabilities.tool_calls {
             tool_calls(fleet, registry, nested_calls)
         } else {
@@ -800,6 +808,9 @@ impl ProviderRequirements {
             },
             agents: requirements.agents,
             agent_tasks: requirements.agent_tasks,
+            inspection: requirements
+                .inspection
+                .then_some(fleet_kit::InspectionScope::Caller),
             tool_calls: requirements.tool_calls,
             tool_access: requirements.tool_access,
             registry: match requirements.registry {

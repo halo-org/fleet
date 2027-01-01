@@ -41,6 +41,8 @@ pub struct WasmCapabilities {
     pub workspace_access: Option<WasmWorkspaceAccess>,
     /// Agents available within tool calls and workspace resolution.
     pub agents: Option<WasmAgents>,
+    /// Read-only inspection within tool calls.
+    pub inspection: Option<crate::WasmInspection>,
     /// Access to the calling agent's own tool calls, available within tool calls.
     ///
     /// Access restricted to binding handles and signaling detach timers is not a grant.
@@ -65,6 +67,7 @@ pub enum WasmCapability {
     Skills,
     WorkspaceAccess,
     Agents,
+    Inspection,
     ToolCalls,
     ToolAccess,
     Registry,
@@ -102,6 +105,7 @@ impl WasmCapabilities {
                 self.workspace_access.is_some() || self.workspace.is_some()
             }
             WasmCapability::Agents => self.agents.is_some(),
+            WasmCapability::Inspection => self.inspection.is_some(),
             WasmCapability::ToolCalls => match &self.tool_calls {
                 Some(tool_calls) => tool_calls.grants(),
                 None => false,
@@ -135,7 +139,7 @@ impl WasmCapabilities {
 }
 
 impl WasmCapability {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Blobs,
         Self::Databases,
         Self::Workers,
@@ -145,6 +149,7 @@ impl WasmCapability {
         Self::Skills,
         Self::WorkspaceAccess,
         Self::Agents,
+        Self::Inspection,
         Self::ToolCalls,
         Self::ToolAccess,
         Self::Registry,
@@ -167,6 +172,7 @@ impl fmt::Display for WasmCapability {
             Self::Skills => "skills",
             Self::WorkspaceAccess => "workspace access",
             Self::Agents => "agents",
+            Self::Inspection => "inspection",
             Self::ToolCalls => "tool calls",
             Self::ToolAccess => "tool access",
             Self::Registry => "registry",

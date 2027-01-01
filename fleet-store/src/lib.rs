@@ -74,6 +74,8 @@ mod database_records;
 #[cfg(feature = "databases")]
 mod databases;
 mod deletion;
+#[cfg(feature = "subagents")]
+mod inspection;
 mod listeners;
 mod message_index;
 mod messages;
@@ -120,6 +122,8 @@ pub use self::agent_access::{AgentAccess, AgentDelivery, AgentTaskAccess};
 pub use self::blobs::{AgentBlobs, MAX_BLOB_BYTES, MAX_UPLOAD_CHUNK_BYTES, Upload};
 #[cfg(feature = "databases")]
 pub use self::databases::{DatabaseRequest, DatabaseResult};
+#[cfg(feature = "subagents")]
+pub use self::inspection::Inspection;
 #[cfg(feature = "queries")]
 pub use self::message_index::MessageAuthor;
 #[cfg(feature = "notifications")]

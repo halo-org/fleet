@@ -25,6 +25,7 @@ pub struct WasmEnvironment {
     pub process: Arc<WasmProcessAccess>,
     pub credentials: Option<WasmCredentials>,
     pub agents: Option<WasmAgents>,
+    pub inspection: Option<crate::WasmInspection>,
     pub workspace_access: Option<WasmWorkspaceAccess>,
     pub tool_calls: Option<WasmToolCalls>,
     pub tool_access: Option<WasmToolAccess>,
@@ -32,6 +33,7 @@ pub struct WasmEnvironment {
 }
 
 pub struct WasmState {
+    inspection: Option<crate::wasm_inspection::Reader>,
     database: Option<crate::wasm_databases::DatabaseCall>,
     checkpoint: Option<crate::wasm_call_state::Checkpoint>,
     agents: Option<WasmAgents>,
@@ -66,6 +68,7 @@ impl WasmState {
             process,
             credentials,
             agents,
+            inspection: _,
             workspace_access,
             tool_calls,
             tool_access,
@@ -79,6 +82,7 @@ impl WasmState {
 
         Self {
             database: None,
+            inspection: None,
             checkpoint: None,
             agents,
             workspace_access,
@@ -125,6 +129,14 @@ impl WasmState {
 
     pub const fn database(&mut self) -> &mut Option<crate::wasm_databases::DatabaseCall> {
         &mut self.database
+    }
+
+    pub fn inspection(&self) -> Option<crate::wasm_inspection::Reader> {
+        self.inspection.clone()
+    }
+
+    pub fn set_inspection(&mut self, reader: Option<crate::wasm_inspection::Reader>) {
+        self.inspection = reader;
     }
 
     pub fn agents(&self) -> Option<WasmAgents> {

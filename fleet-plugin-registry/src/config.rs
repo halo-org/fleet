@@ -57,6 +57,7 @@ fn requirements(config: &str) -> Result<RequiredAccess, String> {
         skills: SkillAccess::None,
         agents: false,
         agent_tasks: false,
+        inspection: false,
         tool_calls: false,
         tool_access: false,
         registry: RegistryAccess::Write,

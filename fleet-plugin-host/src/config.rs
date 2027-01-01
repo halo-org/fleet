@@ -88,6 +88,7 @@ fn requirements() -> RequiredAccess {
         skills: SkillAccess::None,
         agents: false,
         agent_tasks: false,
+        inspection: false,
         tool_calls: false,
         tool_access: false,
         registry: RegistryAccess::None,
