@@ -1,5 +1,7 @@
 use super::*;
 
+mod peers;
+
 #[test]
 fn a_script_and_its_children_coordinate_through_sql_alone() {
     swarm(2);
