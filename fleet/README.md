@@ -1555,9 +1555,10 @@ can distinguish same-turn steering from a new request after an interruption, eve
 tool result is identical.
 
 A turn end has `type: "turn_end"` and a `reason` of `completed`, `tool_requested`,
-`interrupted` or `refused`. A [tool request](#tool-calls) can complete a turn without a
-final model response. Its result immediately precedes the boundary. It produces no
-notification. Neither kind of completion stops outstanding background tasks.
+`interrupted` or `refused`. `tool_requested` occurs only in older histories, immediately
+after the result of a tool that ended the turn without a final model response. Fleet still
+reads and replays those boundaries, including in compactions. Completing a turn does not
+stop outstanding background tasks.
 
 When a provider explicitly declines generation, Fleet records the refusal instead of a model
 response. It discards the preview and runs no tool calls from that generation. A refusal does
@@ -1579,9 +1580,8 @@ Summaries, older compactions and reduced history need not contain every boundary
 does not infer missing boundaries. Providers that depend on them should preserve the
 suffix they need when compacting.
 
-Rebuild the host and plugins together for the updated `turn-end` variant and `tool-calls`
-interface. Existing records remain readable. Older readers may not understand new turn
-ends in events or compactions.
+See [tool calls](#tool-calls) for the host and plugin upgrade. The `turn-end` variant is
+unchanged.
 
 ## Message index
 
@@ -1673,7 +1673,8 @@ change when the queue is reordered, so order messages by them rather than counti
 
 Steering messages are consumed together at the soonest point, in queue order. Otherwise the next
 turn takes the first queued message. [Messages from a tool call](#messages-from-tool-calls) can
-also be consumed with its result. A queued message from a client is placed after the last
+also be accepted by a foreground wait or consumed with their producer's result.
+A queued message from a client is placed after the last
 pending queued message from a client and before the queued messages from tool calls that follow
 it, so what a person queues comes before what tool calls queue. Other messages, including steering
 messages and those from tool calls, go at the end of the queue. Placing a message before others
@@ -1783,7 +1784,8 @@ calling agent's own ID queues a message that comes from the driving call, with t
 queued messages, and wakes the agent as any pending message does, so an idle agent starts a turn
 for it. Retrying `send` with the same key returns the same message ID without sending it again.
 
-While the call runs, its messages follow the usual [queue rules](#pending-messages). When Fleet
+While the call runs, its messages follow the usual [queue rules](#pending-messages) unless
+a [foreground wait](#tool-calls) explicitly accepts one in the current turn. When Fleet
 records the call's final result, it consumes all messages still pending from that call on its own
 agent. Their input events come in current queue order immediately before the result, in the same
 transaction. They can pass other messages and need no turns of their own. This holds on success,
@@ -1803,13 +1805,13 @@ or adds to its pending messages is up to the tool.
 `consumed` waits for a message this driving call sent to its own agent. It returns `true` once
 committed as input, without waiting for a response or turn end, or `false` if withdrawn. Unknown
 IDs and other senders' messages both return `access-denied`. So do messages that left the queue
-before the store retained their sender. A foreground call waiting on pending input blocks the
-turn that must finish before the agent can take the input. This returns `conflict`, even if a
-concurrent withdrawal could release it. If a foreground task wait blocks consumption instead,
+before the store retained their sender. A foreground call cannot wait for its pending input
+to be consumed. This returns `conflict`, even if a concurrent withdrawal or acceptance
+could release it. If a foreground task wait blocks consumption instead,
 Fleet refuses that wait so the producer can continue. See [tool calls](#tool-calls).
 
-Neither sending a message from a tool call nor consuming it with the result wakes a stalled agent
-or clears its [stall](#stalled-agents). Access closes once the driving call is absent, resolved or
+Sending or consuming a tool message does not wake a stalled agent or clear its
+[stall](#stalled-agents). Access closes once the driving call is absent, resolved or
 being interrupted. New operations and pending `consumed` waits then return `scope-closed`, even
 if Fleet consumes the message with the result. Closing a [subagent](#subagents) still withdraws
 its pending input. A tool called through [tool access](#tool-access) sends messages as the
@@ -1921,25 +1923,18 @@ excluded from the pending list but its handles still resolve to it. Access close
 driving call is absent, resolved or being interrupted. Any tool call can use `bind` and
 `detaching`. All other operations require approval.
 
-A granted plugin can request a silent end to the turn with `request-turn-end(key)`.
-It receives an opaque string ID, not a guarantee. The [tasks plugin](../fleet-plugin-tasks)
-exposes this as an ordinary tool. Keys are local to an invocation, including the entire
-path of tool access keys and generations. Repeating a key returns its original ID, even
-if withdrawn. Any granted invocation within that driving call can `withdraw-turn-end(id)`
-repeatedly. Unknown IDs and new requests beyond 256 distinct keys per driving call
-return `conflict`. Resolution deletes the IDs and receipts.
+**Upgrade the host and plugins together.** The `tool-calls` WIT interface replaces
+`request-turn-end` and `withdraw-turn-end` with `accept-message`. Rebuild importers
+(`tasks`, `agents`, `codemode`, `mcp`, `tools` and any custom plugins) against this WIT.
+`cargo plugins` builds the bundled plugins. Review existing `tool_calls` grants: a granted
+foreground tool can now accept queued tool input. No new grant is required.
 
-Driving call edits survive retries and suspension. Nested calls contribute edits to their
-parent only when their first stored output succeeds. Checkpointing saves local edits with
-the invocation's state. Repeat uncheckpointed local operations on retry. Successful child
-edits survive forgetting the child's receipt, but a failed parent still propagates nothing.
-
-With any request left, Fleet commits `tool_requested` together with a successful result
-only for the sole unresolved blocking call, without an interruption or pending steering.
-After consuming the call's own pending messages, the latest event must still be the model
-response that made the call. Parallel blocking calls therefore never qualify. Async and
-detached calls cannot end the turn. Their outstanding work is fine, but a committed result
-is an intervening event. Unrelated queued messages wait for the next turn as usual.
+Before switching, drain or interrupt calls using the removed tools and remove
+`tasks:yield`, `tasks:withdraw_yield` and `tasks:turns` from roles, scripts and prompts.
+Replace the plugin files and update any pins. `tasks:default` still provides `wait` and
+`cancel`. No database migration is needed. Old pending turn requests and nested edits
+are ignored and their records are removed with the driving call. A tool result no longer
+ends a turn. This does not change a model provider's `yield` or continuation.
 
 Task handles let a model name its tool calls. A call binds a handle to itself with `bind`, such
 as a name from its input or an ID it receives from a service. Fleet stores the binding with the
@@ -1983,22 +1978,34 @@ with the same call. A completed handle stays completed,
 even when a later call reuses it, unless a call in the context binds it. A change to the role or
 tools can still leave it out while an unbound call declares it. Waits on these conditions do not
 depend on timing. Waiting for input suits synchronous waits: a steering message is consumed once
-the wait returns, while queued messages wait for the turn to end unless consumed with a tool
-result. For calls made before this version of Fleet, messages consumed before upgrading are not
-counted.
+the wait returns. The queued count includes clients and does not by itself indicate a tool
+message.
 
 To wait for tasks, use `wait` with the revision and pending call IDs from `state`, then read
 `state` again on wake. Pass `all` if every call must finish or `any` if one is enough. A name
 left out until a call binds is still a possible escape for `any`: wait for a revision with
 `state` instead. State reads and cancellation do not declare task dependencies.
 
+To also accept a queued tool message, check steering and the task condition first. If neither
+is ready, call `accept-message` with the same revision before waiting. On `false`, wait for
+a revision newer than that snapshot as usual, including if it already changed. On `true`,
+one such input has been committed since the response that made the driving call. If none
+had been committed, Fleet took the first queued tool message in current queue order,
+skipping clients. An edit, withdrawal or producer flush that changes the revision wins
+over a stale acceptance. Acceptance does not end the turn or return message contents.
+
+The driving call must still be blocking, without a detach timer. Otherwise acceptance
+returns `conflict`. Nested calls share that eligibility and baseline. Parallel waits from
+the same response and retries observe the same input rather than draining the queue.
+Return control to the model to see the message and establish a fresh baseline. The
+[tasks plugin](../fleet-plugin-tasks#accepting-messages) exposes this as `messages: true`.
+
 Fleet tracks live `wait` and `consumed` operations by outermost driving call within one agent.
 A task wait can return `conflict` for a dependency cycle even without a revision change. A
 provider that will detach on an independent timer signals `detaching` before starting waits
 on each attempt. This counts as an escape for consumption even before the detach commits.
 It does not detach the call or allow it to wait for its own result. Nested signals are ignored.
-The graph is not persisted. Rebuild providers importing `tool-calls` with the new WIT and
-update the host and plugins together.
+The graph is not persisted.
 
 Bindings survive restarts and do not change with the agent's role or its tools. Calls made before
 this version of Fleet lose the handles their tools declared. Finished calls keep none, and running
@@ -2364,7 +2371,7 @@ deletion before switching over.
 ## Notifications
 
 Fleet sends a Web Push notification to every registered device when a model completes a
-top-level turn with no queued messages. Tool-requested, interrupted and refused turns,
+top-level turn with no queued messages. Interrupted and refused turns,
 snooze expiry and restoring an agent do not notify.
 The payload is a [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message)
 message such as

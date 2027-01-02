@@ -448,7 +448,7 @@ Unsupported attachments still stall.
   before a follow-up, including across worker restarts. A verified
   [prompt edit or tool addition](#editing-the-system-prompt-or-tools-between-turns) can fork
   instead. Queued messages wait for Fleet to consume them.
-- **Tool requested:** Fleet ends the turn without running agy. On the next
+- **Tool requested (historical):** Fleet ended the turn without running agy. On the next
   inference, answer the matching held callback with the committed result and
   an explicit turn boundary. New client text uses live steering. Tool notices
   remain untrusted data. A verified [lost callback](#lost-fleet-callbacks) can
@@ -879,7 +879,7 @@ before sending a new request. Preserve the journal and delivery receipt.
    Reject duplicate native IDs in the loaded history or running job, and an
    immediate retry of the lost tool with identical arguments even with a new
    ID. Hooks can fail open; this gates Fleet effects, not native inference.
-   A legitimate identical poll or `tools.yield()` script can stall. For a
+   A legitimate identical poll can stall. For a
    lost tool-ended callback the correction explicitly closes the earlier
    turn and separates the wakeup. Respond to the new input instead of
    rerunning that script. Do not disguise a retry by rewriting it. Different

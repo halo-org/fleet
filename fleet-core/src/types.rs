@@ -689,7 +689,7 @@ pub struct Compaction {
 pub enum TurnEnd {
     /// The agent finished responding.
     Completed,
-    /// A tool finished the turn. Its result immediately precedes this event.
+    /// A tool finished the turn in an older history. Its result precedes this event.
     ToolRequested,
     /// The turn was interrupted.
     Interrupted,

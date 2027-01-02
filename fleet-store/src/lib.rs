@@ -42,16 +42,16 @@
 //!
 //! The `notifications` feature claims notifications and stores the devices that receive them.
 //! With all feature sets, a model completing a top-level turn with no queued messages records a
-//! notification in the same transaction. Tool-requested completions do not.
+//! notification in the same transaction.
 //!
 //! The `subagents` feature provides scoped `fleet_kit::Agents` access. Hosts must run
 //! `Store::reconcile_agent_scopes` on startup and after `Store::agent_scopes_changed` to stop
 //! execution whose driving call has ended. The separate `AgentTaskAccess` grant allows calls to
 //! publish and message named children. Scope records are preserved with all feature sets.
 //!
-//! The `tool-calls` feature provides `ToolCallAccess`, which binds task handles, reads the state
-//! of an agent's own tool calls and interrupts them for `fleet_kit::ToolCalls`, and
-//! `Store::task_handles`, which reads the handles bound to calls. Consumed message counts are
+//! The `tool-calls` feature provides `ToolCallAccess` for `fleet_kit::ToolCalls`. It binds task
+//! handles, reads and interrupts the agent's calls and accepts queued tool input in foreground
+//! calls. `Store::task_handles` reads the handles bound to calls. Consumed message counts are
 //! recorded, and task handles preserved, with all feature sets.
 //!
 //! The `tool-access` feature provides `ToolAccessScope`, the receipts and state of tool calls made
@@ -105,7 +105,6 @@ mod tool_access;
 mod tool_access_records;
 #[cfg(feature = "tool-calls")]
 mod tool_call_access;
-mod turn_end;
 #[cfg(feature = "usage")]
 mod usage;
 mod usage_records;

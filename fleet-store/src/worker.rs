@@ -251,13 +251,11 @@ pub fn append_tool_result(
     if call.resolved_at.is_some() {
         return Err(StoreError::Conflict("tool call is already resolved"));
     }
-    let mut steering = false;
     if agent.pending_messages != 0 {
         let mut messages = Vec::new();
         for record in crate::messages::queue(records, agent.agent.id)? {
             let record = record?;
             let message = record.message.as_ref().expect("queued message is pending");
-            steering |= message.mode == data::MessageMode::Steer;
             if matches!(&message.origin, data::MessageOrigin::ToolCall(id) if id == &result.call_id)
             {
                 messages.push(record);
@@ -268,22 +266,7 @@ pub fn append_tool_result(
         }
     }
     let call_id = result.call_id.clone();
-    let ends_turn = !result.output.is_error
-        && !agent.interrupts_tool_call(&call)
-        && !call.is_async()
-        && agent.synchronous_tool_calls == 1
-        && agent.latest_event == Some(call.created_at)
-        && !steering
-        && records
-            .get::<crate::turn_end::Requests>(&crate::turn_end::key(agent.agent.id, &call_id)?)?
-            .is_some_and(|requests| requests.active());
     let cursor = records.append_event(agent, data::EventPayload::ToolResult(result))?;
-    if ends_turn {
-        records.append_event(
-            agent,
-            data::EventPayload::TurnEnd(data::TurnEnd::ToolRequested),
-        )?;
-    }
     call.resolved_at = Some(cursor);
     records.change(
         agent.agent.id,

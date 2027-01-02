@@ -1,4 +1,4 @@
-//! WebAssembly tools for task coordination and turn completion.
+//! WebAssembly tools that wait for and cancel an agent's tasks.
 
 mod bindings;
 
@@ -30,7 +30,10 @@ enum Error {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaitInput {
+    #[serde(default)]
     tasks: BTreeSet<String>,
+    #[serde(default)]
+    messages: bool,
     #[serde(default)]
     until: Until,
 }
@@ -49,25 +52,25 @@ struct CancelInput {
     tasks: BTreeSet<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WithdrawInput {
-    id: String,
-}
-
 impl Guest for Tasks {
     #[expect(clippy::unused_async_trait_impl, reason = "matches the WIT export")]
     async fn list_tools() -> Result<ToolList, ToolsError> {
-        let mut tools = vec![
+        let tools = vec![
             metadata(
                 "wait",
-                "Wait for tasks",
-                "Waits until the named tasks finish or a steering message arrives. Each task's \
-                 result arrives as its own tool result. A wait that would create a dependency \
-                 cycle, including waiting on your own call, returns an error.",
-                &["tasks"],
+                "Wait for tasks or a message",
+                "Name tasks to wait for, set messages to true, or both. Steering always wakes \
+                 the wait. Queued client input never does. Task results arrive separately. \
+                 Dependency cycles return an error.",
+                &[],
                 &json!({
-                    "tasks": tasks_schema(),
+                    "tasks": tasks_schema(0),
+                    "messages": {
+                        "type": "boolean",
+                        "description": "Also wake on one queued message from this agent's tools. \
+                                        Foreground only. The message goes to the model as input, \
+                                        not to the script. Waits in one outer call share this wake.",
+                    },
                     "until": {
                         "type": "string",
                         "enum": ["all", "any"],
@@ -82,31 +85,12 @@ impl Guest for Tasks {
                 "Interrupts the named tasks and waits until they stop.",
                 &["tasks"],
                 &json!({
-                    "tasks": tasks_schema(),
+                    "tasks": tasks_schema(1),
                 }),
             ),
         ];
-        let turns = [
-            metadata(
-                "yield",
-                "Yield the turn",
-                "Request a silent end to this turn when the enclosing foreground call succeeds. \
-                 Returns a request ID. Execution continues. New activity can require another response.",
-                &[],
-                &json!({}),
-            ),
-            metadata(
-                "withdraw_yield",
-                "Withdraw a yield",
-                "Withdraw one yield by ID during the same enclosing call.",
-                &["id"],
-                &json!({ "id": { "type": "string" } }),
-            ),
-        ];
-        let toolkits = vec![toolkit("default", &tools), toolkit("turns", &turns)];
-        tools.extend(turns);
         Ok(ToolList {
-            toolkits,
+            toolkits: vec![toolkit("default", &tools)],
             tools,
             max_age: MaxAge::UntilReplaced,
         })
@@ -122,8 +106,6 @@ impl Guest for Tasks {
             let result = match context.tool.name.as_str() {
                 "wait" => wait(&input).await,
                 "cancel" => cancel(&input).await,
-                "yield" => request_yield(&input).await,
-                "withdraw_yield" => withdraw_yield(&input).await,
                 _ => return Ok(error_output("The tool is not available.")),
             };
             match result {
@@ -156,36 +138,20 @@ fn output_stream(
     reader
 }
 
-async fn request_yield(input: &str) -> Result<String, Error> {
-    if !parse::<serde_json::Map<String, Value>>(input)?.is_empty() {
-        return Err(Error::Input("Yield takes no arguments.".into()));
-    }
-    tool_calls::request_turn_end("yield".into())
-        .await
-        .map_err(|error| match error.kind {
-            ToolCallsErrorKind::Conflict => Error::Input("Turn request limit reached.".into()),
-            _ => tool_calls_error("failed to request turn completion", &error),
-        })
-}
-
-async fn withdraw_yield(input: &str) -> Result<String, Error> {
-    let input: WithdrawInput = parse(input)?;
-    tool_calls::withdraw_turn_end(input.id)
-        .await
-        .map_err(|error| match error.kind {
-            ToolCallsErrorKind::Conflict => Error::Input("Unknown yield ID for this call.".into()),
-            _ => tool_calls_error("failed to withdraw turn completion", &error),
-        })?;
-    Ok("Yield withdrawn.".into())
-}
-
 async fn wait(input: &str) -> Result<String, Error> {
     let input: WaitInput = parse(input)?;
-    let tasks = names(input.tasks)?;
+    let tasks = if input.messages {
+        Vec::from_iter(input.tasks)
+    } else {
+        names(input.tasks)?
+    };
     let mut state = read_state(None, &tasks).await?;
     loop {
-        if let Some(text) = wait_output(&state, &tasks, input.until)? {
-            return Ok(text);
+        if ready(&state, &tasks, input.until)? {
+            return Ok(wait_output(&state, &tasks, state.messages.steering));
+        }
+        if input.messages && accept_message(state.revision).await? {
+            return Ok(wait_output(&state, &tasks, 1));
         }
         state = if let Some(wait) = dependencies(&state, &tasks, input.until) {
             tool_calls::wait(state.revision, wait)
@@ -205,6 +171,17 @@ async fn wait(input: &str) -> Result<String, Error> {
     }
 }
 
+async fn accept_message(revision: tool_calls::Revision) -> Result<bool, Error> {
+    tool_calls::accept_message(revision)
+        .await
+        .map_err(|error| match error.kind {
+            ToolCallsErrorKind::Conflict => Error::Input(
+                "Only foreground calls can wait for messages. Omit background_after_ms.".into(),
+            ),
+            _ => tool_calls_error("failed to accept a message", &error),
+        })
+}
+
 /// An unbound declaration can still satisfy an `any` wait. Binding changes the revision.
 fn dependencies(state: &ToolCallsState, tasks: &[String], until: Until) -> Option<TaskWait> {
     let calls = state
@@ -217,29 +194,32 @@ fn dependencies(state: &ToolCallsState, tasks: &[String], until: Until) -> Optio
         .collect::<Vec<_>>();
     match until {
         Until::All if !calls.is_empty() => Some(TaskWait::All(calls)),
-        Until::Any if state.task_handles.len() == tasks.len() => Some(TaskWait::Any(calls)),
+        Until::Any if !calls.is_empty() && state.task_handles.len() == tasks.len() => {
+            Some(TaskWait::Any(calls))
+        }
         _ => None,
     }
 }
 
-/// Returns the wait's output once it is done.
-fn wait_output(
-    state: &ToolCallsState,
-    tasks: &[String],
-    until: Until,
-) -> Result<Option<String>, Error> {
+/// Checks tasks and steering before accepting queued input.
+fn ready(state: &ToolCallsState, tasks: &[String], until: Until) -> Result<bool, Error> {
     check_tasks(state)?;
+    let finished = state
+        .task_handles
+        .iter()
+        .filter(|(_, status)| matches!(status, TaskStatus::Completed(_)))
+        .count();
+    Ok(state.messages.steering != 0
+        || match until {
+            Until::All => !tasks.is_empty() && finished == tasks.len(),
+            Until::Any => finished != 0,
+        })
+}
+
+fn wait_output(state: &ToolCallsState, tasks: &[String], messages: u64) -> String {
     let finished = tasks_with(state, |status| matches!(status, TaskStatus::Completed(_)));
     let running = tasks_with(state, |status| matches!(status, TaskStatus::Pending(_)));
     let unresolved = unresolved(state, tasks);
-    let steering = state.messages.steering;
-    let done = match until {
-        Until::All => running.is_empty() && unresolved.is_empty(),
-        Until::Any => !finished.is_empty(),
-    };
-    if !done && steering == 0 {
-        return Ok(None);
-    }
 
     let mut lines = Vec::new();
     if !finished.is_empty() {
@@ -251,12 +231,12 @@ fn wait_output(
     if !unresolved.is_empty() {
         lines.push(format!("Not found yet: {}.", unresolved.join(", ")));
     }
-    match steering {
+    match messages {
         0 => {}
         1 => lines.push("A new message arrived.".into()),
         count => lines.push(format!("{count} new messages arrived.")),
     }
-    Ok(Some(lines.join("\n")))
+    lines.join("\n")
 }
 
 async fn cancel(input: &str) -> Result<String, Error> {
@@ -378,7 +358,6 @@ fn tool_calls_error(context: &str, error: &ToolCallsError) -> Error {
 fn interrupted(context: &ToolContext) -> ToolOutput {
     error_output(match context.tool.name.as_str() {
         "cancel" => "The cancellation was interrupted. Some tasks may already be stopping.",
-        "yield" | "withdraw_yield" => "The turn was interrupted.",
         _ => "The wait was interrupted.",
     })
 }
@@ -391,13 +370,13 @@ fn error_output(text: impl Into<String>) -> ToolOutput {
     }
 }
 
-fn tasks_schema() -> Value {
+fn tasks_schema(minimum: usize) -> Value {
     json!({
         "type": "array",
         "items": {
             "type": "string",
         },
-        "minItems": 1,
+        "minItems": minimum,
         "description": "The names of the tasks.",
     })
 }
@@ -508,12 +487,32 @@ mod tests {
             .chain(unresolved.iter().copied())
             .map(String::from)
             .collect::<Vec<_>>();
-        match wait_output(state, &tasks, until) {
-            Ok(output) => output,
+        match ready(state, &tasks, until) {
+            Ok(done) => done.then(|| wait_output(state, &tasks, state.messages.steering)),
             Err(Error::Input(message)) => Some(format!("Error: {message}")),
             Err(Error::Interrupted) => panic!("interrupted"),
             Err(Error::Tools(error)) => panic!("{}", error.message),
         }
+    }
+
+    #[test]
+    fn without_tasks_only_steering_is_ready_before_acceptance() {
+        let mut state = state(
+            &[],
+            MessageCounts {
+                steering: 0,
+                queued: 2,
+            },
+        );
+        for until in [Until::All, Until::Any] {
+            assert_eq!(output(&state, &[], until), None);
+            assert!(dependencies(&state, &[], until).is_none());
+        }
+        state.messages.steering = 1;
+        assert_eq!(
+            output(&state, &[], Until::All).unwrap(),
+            "A new message arrived."
+        );
     }
 
     #[test]

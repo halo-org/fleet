@@ -42,14 +42,12 @@ pub struct NestedCalls<T> {
 }
 
 /// The driving call of a tool call and the calls through tool access leading to it.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallScope {
     /// The outermost driving call.
     pub call: ToolCallId,
     /// The generation and key of each call through tool access, from the driving call down.
     pub keys: Vec<(u64, String)>,
-    /// The running nested attempt, shared by tool access, checkpoints and tool calls.
-    pub attempt: Option<ToolAccessScope>,
 }
 
 /// A use of a caller's key, which keeps the key registered until it is dropped.
@@ -63,7 +61,6 @@ struct KeyUse<'a, T> {
 struct Running<'a, T> {
     calls: &'a NestedCalls<T>,
     id: (AgentId, ToolCallId),
-    attempt: ToolAccessScope,
 }
 
 /// The execution lock of a caller's key and the number of its uses.
@@ -131,10 +128,9 @@ impl<T> PluginToolAccess<T> {
     /// Grants access to the tools of an agent's role within a tool call.
     pub fn new(store: Store, agent: AgentId, call: ToolCallId, calls: Arc<NestedCalls<T>>) -> Self {
         let scope = calls.scope(agent, call.clone());
-        let records = scope
-            .attempt
-            .clone()
-            .unwrap_or_else(|| store.tool_access_scope(agent, scope.call.clone()));
+        let records = store
+            .tool_access_scope(agent, scope.call.clone())
+            .nested(scope.keys.clone());
         Self {
             store,
             agent,
@@ -211,18 +207,15 @@ impl<T: Tools<Error: Send> + Send + Sync> PluginToolAccess<T> {
     fn register(&self, generation: u64, key: &str) -> Running<'_, T> {
         let mut keys = self.scope.keys.clone();
         keys.push((generation, key.into()));
-        let attempt = self.records.clone().nested(keys.clone());
         let scope = CallScope {
             call: self.scope.call.clone(),
             keys,
-            attempt: Some(attempt.clone()),
         };
         let id = (self.agent, nested_call_id(&self.call, generation, key));
         self.calls.running().insert(id.clone(), scope);
         Running {
             calls: &self.calls,
             id,
-            attempt,
         }
     }
 
@@ -350,9 +343,8 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolAccess for PluginToolAccess<T> {
                 None => return Err(PluginToolAccessError::IncompleteOutput(tool.clone())),
             }
         };
-        running
-            .attempt
-            .finish(tool, input, &output)
+        self.records
+            .complete(key, generation, tool, input, &output)
             .await
             .map_err(PluginToolAccessError::Store)
     }
@@ -462,7 +454,6 @@ impl<T> NestedCalls<T> {
             || CallScope {
                 call,
                 keys: Vec::new(),
-                attempt: None,
             },
             Clone::clone,
         )

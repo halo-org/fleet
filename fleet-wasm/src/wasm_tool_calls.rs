@@ -19,19 +19,15 @@ type ToolCallsFactory = dyn Fn(AgentId, ToolCallId) -> Arc<dyn ToolCallsObject> 
 trait ToolCallsObject: Send + Sync {
     fn bind(&self, task_handle: String) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn detaching(&self);
-    fn request_turn_end(
-        &self,
-        key: String,
-    ) -> BoxFuture<'_, Result<String, tool_calls::ToolCallsError>>;
-    fn withdraw_turn_end(
-        &self,
-        token: String,
-    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>>;
     fn state(
         &self,
         after: Option<Revision>,
         task_handles: Vec<String>,
     ) -> BoxFuture<'_, Result<tool_calls::ToolCallsState, tool_calls::ToolCallsError>>;
+    fn accept_message(
+        &self,
+        revision: Revision,
+    ) -> BoxFuture<'_, Result<bool, tool_calls::ToolCallsError>>;
     fn wait(
         &self,
         after: Revision,
@@ -95,28 +91,6 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
         ToolCalls::detaching(self);
     }
 
-    fn request_turn_end(
-        &self,
-        key: String,
-    ) -> BoxFuture<'_, Result<String, tool_calls::ToolCallsError>> {
-        Box::pin(async move {
-            ToolCalls::request_turn_end(self, &key)
-                .await
-                .map_err(|source| error(&source))
-        })
-    }
-
-    fn withdraw_turn_end(
-        &self,
-        token: String,
-    ) -> BoxFuture<'_, Result<(), tool_calls::ToolCallsError>> {
-        Box::pin(async move {
-            ToolCalls::withdraw_turn_end(self, &token)
-                .await
-                .map_err(|source| error(&source))
-        })
-    }
-
     fn state(
         &self,
         after: Option<Revision>,
@@ -126,6 +100,17 @@ impl<T: ToolCalls + Send + Sync> ToolCallsObject for T {
             ToolCalls::state(self, after, &task_handles)
                 .await
                 .map(Into::into)
+                .map_err(|source| error(&source))
+        })
+    }
+
+    fn accept_message(
+        &self,
+        revision: Revision,
+    ) -> BoxFuture<'_, Result<bool, tool_calls::ToolCallsError>> {
+        Box::pin(async move {
+            ToolCalls::accept_message(self, revision)
+                .await
                 .map_err(|source| error(&source))
         })
     }
@@ -171,20 +156,6 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         core::future::ready(host(store).map(|access| access.detaching()))
     }
 
-    async fn request_turn_end(
-        store: &Accessor<WasmState, Self>,
-        key: String,
-    ) -> Result<String, tool_calls::ToolCallsError> {
-        granted(store)?.request_turn_end(key).await
-    }
-
-    async fn withdraw_turn_end(
-        store: &Accessor<WasmState, Self>,
-        token: String,
-    ) -> Result<(), tool_calls::ToolCallsError> {
-        granted(store)?.withdraw_turn_end(token).await
-    }
-
     async fn state(
         store: &Accessor<WasmState, Self>,
         after: Option<tool_calls::Revision>,
@@ -193,6 +164,13 @@ impl tool_calls::HostWithStore<WasmState> for HasSelf<WasmState> {
         granted(store)?
             .state(after.map(Into::into), task_handles)
             .await
+    }
+
+    async fn accept_message(
+        store: &Accessor<WasmState, Self>,
+        at: tool_calls::Revision,
+    ) -> Result<bool, tool_calls::ToolCallsError> {
+        granted(store)?.accept_message(at.into()).await
     }
 
     async fn wait(
@@ -341,12 +319,8 @@ mod tests {
             self.0.detaching();
         }
 
-        async fn request_turn_end(&self, key: &str) -> Result<String, Self::Error> {
-            self.0.request_turn_end(key).await
-        }
-
-        async fn withdraw_turn_end(&self, token: &str) -> Result<(), Self::Error> {
-            self.0.withdraw_turn_end(token).await
+        async fn accept_message(&self, revision: Revision) -> Result<bool, Self::Error> {
+            self.0.accept_message(revision).await
         }
 
         async fn state(

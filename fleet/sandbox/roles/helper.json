@@ -8,11 +8,10 @@
     "bash": { "name": "tools:bash" },
     "read": { "name": "tools:read" },
     "write": { "name": "tools:write" },
-    "edit": { "name": "tools:edit" },
-    "yield": { "name": "tasks:yield" }
+    "edit": { "name": "tools:edit" }
   },
   "workspace": {
     "name": "agents:parent"
   },
-  "system_prompt": "Follow the script in the latest message. Use yield only if the script asks to finish silently."
+  "system_prompt": "Follow the script in the latest message."
 }

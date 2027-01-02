@@ -12,10 +12,6 @@ use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-#[cfg(feature = "tool-calls")]
-#[path = "store/turn_end.rs"]
-mod turn_end;
-
 fn agent() -> Agent {
     Agent {
         id: u128::MAX.into(),
@@ -171,6 +167,7 @@ fn open_preserves_message_origins_and_compacted_turn_ends() {
         input: vec![
             ModelInput::TurnEnd(TurnEnd::Completed),
             ModelInput::User(origin.clone(), message.content.clone()),
+            ModelInput::TurnEnd(TurnEnd::ToolRequested),
             ModelInput::TurnEnd(TurnEnd::Refused(ModelRefusal {
                 message: "Request declined.".into(),
                 provenance: response.provenance,

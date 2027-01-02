@@ -116,9 +116,14 @@ filesystem. Besides the standard built-in objects, they can use:
   Invalid IDs, unknown IDs, other senders' messages and missing agents access reject the promise.
 
 Use `consumed` for backpressure in a background task, for example before sending another
-update. The agent has to finish its turn to take queued input. In a foreground call, `consumed`
-rejects if the input is still pending when the host checks it, even if a concurrent withdrawal
-could release the wait. If the withdrawal already took effect, the answer is `false` as usual.
+update. A foreground `await tools.tasks.wait({messages: true})` (with `tasks:default`
+exposed as `tasks`) can accept one queued tool message before the turn ends. The input goes
+to the model, not your script. Waits within one outer `execute` share the same wake. Omit
+`background_after_ms` on that call. See [accepting messages](../fleet-plugin-tasks#accepting-messages).
+
+In a foreground call, `consumed` rejects if the input is still pending when the host checks
+it, even if a concurrent withdrawal or acceptance could release the wait. If the withdrawal
+already took effect, the answer is `false` as usual.
 A detach timer on the outermost `execute` lets the turn continue, whether the delay is zero or
 positive. A nested timer does not.
 If a foreground `tasks.wait` depends on consumption, even through other tasks, Fleet rejects
