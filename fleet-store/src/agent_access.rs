@@ -36,6 +36,8 @@ struct Scope {
     agent: u128,
     call: String,
     closing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<String>,
 }
 
 /// A change the driving call makes to the messages it sends the caller.
@@ -59,7 +61,42 @@ enum Consumption {
     Withdrawn,
 }
 
+pub(crate) fn check_alias(role: &fleet_core::Role, alias: &str) -> Result<(), StoreError> {
+    let key = fleet_core::ToolAlias::from(alias);
+    if role.tools.contains_key(&key)
+        || role.toolkits.contains_key(&alias.into())
+        || role.parameters.values().any(
+            |p| matches!(&p.target, fleet_core::RoleParameterTarget::Tool(name, _) if *name == key),
+        )
+    {
+        return Err(StoreError::AgentDenied);
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Scratch: read the grant only while the child and all driving calls are live.
+    pub async fn live_grant(&self, child: AgentId) -> Result<Option<String>, StoreError> {
+        self.worker()
+            .call(move |worker| {
+                let tx = worker.database.begin_read()?;
+                let scopes = tx.open_table(SCOPES)?;
+                let Some(row) = scopes.get(u128::from(child))? else {
+                    return Ok(None);
+                };
+                let scope: Scope = serde_json::from_slice(row.value())?;
+                if scope.closing || scope.grant.is_none() {
+                    return Ok(None);
+                }
+                let records = Records(tx.open_table(records::RECORDS)?);
+                if open_scope(&records, &scopes, scope.agent, &scope.call)?.is_none() {
+                    return Ok(None);
+                }
+                Ok(scope.grant)
+            })
+            .await
+    }
+
     /// Grants metadata access to an agent and its ancestors and descendants.
     #[must_use]
     pub fn agent_access(&self, agent: AgentId) -> AgentAccess {
@@ -289,6 +326,7 @@ impl AgentAccess {
                                 agent: owner,
                                 call,
                                 closing: false,
+                                grant: None,
                             })?
                             .as_slice(),
                         )?;

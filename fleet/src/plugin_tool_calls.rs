@@ -70,7 +70,7 @@ impl<T: Tools<Error: Send> + Send + Sync> PluginToolCalls<T> {
             .map_err(PluginToolCallsError::Store)?
             .ok_or(PluginToolCallsError::Store(StoreError::AgentNotFound))?;
         self.store
-            .get(&agent.role.name)
+            .for_agent(&agent)
             .await
             .map_err(PluginToolCallsError::Store)?
             .ok_or(PluginToolCallsError::RoleNotFound(agent.role.name))

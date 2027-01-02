@@ -10,6 +10,27 @@ use redb::{ReadableDatabase as _, ReadableTable as _};
 impl fleet_core::Roles for Store {
     type Error = StoreError;
 
+    #[cfg(feature = "subagents")]
+    async fn for_agent(&self, agent: &fleet_core::Agent) -> Result<Option<Role>, StoreError> {
+        let mut role = self.get(&agent.role.name).await?;
+        if let Some(role) = &mut role
+            && let Some(alias) = self.live_grant(agent.id).await?
+        {
+            crate::agent_access::check_alias(role, &alias)?;
+            role.tools.insert(
+                alias.as_str().into(),
+                fleet_core::RoleTool {
+                    tool: fleet_core::Configured {
+                        name: format!("probe:{alias}").into(),
+                        config: fleet_core::JsonObject::new(),
+                    },
+                    is_hidden: false,
+                },
+            );
+        }
+        Ok(role)
+    }
+
     async fn get(&self, name: &RoleName) -> Result<Option<Role>, StoreError> {
         Ok(RoleStore::role(self, name).await?.map(|stored| stored.role))
     }

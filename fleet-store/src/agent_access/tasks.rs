@@ -34,7 +34,15 @@ pub struct AgentTaskAccess {
     store: Store,
     parent: AgentParent,
     keys: Vec<(u64, String)>,
+    grant: Option<String>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpawnReceipt(
+    String,
+    Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<String>,
+);
 
 impl Store {
     /// Grants named child access to a tool call. This does not grant tool call access.
@@ -44,6 +52,7 @@ impl Store {
             store: self.clone(),
             parent: AgentParent { agent, call },
             keys: Vec::new(),
+            grant: None,
         }
     }
 }
@@ -54,6 +63,13 @@ impl AgentTaskAccess {
     #[must_use]
     pub fn nested(mut self, keys: Vec<(u64, String)>) -> Self {
         self.keys = keys;
+        self
+    }
+
+    /// Scratch: host-approved fixture alias, not a guest parameter.
+    #[must_use]
+    pub fn grant(mut self, alias: &str) -> Self {
+        self.grant = Some(alias.into());
         self
     }
 
@@ -93,6 +109,7 @@ impl AgentTaskAccess {
         });
         let wake = message.is_some();
         let request = Request::CreateAgent(agent, message);
+        let grant = self.grant.clone();
         let parent = u128::from(self.parent.agent);
         let call = self.parent.call.to_string();
         let task = task.to_owned();
@@ -108,9 +125,9 @@ impl AgentTaskAccess {
                 {
                     let mut receipts = transaction.open_table(REQUESTS)?;
                     if let Some(previous) = receipts.get(key.as_str())? {
-                        let (name, previous): (String, Request) =
+                        let SpawnReceipt(name, previous, granted) =
                             serde_json::from_slice(previous.value())?;
-                        return if name == task && previous == request {
+                        return if name == task && previous == request && granted == grant {
                             Ok((scope, id.into()))
                         } else {
                             Err(StoreError::IdempotencyConflict)
@@ -119,6 +136,17 @@ impl AgentTaskAccess {
                     let mut records = Records(transaction.open_table(records::RECORDS)?);
                     let mut scopes = transaction.open_table(SCOPES)?;
                     open_scope(&records, &scopes, parent, &call)?.ok_or(StoreError::ScopeClosed)?;
+                    if let Some(alias) = &grant {
+                        let Request::CreateAgent(child, _) = &request else {
+                            unreachable!()
+                        };
+                        let role = crate::role_records::get(
+                            &transaction.open_table(crate::role_records::ROLES)?,
+                            &child.role.name,
+                        )?
+                        .ok_or(StoreError::AgentDenied)?;
+                        super::check_alias(&role.role.into(), alias)?;
+                    }
                     let publication = publication(parent, &call, scope, &task)?;
                     if let Some(previous) = published(&receipts, parent, &call, scope, &task)? {
                         let stop = stop_key(parent, &call, previous)?;
@@ -145,13 +173,14 @@ impl AgentTaskAccess {
                             agent: parent,
                             call,
                             closing: false,
+                            grant: grant.clone(),
                         })?
                         .as_slice(),
                     )?;
                     receipts.insert(publication.as_str(), serde_json::to_vec(&id)?.as_slice())?;
                     receipts.insert(
                         key.as_str(),
-                        serde_json::to_vec(&(task, request))?.as_slice(),
+                        serde_json::to_vec(&SpawnReceipt(task, request, grant))?.as_slice(),
                     )?;
                 }
                 transaction.commit()?;
@@ -283,7 +312,7 @@ impl AgentTaskAccess {
                 let (id, ancestors) = {
                     let mut receipts = transaction.open_table(REQUESTS)?;
                     if let Some(previous) = receipts.get(key.as_str())? {
-                        let (name, previous): (String, Request) =
+                        let SpawnReceipt(name, previous, _) =
                             serde_json::from_slice(previous.value())?;
                         return match previous {
                             Request::SendMessage(id, previous)

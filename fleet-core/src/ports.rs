@@ -25,6 +25,14 @@ pub trait Roles {
         &self,
         name: &RoleName,
     ) -> impl Future<Output = Result<Option<Role>, Self::Error>> + Send;
+
+    /// Scratch: resolve a role for an individual agent.
+    fn for_agent(
+        &self,
+        agent: &Agent,
+    ) -> impl Future<Output = Result<Option<Role>, Self::Error>> + Send {
+        self.get(&agent.role.name)
+    }
 }
 
 // === Models ===
@@ -839,6 +847,13 @@ macro_rules! impl_roles_for_pointer {
                 name: &RoleName,
             ) -> impl Future<Output = Result<Option<Role>, Self::Error>> + Send {
                 (**self).get(name)
+            }
+
+            fn for_agent(
+                &self,
+                agent: &Agent,
+            ) -> impl Future<Output = Result<Option<Role>, Self::Error>> + Send {
+                (**self).for_agent(agent)
             }
         }
     };

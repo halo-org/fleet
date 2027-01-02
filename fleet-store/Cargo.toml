@@ -26,6 +26,7 @@ serde_json = { workspace = true, features = ["std"] }
 unicode-case-mapping = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt", "sync"] }
 tempfile.workspace = true
 futures-executor = { workspace = true, features = ["std"] }
 

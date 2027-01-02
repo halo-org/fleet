@@ -7,6 +7,10 @@
 #[path = "agent_access/databases.rs"]
 mod databases;
 
+#[cfg(all(feature = "roles", feature = "tool-access"))]
+#[path = "agent_access/delegation.rs"]
+mod delegation;
+
 #[path = "agent_access/tasks.rs"]
 mod tasks;
 

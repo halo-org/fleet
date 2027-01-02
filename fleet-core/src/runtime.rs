@@ -1239,7 +1239,7 @@ where
 
         let mut role = self
             .roles
-            .get(&agent.role.name)
+            .for_agent(&agent)
             .await
             .map_err(|source| OperationError::LoadRole {
                 role: agent.role.name.clone(),

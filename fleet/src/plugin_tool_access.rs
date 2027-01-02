@@ -156,7 +156,7 @@ impl<T: Tools<Error: Send> + Send + Sync> PluginToolAccess<T> {
             .ok_or(PluginToolAccessError::Store(StoreError::AgentNotFound))?;
         let role = self
             .store
-            .get(&agent.role.name)
+            .for_agent(&agent)
             .await
             .map_err(PluginToolAccessError::Store)?
             .ok_or_else(|| PluginToolAccessError::RoleNotFound(agent.role.name.clone()))?;
