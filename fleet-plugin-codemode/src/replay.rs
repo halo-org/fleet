@@ -1,11 +1,12 @@
+//! Private state of one invocation. Tool receipts stay in tool access until the driving call ends.
 use crate::bindings::{
     exports::fleet::providers::tools::ToolsError,
     fleet::providers::{
         agents::{self, AgentsError, AgentsErrorKind, MessageId},
         call_state, tool_access,
         types::{
-            AgentId, ContentBlock, Recovery, ToolAccessError, ToolAccessErrorKind, ToolKey,
-            ToolOutput,
+            AgentId, Attachment, BlobId, ContentBlock, Recovery, ToolAccessError,
+            ToolAccessErrorKind, ToolKey, ToolOutput,
         },
     },
     wasi::clocks::{monotonic_clock, system_clock},
@@ -13,8 +14,67 @@ use crate::bindings::{
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 
-/// An operation on the calling agent's queue requested by the prelude.
+const VERSION: &[u8] = b"Code Mode\x02";
+
+/// A script checkpoint followed by its VM snapshot.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Replay {
+    pub detach_at: Option<u64>,
+    pub catalog: String,
+    pub log: Vec<String>,
+    pub attachments: BTreeMap<u64, Vec<Image>>,
+    pub active: BTreeMap<u64, Ticket>,
+    /// Elapsed wait shared with earlier deliveries, by still running request.
+    pub waited_ns: BTreeMap<u64, u64>,
+    pub tools: u64,
+    pub checks: u32,
+    pub searches: u32,
+    #[serde(skip)]
+    pub snapshot: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Image {
+    high: u64,
+    low: u64,
+    media_type: String,
+    name: Option<String>,
+}
+
+impl From<Attachment> for Image {
+    fn from(a: Attachment) -> Self {
+        Self {
+            high: a.blob_id.high,
+            low: a.blob_id.low,
+            media_type: a.media_type,
+            name: a.name,
+        }
+    }
+}
+
+impl From<Image> for Attachment {
+    fn from(a: Image) -> Self {
+        Self {
+            blob_id: BlobId {
+                high: a.high,
+                low: a.low,
+            },
+            media_type: a.media_type,
+            name: a.name,
+        }
+    }
+}
+
+/// Stable identities or deadlines for admitted operations, indexed by VM request ID.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub enum Ticket {
+    Tool(u64),
+    Sleep(u64),
+    Message,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Message {
@@ -24,85 +84,35 @@ pub enum Message {
     Consumed(String),
 }
 
-/// A script operation, before assigning its position in the run.
 pub enum Request {
-    Tool(ToolKey, String),
-    Sleep(u32),
-    Message { action: Message, digest: String },
+    Tool(u64, ToolKey, String),
+    Sleep { ms: u32, until: u64 },
+    Message(Message),
 }
 
-impl Request {
-    pub fn message(input: &str) -> serde_json::Result<Self> {
-        Ok(Self::Message {
-            action: serde_json::from_str(input)?,
-            digest: format!("{:x}", Sha256::digest(input)),
-        })
-    }
+pub enum Response {
+    Tool(ToolOutput),
+    Slept { ms: u32 },
+    Reply(Reply),
 }
 
-/// A run's private checkpoint. Tool access keeps the tool inputs and outputs.
-#[derive(Default, Deserialize, Serialize)]
-pub struct Replay {
-    detach_at: Option<u64>,
-    steps: Vec<Step>,
-    #[serde(skip)]
-    position: usize,
-    #[serde(skip)]
-    tools: u64,
-}
-
-/// An operation up to and including the last checkpoint.
-#[derive(Deserialize, Serialize)]
-enum Step {
-    Tool,
-    Sleep {
-        ms: u32,
-        until: u64,
-    },
-    Message {
-        digest: String,
-        result: Option<Reply>,
-    },
-}
-
-/// A promise result that can be replayed without calling the host.
-#[derive(Clone, Deserialize, Serialize)]
 pub enum Reply {
     Sent(String),
     Changed(bool),
-    Consumed(bool),
     Rejected(String),
 }
 
-/// An operation ready to run concurrently with others.
-pub enum Started {
-    Tool(String, ToolKey, String),
-    Sleep { ms: u32, until: u64 },
-    Message(Reply),
-    Wait { position: usize, id: MessageId },
-}
-
-/// The result to deliver when an operation reaches the front of the queue.
-pub enum Response {
-    Tool(ToolOutput),
-    Slept { ms: u32, until: u64 },
-    Reply(Reply),
-    Wait { position: usize, reply: Reply },
-}
-
-/// An error the script cannot catch.
 pub enum Error {
     Stopped(&'static str),
     Failed(ToolsError),
 }
 
-const CONFLICT: Error = Error::Stopped(
+pub const CONFLICT: Error = Error::Stopped(
     "The run could not be resumed because its calls changed. Some calls may already \
      have taken effect.",
 );
 
 impl Error {
-    /// Returns a message for the model or propagates the failure to Fleet for recovery.
     pub fn stopped(self) -> Result<&'static str, ToolsError> {
         match self {
             Self::Stopped(text) => Ok(text),
@@ -129,6 +139,13 @@ impl From<ToolAccessError> for Error {
     }
 }
 
+pub fn invalid(error: impl core::fmt::Display) -> ToolsError {
+    ToolsError {
+        recovery: Recovery::Never,
+        message: format!("invalid script checkpoint: {error}"),
+    }
+}
+
 impl Replay {
     pub async fn load() -> Result<Self, ToolsError> {
         let Some(bytes) = call_state::get().await.map_err(|error| ToolsError {
@@ -138,14 +155,44 @@ impl Replay {
         else {
             return Ok(Self::default());
         };
-        serde_json::from_slice(&bytes).map_err(|error| ToolsError {
-            recovery: Recovery::Never,
-            message: format!("invalid script checkpoint: {error}"),
-        })
+        Self::decode(&bytes)
     }
 
-    async fn save(&self) -> Result<(), Error> {
-        call_state::checkpoint(serde_json::to_vec(self).expect("script checkpoint serializes"))
+    pub fn decode(bytes: &[u8]) -> Result<Self, ToolsError> {
+        let bytes = bytes.strip_prefix(VERSION).ok_or_else(|| {
+            invalid("unsupported version. Drain old runs before upgrading Code Mode.")
+        })?;
+        let (digest, body) = bytes
+            .split_at_checked(32)
+            .ok_or_else(|| invalid("truncated"))?;
+        if AsRef::<[u8]>::as_ref(&Sha256::digest(body)) != digest {
+            return Err(invalid("checksum mismatch"));
+        }
+        let mut parts = body.splitn(2, |b| *b == b'\n');
+        let metadata = parts.next().unwrap_or_default();
+        let snapshot = parts.next().ok_or_else(|| invalid("missing header"))?;
+        let mut checkpoint: Self = serde_json::from_slice(metadata).map_err(invalid)?;
+        checkpoint.snapshot = snapshot.to_vec();
+        Ok(checkpoint)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = VERSION.to_vec();
+        let start = bytes.len().saturating_add(32);
+        bytes.resize(start, 0);
+        serde_json::to_writer(&mut bytes, self).expect("script checkpoint serializes");
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&self.snapshot);
+        let (header, body) = bytes.split_at_mut(start);
+        header
+            .split_at_mut(VERSION.len())
+            .1
+            .copy_from_slice(&Sha256::digest(body));
+        bytes
+    }
+
+    pub async fn save(&self) -> Result<(), Error> {
+        call_state::checkpoint(self.encode())
             .await
             .map_err(|error| match error.kind {
                 ToolAccessErrorKind::BudgetExceeded => Error::Stopped(
@@ -168,120 +215,39 @@ impl Replay {
         self.save().await?;
         Ok(deadline)
     }
-
-    /// Starts operations in script order so message changes and checkpoints never race.
-    pub async fn start(&mut self, agent: AgentId, request: Request) -> Result<Started, Error> {
-        let position = self.position;
-        self.position = position.saturating_add(1);
-        let saved = self.steps.get(position);
-        match (request, saved) {
-            (Request::Tool(tool, input), None | Some(Step::Tool)) => {
-                let key = self.tools.to_string();
-                self.tools = self.tools.saturating_add(1);
-                Ok(Started::Tool(key, tool, input))
-            }
-            (
-                Request::Sleep(ms),
-                Some(Step::Sleep {
-                    ms: previous,
-                    until,
-                }),
-            ) if ms == *previous => Ok(Started::Sleep { ms, until: *until }),
-            (Request::Sleep(ms), None) => {
-                let until = if ms == 0 { 0 } else { deadline(ms) };
-                self.steps.resize_with(position, || Step::Tool);
-                self.steps.push(Step::Sleep { ms, until });
-                if ms != 0 {
-                    self.save().await?;
-                }
-                Ok(Started::Sleep { ms, until })
-            }
-            (
-                Request::Message { digest, .. },
-                Some(Step::Message {
-                    digest: previous,
-                    result: Some(result),
-                }),
-            ) if digest == *previous => Ok(Started::Message(result.clone())),
-            (
-                Request::Message {
-                    action: Message::Consumed(text),
-                    digest,
-                },
-                Some(Step::Message {
-                    digest: previous,
-                    result: None,
-                }),
-            ) if digest == *previous => {
-                let id = message_id(&text).ok_or(CONFLICT)?;
-                Ok(Started::Wait { position, id })
-            }
-            (Request::Message { action, digest }, None) => {
-                let (started, result) = message(agent, position, action).await?;
-                self.steps.resize_with(position, || Step::Tool);
-                self.steps.push(Step::Message { digest, result });
-                self.save().await?;
-                Ok(started)
-            }
-            _ => Err(CONFLICT),
-        }
-    }
-
-    /// Checkpoints consumption waits in delivery order, before the script can act on them.
-    pub async fn complete(&mut self, response: Result<Response, Error>) -> Result<Response, Error> {
-        let response = response?;
-        if let Response::Wait { position, reply } = &response {
-            let Some(Step::Message { result, .. }) = self.steps.get_mut(*position) else {
-                return Err(CONFLICT);
-            };
-            *result = Some(reply.clone());
-            self.save().await?;
-        }
-        Ok(response)
-    }
 }
 
-impl Started {
-    pub async fn finish(self) -> Result<Response, Error> {
+impl Request {
+    pub const fn changes_message(&self) -> bool {
+        matches!(
+            self,
+            Self::Message(Message::Send(_) | Message::Edit { .. } | Message::Withdraw(_))
+        )
+    }
+
+    pub async fn finish(self, agent: AgentId, id: u64) -> Result<Response, Error> {
         match self {
-            Self::Tool(key, tool, input) => match tool_access::call(key, tool, input).await {
-                Ok(output) => Ok(Response::Tool(output)),
-                Err(error) if error.kind == ToolAccessErrorKind::ToolNotFound => {
-                    Ok(Response::Reply(Reply::Rejected(error.message)))
+            Self::Tool(key, tool, input) => {
+                match tool_access::call(key.to_string(), tool, input).await {
+                    Ok(output) => Ok(Response::Tool(output)),
+                    Err(error) if error.kind == ToolAccessErrorKind::ToolNotFound => {
+                        Ok(Response::Reply(Reply::Rejected(error.message)))
+                    }
+                    Err(error) => Err(error.into()),
                 }
-                Err(error) => Err(error.into()),
-            },
+            }
             Self::Sleep { ms, until } => {
                 wait(until).await;
-                Ok(Response::Slept { ms, until })
+                Ok(Response::Slept { ms })
             }
-            Self::Message(result) => Ok(Response::Reply(result)),
-            Self::Wait { position, id } => {
-                let reply = match agents::consumed(id).await {
-                    Ok(consumed) => Reply::Consumed(consumed),
-                    Err(error) if error.kind == AgentsErrorKind::ScopeClosed => {
-                        return Err(Error::Stopped("The script was interrupted."));
-                    }
-                    Err(error) if error.kind == AgentsErrorKind::Conflict => {
-                        Reply::Rejected(error.message)
-                    }
-                    Err(error) => message_error(error, "wait for message consumption")?,
-                };
-                Ok(Response::Wait { position, reply })
-            }
+            Self::Message(action) => message(agent, id, action).await.map(Response::Reply),
         }
     }
 }
 
-/// Starts a message operation and returns its checkpoint result, absent for a pending wait.
-async fn message(
-    agent: AgentId,
-    position: usize,
-    action: Message,
-) -> Result<(Started, Option<Reply>), Error> {
+async fn message(agent: AgentId, position: u64, action: Message) -> Result<Reply, Error> {
     let key = format!("code {position}");
-    let ready = |reply: Reply| (Started::Message(reply.clone()), Some(reply));
-    let invalid = || ready(Reply::Rejected("Invalid message ID.".into()));
+    let invalid = || Reply::Rejected("Invalid message ID.".into());
     let content = |text| vec![ContentBlock::Text(text)];
     let result = match action {
         Message::Send(text) => agents::send(key, agent, content(text)).await.map(|id| {
@@ -308,17 +274,24 @@ async fn message(
             let Some(id) = message_id(&text) else {
                 return Ok(invalid());
             };
-            return Ok((Started::Wait { position, id }, None));
+            return match agents::consumed(id).await {
+                Ok(consumed) => Ok(Reply::Changed(consumed)),
+                Err(error) if error.kind == AgentsErrorKind::ScopeClosed => {
+                    Err(Error::Stopped("The script was interrupted."))
+                }
+                Err(error) if error.kind == AgentsErrorKind::Conflict => {
+                    Ok(Reply::Rejected(error.message))
+                }
+                Err(error) => message_error(error, "wait for message consumption"),
+            };
         }
     };
-    let reply = match result {
-        Ok(reply) => reply,
-        Err(error) if error.kind == AgentsErrorKind::NotPending => Reply::Changed(false),
-        Err(error) => message_error(error, "change an agent message")?,
-    };
-    Ok(ready(reply))
+    match result {
+        Ok(reply) => Ok(reply),
+        Err(error) if error.kind == AgentsErrorKind::NotPending => Ok(Reply::Changed(false)),
+        Err(error) => message_error(error, "change an agent message"),
+    }
 }
-
 fn message_error(error: AgentsError, operation: &str) -> Result<Reply, Error> {
     match error.kind {
         AgentsErrorKind::AccessDenied
@@ -351,7 +324,7 @@ fn now() -> u64 {
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn deadline(ms: u32) -> u64 {
+pub fn deadline(ms: u32) -> u64 {
     now().saturating_add(u64::from(ms).saturating_mul(1_000_000))
 }
 

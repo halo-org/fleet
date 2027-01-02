@@ -336,6 +336,80 @@ fn restarting_mid_turn_replays_nested_sends_without_duplicate_input() {
     });
 }
 
+#[test]
+fn restarting_with_both_deadlines_due_keeps_the_race_winner_and_message() {
+    runtime().block_on(async {
+        let dir = temporary_directory();
+        let mut id: Option<String> = None;
+        for restarted in [false, true] {
+            let _permit = fleet_permit().await;
+            let store = Store::open(dir.join("fleet.db")).unwrap();
+            let (fleet, providers) = open_store(codemode_config(), &directory(), store)
+                .await
+                .unwrap();
+            if restarted {
+                enable_scripts(&fleet).await;
+            } else {
+                setup(&fleet).await;
+            }
+            enable_code_messages(&fleet).await;
+            let registry = providers.registry();
+            let run = fleet.run(registry, registry, registry);
+            let test = async {
+                if restarted {
+                    fleet.wait_for_turn_end(1.into(), 1.into()).await.unwrap();
+                    let history = events(&fleet, "1").await;
+                    let inputs = history
+                        .iter()
+                        .filter(|event| event["type"] == "input")
+                        .collect::<Vec<_>>();
+                    assert_eq!(inputs.len(), 2);
+                    assert_eq!(inputs[1]["message_id"], id.as_ref().unwrap().as_str());
+                    let output = history.iter().find(|e| e["type"] == "tool_result").unwrap();
+                    assert_eq!(
+                        output["output"]["content"][0]["text"],
+                        format!("fast\n{}", id.as_ref().unwrap())
+                    );
+                } else {
+                    let code = r"
+                        const slow = sleep(1500).then(() => 'slow');
+                        const winner = await Promise.race([slow, sleep(5).then(() => 'fast')]);
+                        console.log(winner);
+                        const id = await agent.send(winner);
+                        await slow;
+                        return id;
+                    ";
+                    let script = json!({"tool_calls":[{"tool":"execute","input":{"code":code}}]});
+                    let agent = json!({"id":"1","role":"coder","message":message(1,&script)});
+                    let (status, _) = call(&fleet, "POST", "/agents", Some(&agent)).await;
+                    assert_eq!(status, StatusCode::CREATED);
+                    let mut revision = fleet_kit::Revision::default();
+                    loop {
+                        let updates = fleet.updates(1.into(), revision).await.unwrap();
+                        revision = updates.revision;
+                        if let [fleet_kit::MessageRecord::Pending { message, .. }] =
+                            updates.messages.as_slice()
+                            && message.content == [ContentBlock::Text("fast".into())]
+                        {
+                            id = Some(message.id.to_string());
+                            break;
+                        }
+                    }
+                }
+                fleet.shutdown();
+            };
+            tokio::time::timeout(Duration::from_secs(60), future::join(run, test))
+                .await
+                .unwrap();
+            providers.shutdown().await;
+            if !restarted {
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    });
+}
+
 async fn post_message(fleet: &Fleet, script: &Value) {
     let (status, _) = call(
         fleet,
@@ -502,6 +576,48 @@ fn a_nested_script_stops_only_its_own_child_and_reuses_the_name() {
             ])
         );
         children(fleet, "ended", 3).await;
+    });
+}
+
+#[test]
+fn a_second_supervisor_handles_a_refusal_while_the_first_is_waiting() {
+    run_config(inspection::inspection_config(), async |fleet, _| {
+        inspection::grant(fleet, "inspect", json!({ "inspection": "subtree" })).await;
+        put_coder(
+            fleet,
+            &[
+                ("spawn_agent", "agents:spawn_agent"),
+                ("stop_agent", "agents:stop_agent"),
+                ("message_agent", "agents:message_agent"),
+                ("read_agent", "inspect:read_agent"),
+                ("inspect_agent", "inspect:inspect_agent"),
+            ],
+        )
+        .await;
+        let code = r"
+            const spawn = task => tools.spawn_agent({task, role:'helper'});
+            const a = await spawn('a'), b = await spawn('b');
+            const supervise = async ({id,task}) => {
+                const page = await tools.read_agent({
+                    agent:id, types:['turn_end'], reasons:['refused'], wait:true
+                });
+                await tools.stop_agent({agent:id});
+                return [task, page.events[0].reason];
+            };
+            const first = Promise.race([supervise(a),supervise(b)]);
+            const prompt = JSON.stringify({refusal:'No.'});
+            await tools.message_agent({agent:b.task, prompt}).catch(() => null);
+            const result = await first;
+            const state = async ({id}) => (await tools.inspect_agent({agent:id})).state;
+            return [result,await state(a),await state(b)];
+        ";
+        let outputs = run_code(fleet, &[code]).await;
+        assert_eq!(outputs[0]["is_error"], false, "{outputs:?}");
+        assert_eq!(
+            outputs[0]["content"][0]["text"],
+            r#"[["b","refused"],"idle","ended"]"#
+        );
+        children(fleet, "ended", 2).await;
     });
 }
 

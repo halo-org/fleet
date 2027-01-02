@@ -178,11 +178,11 @@ for (let i = 0; i < 10; i++) {
 }
 ```
 
-These are ordinary pending tool calls, including inside Code Mode. Use one
-independent supervisor loop per detached `execute` (`task` and
-`background_after_ms: 0`). Code Mode delivers results in call order: racing a
-second wait or a timer cannot unblock the first. Don't wait in the foreground
-for the caller's own turn end. Use the tasks plugin to cancel a detached wait.
+These are ordinary pending tool calls, including inside Code Mode. Independent
+supervisor loops can share a detached `execute` (`task` and `background_after_ms: 0`).
+A later wait can complete before the first. `Promise.race` doesn't cancel losing
+waits. Don't wait in the foreground for the caller's own turn end. Use the tasks
+plugin to cancel a detached wait.
 `agent.send` requires the separate `agents` approval on Code Mode and queues a
 message to the orchestrator, not to the inspected agent. Bound loops and keep
 [replay costs](../fleet-plugin-codemode#replay-and-ordering) in mind. A wait

@@ -66,10 +66,6 @@
         ];
         dontUseCmakeConfigure = true;
         doInstallCargoArtifacts = false;
-        # rquickjs-sys compiles QuickJS for wasm32-unknown-unknown, which the wrapped compilers
-        # do not target.
-        CC_wasm32_unknown_unknown = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
-        AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-ar";
       };
 
       # Dependencies are symlinked into each build. Unpacking an archive of
@@ -222,7 +218,6 @@
       wasmComponents.${system} = pluginComponents;
 
       devShells.${system}.default = craneLib.devShell {
-        inherit (common) CC_wasm32_unknown_unknown AR_wasm32_unknown_unknown;
         FLEET_MEDIA_BIN = mediaBin;
         packages = common.nativeBuildInputs ++ [
           pkgs.nixfmt

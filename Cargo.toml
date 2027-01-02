@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["fleet", "fleet-core", "fleet-kit", "fleet-media", "fleet-models", "fleet-plugin-agents", "fleet-plugin-agy", "fleet-plugin-claude-code", "fleet-plugin-codemode", "fleet-plugin-host", "fleet-plugin-inspect", "fleet-plugin-mcp", "fleet-plugin-openai", "fleet-plugin-registry", "fleet-plugin-roles", "fleet-plugin-sandbox", "fleet-plugin-skills", "fleet-plugin-sprites", "fleet-plugin-sql", "fleet-plugin-tasks", "fleet-plugin-tools", "fleet-simulator", "fleet-store", "fleet-workspaces", "fleet-wasm", "fleet-wasm/tests/worker"]
+members = ["fleet", "fleet-core", "fleet-js", "fleet-kit", "fleet-media", "fleet-models", "fleet-plugin-agents", "fleet-plugin-agy", "fleet-plugin-claude-code", "fleet-plugin-codemode", "fleet-plugin-host", "fleet-plugin-inspect", "fleet-plugin-mcp", "fleet-plugin-openai", "fleet-plugin-registry", "fleet-plugin-roles", "fleet-plugin-sandbox", "fleet-plugin-skills", "fleet-plugin-sprites", "fleet-plugin-sql", "fleet-plugin-tasks", "fleet-plugin-tools", "fleet-simulator", "fleet-store", "fleet-workspaces", "fleet-wasm", "fleet-wasm/tests/worker"]
 
 [workspace.package]
 edition = "2024"
@@ -66,6 +66,7 @@ use_debug = "warn"
 
 [workspace.dependencies]
 fleet-core.path = "fleet-core"
+fleet-js.path = "fleet-js"
 fleet-kit.path = "fleet-kit"
 fleet-media.path = "fleet-media"
 fleet-models.path = "fleet-models"
@@ -124,8 +125,4 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.wasmtime-internal-cranelift]
-opt-level = 3
-
-# The stack limit of the code mode plugin holds for QuickJS as it compiles when optimized.
-[profile.dev.package.rquickjs-sys]
 opt-level = 3
