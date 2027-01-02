@@ -665,6 +665,7 @@ impl AgentRecord {
     }
 
     /// Returns whether a pending interrupt covers the tool call.
+    #[cfg(any(feature = "subagents", feature = "tool-calls", feature = "tool-access"))]
     pub fn interrupts_tool_call(&self, call: &ToolCallRecord) -> bool {
         self.tool_call_interrupt_intents.contains(&call.call.id)
             || (self.interrupt_intent
@@ -928,6 +929,17 @@ mod tests {
                 .iter()
                 .all(|time| time.is_some_and(|time| (before..=after).contains(&time)))
         );
+    }
+
+    #[test]
+    fn historical_tool_requested_events_still_load() {
+        let record: EventRecord = serde_json::from_value(json!({
+            "event": { "cursor": 3, "payload": { "TurnEnd": "ToolRequested" } },
+            "revision": 6,
+        }))
+        .unwrap();
+        let event = Event::from(record.event);
+        assert_eq!(event.payload, EventPayload::TurnEnd(TurnEnd::ToolRequested));
     }
 
     #[test]

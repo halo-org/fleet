@@ -49,21 +49,6 @@ pub trait ToolCalls {
     /// Signal before starting any waits, on each attempt. Nested calls cannot detach.
     fn detaching(&self) {}
 
-    /// Requests turn completion on successful foreground resolution. The key is local
-    /// to this invocation. Replays return the original ID without reactivating it.
-    /// Nested edits reach the caller only with a successful output.
-    fn request_turn_end(
-        &self,
-        key: &str,
-    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
-
-    /// Withdraws an ID from any invocation under this driving call. Repeats succeed.
-    /// Unknown IDs conflict.
-    fn withdraw_turn_end(
-        &self,
-        token: &str,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
     /// Returns the state of the caller's tool calls once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the status of the requested
@@ -73,6 +58,19 @@ pub trait ToolCalls {
         after: Option<Revision>,
         task_handles: &[String],
     ) -> impl Future<Output = Result<ToolCallsState, Self::Error>> + Send;
+
+    /// Accepts one queued message from a tool call on this agent as input in the open turn.
+    ///
+    /// Call with the current state revision before waiting, only in the absence of steering.
+    /// Returns true if such input was committed since the driving call was made, consuming the
+    /// first eligible message in queue order if necessary. Concurrent calls and retries share
+    /// that input. Returns false on a stale revision or if none is available. In either case
+    /// wait for a newer revision before trying again. Async, detached and detaching driving
+    /// calls fail with [`ToolCallsErrorKind::Conflict`].
+    fn accept_message(
+        &self,
+        revision: Revision,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Waits for a revision newer than `after` while depending on the given pending calls.
     ///

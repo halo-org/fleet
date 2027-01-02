@@ -177,20 +177,6 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
         self.access.detaching();
     }
 
-    async fn request_turn_end(&self, key: &str) -> Result<String, Self::Error> {
-        self.access
-            .request_turn_end(key)
-            .await
-            .map_err(PluginToolCallsError::Store)
-    }
-
-    async fn withdraw_turn_end(&self, token: &str) -> Result<(), Self::Error> {
-        self.access
-            .withdraw_turn_end(token)
-            .await
-            .map_err(PluginToolCallsError::Store)
-    }
-
     async fn state(
         &self,
         after: Option<Revision>,
@@ -212,6 +198,13 @@ impl<T: Tools<Error: Send> + Send + Sync> ToolCalls for PluginToolCalls<T> {
         let declared = self.declarations(calls, task_handles).await?;
         self.access
             .state(None, task_handles, &declared)
+            .await
+            .map_err(PluginToolCallsError::Store)
+    }
+
+    async fn accept_message(&self, revision: Revision) -> Result<bool, Self::Error> {
+        self.access
+            .accept_message(revision)
             .await
             .map_err(PluginToolCallsError::Store)
     }

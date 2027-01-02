@@ -37,7 +37,7 @@ mod agent_tasks;
 mod databases;
 mod inspection;
 mod provider_workspaces;
-mod turn_end;
+mod wait;
 
 const TOKEN: &str = "sandbox-test-token-0123456789abcdef";
 
@@ -475,7 +475,6 @@ fn plugins_declare_toolkits() {
             "roles:default",
             "skills:default",
             "tasks:default",
-            "tasks:turns",
             "tools:default",
         ];
 
@@ -534,10 +533,6 @@ fn plugins_declare_toolkits() {
                     ["save_skill", "skills:save_skill"],
                     ["skill", "skills:skill"],
                     ["write_skill_file", "skills:write_skill_file"],
-                ],
-                "tasks:turns": [
-                    ["withdraw_yield", "tasks:withdraw_yield"],
-                    ["yield", "tasks:yield"],
                 ],
                 "tasks:default": [
                     ["cancel", "tasks:cancel"],

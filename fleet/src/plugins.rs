@@ -1024,10 +1024,7 @@ fn tool_calls(
     let nested_calls = nested_calls.clone();
     WasmToolCalls::new(move |agent, call| {
         let scope = nested_calls.scope(agent, call);
-        let access = match scope.attempt {
-            Some(attempt) => attempt.tool_calls(),
-            None => store.tool_call_access(agent, scope.call),
-        };
+        let access = store.tool_call_access(agent, scope.call).nested(scope.keys);
         PluginToolCalls::new(store.clone(), agent, access, registry.clone())
     })
 }

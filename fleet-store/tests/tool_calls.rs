@@ -10,7 +10,7 @@ use fleet_core::{
     RuntimeStore as _, ToolCall, ToolCallId, ToolKey, ToolOutput, ToolResult,
 };
 use fleet_kit::{MessageCounts, PendingToolCall, TaskStatus};
-use fleet_store::{Store, StoreError};
+use fleet_store::{Store, StoreError, ToolCallAccess};
 use futures_util::future::{self, Either};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -175,6 +175,262 @@ async fn woken<T, U>(
     assert!(ready(store, &mut future).await.is_none());
     let event = event.await;
     (ready(store, future).await.unwrap(), event)
+}
+
+async fn revision(access: &ToolCallAccess) -> fleet_kit::Revision {
+    access
+        .state(None, &[], &BTreeMap::new())
+        .await
+        .unwrap()
+        .revision
+}
+
+#[cfg(feature = "subagents")]
+#[test]
+fn acceptance_commits_one_input_in_queue_order_and_survives_replay() {
+    use fleet_core::{EventPayload, StallReason};
+    use fleet_kit::Agents as _;
+    use futures_util::TryStreamExt as _;
+
+    futures_executor::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store");
+        let (first, second) = {
+            let store = Store::open(&path).unwrap();
+            agent(&store, &["foreground"]).await;
+            let access = store.tool_call_access(1.into(), "foreground".into());
+            let producer = store.agent_access(1.into()).for_call("drive".into());
+            store
+                .send_message("client", 1.into(), &message(2, MessageMode::Queue))
+                .await
+                .unwrap();
+            let before = revision(&access).await;
+            assert!(!access.accept_message(before).await.unwrap());
+            assert_eq!(revision(&access).await, before);
+
+            let first = producer.send("first", 1.into(), &[]).await.unwrap();
+            let second = producer.send("second", 1.into(), &[]).await.unwrap();
+            store
+                .move_message("move", 1.into(), second, Some(first))
+                .await
+                .unwrap();
+            producer
+                .edit("edit", second, &[ContentBlock::Text("updated".into())])
+                .await
+                .unwrap();
+            let state = store.agent_state(1.into()).await.unwrap().unwrap();
+            let reason = StallReason::RoleNotFound {
+                role: "assistant".into(),
+            };
+            store
+                .stall(
+                    1.into(),
+                    state.latest_event,
+                    state.stall_token,
+                    &reason,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let at = revision(&access).await;
+            let (consumed, accepted) =
+                woken(&store, producer.consumed(second), access.accept_message(at)).await;
+            assert!(accepted.unwrap());
+            assert!(consumed.unwrap());
+            let state = store.agent_state(1.into()).await.unwrap().unwrap();
+            assert!(state.is_stalled);
+            (first, second)
+        };
+
+        let store = Store::open(&path).unwrap();
+        let retry = store.tool_call_access(1.into(), "foreground".into());
+        let at = revision(&retry).await;
+        assert!(retry.accept_message(at).await.unwrap());
+        assert_eq!(revision(&retry).await, at);
+        store
+            .append_tool_result(1.into(), &result("drive"))
+            .await
+            .unwrap();
+        let events = store
+            .events(1.into(), 4.into(), Some(1.into()))
+            .map_ok(|event| event.payload)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let origin = MessageOrigin::ToolCall("drive".into());
+        assert_eq!(
+            events,
+            [
+                EventPayload::ToolResult(result("drive")),
+                EventPayload::Input(first, origin.clone(), vec![]),
+                EventPayload::Input(second, origin, vec![ContentBlock::Text("updated".into())]),
+            ]
+        );
+        store
+            .withdraw_message("client remains", 1.into(), 2.into())
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_withdrawal_or_producer_flush_wins_over_stale_acceptance() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["foreground", "other"]).await;
+        let access = store.tool_call_access(1.into(), "foreground".into());
+        let send = async |id, call: &str| {
+            let mut input = message(id, MessageMode::Queue);
+            input.origin = MessageOrigin::ToolCall(call.into());
+            store
+                .send_message(&id.to_string(), 1.into(), &input)
+                .await
+                .unwrap();
+        };
+        send(2, "drive").await;
+        send(3, "other").await;
+        let before = revision(&access).await;
+        store
+            .withdraw_message("withdraw", 1.into(), 2.into())
+            .await
+            .unwrap();
+        assert!(!access.accept_message(before).await.unwrap());
+        store
+            .withdraw_message("still pending", 1.into(), 3.into())
+            .await
+            .unwrap();
+        let before = revision(&access).await;
+        assert!(!access.accept_message(before).await.unwrap());
+
+        let (changed, ()) = woken(
+            &store,
+            access.state(Some(before), &[], &BTreeMap::new()),
+            async {
+                send(4, "drive").await;
+                store
+                    .append_tool_result(1.into(), &result("drive"))
+                    .await
+                    .unwrap();
+                send(5, "other").await;
+            },
+        )
+        .await;
+        let current = changed.unwrap();
+        assert!(access.accept_message(current.revision).await.unwrap());
+        store
+            .withdraw_message("not taken", 1.into(), 5.into())
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn pending_steering_takes_priority_even_behind_a_tool_message() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["foreground"]).await;
+        let access = store.tool_call_access(1.into(), "foreground".into());
+        let mut input = message(2, MessageMode::Queue);
+        input.origin = MessageOrigin::ToolCall("drive".into());
+        store.send_message("send", 1.into(), &input).await.unwrap();
+        store
+            .send_message("steer", 1.into(), &message(3, MessageMode::Steer))
+            .await
+            .unwrap();
+
+        let at = revision(&access).await;
+        assert!(!access.accept_message(at).await.unwrap());
+        assert_eq!(revision(&access).await, at);
+        store
+            .withdraw_message("not accepted", 1.into(), input.id)
+            .await
+            .unwrap();
+    });
+}
+
+#[cfg(feature = "subagents")]
+#[test]
+fn closing_the_parent_fences_acceptance_before_reconciliation() {
+    use fleet_kit::Agents as _;
+
+    futures_executor::block_on(async {
+        for interrupt in [false, true] {
+            let store = Store::memory().unwrap();
+            agent(&store, &[]).await;
+            let parent = store.agent_access(1.into()).for_call("drive".into());
+            let role = Configured {
+                name: "assistant".into(),
+                config: JsonObject::new(),
+            };
+            let child = parent
+                .create("child", &role, &JsonObject::new())
+                .await
+                .unwrap();
+            parent.send("start", child, &[]).await.unwrap();
+            store.consume_messages(child, None, true).await.unwrap();
+            let calls = response(&["foreground", "producer"]);
+            store
+                .append_model_response(child, 0.into(), false, &calls)
+                .await
+                .unwrap();
+            let access = store.tool_call_access(child, "foreground".into());
+            let producer = store.agent_access(child).for_call("producer".into());
+            producer.send("tick", child, &[]).await.unwrap();
+            let at = revision(&access).await;
+
+            if interrupt {
+                store
+                    .interrupt_tool_calls("stop", 1.into(), &["drive".into()])
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .append_tool_result(1.into(), &result("drive"))
+                    .await
+                    .unwrap();
+            }
+
+            let error = access.accept_message(at).await.unwrap_err();
+            assert_matches!(error, StoreError::ScopeClosed);
+            let state = store.agent_state(child).await.unwrap().unwrap();
+            assert_eq!(state.latest_event, Some(1.into()));
+            assert!(state.has_pending_messages);
+        }
+    });
+}
+
+#[test]
+fn only_open_foreground_calls_can_accept_input() {
+    futures_executor::block_on(async {
+        let store = Store::memory().unwrap();
+        agent(&store, &["foreground"]).await;
+        let background = store.tool_call_access(1.into(), "drive".into());
+        let access = store.tool_call_access(1.into(), "foreground".into());
+        let mut input = message(2, MessageMode::Queue);
+        input.origin = MessageOrigin::ToolCall("drive".into());
+        store.send_message("send", 1.into(), &input).await.unwrap();
+        let at = revision(&access).await;
+        let error = background.accept_message(at).await.unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        store
+            .detach_tool_call(1.into(), &"foreground".into(), &result("foreground").output)
+            .await
+            .unwrap();
+        let at = revision(&access).await;
+        let error = access.accept_message(at).await.unwrap_err();
+        assert_matches!(error, StoreError::Conflict(_));
+        store
+            .interrupt_tool_calls("stop", 1.into(), &["foreground".into()])
+            .await
+            .unwrap();
+        let error = access.accept_message(at).await.unwrap_err();
+        assert_matches!(error, StoreError::ScopeClosed);
+        store
+            .withdraw_message("not accepted", 1.into(), 2.into())
+            .await
+            .unwrap();
+    });
 }
 
 #[cfg(feature = "subagents")]

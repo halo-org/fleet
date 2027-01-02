@@ -118,26 +118,20 @@ interface tool-calls {
     /// Signal before starting any waits, on each attempt. Ignored for nested calls.
     detaching: async func() -> result<_, tool-calls-error>;
 
-    /// An opaque ID valid only within the driving call.
-    type turn-end-id = string;
-
-    /// Requests turn completion on successful foreground resolution. A key is local to
-    /// this invocation. Repeating it returns the original ID even after withdrawal.
-    /// A nested invocation contributes requests and withdrawals to its parent only on
-    /// successful output. Checkpoint local edits with state or repeat them on retry.
-    /// The host can reject new requests with `conflict` at the driving call's limit.
-    request-turn-end: async func(key: string) -> result<turn-end-id, tool-calls-error>;
-
-    /// Withdraws a request from any invocation under this driving call. Repeats succeed.
-    /// Unknown IDs fail with `conflict`. Withdrawal takes precedence over request.
-    withdraw-turn-end: async func(id: turn-end-id) -> result<_, tool-calls-error>;
-
     /// Returns the state once it is newer than `after`.
     ///
     /// Without `after`, returns the current state. The state reports the requested task handles
     /// in the driving call's context.
     state: async func(after: option<revision>, task-handles: list<string>)
         -> result<tool-calls-state, tool-calls-error>;
+
+    /// Accepts one queued message from a tool call on this agent as input in the open turn.
+    /// Call with the current state revision before waiting, only in the absence of steering.
+    /// Returns true if such input was committed since the driving call was made, consuming the
+    /// first eligible message in queue order if necessary. Concurrent calls and retries share
+    /// that input. On false (stale revision or no message), wait for a newer revision before
+    /// trying again. Async, detached and detaching driving calls fail with `conflict`.
+    accept-message: async func(at: revision) -> result<bool, tool-calls-error>;
 
     /// Pending calls a task wait depends on.
     variant task-wait {

@@ -66,7 +66,7 @@ interface types {
     variant turn-end {
         /// The agent finished responding.
         completed,
-        /// A tool finished the turn. Its result immediately precedes this event.
+        /// A tool finished the turn in an older history. Its result precedes this event.
         tool-requested,
         /// The turn was interrupted.
         interrupted,
