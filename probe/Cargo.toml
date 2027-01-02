@@ -1,0 +1,19 @@
+[package]
+name = "application-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+fleet-core = { path = "../fleet-core" }
+fleet-kit = { path = "../fleet-kit" }
+fleet-store = { path = "../fleet-store", features = ["roles", "tool-access", "databases", "tool-calls"] }
+fleet-js = { path = "../target/probe-pr/fleet-js" }
+futures-util = "0.3"
+futures-executor = "0.3"
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "rt"] }
