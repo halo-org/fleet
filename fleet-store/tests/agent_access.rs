@@ -7,6 +7,10 @@
 #[path = "agent_access/databases.rs"]
 mod databases;
 
+#[cfg(feature = "databases")]
+#[path = "agent_access/swarm.rs"]
+mod swarm;
+
 #[path = "agent_access/tasks.rs"]
 mod tasks;
 
